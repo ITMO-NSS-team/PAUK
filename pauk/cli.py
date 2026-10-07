@@ -19,6 +19,7 @@ from pauk.pipeline.runner import PipelineRunner
 from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
+from pauk.rag import cli as rag_cli
 from pauk.settings import settings
 from pauk.sources import OpenAlexClient
 from pauk.sources.llm import CliUnusableError, SubscriptionLimitError, check_providers
@@ -208,6 +209,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_versions_parsers(sub)
     _add_reports_parsers(sub)
     admin_cli.add_parser(sub)
+    rag_cli.add_parser(sub)
     return parser
 
 
@@ -436,6 +438,9 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         _cmd_versions(args)
     elif args.command == "reports":
         _cmd_reports(args, parser)
+    elif args.command == "rag":
+        # Neo4j and the embedding model only; Mongo plays no part.
+        rag_cli.run(args, settings)
     elif args.command == "admin":
         _cmd_admin(args)
     else:
