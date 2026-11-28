@@ -400,9 +400,17 @@ class PdfTransportTest(LocalPdfTest):
         target = self.url.replace("127.0.0.1", "localhost") + "/pdf"
         source = self.url + "/redirect?to=" + quote(target, safe="")
         state = DownloadState()
-        with (self.client.rate_limiter.slot("localhost", RateLimit(max_concurrent=1)),
-              self.assertRaises(RequestDeferred)):
-            self.client.get_bytes_with_url(source, deadline=1, retries=0, state=state)
+        with self.client.rate_limiter.slot("localhost", RateLimit(max_concurrent=1)):
+            with self.assertRaises(RequestDeferred):
+                self.client.get_bytes_with_url(source, deadline=1, retries=0, state=state)
+            end = state.deadline
+            self.assertIsNotNone(end)
+            with self.assertRaises(RequestDeferred) as deferred:
+                self.client.get_bytes_with_url(source, deadline=1, retries=0, state=state)
+            self.assertEqual(deferred.exception.host, "localhost")
+            self.assertEqual(state.deadline, end)
+            self.assertEqual(state.attempt, 0)
+            self.assertEqual(self.server.counts["/pdf"], 0)
 
         data, final_url = self.client.get_bytes_with_url(source, deadline=1, retries=0, state=state)
 
@@ -839,6 +847,40 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(first, ["W2"])
         self.assertEqual(self.server.counts["/redirect"], 1)
         self.assertEqual(self.server.counts["/redirect-target"], 1)
+
+    def test_a_redirect_releases_the_source_host_while_the_target_is_read(self):
+        target = self.url.replace("127.0.0.1", "localhost") + "/held"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="redirect", pdf_urls=[self.url + "/redirect?to=" + quote(target, safe="")]),
+            Publication(id="W2", title="same source host", pdf_urls=[self.url + "/pdf"]),
+        ])
+        finished = threading.Event()
+
+        def progress(_label, done, _total):
+            if done:
+                finished.set()
+
+        config = Settings(**(self.config.__dict__ | {
+            "code_links_concurrency": 2, "pdf_host_concurrency": 1,
+            "pdf_download_deadline": 5, "pdf_read_timeout": 5,
+        }))
+        stage = CodeLinksStage(self.prepared, self.raw, config=config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            run = pool.submit(stage.run)
+            try:
+                self.assertTrue(self.server.held.wait(1), "redirect target did not start")
+                self.assertTrue(finished.wait(1), "source host did not finish while target was held")
+                with self.server.lock:
+                    self.assertEqual(self.server.active["localhost"], 1)
+                    self.assertEqual(self.server.counts["/pdf"], 1)
+            finally:
+                self.server.release.set()
+            self.assertEqual(run.result(timeout=2)["publications"], 2)
+        self.assertEqual(self.server.counts["/redirect"], 1)
+        self.assertEqual(self.server.counts["/held"], 1)
+        self.assertTrue(all(row.processing["code_links"].status == ProcessingStatus.COMPLETED
+                            for row in self.prepared.read_models("publications", Publication)))
 
     def test_cancellation_saves_an_already_cached_pdf_without_reparsing(self):
         self.prepared.write_models("publications", [Publication(id="W1", title="paper", pdf_urls=[self.url + "/pdf"])])

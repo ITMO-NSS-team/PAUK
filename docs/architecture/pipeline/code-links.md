@@ -187,7 +187,8 @@ Host pauses and concurrency limits apply only to network requests.
 Each source URL is queued under its own host; a failed source
 releases that host before an alternative URL or the crawler is queued.
 Sources waiting in the host queue do not occupy network workers.
-Retries and redirects waiting for host admission also release the worker.
+Retry delays and host admission waits release the worker. A redirect to another
+host releases the source slot and queues the next request with the same deadline.
 Each download thread has its own session. Downloads and cache writes share
 a worker pool; PDF extraction runs on the coordinating thread.
 `PDF_HOST_RPS` in `pauk/settings.py` sets request rates for specific publishers.

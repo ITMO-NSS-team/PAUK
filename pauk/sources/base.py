@@ -389,6 +389,9 @@ class HttpClient:
             prepared = following
             if state is not None:
                 state.prepared = prepared
+                if (urlsplit(prepared.url).hostname or "") != host:
+                    # The scheduler admitted this worker for the previous host.
+                    raise RequestDeferred(time.monotonic())
 
     def _observe_limit(self, host: str, response: requests.Response, attempt: int) -> None:
         count = self._positive_header(response, "X-Rate-Limit-Limit")
