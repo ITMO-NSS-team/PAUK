@@ -946,25 +946,15 @@ def _merge_code_link(base: CodeLink, extra: CodeLink) -> None:
     extra_classified = extra.classification_status == ClassificationStatus.CLASSIFIED
     if base_classified and extra_classified and base.is_relevant == extra.is_relevant:
         if (extra.llm_confidence or 0.0) > (base.llm_confidence or 0.0):
-            base.llm_confidence = extra.llm_confidence
-            base.llm_reason = extra.llm_reason
+            base.copy_verdict_from(extra)
     elif base_classified != extra_classified:
         unjudged_evidence = extra_keys - base_keys if base_classified else base_keys - extra_keys
         if unjudged_evidence:
-            base.classification_status = ClassificationStatus.PENDING
-            base.is_relevant = None
-            base.llm_confidence = None
-            base.llm_reason = None
+            base.set_verdict(ClassificationStatus.PENDING)
         elif extra_classified:
-            base.classification_status = extra.classification_status
-            base.is_relevant = extra.is_relevant
-            base.llm_confidence = extra.llm_confidence
-            base.llm_reason = extra.llm_reason
+            base.copy_verdict_from(extra)
     elif base_classified and extra_classified:
-        base.classification_status = ClassificationStatus.PENDING
-        base.is_relevant = None
-        base.llm_confidence = None
-        base.llm_reason = None
+        base.set_verdict(ClassificationStatus.PENDING)
     elif (
         base.classification_status == ClassificationStatus.FAILED
         or extra.classification_status == ClassificationStatus.FAILED
@@ -1093,7 +1083,7 @@ def _merge_repository(base: Repository, extra: Repository) -> Repository:
     """
     base.cited_urls = _union(base.cited_urls, [extra.url], extra.cited_urls)
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
-    base.publication_ids = _union(base.publication_ids, extra.publication_ids)
+    base.merge_publication_claims(extra)
     base.department_ids = _union(base.department_ids, extra.department_ids)
     base.contributors = _union(base.contributors, extra.contributors)
     for field in ("github_id", "description", "access_date", "stars_num",
@@ -1342,8 +1332,7 @@ class DedupStage(EnrichmentStage):
 
         repositories = list(self.prepared.read_models("repositories", Repository))
         for repository in repositories:
-            repository.publication_ids = _union(
-                id_map.get(pid, pid) for pid in repository.publication_ids)
+            repository.repoint_publication_claims(id_map)
 
         merged_links: dict[str, RepoLink] = {}
         for row in self.prepared.read_models("repo_links", RepoLink):
@@ -1378,7 +1367,7 @@ class DedupStage(EnrichmentStage):
                 if publication.id in retry_publications:
                     # Keep the last complete publication/repository claims
                     # until the combined evidence has been judged successfully.
-                    publication.processing.pop("link_relevance", None)
+                    publication.invalidate_link_relevance()
             self.prepared.write_models("publications", publications)
         self.prepared.write_models("repositories", repositories)
 

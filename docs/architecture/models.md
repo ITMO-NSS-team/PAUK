@@ -143,7 +143,9 @@ the relation-like models.
     (before canonicalization); the graph loader uses them to resolve old
     links to this node.
   - `publication_ids` are only the publications whose authors produced the
-    repository; plain mentions stay in `RepoLink`.
+    repository. `automatic_publication_ids` and `curated_publication_ids`
+    track which claims came from link assessment or curated import in MongoDB.
+    Plain mentions stay in `RepoLink`.
   - `merged_ids` are ids of repositories folded into this one.
 - **`GitHubProfile`**: an account found behind a repository, as its owner or
   commit author (`login` is unique, separate from `id`). Besides the profile's
@@ -171,9 +173,9 @@ the relation-like models.
   occurrences too. The extra fields are optional for legacy prepared rows.
 - **`CodeLink`**: `url`, `host`, `occurrences: list[LinkOccurrence]`,
   `classification_status` (`pending`, `classified`, `failed`),
-  `is_relevant`/`llm_confidence`/`llm_reason` (filled by `link_relevance.py`,
-  except for the deterministic Zenodo archive), and `availability`
-  (`unchecked`, `available`, `not_found`, `failed`). The `url_ambiguous`
+  `is_relevant`/`llm_confidence`/`llm_reason`, and `availability`
+  (`unchecked`, `available`, `not_found`, `failed`). Model verdicts also
+  store `llm_title_key` in MongoDB. Older rows may omit it. The `url_ambiguous`
   property is true when every occurrence has more than one candidate URL. See
   [pipeline/code-links.md](pipeline/code-links.md).
 - **`RepoLink`**: a wrapper `{publication_id, links: list[CodeLink]}`, one

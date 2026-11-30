@@ -128,7 +128,7 @@ def extract_repo_links(
         dropped_candidates: Manually deleted candidates, which have no prepared
             rows for the loader's tombstone filter to exclude.
         synchronize_relevance: True replaces verdicts, including nulls;
-            False preserves them after a failed classification; None applies
+            False preserves them during an incomplete classification; None applies
             the legacy non-null-only update.
 
     Returns:
@@ -171,7 +171,7 @@ def extract_repo_links(
                 for candidate in occurrence.get("candidate_urls") or []
             })
             props["availability"] = link.get("availability", "unchecked")
-        if ambiguous:
+        if ambiguous and synchronize_relevance is not False:
             props["is_relevant"] = None
         if occurrences:
             props["context"] = [o.get("context") or "" for o in occurrences]
@@ -256,10 +256,10 @@ def load_prepared_rows(
         for row in rows_by_file.get("publications.jsonl") or []
         if _stage_succeeded(row, "link_relevance")
     }
-    failed_relevance_scope = {
+    incomplete_relevance_scope = {
         row["id"]
         for row in rows_by_file.get("publications.jsonl") or []
-        if _stage_failed(row, "link_relevance")
+        if ((row.get("_processing") or {}).get("link_relevance") or {}).get("status") in {"not_started", "failed"}
     }
     desired_implements: dict[str, set[str]] = {
         publication_id: set() for publication_id in implements_scope
@@ -288,7 +288,7 @@ def load_prepared_rows(
                 if row["id"] in implements_scope:
                     # Successful reclassification must clear an obsolete code_url.
                     node[1]["code_url"] = row.get("code_url")
-                elif row["id"] in failed_relevance_scope:
+                elif row["id"] in incomplete_relevance_scope:
                     # Keep the graph's last complete publication-level verdict.
                     node[1].pop("has_code", None)
                     node[1].pop("code_url", None)
@@ -332,7 +332,7 @@ def load_prepared_rows(
             relevance_sync = (
                 True
                 if publication_id in implements_scope
-                else (False if publication_id in failed_relevance_scope else None)
+                else (False if publication_id in incomplete_relevance_scope else None)
             )
             candidate_nodes, repo_edges, candidate_edges, promotions = extract_repo_links(
                 row,

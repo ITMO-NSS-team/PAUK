@@ -64,8 +64,23 @@ class CodeLink(BaseModel):
     is_relevant: bool | None = None
     llm_confidence: float | None = None
     llm_reason: str | None = None
+    llm_title_key: str | None = None
     availability: Literal["unchecked", "available", "not_found", "failed"] = "unchecked"
     availability_error: str | None = None
+
+    def set_verdict(
+        self, status: ClassificationStatus, relevant: bool | None = None, confidence: float | None = None,
+        reason: str | None = None, title_key: str | None = None,
+    ) -> None:
+        self.classification_status = status
+        self.is_relevant = relevant
+        self.llm_confidence = confidence
+        self.llm_reason = reason
+        self.llm_title_key = title_key
+
+    def copy_verdict_from(self, other: "CodeLink") -> None:
+        self.set_verdict(other.classification_status, other.is_relevant, other.llm_confidence,
+                         other.llm_reason, other.llm_title_key)
 
     @property
     def url_ambiguous(self) -> bool:
@@ -117,7 +132,39 @@ class Repository(BaseModel):
     # Publications whose authors produced this repository. Plain citations
     # stay in RepoLink and become MENTIONS_LINK relationships instead.
     publication_ids: list[str] = Field(default_factory=list)
+    automatic_publication_ids: list[str] = Field(default_factory=list)
+    curated_publication_ids: list[str] = Field(default_factory=list)
     processing: dict[str, ProcessingState] = Field(default_factory=dict, alias="_processing")
+
+    def add_curated_publication(self, publication_id: str) -> None:
+        if publication_id not in self.publication_ids:
+            self.publication_ids.append(publication_id)
+        if publication_id not in self.curated_publication_ids:
+            self.curated_publication_ids.append(publication_id)
+        self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key != publication_id]
+
+    def drop_automatic_claims(self, publication_ids: set[str]) -> None:
+        removable = publication_ids.difference(self.curated_publication_ids)
+        self.publication_ids = [key for key in self.publication_ids if key not in removable]
+        self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key not in removable]
+
+    def merge_publication_claims(self, other: "Repository") -> None:
+        self.publication_ids = list(dict.fromkeys([*self.publication_ids, *other.publication_ids]))
+        self.curated_publication_ids = list(dict.fromkeys([*self.curated_publication_ids, *other.curated_publication_ids]))
+        curated = set(self.curated_publication_ids)
+        self.automatic_publication_ids = [
+            key for key in dict.fromkeys([*self.automatic_publication_ids, *other.automatic_publication_ids])
+            if key not in curated
+        ]
+
+    def repoint_publication_claims(self, aliases: dict[str, str]) -> None:
+        self.publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.publication_ids))
+        self.curated_publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.curated_publication_ids))
+        curated = set(self.curated_publication_ids)
+        self.automatic_publication_ids = [
+            key for key in dict.fromkeys(aliases.get(key, key) for key in self.automatic_publication_ids)
+            if key not in curated
+        ]
 
 
 class RepoLink(BaseModel):

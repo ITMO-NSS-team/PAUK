@@ -118,7 +118,8 @@ def main() -> int:
         collection = db[PreparedStore.COLLECTIONS["repositories"]]
         for doc in collection.find({}):
             stored = list(doc.get("publication_ids") or [])
-            remove = [p for p in stored if p in drop.get(doc["_id"], ())]
+            removable = set(drop.get(doc["_id"], ())).difference(doc.get("curated_publication_ids") or [])
+            remove = [p for p in stored if p in removable]
             if remove:
                 changes.append({"id": doc["_id"], "url": doc.get("url"), "groups": doc.get("groups"),
                                 "before": stored, "removed": remove,
@@ -147,10 +148,11 @@ def main() -> int:
                     continue
                 payload = {k: v for k, v in doc.items() if k not in ("_id", "groups", "_version")}
                 payload["id"] = doc["_id"]
-                payload["publication_ids"] = c["after"]
+                repo = Repository.model_validate(payload)
+                repo.drop_automatic_claims(set(c["removed"]))
                 # Written under a group the repository already belongs to, so
                 # the upsert's $addToSet adds no tag it did not already carry.
-                by_group[sorted(groups)[0]].append(Repository.model_validate(payload))
+                by_group[sorted(groups)[0]].append(repo)
             for group, repos in by_group.items():
                 PreparedStore(db, group).upsert_models("repositories", repos)
             print(f"\napplied to {sum(len(v) for v in by_group.values())} repositories "

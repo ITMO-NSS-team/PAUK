@@ -34,6 +34,7 @@ from pauk.storage.static import StaticStore
 from pauk.urls import normalize_repo_url
 
 STAGING_GROUP = "publication-split"
+REPOSITORY_CLAIM_FIELDS = {"publication_ids", "automatic_publication_ids", "curated_publication_ids"}
 
 
 class CannotRebuild(ValueError):
@@ -193,7 +194,7 @@ def _fold_sources(prepared, raw, config, publications, people, aliases):
             main.versions = [_version_of(main, authors[survivor])]
         _merge_publication(main, extra, authors[alias])
         main.merged_ids.append(alias)
-        main.processing.pop("link_relevance", None)
+        main.invalidate_link_relevance()
         main.full_text = "\n\n".join(dict.fromkeys(filter(None, [main.full_text, extra.full_text]))) or None
     prepared.write_models("publications", [
         pub for pub in publications.values() if pub.id not in aliases
@@ -235,7 +236,7 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
             repo_id = _url_repo_id(key)
             if doc and repo_id:
                 seeded[repo_id] = Repository.model_validate({
-                    **doc, "id": repo_id, "publication_ids": [],
+                    **doc, "id": repo_id, **dict.fromkeys(REPOSITORY_CLAIM_FIELDS, []),
                 })
     prepared.upsert_models("repositories", seeded.values())
     RepositoriesStage(prepared, raw, config).run()
@@ -246,13 +247,13 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
         canonical = db.repositories.find_one({"_id": repo.id})
         if canonical:
             existing[repo.id] = canonical
-    desired = {
-        repo_id: {**_content(doc), "id": repo_id, "publication_ids": sorted({
-            aliases.get(work_id, work_id) for work_id in doc.get("publication_ids") or []
-            if not (_repo_keys(doc) & old_urls.get(work_id, set()))
-        })}
-        for repo_id, doc in existing.items()
-    }
+    desired = {}
+    for repo_id, doc in existing.items():
+        repo = Repository.model_validate({**doc, "id": repo_id})
+        keys = _repo_keys(doc)
+        repo.drop_automatic_claims({work_id for work_id in repo.publication_ids if keys & old_urls.get(work_id, set())})
+        repo.repoint_publication_claims(aliases)
+        desired[repo_id] = {**_content(doc), "id": repo_id, **repo.model_dump(include=REPOSITORY_CLAIM_FIELDS)}
     for repo in rebuilt:
         state = repo.processing.get("repositories")
         old = existing.get(repo.id) or by_url.get(normalize_repo_url(repo.url))
@@ -267,7 +268,9 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
                 target[field] = enriched[field]
             target["_processing"] = {**(target.get("_processing") or {}),
                                      "repositories": enriched["_processing"]["repositories"]}
-        target["publication_ids"] = sorted(set(target["publication_ids"]) | set(repo.publication_ids))
+        combined = Repository.model_validate(target)
+        combined.merge_publication_claims(repo)
+        target.update(combined.model_dump(include=REPOSITORY_CLAIM_FIELDS))
         target["cited_urls"] = list(dict.fromkeys([*(target.get("cited_urls") or []), *repo.cited_urls]))
     all_groups = set().union(*groups.values())
     mentioned_by = defaultdict(set)

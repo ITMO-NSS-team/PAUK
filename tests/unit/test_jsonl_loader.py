@@ -381,6 +381,21 @@ class ExtractRepoLinksTest(unittest.TestCase):
         )])
 
 
+    def test_ambiguous_evidence_does_not_clear_a_verdict_while_the_assessment_is_pending(self):
+        url = "https://github.com/org/repo"
+        row = {"publication_id": "W1", "links": [{
+            "url": url,
+            "occurrences": [{"candidate_urls": [url, url + "-alt"], "raw_url": url}],
+        }]}
+
+        _, repo_edges, _, _ = extract_repo_links(
+            row, {normalize_repo_url(url): url}, synchronize_relevance=False,
+        )
+
+        self.assertTrue(repo_edges[0][2]["url_ambiguous"])
+        self.assertNotIn("is_relevant", repo_edges[0][2])
+
+
 class ImplementsSynchronizationTest(unittest.TestCase):
     @staticmethod
     def _rows(publication_ids: list[str], relevance_status: str = "completed") -> dict[str, list[dict]]:

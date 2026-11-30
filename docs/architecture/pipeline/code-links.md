@@ -272,3 +272,19 @@ plain list while still accepting the legacy single-string form. Third-party
 and undetermined links are not in the list. If at least one model request
 failed, publication-level `has_code` and `code_url` keep the last fully
 classified state until a successful retry.
+
+`link_relevance` processes up to `PAUK_LINK_RELEVANCE_CONCURRENCY`
+publications at a time (default 8). Each worker has its own client and checks
+one publication's links in order. CLI workers share the consecutive-failure
+limit. Confirmed OpenRouter budget or daily free quota exhaustion stops the stage.
+
+Overlapping `link_relevance` runs take turns per publication. Link verdicts
+are saved before the publication's result. A regular run reuses valid verdicts
+after a stop. `code_links` updates evidence on the current record and keeps
+verdicts for unchanged evidence. Changed evidence reopens the assessment
+before those verdicts can be published. The saved title fingerprint also
+triggers reassessment after a title change. Manual links and archived deposits keep their
+verdicts under `--force`.
+
+`repositories` withdraws automatic `IMPLEMENTS` claims when a completed
+assessment drops their last confirming link. Curated claims persist.

@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import CancelledError
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,7 @@ from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import (
     OPENROUTER_KEY_URL,
     ClaudeCli,
+    CliFailureStreak,
     CliStoppedError,
     CliUnusableError,
     CodexCli,
@@ -142,6 +144,73 @@ class OpenRouterClientLastResponseTest(unittest.TestCase):
         self.assertEqual(client.chat_json("some prompt"), {"ok": True})
         sleep.assert_called_once_with(3.0)
 
+    def test_confirmed_budget_stops_before_retrying(self):
+        client = OpenRouterClient(5, "key", "test-model", stop_on_quota=True)
+        for status, source in ((402, "openrouter_key_limit"), (403, "openrouter_guardrail_budget")):
+            with self.subTest(status=status):
+                client.session.post = MagicMock(return_value=self.response(
+                    status, {"error": {"metadata": {"limit_source": source}}},
+                ))
+                with self.assertRaisesRegex(SubscriptionLimitError, "spending limit"):
+                    client.chat_json("some prompt")
+                client.session.post.assert_called_once()
+
+    @patch("pauk.sources.base.time.sleep", return_value=None)
+    def test_transient_in_flight_budget_respects_retry_after(self, sleep):
+        client = OpenRouterClient(5, "key", "test-model", stop_on_quota=True)
+        client.session.post = MagicMock(side_effect=[
+            self.response(402, {"error": {"metadata": {"limit_source": "openrouter_in_flight_budget"}}},
+                          headers={"Retry-After": "2"}),
+            self.response(200, {"choices": [{"message": {"content": '{"ok": true}'}}]}),
+        ])
+        self.assertEqual(client.chat_json("some prompt"), {"ok": True})
+        sleep.assert_called_once_with(2.0)
+
+    @patch("pauk.sources.base.time.sleep", return_value=None)
+    def test_a_free_429_requires_confirmation_that_the_daily_quota_is_empty(self, sleep):
+        client = OpenRouterClient(5, "key", "test-model:free", stop_on_quota=True)
+        rate_limited = self.response(429, {"error": {"message": "Rate limit exceeded"}},
+                                     headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000000"})
+        client.session.post = MagicMock(side_effect=[
+            rate_limited, self.response(200, {"choices": [{"message": {"content": '{"ok": true}'}}]}),
+        ])
+        with patch.object(client, "get_json", return_value={"data": {"free_model_daily_requests": {"remaining": 3}}}):
+            self.assertEqual(client.chat_json("some prompt"), {"ok": True})
+        sleep.assert_called_once_with(1.0)
+        for model in ("test-model:free", "openrouter/free"):
+            with self.subTest(model=model):
+                client.model = model
+                client.session.post = MagicMock(return_value=rate_limited)
+                quota = {"data": {"free_model_daily_requests": {"remaining": 0}}}
+                with (patch.object(client, "get_json", return_value=quota),
+                      self.assertRaisesRegex(SubscriptionLimitError, "daily quota")):
+                    client.chat_json("some prompt")
+                client.session.post.assert_called_once()
+
+    def test_malformed_message_and_content_fail_only_the_request(self):
+        client = OpenRouterClient(5, "key", "test-model")
+        for message in (None, {"content": ["unexpected"]}):
+            with self.subTest(message=message):
+                client.session.post = MagicMock(return_value=self.response(
+                    200, {"choices": [{"message": message}]},
+                ))
+                self.assertIsNone(client.chat_json("some prompt"))
+                self.assertIn("could not parse model response", client.last_error)
+                client.session.post.assert_called_once()
+
+    def test_cancel_interrupts_retry_after_without_another_post(self):
+        stop = threading.Event()
+        client = OpenRouterClient(timeout=5, api_key="key", model="test-model", cancel=stop)
+
+        def rate_limited(*args, **kwargs):
+            stop.set()
+            return self.response(429, {"error": {"message": "rate limited"}}, headers={"Retry-After": "300"})
+
+        client.session.post = MagicMock(side_effect=rate_limited)
+        with self.assertRaises(CancelledError):
+            client.chat_json("some prompt")
+        client.session.post.assert_called_once()
+
     @patch("pauk.sources.base.time.sleep", return_value=None)
     def test_long_rate_limit_wait_is_logged_without_the_key(self, sleep):
         client = OpenRouterClient(timeout=5, api_key="sk-or-SECRET", model="test-model")
@@ -199,7 +268,7 @@ class ClaudeCliTest(unittest.TestCase):
         client = SubscriptionCliClient(5, ClaudeCli(), "haiku")
         seen = {}
 
-        def run_cli(command, prompt, env, timeout, cwd):
+        def run_cli(command, prompt, env, timeout, cwd, *, cancel):
             seen.update(command=command, prompt=prompt, env=env)
             seen["system"] = Path(command[command.index("--system-prompt-file") + 1]).read_text(encoding="utf-8")
             if isinstance(outcome, Exception):
@@ -287,6 +356,16 @@ class ClaudeCliTest(unittest.TestCase):
             with self.assertRaisesRegex(CliUnusableError, "20 CLI calls failed in a row"):
                 client.chat_json("prompt")
 
+    def test_workers_share_the_same_consecutive_failure_limit(self, _which):
+        failures = CliFailureStreak()
+        clients = [SubscriptionCliClient(5, ClaudeCli(), "haiku", failures=failures) for _ in range(2)]
+        failed = json.dumps(self.reply("Something unknown went wrong", is_error=True))
+        with patch("pauk.sources.llm._run_cli", return_value=(1, failed, "")):
+            for index in range(19):
+                self.assertIsNone(clients[index % 2].chat_json("prompt"))
+            with self.assertRaisesRegex(CliUnusableError, "20 CLI calls failed in a row"):
+                clients[1].chat_json("prompt")
+
     def test_a_reply_from_the_model_resets_the_count_of_failures(self, _which):
         client = SubscriptionCliClient(5, ClaudeCli(), "haiku")
         failed = (1, json.dumps(self.reply("Something unknown went wrong", is_error=True)), "")
@@ -348,7 +427,7 @@ class CodexCliTest(unittest.TestCase):
         client = SubscriptionCliClient(5, CodexCli(), "gpt-x")
         seen = {}
 
-        def run_cli(command, prompt, env, timeout, cwd):
+        def run_cli(command, prompt, env, timeout, cwd, *, cancel):
             seen.update(command=command, prompt=prompt, env=env)
             if reply is not None:
                 Path(command[command.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
@@ -463,7 +542,19 @@ class RunCliTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertLess(time.monotonic() - started, 30)
         self.assertNotEqual(outcome["result"][0], 0)
-        self.assertEqual(llm._running, set())
+        self.assertFalse(llm._running)
+
+    def test_stop_one_stage_kills_only_its_processes_and_refuses_new_ones(self):
+        first, second = threading.Event(), threading.Event()
+        first_process, second_process = MagicMock(), MagicMock()
+        with (patch.object(llm, "_running", {first_process: first, second_process: second}),
+              patch("pauk.sources.llm._kill_tree") as kill):
+            kill_running_clis(cancel=first)
+        kill.assert_called_once_with(first_process)
+        self.assertFalse(second.is_set())
+        with patch("pauk.sources.llm.subprocess.Popen") as popen, self.assertRaises(CliStoppedError):
+            _run_cli(["cli"], "", {}, 5, cancel=first)
+        popen.assert_not_called()
 
     def test_a_retry_after_the_kill_starts_nothing_until_the_stage_is_done(self):
         self.addCleanup(resume_clis)

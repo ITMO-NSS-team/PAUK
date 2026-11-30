@@ -231,9 +231,9 @@ does not delete nodes. Deletions are audited.
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
 confirmed repositories. Stale edges are removed only for publications whose
-`link_relevance` ended as `completed` or `completed_empty`. A `failed` status
-removes nothing: a transient model error must not destroy the last confirmed
-state of the graph. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
+`link_relevance` ended as `completed` or `completed_empty`. While it is
+`not_started` or `failed`, publication code fields and existing link verdicts
+retain their last published values. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
 are protected from cleanup, including after publication or repository ids
 are folded. A claim neither recreates an absent edge nor expands the cleanup
 scope.

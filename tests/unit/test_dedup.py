@@ -624,18 +624,23 @@ class PublicationDedupTest(unittest.TestCase):
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Preprint context", page_number=2)],
+                    llm_confidence=0.7,
+                    llm_title_key="preprint-title",
                 )]),
                 RepoLink(publication_id="W2", links=[CodeLink(
                     url="https://github.com/org/repo",
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Journal context", page_number=5)],
+                    llm_confidence=0.9,
+                    llm_title_key="journal-title",
                 )]),
             ],
         )
 
         (links,) = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual(len(links.links), 1)
+        self.assertEqual(links.links[0].llm_title_key, "journal-title")
         self.assertEqual(
             [occurrence.context for occurrence in links.links[0].occurrences],
             ["Preprint context", "Journal context"],
@@ -670,12 +675,14 @@ class PublicationDedupTest(unittest.TestCase):
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Our implementation")],
+                    llm_title_key="first-title",
                 )]),
                 RepoLink(publication_id="W2", links=[CodeLink(
                     url="https://github.com/org/repo",
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=False,
                     occurrences=[LinkOccurrence(context="We use this library")],
+                    llm_title_key="second-title",
                 )]),
             ],
         )
@@ -683,10 +690,11 @@ class PublicationDedupTest(unittest.TestCase):
         [publication_row] = self.prepared.read_models("publications", Publication)
         [links] = self.prepared.read_models("repo_links", RepoLink)
         [repository_row] = self.prepared.read_models("repositories", Repository)
-        self.assertNotIn("link_relevance", publication_row.processing)
+        self.assertEqual(publication_row.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertTrue(publication_row.has_code)
         self.assertEqual(json.loads(publication_row.code_url), ["https://github.com/org/repo"])
         self.assertEqual(links.links[0].classification_status, ClassificationStatus.PENDING)
+        self.assertIsNone(links.links[0].llm_title_key)
         self.assertEqual(len(links.links[0].occurrences), 2)
         self.assertEqual(repository_row.publication_ids, ["W2"])
 

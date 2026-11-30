@@ -253,8 +253,7 @@ def build_documents(db: Database, selected: list[dict],
         repo.owner_login = owner_login
         repo.access_date = date.today()
 
-        if row["publication_id"] not in repo.publication_ids:
-            repo.publication_ids.append(row["publication_id"])
+        repo.add_curated_publication(row["publication_id"])
         for url in (cited_url, repo.url):
             if url and url not in repo.cited_urls:
                 repo.cited_urls.append(url)
