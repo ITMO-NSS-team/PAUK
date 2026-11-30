@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import math
 import re
-import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -28,7 +27,7 @@ from pauk.settings import (
     ORCID_RPS,
 )
 
-from .http_stream import watch_headers
+from .http_stream import shutdown_socket, watch_headers
 from .rate_limit import LONG_WAIT_SECONDS, HostPaused, HostRateLimiter, RateLimit, RequestDeferred
 
 logger = logging.getLogger(__name__)
@@ -166,7 +165,7 @@ class HttpClient:
             sock = getattr(getattr(reader, "raw", None), "_sock", None)
         if sock is not None:
             with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+                shutdown_socket(sock)
 
     @contextmanager
     def _watch_read(self, interrupt: Callable[[], None], end: float | None) -> Iterator[None]:
@@ -220,7 +219,7 @@ class HttpClient:
 
     @contextmanager
     def _watch_headers(self, url: str, end: float | None) -> Iterator[None]:
-        with watch_headers(self.session, url, lambda sock: self._watch_read(lambda: sock.shutdown(socket.SHUT_RDWR), end)):
+        with watch_headers(self.session, url, lambda sock: self._watch_read(lambda: shutdown_socket(sock), end)):
             try:
                 yield
             except (requests.RequestException, UrllibError, OSError):

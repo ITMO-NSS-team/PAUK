@@ -1,6 +1,7 @@
 import gzip
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import StreamRequestHandler, ThreadingTCPServer
 from unittest.mock import patch
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -22,7 +24,8 @@ from pymongo.errors import AutoReconnect
 
 from pauk.models import CodeLink, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.pipeline.stages.code_links import CodeLinksStage, _extract_pdf
+from pauk.models.publication import ArxivSource
+from pauk.pipeline.stages.code_links import CodeLinksStage, _extract_pdf, _PdfRequest
 from pauk.settings import Settings
 from pauk.sources.base import DownloadState, HttpClient, HttpRequestError
 from pauk.sources.pdf import PdfDownloader
@@ -901,6 +904,103 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(CodeLinksStage(self.prepared, self.raw, config=self.config).run()["publications"], 0)
 
+    def test_pdf_save_preserves_edits_from_another_group(self):
+        pub = Publication(id="W1", title="Paper", pdf_urls=[self.url + "/pdf-concurrent-edit"])
+        current = PreparedStore(self.db, "other")
+        for store in (self.prepared, current):
+            store.upsert_models("publications", [pub])
+            store.upsert_models("repo_links", [RepoLink(publication_id=pub.id)])
+        manual = CodeLink(url="https://github.com/org/manual", is_relevant=True)
+        stage = CodeLinksStage(self.prepared, self.raw, config=self.config, force=True)
+        save = stage._save_pdf
+
+        def edit_and_save(task):
+            current.modify_model("publications", pub.id, Publication, lambda row: setattr(row, "journal", "New journal"))
+            current.modify_model("repo_links", pub.id, RepoLink, lambda row: row.links.append(manual))
+            save(task)
+
+        with patch.object(stage, "_save_pdf", side_effect=edit_and_save):
+            self.assertEqual(stage.run()["publications"], 1)
+
+        saved = next(self.prepared.get_models("publications", [pub.id], Publication))
+        self.assertEqual(saved.journal, "New journal")
+        self.assertIn("github.com/org/repo", saved.full_text)
+        [row] = self.prepared.get_models("repo_links", [pub.id], RepoLink)
+        self.assertCountEqual([link.url for link in row.links], [manual.url, "https://github.com/org/repo"])
+
+    def test_stop_between_primary_and_arxiv_keeps_primary_evidence_for_resume(self):
+        arxiv_url = "https://arxiv.org/pdf/2601.00001"
+        self.prepared.upsert_models("publications", [
+            Publication(id="W1", title="Journal article", pdf_urls=[self.url + "/between-sources"],
+                        arxiv_sources=[ArxivSource(url=arxiv_url)]),
+        ])
+        writing, release = threading.Event(), threading.Event()
+
+        def progress(*_args):
+            if writing.is_set():
+                release.set()
+                raise RuntimeError("stop requested")
+
+        stage = CodeLinksStage(self.prepared, self.raw, config=self.config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        save = stage._save_pdf
+
+        def finish_cache_write(task):
+            writing.set()
+            self.assertTrue(release.wait(timeout=2))
+            save(task)
+
+        with (patch.object(stage, "_save_pdf", side_effect=finish_cache_write),
+              self.assertRaisesRegex(RuntimeError, "stop requested")):
+            stage.run()
+
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(pub.arxiv_sources[0].state.status, ProcessingStatus.NOT_STARTED)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([item.pdf_id for item in row.links[0].occurrences], ["W1"])
+
+        stage = CodeLinksStage(self.prepared, self.raw, config=self.config)
+        network = stage._perform_pdf_io
+
+        def resume_io(task):
+            if isinstance(task, _PdfRequest):
+                self.assertEqual(task.url, arxiv_url)
+                return self.server.pdf, arxiv_url
+            return network(task)
+
+        with (patch.object(stage, "_perform_pdf_io", side_effect=resume_io),
+              patch("pauk.pipeline.stages.code_links._extract_pdf", wraps=_extract_pdf) as parse):
+            self.assertEqual(stage.run()["publications"], 1)
+        parse.assert_called_once()
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.arxiv_sources[0].state.status, ProcessingStatus.COMPLETED)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([item.pdf_id for item in row.links[0].occurrences], ["W1", arxiv_url])
+
+    def test_pdf_result_with_old_sources_does_not_replace_new_publication_inputs(self):
+        pub = Publication(id="W1", title="Paper", pdf_urls=[self.url + "/pdf-old-source"])
+        self.prepared.upsert_models("publications", [pub])
+        stage = CodeLinksStage(self.prepared, self.raw, config=self.config)
+        new_url = self.url + "/pdf-new-source"
+        network = stage._perform_pdf_io
+
+        def download_and_edit(task):
+            data = network(task)
+            if isinstance(task, _PdfRequest):
+                self.prepared.modify_model("publications", pub.id, Publication,
+                                           lambda row: setattr(row, "pdf_urls", [new_url]))
+            return data
+
+        with patch.object(stage, "_perform_pdf_io", side_effect=download_and_edit):
+            self.assertEqual(stage.run()["publications"], 0)
+        self.assertFalse(PdfStore(self.db, self.config.pdf_dir).exists(pub.id))
+        saved = next(self.prepared.get_models("publications", [pub.id], Publication))
+        self.assertEqual(saved.pdf_urls, [new_url])
+        self.assertNotIn("code_links", saved.processing)
+        self.assertEqual(stage.run()["publications"], 1)
+        self.assertEqual(self.server.counts["/pdf-new-source"], 1)
+
     def test_interrupted_forced_replacement_is_reprocessed_without_force(self):
         complete = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=2)
         self.prepared.write_models("publications", [Publication(
@@ -911,15 +1011,16 @@ class PdfStageTest(LocalPdfTest):
         self.prepared.write_models("repo_links", [RepoLink(
             publication_id="W1", links=[CodeLink(url="https://github.com/org/old", host="github.com")],
         )])
-        upsert = self.prepared.upsert_models
+        update = self.db.publications.update_one
 
-        def interrupted(entity, rows):
-            rows = list(rows)
-            if entity == "publications" and rows[0].processing["code_links"].status == ProcessingStatus.COMPLETED:
+        def interrupted(query, fields, **options):
+            state = fields.get("$set", {}).get("_processing", {}).get("code_links", {})
+            if state.get("status") == ProcessingStatus.COMPLETED:
                 raise RuntimeError("save interrupted")
-            upsert(entity, rows)
+            return update(query, fields, **options)
 
-        with patch.object(self.prepared, "upsert_models", side_effect=interrupted), self.assertRaisesRegex(RuntimeError, "save interrupted"):
+        with (patch.object(self.db.publications, "update_one", side_effect=interrupted),
+              self.assertRaisesRegex(RuntimeError, "save interrupted")):
             CodeLinksStage(self.prepared, self.raw, config=self.config, force=True).run()
         self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links[0].url, "https://github.com/org/new")
         saved = next(self.prepared.read_models("publications", Publication))
@@ -968,8 +1069,71 @@ class PdfStageTest(LocalPdfTest):
         self.assertFalse(self.server.counts)
 
 
+class _LocalTunnel(StreamRequestHandler):
+    def handle(self):
+        if not self.rfile.readline().startswith(b"CONNECT "):
+            return
+        while self.rfile.readline() not in (b"\r\n", b""):
+            pass
+        with socket.create_connection(self.server.destination, timeout=2) as upstream:
+            self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            self.wfile.flush()
+            sender = threading.Thread(target=self._copy, args=(self.connection, upstream), daemon=True)
+            sender.start()
+            self._copy(upstream, self.connection)
+            sender.join(timeout=2)
+
+    @staticmethod
+    def _copy(source, target):
+        with suppress(OSError):
+            while chunk := source.recv(8192):
+                target.sendall(chunk)
+            target.shutdown(socket.SHUT_WR)
+
+
 class HttpsPdfTest(LocalPdfTest):
     secure = True
+
+    def use_https_proxy(self):
+        proxy = self.enterContext(ThreadingTCPServer(("127.0.0.1", 0), _LocalTunnel))
+        proxy.daemon_threads = True
+        proxy.destination = self.server.server_address
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.cert.with_name("key.pem"))
+        proxy.socket = context.wrap_socket(proxy.socket, server_side=True)
+        background = threading.Thread(target=proxy.serve_forever, daemon=True)
+        background.start()
+        self.addCleanup(background.join)
+        self.addCleanup(proxy.shutdown)
+        self.client.session.trust_env = False
+        self.client.session.proxies = {"https": f"https://127.0.0.1:{proxy.server_address[1]}"}
+
+    def test_deadline_interrupts_https_headers_through_https_proxy(self):
+        self.use_https_proxy()
+        started = time.monotonic()
+        with self.assertRaisesRegex(HttpRequestError, "download deadline exceeded"):
+            self.fetch("/headers-drip", timeout=1, deadline=0.2)
+        self.assertLess(time.monotonic() - started, 0.65)
+        self.assertEqual(self.fetch("/pdf"), self.server.pdf)
+
+    def test_cancellation_interrupts_https_body_through_https_proxy(self):
+        self.use_https_proxy()
+        reading_body = threading.Event()
+        read = self.client._read_body
+
+        def read_body(response):
+            reading_body.set()
+            return read(response)
+
+        with patch.object(self.client, "_read_body", side_effect=read_body), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.fetch, "/held", timeout=2, deadline=2)
+            try:
+                self.assertTrue(reading_body.wait(timeout=1))
+                self.client.cancel()
+                with self.assertRaises(CancelledError):
+                    future.result(timeout=0.8)
+            finally:
+                self.server.release.set()
 
     def test_deadline_interrupts_https_headers_and_bodies(self):
         for path in ("/headers-drip", "/drip", "/drip?close=1"):

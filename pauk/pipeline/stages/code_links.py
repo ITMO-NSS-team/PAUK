@@ -26,6 +26,7 @@ from pauk.sources.base import DownloadState, HttpClient
 from pauk.sources.pdf import PdfDownloader
 from pauk.sources.rate_limit import RequestDeferred
 from pauk.storage import PdfStore
+from pauk.storage.prepared import PreparedRowMissing
 from pauk.urls import normalize_repo_url
 
 from .arxiv_versions import arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints
@@ -606,6 +607,10 @@ class _PdfCacheWriteError(RuntimeError):
     """A parsed PDF could not be stored."""
 
 
+class _PdfInputsChanged(Exception):
+    """Extraction used a publication snapshot that is no longer current."""
+
+
 @dataclass
 class _PdfResult:
     pages: list[str]
@@ -878,6 +883,10 @@ class CodeLinksStage(EnrichmentStage):
 
     def _perform_pdf_io(self, task: _PdfTask) -> _PdfResponse:
         if isinstance(task, _PdfSave):
+            current = next(self.prepared.get_models(
+                "publications", [task.publication.id], Publication, in_group=True,
+            ), None)
+            self._check_inputs(task.publication, current)
             self._save_pdf(task)
             return None
         if _canonical_arxiv_pdf(task.url):
@@ -916,6 +925,7 @@ class CodeLinksStage(EnrichmentStage):
         sequence = count()
         workflows: dict[_PdfWorkflow, set[str]] = {}
         completed: deque[tuple[Publication, _PdfResult]] = deque()
+        partial: dict[str, tuple[Publication, _PdfResult]] = {}
         publications = self._group_by_primary_host(candidates)
         active_arxiv: set[str] = set()
         waiting_arxiv: dict[str, list[tuple[Publication, set[str]]]] = defaultdict(list)
@@ -945,12 +955,16 @@ class CodeLinksStage(EnrichmentStage):
                     task = workflow.send(data)
                 else:
                     task = next(workflow)
-            except StopIteration as finished:
+            except (StopIteration, _PdfInputsChanged) as finished:
+                partial.pop(publication.id, None)
                 work_ids = workflows.pop(workflow)
                 active_arxiv.difference_update(work_ids)
                 for work_id in work_ids:
                     released_arxiv.extend(waiting_arxiv.pop(work_id, ()))
-                completed.append((publication, finished.value))
+                if isinstance(finished, StopIteration):
+                    completed.append((publication, finished.value))
+                else:
+                    logger.info("code_links: inputs changed for %s", publication.id)
             else:
                 remaining.setdefault(task.host, deque()).append((workflow, task))
 
@@ -1006,7 +1020,7 @@ class CodeLinksStage(EnrichmentStage):
                     # Recheck the cache once the related publication has saved its PDF.
                     waiting_arxiv[min(overlap)].append((publication, work_ids))
                     continue
-                workflow = self._pdf_workflow(publication, previous_links.get(publication.id))
+                workflow = self._pdf_workflow(publication, previous_links.get(publication.id), partial)
                 workflows[workflow] = work_ids
                 active_arxiv.update(work_ids)
                 advance(publication, workflow)
@@ -1072,6 +1086,9 @@ class CodeLinksStage(EnrichmentStage):
                             future.cancel()
                     while completed:
                         yield completed.popleft()
+                    for publication, result in partial.values():
+                        if result.parsed_ids:
+                            yield publication, result
                     raise stopped
         finally:
             self.http.cancel()
@@ -1095,56 +1112,88 @@ class CodeLinksStage(EnrichmentStage):
                        links_by_publication: dict[str, RepoLink]) -> dict[str, int]:
         changed = 0
         for pub, fetched in results:
-            previous = links_by_publication.get(pub.id)
-            archived = _archived_repository_url(pub)
-            evidence = {}
-            if fetched.run_main:
-                evidence = _collect_occurrences(_normalize_ligatures(pub.abstract or ""), fetched.occurrences)
-                if archived and (pub.arxiv_sources or archived not in evidence):
-                    evidence = {
-                        archived: [LinkOccurrence(source="deposit_title"), *evidence.pop(archived, [])],
-                        **evidence,
-                    }
-            for url, occurrences in fetched.supplemental_evidence.items():
-                evidence.setdefault(url, []).extend(occurrences)
-
-            replace = self.force and not pub.arxiv_sources
-            if replace and fetched.error:
-                evidence = _preserve_pdf_occurrences(
-                    evidence, previous, self._missing_pdf_ids(previous, fetched.parsed_ids),
-                )
-            evidence = _merge_url_spellings(evidence)
-            row = previous if previous is not None and not replace else RepoLink(publication_id=pub.id)
-            reopen = replace or _remove_stale_evidence(
-                row, evidence, self._reread_pdf_ids(previous, fetched.parsed_ids),
-                reconcile_abstract=fetched.run_main, archived=archived,
-            )
-            reopen |= _merge_additional_evidence(row, evidence, archived if fetched.run_main else None)
-
-            previous_state = pub.processing.get(self.name)
-            reset = reopen and pub.processing.pop("link_relevance", None) is not None
-            if fetched.run_main and previous_state and not self._can_retry(previous_state):
-                pub.processing[self.name] = ProcessingState(attempts=previous_state.attempts)
-                reset = True
-            for source in pub.arxiv_sources:
-                if source.url in fetched.arxiv_states and not self._can_retry(source.state):
-                    source.state = ProcessingState(attempts=source.state.attempts)
-                    reset = True
-            if reset:
-                self.prepared.upsert_models("publications", [pub])
-
-            self._update_full_text(pub, fetched.pages, fetched.error, fetched.supplemental_text)
-            if fetched.run_main:
-                pub.processing[self.name] = self._extraction_state(previous_state, len(row.links), fetched.error)
-            for source in pub.arxiv_sources:
-                if source.url in fetched.arxiv_states:
-                    source.state = fetched.arxiv_states[source.url]
-            # Evidence must be durable before the publication is marked completed.
-            self.prepared.upsert_models("repo_links", [row])
-            self.prepared.upsert_models("publications", [pub])
-            links_by_publication[pub.id] = row
+            try:
+                links_by_publication[pub.id] = self._save_result(pub, fetched)
+            except (_PdfInputsChanged, PreparedRowMissing):
+                logger.info("code_links: inputs changed for %s", pub.id)
+                continue
             changed += 1
         return {"publications": changed, "repo_links": len(links_by_publication)}
+
+    def _check_inputs(self, before: Publication, current: Publication | None) -> None:
+        fields = ("title", "type", "abstract", "doi", "pdf_urls", "source_records",
+                  "source_keys", "merged_ids", "versions", "schema_version", "arxiv_sources")
+        if (current is None or any(getattr(current, field) != getattr(before, field) for field in fields)
+                or current.processing.get(self.name) != before.processing.get(self.name)):
+            raise _PdfInputsChanged
+
+    def _save_result(self, pub: Publication, fetched: _PdfResult) -> RepoLink:
+        archived = _archived_repository_url(pub)
+        evidence = {}
+        if fetched.run_main:
+            evidence = _collect_occurrences(_normalize_ligatures(pub.abstract or ""), fetched.occurrences)
+            if archived and (pub.arxiv_sources or archived not in evidence):
+                evidence = {
+                    archived: [LinkOccurrence(source="deposit_title"), *evidence.pop(archived, [])],
+                    **evidence,
+                }
+        for url, occurrences in fetched.supplemental_evidence.items():
+            evidence.setdefault(url, []).extend(occurrences)
+
+        checkpoint = pub
+        replace = self.force and not pub.arxiv_sources
+
+        def update_links(row: RepoLink) -> None:
+            nonlocal checkpoint
+            fresh = evidence
+            if replace and fetched.error:
+                fresh = _preserve_pdf_occurrences(
+                    {url: list(occurrences) for url, occurrences in evidence.items()},
+                    row, self._missing_pdf_ids(row, fetched.parsed_ids),
+                )
+            fresh = _merge_url_spellings(fresh)
+            if replace:
+                row.links = [link for link in row.links if _is_manual_link(link)]
+                reopen = True
+            else:
+                reopen = _remove_stale_evidence(
+                    row, fresh, self._reread_pdf_ids(row, fetched.parsed_ids),
+                    reconcile_abstract=fetched.run_main, archived=archived,
+                )
+            reopen |= _merge_additional_evidence(row, fresh, archived if fetched.run_main else None)
+
+            def begin(current: Publication) -> None:
+                self._check_inputs(checkpoint, current)
+                state = current.processing.get(self.name)
+                if fetched.run_main and state is not None and not self._can_retry(state):
+                    current.processing[self.name] = ProcessingState(attempts=state.attempts)
+                for item in current.arxiv_sources:
+                    if item.url in fetched.arxiv_states and not self._can_retry(item.state):
+                        item.state = ProcessingState(attempts=item.state.attempts)
+                if reopen:
+                    current.processing.pop("link_relevance", None)
+
+            # Make the publication retryable before replacing evidence. A
+            # conditional retry can repeat the same invalidation.
+            checkpoint = self.prepared.modify_model("publications", pub.id, Publication, begin, in_group=True)
+
+        row = self.prepared.modify_model(
+            "repo_links", pub.id, RepoLink, update_links, create=RepoLink(publication_id=pub.id),
+        )
+
+        def finish(current: Publication) -> None:
+            self._check_inputs(checkpoint, current)
+            self._update_full_text(current, fetched.pages, fetched.error, fetched.supplemental_text)
+            if fetched.run_main:
+                current.processing[self.name] = self._extraction_state(
+                    current.processing.get(self.name), len(row.links), fetched.error,
+                )
+            for item in current.arxiv_sources:
+                if item.url in fetched.arxiv_states:
+                    item.state = fetched.arxiv_states[item.url]
+
+        self.prepared.modify_model("publications", pub.id, Publication, finish, in_group=True)
+        return row
 
     @staticmethod
     def _can_retry(state: ProcessingState) -> bool:
@@ -1257,7 +1306,9 @@ class CodeLinksStage(EnrichmentStage):
             )
             return False
 
-    def _pdf_workflow(self, pub: Publication, previous: RepoLink | None) -> _PdfWorkflow:
+    def _pdf_workflow(
+        self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
+    ) -> _PdfWorkflow:
         run_main = self.needs_attempt(pub.processing.get(self.name))
         result = (yield from self._primary_pdf_workflow(pub, previous)) if run_main else _PdfResult(
             [], [], None, set(), run_main=False,
@@ -1265,6 +1316,7 @@ class CodeLinksStage(EnrichmentStage):
         if not pub.arxiv_sources or result.cache_write_failed:
             return result
 
+        partial[pub.id] = pub, result
         for source in pub.arxiv_sources:
             if not self.needs_attempt(source.state):
                 continue

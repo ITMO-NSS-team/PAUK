@@ -6,7 +6,7 @@ import mongomock
 from pauk.models import GitHubMatchResult, Person, Publication
 from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.storage import PreparedStore
-from pauk.storage.prepared import REVISIONS, PreparedWriteConflict, trim_revisions
+from pauk.storage.prepared import REVISIONS, PreparedRowMissing, PreparedWriteConflict, trim_revisions
 
 
 class PreparedStoreTest(unittest.TestCase):
@@ -199,6 +199,38 @@ class PreparedStoreTest(unittest.TestCase):
         store.write_models("publications", [Publication(id="W1", title="Paper")])
         [row] = list(store.read_rows("publications"))
         self.assertNotIn("_version", row)
+
+    def test_conditional_insert_merges_with_a_concurrent_insert(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        insert = self.db.publications.insert_one
+
+        def insert_second_first(row):
+            second.upsert_models("publications", [Publication(id="W1", title="Published")])
+            return insert(row)
+
+        with mock.patch.object(self.db.publications, "insert_one", side_effect=insert_second_first):
+            pub = first.modify_model("publications", "W1", Publication,
+                                     lambda row: setattr(row, "year", 2026), create=Publication(id="W1", title="Seed"))
+        self.assertEqual(pub.title, "Published")
+        self.assertEqual(pub.year, 2026)
+        self.assertCountEqual(self.db.publications.find_one({"_id": "W1"})["groups"], ["first", "second"])
+
+    def test_conditional_group_edit_detects_membership_removed_after_read(self):
+        first = PreparedStore(self.db, "first")
+        pub = Publication(id="W1", title="Published")
+        first.upsert_models("publications", [pub])
+        PreparedStore(self.db, "second").upsert_models("publications", [pub])
+
+        def detach_then_edit(row):
+            first.write_models("publications", [])
+            row.title = "Not in scope"
+
+        with self.assertRaises(PreparedRowMissing):
+            first.modify_model("publications", "W1", Publication, detach_then_edit, in_group=True)
+        current = self.db.publications.find_one({"_id": "W1"})
+        self.assertEqual(current["title"], "Published")
+        self.assertEqual(current["groups"], ["second"])
 
 
 class TrimRevisionsTest(unittest.TestCase):

@@ -4,14 +4,23 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from functools import cache
-from socket import socket
+from socket import SHUT_RDWR, socket
 
 from requests import Session
 from requests.adapters import HTTPAdapter
+from urllib3.util.ssltransport import SSLTransport
 
-_watch_socket: ContextVar[Callable[[socket], AbstractContextManager[None]] | None] = ContextVar(
+SocketTransport = socket | SSLTransport
+_SocketWatcher = Callable[[SocketTransport], AbstractContextManager[None]]
+_watch_socket: ContextVar[_SocketWatcher | None] = ContextVar(
     "watch_response_socket", default=None,
 )
+
+
+def shutdown_socket(transport: SocketTransport) -> None:
+    """Interrupt a read on the socket underlying a direct or proxied TLS connection."""
+    sock = transport.socket if isinstance(transport, SSLTransport) else transport
+    sock.shutdown(SHUT_RDWR)
 
 
 class _WatchedConnection:
@@ -40,7 +49,7 @@ class _StreamingAdapter(HTTPAdapter):
 
 
 @contextmanager
-def watch_headers(session: Session, url: str, watch: Callable[[socket], AbstractContextManager[None]]) -> Iterator[None]:
+def watch_headers(session: Session, url: str, watch: _SocketWatcher) -> Iterator[None]:
     """Use the socket watcher with the default Requests transport during this send."""
     adapter = session.get_adapter(url)
     if type(adapter) is HTTPAdapter:

@@ -98,11 +98,10 @@ keyed by `publication_id`.
   Enrichment stages use it after an external request completes. Passing a
   subset to `write_models` would retract the group's claim on everything not
   in the subset, which is why `upsert_models` exists.
-- **`modify_model`**: rereads one existing row, applies a callback and saves it
-  only if its `_version` still matches. A conflict retries from the fresh row;
-  deletion or repeated conflicts raise `PreparedWriteConflict`. It keeps other
-  groups' claims and adds the current one. GitHub handoffs use it for both former
-  and new owners, preserving unrelated concurrent enrichment.
+- **`modify_model`**: applies a callback to the current row and retries if its
+  version changes. A `create` seed allows the callback to insert a new row.
+  Both `get_models` and `modify_model` look up records by `_id`. Pass
+  `in_group=True` to restrict reads and updates to the group's current members.
 
 ### Versioning: `_version` and `revisions`
 

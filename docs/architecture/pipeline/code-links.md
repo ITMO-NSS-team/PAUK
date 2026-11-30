@@ -213,9 +213,11 @@ positive pause. A failed extraction stays eligible for a later `enrich` run.
 The crawler has no retries and uses a 180-second read
 timeout and deadline.
 
-Results are saved as they finish. Before replacing links, the stage clears
-completed statuses so a partial write can be retried without `--force`.
-Stopping saves results whose cache writes have started before exiting.
+Results update the current publication and link records. If source inputs
+changed during a download, the stage discards the outdated result. Before
+replacing links, it makes the relevant stages retryable.
+On cancellation, the stage lets cache writes finish and saves completed
+primary and arXiv results. A later run continues with the unfinished sources.
 Cancellation interrupts header and body reads and retry/host waits. Connection
 setup uses its socket timeout. OS DNS lookup has no hard deadline.
 Sessions close after workers finish.
