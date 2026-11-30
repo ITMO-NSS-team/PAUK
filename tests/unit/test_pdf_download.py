@@ -226,6 +226,8 @@ class LocalPdfTest(unittest.TestCase):
 
 class PdfTransportTest(LocalPdfTest):
     def test_deferred_api_admission_does_not_reserve_a_pdf_start(self):
+        path = "/pdf-deferred-admission"
+        url = self.url + path
         clock = _Clock()
         host = urlsplit(self.url).hostname
         api = HostRateLimiter(clock=clock)
@@ -233,15 +235,16 @@ class PdfTransportTest(LocalPdfTest):
         client = _client(0.2, rate_limiter=api, rate_limits={host: RateLimit(5)},
                          default_rate_limiter=pdf, default_rate_limit=RateLimit(10, 2))
         self.addCleanup(client.close)
-        self.assertEqual(client.get_bytes(self.url + "/pdf", state=DownloadState()), self.server.pdf)
+        self.assertEqual(client.get_bytes(url, state=DownloadState()), self.server.pdf)
         clock.now += 0.15
         state = DownloadState()
         with self.assertRaises(RequestDeferred) as deferred:
-            client.get_bytes(self.url + "/pdf", state=state)
+            client.get_bytes(url, state=state)
         self.assertAlmostEqual(deferred.exception.ready_at, 100.2)
-        self.assertEqual(self.server.counts["/pdf"], 1)
+        self.assertEqual(self.server.counts[path], 1)
         clock.now = deferred.exception.ready_at
-        self.assertEqual(client.get_bytes(self.url + "/pdf", state=state), self.server.pdf)
+        self.assertEqual(client.get_bytes(url, state=state), self.server.pdf)
+        self.assertEqual(self.server.counts[path], 2)
 
     def test_synchronous_download_deadline_also_starts_after_admission(self):
         limiter = self.client.rate_limiter
