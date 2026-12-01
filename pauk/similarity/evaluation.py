@@ -1,11 +1,10 @@
 """Create a blinded review pool from dense and TF-IDF repository rankings."""
 
 import csv
-import io
 import json
+import logging
 import math
 import random
-import re
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -14,27 +13,41 @@ import numpy as np
 
 from pauk.storage.atomic import atomic_write_bytes
 
-from .index import _fork_texts, _json, _read_corpus
+from .index import _corpus_root, _fork_texts, _json, _read_corpus
 from .neighbors import _load_index
+from .review_data import ReviewCorpus, csv_text, review_csv
+from .review_data import baseline_pairs as _baseline_pairs
+
+logger = logging.getLogger(__name__)
 
 
 def _csv_text(value: str) -> str:
     """Keep repository-controlled strings from becoming spreadsheet formulas."""
-    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "\ufffd", value)
-    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value
+    return csv_text(value)
 
 
 def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_size: int = 60,
-                top_k: int = 3, seed: int = 42, fork_index: Path | None = None) -> dict:
+                top_k: int = 3, seed: int = 42, fork_index: Path | None = None,
+                comparisons: tuple[tuple[str, Path, Path], ...] = (), controls_per_stratum: int = 0,
+                snapshot: Path | None = None, stratified: bool = False) -> dict:
     """Persist a blinded CSV and its separate ranking metadata for subsequent scoring."""
+    if comparisons or controls_per_stratum or snapshot or stratified:
+        from .review_pool import create_comparison_pool
+
+        if fork_index:
+            raise ValueError("use a named comparison-index instead of fork-index with stratified sampling")
+        return create_comparison_pool(corpus, index, graph, out, sample_size=sample_size, top_k=top_k,
+                                      seed=seed, comparisons=comparisons, controls_per_stratum=controls_per_stratum,
+                                      snapshot=snapshot)
     if sample_size < 1 or top_k < 1:
         raise ValueError("sample-size and top-k must be positive")
     if (out / "review.csv").exists():
         raise ValueError("review.csv already exists; choose a new output directory to preserve judgments")
     corpus_file = corpus / "manifest.json" if corpus.is_dir() else corpus
+    corpus_root = _corpus_root(corpus_file)
     provenance, documents, texts, _ = _read_corpus(corpus_file)
     idx, vectors, index_digest, index_root = _load_index(index)
-    if out.resolve() in {index_root.resolve(), corpus_file.parent.resolve()}:
+    if out.resolve() in {index_root.resolve(), corpus_file.parent.resolve(), corpus_root}:
         raise ValueError("evaluation output must be separate from corpus and index")
     if idx["corpus_sha256"] != provenance["corpus_sha256"] or idx["snapshot_sha256"] != provenance["snapshot_sha256"]:
         raise ValueError("corpus and index do not match")
@@ -44,15 +57,12 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
         raise ValueError("index rows do not match corpus")
     corpus_data = json.loads(corpus_file.read_bytes())
     repo_data = {r["id"]: r for r in corpus_data["repositories"]}
-    corpus_root = corpus_file.parent.parent if corpus_file.parent.name == "versions" else corpus_file.parent
     graph_bytes = graph.read_bytes()
     graph_data = json.loads(graph_bytes)
     graph_ids = {r["key"] for r in graph_data["repos"]}
     if graph_ids != set(repo_data):
         raise ValueError("graph repository IDs differ from the corpus")
-    linked = {tuple(sorted((edge["s"], edge["t"]))) for edge in graph_data["repo_edges"]}
-    if any(a not in graph_ids or b not in graph_ids or a == b for a, b in linked):
-        raise ValueError("graph contains invalid repository edges")
+    linked = _baseline_pairs(graph_data["repo_edges"], graph_ids)
     ids = [r["id"] for r in rows]
     if len(ids) < 2:
         raise ValueError("at least two prepared repositories are required")
@@ -70,16 +80,20 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
     try:
         from sklearn.feature_extraction.text import TfidfVectorizer
     except ImportError as exc:
-        raise RuntimeError("install the embedding dependencies with 'uv sync --extra similarity'") from exc
+        raise RuntimeError("install evaluation dependencies with 'uv sync --extra similarity-eval'") from exc
     corpus_texts = [texts[by_id[rid].text_sha256] for rid in ids]
     tfidf = TfidfVectorizer(sublinear_tf=True, max_df=0.35, ngram_range=(1, 2))
+    tfidf_info = {"sublinear_tf": True, "max_df": 0.35, "ngram_range": [1, 2],
+                  "scikit_learn_version": version("scikit-learn"), "available": True, "unavailable_reason": None}
+    dense_scores = vectors.astype(np.float64) @ vectors.astype(np.float64).T
+    methods = [("dense", dense_scores)]
     try:
         lexical = tfidf.fit_transform(corpus_texts)
     except ValueError as exc:
-        raise ValueError(f"TF-IDF could not build a vocabulary: {exc}") from exc
-    dense_scores = vectors.astype(np.float64) @ vectors.astype(np.float64).T
-    lexical_scores = (lexical @ lexical.T).toarray()
-    methods = [("dense", dense_scores), ("tfidf", lexical_scores)]
+        tfidf_info.update(available=False, unavailable_reason=str(exc))
+        logger.warning("TF-IDF is unavailable for this corpus; keeping dense candidates: %s", exc)
+    else:
+        methods.append(("tfidf", (lexical @ lexical.T).toarray()))
     fork_digest = None
     if fork_index:
         fork, fork_vectors, fork_digest, _ = _load_index(fork_index)
@@ -108,53 +122,22 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
                 info["sources"].append({"method": method, "query": rid, "rank": rank, "score": float(scores[i, j])})
     pairs = sorted(pooled)
     rng.shuffle(pairs)
-    review = io.StringIO(newline="")
-    fields = ["pair_id", "repository_a", "url_a", "description_a", "text_a", "text_truncated_a",
-              "readme_path_a", "readme_sha_a", "readme_a", "readme_truncated_a",
-              "repository_b", "url_b", "description_b", "text_b", "text_truncated_b",
-              "readme_path_b", "readme_sha_b", "readme_b", "readme_truncated_b",
-              "judgment", "shared_function", "duplicate_or_fork", "comment"]
-    writer = csv.DictWriter(review, fieldnames=fields, lineterminator="\n")
-    writer.writeheader()
     metadata = []
-    raw_readmes: dict[str, str] = {}
+    display = ReviewCorpus.load(corpus_file)
+    raw_readmes = display.raw_readmes(sorted({rid for pair in pairs for rid in pair}))
     for a, b in pairs:
         pair_id = sha256(_json([a, b])).hexdigest()
-        record = {"pair_id": pair_id}
-        for side, rid in (("a", a), ("b", b)):
-            repo = repo_data[rid]
-            full_text = texts[by_id[rid].text_sha256]
-            readme = repo.get("readme") or {}
-            blob = readme.get("blob")
-            if blob:
-                if not isinstance(blob, str) or not re.fullmatch(r"blobs/[0-9a-f]{64}", blob):
-                    raise ValueError(f"invalid README blob for {rid}")
-                if blob not in raw_readmes:
-                    body = (corpus_root / blob).read_bytes()
-                    if sha256(body).hexdigest() != blob.removeprefix("blobs/"):
-                        raise ValueError(f"README blob digest mismatch for {rid}")
-                    raw_readmes[blob] = body.decode("utf-8", errors="replace")
-            raw_text = raw_readmes.get(blob, "")
-            record.update({f"repository_{side}": _csv_text(rid), f"url_{side}": _csv_text(repo.get("url") or ""),
-                           f"description_{side}": _csv_text(repo.get("description") or ""),
-                           f"text_{side}": _csv_text(full_text[:32000]),
-                           f"text_truncated_{side}": len(full_text) > 32000,
-                           f"readme_path_{side}": _csv_text(readme.get("path") or ""),
-                           f"readme_sha_{side}": _csv_text(readme.get("sha") or ""),
-                           f"readme_{side}": _csv_text(raw_text[:32000]),
-                           f"readme_truncated_{side}": len(raw_text) > 32000})
-        writer.writerow(record)
         metadata.append({"pair_id": pair_id, "a": a, "b": b, "already_linked": (a, b) in linked,
                          **pooled[(a, b)]})
     data = {"schema_version": 1, "corpus_sha256": provenance["corpus_sha256"], "index_sha256": index_digest,
             "snapshot_sha256": provenance["snapshot_sha256"], "graph_sha256": sha256(graph_bytes).hexdigest(),
             "seed": seed, "top_k": top_k, "sample": selected, "isolated_sample": n_isolated,
             "fork_index_sha256": fork_digest, "methods": [name for name, _ in methods],
-            "tfidf": {"sublinear_tf": True, "max_df": 0.35, "ngram_range": [1, 2],
-                      "scikit_learn_version": version("scikit-learn")}, "pairs": metadata}
+            "tfidf": tfidf_info, "pairs": metadata}
     atomic_write_bytes(out / "pool.json", _json(data))
-    atomic_write_bytes(out / "review.csv", ("\ufeff" + review.getvalue()).encode("utf-8"))
-    return {"sample": len(selected), "isolated": n_isolated, "pairs": len(pairs)}
+    atomic_write_bytes(out / "review.csv", review_csv(pairs, repo_data, display.texts, raw_readmes))
+    return {"sample": len(selected), "isolated": n_isolated, "pairs": len(pairs),
+            "tfidf_available": tfidf_info["available"]}
 
 
 def score_pool(pool: Path, review: Path, output: Path) -> dict:
@@ -162,7 +145,7 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
     if output.exists():
         raise ValueError("output already exists; choose a new path")
     metadata = json.loads(pool.read_bytes())
-    if not isinstance(metadata, dict) or metadata.get("schema_version") != 1 or not isinstance(metadata.get("pairs"), list):
+    if not isinstance(metadata, dict) or metadata.get("schema_version") not in (1, 2) or not isinstance(metadata.get("pairs"), list):
         raise ValueError("invalid pool metadata")
     with review.open(encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
@@ -170,7 +153,13 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
             raise ValueError("review CSV is missing required columns")
         labels = {}
         allowed = {"same_function", "related", "unrelated", "insufficient"}
+        if metadata["schema_version"] == 2:
+            from .review_pool import JUDGMENTS
+
+            allowed = JUDGMENTS
         for row in reader:
+            if None in row or any(row.get(key) is None for key in ("pair_id", "judgment", "duplicate_or_fork")):
+                raise ValueError("review CSV contains malformed rows")
             key = row["pair_id"]
             judgment = row["judgment"].strip().lower()
             duplicate = row["duplicate_or_fork"].strip().lower()
@@ -181,6 +170,19 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
     ids = [pair["pair_id"] for pair in pairs]
     if len(ids) != len(set(ids)) or set(ids) != set(labels):
         raise ValueError("review IDs do not match the pool")
+    if metadata["schema_version"] == 2:
+        from .review_metrics import comparison_metrics
+
+        metrics, diagnostics = comparison_metrics(metadata, labels)
+        report = {"schema_version": 2, "pool_sha256": sha256(pool.read_bytes()).hexdigest(),
+                  "review_sha256": sha256(review.read_bytes()).hexdigest(), "metrics": metrics,
+                  "diagnostics": diagnostics, "scope": "descriptive_labeled_pool_only",
+                  "notes": ["Diagnostic controls are excluded from retrieval precision.",
+                            "Insufficient evidence and undecided duplicate status are excluded from precision.",
+                            "This pool does not measure corpus-wide recall or held-out quality.",
+                            "No population weighting is applied; anchor strata are deliberately balanced."]}
+        atomic_write_bytes(output, _json(report))
+        return metrics
     metrics = {}
     for method in metadata.get("methods", ["dense", "tfidf"]):
         retrieved = [pair for pair in pairs if not pair["already_linked"]

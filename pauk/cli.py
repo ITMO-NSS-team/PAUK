@@ -172,7 +172,8 @@ def _add_gui_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--out-dir", type=Path, help="public/ and private/ go inside it (default: gui_dir)")
     p.add_argument("--seed", type=int, default=42, help="ForceAtlas2 layout seed")
     p.add_argument("--similarity", type=Path, help="optional similarity neighbors manifest for this snapshot")
-    p.add_argument("--similarity-layout", action="store_true", help="include selected similarity pairs in the map")
+    p.add_argument("--similarity-edges", action="store_true", help="show similarity edges without changing coordinates")
+    p.add_argument("--similarity-layout", action="store_true", help="include similarity edges and their weight in layout")
 
 
 def _add_versions_parsers(sub: argparse._SubParsersAction) -> None:
@@ -216,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
     index.add_argument("--out", type=Path, required=True, help="index output directory")
     index.add_argument("--batch-size", type=int, default=8)
     index.add_argument("--max-tokens", type=int, default=512)
-    index.add_argument("--text-variant", choices=("cleaned", "fork"), default="cleaned")
+    index.add_argument("--text-variant", choices=("cleaned", "fork", "metadata-cleaned"), default="cleaned")
     neighbors = similarity.add_parser("neighbors", help="rank similar repositories from an embedding index")
     neighbors.add_argument("--index", type=Path, required=True)
     neighbors.add_argument("--out", type=Path, required=True)
@@ -232,6 +233,12 @@ def _build_parser() -> argparse.ArgumentParser:
     pool.add_argument("--top-k", type=int, default=3)
     pool.add_argument("--seed", type=int, default=42)
     pool.add_argument("--fork-index", type=Path, help="optional index with fork-style inputs")
+    pool.add_argument("--comparison-index", nargs=3, action="append", default=[],
+                      metavar=("NAME", "CORPUS", "INDEX"), help="add a verified representation to a stratified pool")
+    pool.add_argument("--sampling", choices=("balanced", "stratified"), default="balanced")
+    pool.add_argument("--controls-per-stratum", type=int, default=0,
+                      help="diagnostic pairs per stratum, kept separate from retrieval metrics")
+    pool.add_argument("--snapshot", type=Path, help="optional exact source snapshot for known fork flags")
     score = similarity.add_parser("score", help="summarize a manually judged similarity pool")
     score.add_argument("--pool", type=Path, required=True)
     score.add_argument("--review", type=Path, required=True)
@@ -347,9 +354,9 @@ def _cmd_gui(args, parser: argparse.ArgumentParser) -> None:
 
     path = args.cache or latest_snapshot(settings.cache_dir)
     logger.info("gui build: %s", path)
-    if args.similarity or args.similarity_layout:
+    if args.similarity or args.similarity_layout or args.similarity_edges:
         write_site_data(path, args.out_dir or settings.gui_dir, args.seed, similarity=args.similarity,
-                        similarity_layout=args.similarity_layout)
+                        similarity_layout=args.similarity_layout, similarity_edges=args.similarity_edges)
     else:
         write_site_data(path, args.out_dir or settings.gui_dir, args.seed)
 
@@ -480,7 +487,11 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         try:
             result = create_pool(args.corpus, args.index, args.graph, args.out,
                                  sample_size=args.sample_size, top_k=args.top_k, seed=args.seed,
-                                 fork_index=args.fork_index)
+                                 fork_index=args.fork_index,
+                                 comparisons=tuple((name, Path(corpus), Path(index))
+                                                   for name, corpus, index in args.comparison_index),
+                                 controls_per_stratum=args.controls_per_stratum, snapshot=args.snapshot,
+                                 stratified=args.sampling == "stratified")
         except (ValueError, OSError, RuntimeError) as exc:
             parser.error(str(exc))
         _log_result("similarity pool", None, result)

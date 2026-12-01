@@ -872,6 +872,9 @@ similarity = [
     { name = "sentence-transformers" },
     { name = "torch" },
 ]
+similarity-eval = [
+    { name = "scikit-learn" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -894,6 +897,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "scikit-learn", marker = "extra == 'similarity'", specifier = ">=1.5" },
+    { name = "scikit-learn", marker = "extra == 'similarity-eval'", specifier = ">=1.5" },
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "sentence-transformers", marker = "extra == 'similarity'", specifier = ">=5.1,<6" },
     { name = "torch", marker = "extra == 'similarity'", specifier = ">=2.6" },
@@ -901,7 +905,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.52.4" },
     { name = "watchdog", specifier = ">=6.0.0" },
 ]
-provides-extras = ["similarity"]
+provides-extras = ["similarity", "similarity-eval"]
 
 [package.metadata.requires-dev]
 dev = [

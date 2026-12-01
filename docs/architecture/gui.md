@@ -45,12 +45,36 @@ output keeps only neighbor IDs and cosine scores, and the card labels these
 as possible matches by description. No threshold is imposed here: choose
 the selection in `pauk similarity neighbors` and validate it before
 publishing. The candidate list by itself does not change map edges or layout.
-Adding `--similarity-layout` explicitly also adds these pairs as
-`semantic` repository edges, with an additional weight of 0.5 times the
-cosine score. The selected pairs must have positive scores. Existing
-repository edges remain after their ordinary top-K cut. The edge card shows
+Adding `--similarity-edges` exports these pairs as `semantic` repository
+edges without changing any layout inputs or coordinates. Adding
+`--similarity-layout` instead also includes their weight (0.5 times the
+cosine score) in the repository layout, preserving the earlier experimental
+behavior; it implies exporting the edges. Both flags require `--similarity`,
+and map edges require positive scores. Existing repository edges remain
+after their ordinary top-K cut. The edge card shows
 the original cosine separately from the combined edge weight. This is an
 experimental layout, not a calibrated relevance classification.
+
+The repositories tab has independent filters for shared publication, ITMO
+contributor, author of related papers, owner and semantic similarity. An
+edge stays visible while any of its reasons is enabled. Ordinary reasons
+start enabled and semantic similarity starts disabled. Legacy edges without
+reasons remain visible. Filters operate on exported pairs, without reranking,
+recalculating weights or moving nodes. A selected edge is cleared if hidden.
+Semantic-only edges are dashed and use the theme accent; mixed edges are
+solid. Hover shows all reasons (including disabled ones) and the original
+cosine; only a selected repository edge has a persistent map label.
+The repository edge programs keep a wider picking area for thin lines;
+`SemanticEdgeProgram` uses screen-space WebGL dashes and continuous picking,
+so the gaps remain clickable. The hover explanation uses safe DOM
+text and is cleared on navigation, camera and view-setting changes.
+
+For a controlled comparison, build the same snapshot with the same seed
+into separate output directories, first without similarity and then with
+`--similarity PATH --similarity-edges`. All author, publication and repository
+node rows, including `gx`/`gy`, must be identical. Toggle semantic visibility
+in the second site; enabling it does not recalculate ForceAtlas2. Publication
+reasons still use `IMPLEMENTS`, not bare `MENTIONS_LINK` occurrences.
 
 **External authors.** The export takes every `Person` (with `is_itmo`) and
 every `AUTHORED`. A publication reaches the map if it has at least one ITMO

@@ -291,11 +291,21 @@ original READMEs can include personal information. Markdown, RST, AsciiDoc
 and plain UTF-8 prose are handled by a line-based cleaner. Other encodings
 and binary input are flagged and the description remains available.
 
+Cleaner version 2 masks multiline Markdown images/badges, HTML images and
+closed script/style/navigation blocks before line extraction. Anchor-only
+table-of-contents entries are discarded, as are Markdown/RST link-only rows
+under an explicit contents heading. Links in descriptive sentences and links
+to other documentation outside a contents block keep their text. Masking preserves original
+line numbers. The corpus records `cleaner_version`, which also participates
+in the embedding cache identity. Recollect into a separate output to compare
+versions; existing corpus manifests and indexes remain valid for their
+original prepared text and are not silently re-cleaned by `similarity index`.
+
 ## `similarity index`
 
 ```
 uv sync --extra similarity
-pauk similarity index --corpus <corpus-dir-or-version.json> --out <index-dir> [--batch-size 8] [--max-tokens 512] [--text-variant cleaned|fork]
+pauk similarity index --corpus <corpus-dir-or-version.json> --out <index-dir> [--batch-size 8] [--max-tokens 512] [--text-variant cleaned|fork|metadata-cleaned]
 ```
 
 The command encodes prepared corpus texts with the pinned BGE-M3 revision
@@ -310,12 +320,22 @@ float32 NumPy array under `matrices/`, with immutable version manifests in
 `versions/`. Per-text checkpoints in `cache/` resume interrupted builds.
 The latest manifest is replaced atomically only after the matrix and version
 manifest are written. Empty or skipped corpus records have no vector.
+The corpus and index directory trees must be disjoint: neither may contain
+the other. This check resolves path aliases before any index writes and also
+applies when the input is a saved `corpus/versions/<sha256>.json` manifest.
 This command does not calculate repository pairs or change the map.
 `--text-variant fork` uses name, description, topics and the first 4000
 characters of the original README, matching the comparison input from
 the search prototype. It uses the same eligible IDs as the cleaned corpus
 and validates the original README blob digest. This is an experimental
 comparison, not a quality judgment.
+`--text-variant metadata-cleaned` uses name, cleaned description, topics,
+then cleaned README fragments, separated by newlines. Description is not
+duplicated. Fragment text must reconstruct the verified prepared corpus
+text, with description fragments preceding README fragments. Missing name
+or topics is allowed; the eligible IDs remain those of the cleaned corpus.
+Use `similarity neighbors` to rank this experimental index, or the stratified
+`similarity pool` mode below to compare it with other verified representations.
 
 ## `similarity neighbors`
 
@@ -340,7 +360,7 @@ This command does not modify the graph.
 ## `similarity pool`
 
 ```
-pauk similarity pool --corpus <corpus-dir> --index <index-dir> --graph <graph-data.json> --out <new-dir> [--sample-size 60] [--top-k 3] [--seed 42] [--fork-index <index-dir>]
+pauk similarity pool --corpus <corpus-dir> --index <index-dir> --graph <graph-data.json> --out <new-dir> [--sample-size 60] [--top-k 3] [--seed 42] [--fork-index <index-dir>] [--sampling balanced|stratified] [--comparison-index NAME CORPUS INDEX] [--controls-per-stratum N] [--snapshot <snapshot.json>]
 ```
 
 Creates a blinded review CSV and separate ranking metadata. The corpus and
@@ -352,8 +372,48 @@ TF-IDF results for each. TF-IDF uses the same prepared texts, sublinear
 term frequency, unigrams and bigrams, and a 35% maximum document frequency.
 It does not include zero-score candidates. Only candidate generation is
 performed; the output has no automatic quality judgments.
+Edges whose only reason in `repo_edges[].via` is `semantic` are excluded
+from the baseline when determining isolation and existing pairs. Mixed
+edges, such as `pub` plus `semantic`, remain baseline edges. Legacy edges
+without reasons also remain baseline edges.
+If TF-IDF cannot build a vocabulary (including a two-document corpus with
+this `max_df`), the command logs a warning and keeps dense candidates and
+any valid fork-index candidates. `pool.json` records `tfidf.available=false`
+and `tfidf.unavailable_reason`; `methods` omits `tfidf`. Unavailable TF-IDF
+is not represented by fabricated zero scores. Missing optional dependencies
+still require installing the similarity extra.
 `--fork-index` adds results from a fork-style index built from the same
 corpus; its input hashes are checked against the original README blobs.
+
+The description above is the backward-compatible `balanced` mode (schema 1).
+`--sampling stratified`, named comparisons, diagnostic controls or an explicit
+snapshot select schema 2. Add one `--comparison-index NAME CORPUS INDEX` per
+additional representation. Names must be unique lowercase identifiers and
+cannot be `dense` or start with `tfidf`; the primary index is named `dense`.
+This mode accepts cleaned, metadata-cleaned and fork-style indexes, verifying
+their actual input text hashes and aligning rows by repository ID. All corpora
+must share the same snapshot and repository/eligible ID sets. Each distinct
+corpus contributes one cleaned TF-IDF baseline. Use a named comparison instead
+of `--fork-index` in this mode.
+
+Stratified sampling balances isolated/connected anchors crossed with
+short/regular descriptions, then retains the complete union of their directed
+top-K results. `--controls-per-stratum` adds separately traceable diagnostic
+pairs: similar README wording/boilerplate, possible copies/forks, short
+descriptions, shared stack and pairs outside **every method's global top-K
+in both directions**. It never fabricates missing cases; shortfalls are
+recorded. `--snapshot` must match the exact corpus fingerprint and adds known
+fork flags. These are sampling heuristics, not automatic judgments. See
+[similarity.md](similarity.md) for selection definitions and probabilities.
+
+Schema 2 writes `review.csv`, the standalone `instructions.md`, and private
+`pool.json` with the selection sources, populations, conditional probabilities,
+all methods' pair scores/ranks and input fingerprints. Output must be new or
+empty and separate from all input directory trees. No model inference or
+database service is needed when the indexes already exist. Only NumPy and
+scikit-learn are needed for the actual comparison calculations.
+Install the lightweight dependency set with `uv sync --extra similarity-eval`;
+the full `similarity` extra remains necessary for encoding new vectors.
 
 `review.csv` contains pairs, prepared texts, original README excerpts and
 their paths and blob SHAs, without method, scores or
@@ -369,6 +429,12 @@ when truncated; the complete prepared text and original README blobs remain
 in the corpus. Prepared text is displayed in full up to the CSV limit, while
 the dense model sees only the configured maximum number of tokens.
 
+In schema 2, `related` is replaced by separate `complementary` and `same_topic`
+judgments. The remaining labels are `same_function`, `unrelated` and
+`insufficient`; duplicate/fork status remains independent. Schema-1 reviews
+are not automatically reinterpreted. Annotators should receive only the CSV
+and instruction file, without the selection metadata.
+
 ## `similarity score`
 
 ```
@@ -383,6 +449,12 @@ pool and review file. This is precision on the labeled pool, not recall
 over all possible repository pairs. The Wilson interval treats judgments
 as independent, although pairs can share repositories; use it as a rough
 descriptive interval rather than a definitive confidence guarantee.
+
+For schema 2, `insufficient` is counted separately and excluded from precision,
+as are confirmed duplicates/forks and unknown duplicate status. Controls have
+separate diagnostic summaries and never enter a method's retrieval precision.
+No population weighting is applied to the deliberately balanced anchor sample;
+these are descriptive pilot metrics, not corpus-wide recall or held-out quality.
 
 ## `reports build`
 
@@ -402,7 +474,7 @@ See [reports.md](reports.md).
 ## `gui build`
 
 ```
-pauk gui build [--cache <snapshot>] [--out-dir <folder>] [--seed 42] [--similarity <neighbors.json>] [--similarity-layout]
+pauk gui build [--cache <snapshot>] [--out-dir <folder>] [--seed 42] [--similarity <neighbors.json>] [--similarity-edges] [--similarity-layout]
 ```
 
 Snapshot to layout to JSON for the `pauk/gui/web` site
@@ -411,3 +483,12 @@ the newest snapshot from `cache_dir` and writes to `gui_dir`
 (`data/gui/{public,private}`): `private/` for the lab server, `public/`
 (masked names, no personal or service fields) for GitHub Pages. See
 [gui.md](gui.md).
+
+`--similarity PATH` adds candidate neighbors to repository cards only.
+`--similarity-edges` additionally exports semantic edges while preserving
+the baseline coordinates exactly. `--similarity-layout` exports those edges
+and also includes their weight in ForceAtlas2. Both flags require
+`--similarity`; map edges require positive scores. The repository tab can
+toggle each reason independently, using OR for mixed edges. Semantic
+visibility starts off; toggling it never moves points. To compare the signal
+itself, use `--similarity-edges` and the same snapshot/seed as the baseline.

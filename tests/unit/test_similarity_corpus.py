@@ -11,7 +11,7 @@ from pauk.models import Repository
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
 from pauk.similarity.corpus import collect
-from pauk.similarity.documents import prepare_document
+from pauk.similarity.documents import CLEANER_VERSION, prepare_document
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import MAX_README_BYTES, GitHubClient, Readme
 from pauk.storage.readme import cached_readme
@@ -161,7 +161,9 @@ class CorpusTests(unittest.TestCase):
         with patch("pauk.cli.settings", Settings(data_dir=self.root)), patch("pauk.sources.github.GitHubClient", return_value=self.client):
             _dispatch(args, parser)
         self.client.get_readme.assert_called_once_with("org", "app", allow_blob=True)
-        record = json.loads((self.out / "manifest.json").read_bytes())["repositories"][0]
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertEqual(manifest["cleaner_version"], CLEANER_VERSION)
+        record = manifest["repositories"][0]
         self.assertEqual(record["id"], "../opaque")
         self.assertEqual((self.out / record["readme"]["blob"]).read_bytes(), body)
         self.assertEqual(record["text_sha256"], sha256(record["text"].encode()).hexdigest())

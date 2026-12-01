@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>PAUK · сравнение семантических связей</title>
+<style>
+body{font:15px system-ui;margin:24px auto;padding:0 24px;max-width:1800px;box-sizing:border-box;background:#f5f6f7;color:#18232a}h1{font-size:25px}
+label{display:inline-block;margin:8px 18px 8px 0}select,input{padding:6px;font:inherit}
+table{border-collapse:collapse;background:white;width:100%;font-size:13px}td,th{padding:8px;border:1px solid #ddd;text-align:right}td:first-child,th:first-child{text-align:left}th{cursor:pointer;position:sticky;top:0;background:#e8edf0}tr:hover{background:#e7f1fa}tr.selected{background:#d8ebf7}a{color:#125a8b}.maps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}figure{margin:10px 0;background:white;padding:12px;min-width:0}canvas{display:block;width:100%;height:clamp(300px,48vh,600px)}figcaption{font-weight:600}.table{max-height:550px;overflow:auto}
+@media(max-width:900px){.maps{grid-template-columns:minmax(0,1fr)}body{padding:0 16px}}
+</style>
+<h1>Сравнение методов и порогов</h1>
+<p>Один корпус, три метода, 216 комбинаций. Порог сравним внутри метода. Точность не измерена, поскольку пары не размечены.</p>
+<p>Раскладка репозиториев рассчитана одинаковым ForceAtlas2 с seed 42, по видимым связям, без служебных рёбер подразделений. Серый — исходные рёбра, оранжевый — выбранные семантические пары. Красный узел — изолирован в текущем графе.</p>
+<label>Метод <select id="method"><option value="">Все</option><option>bge_cleaned</option><option>bge_fork</option><option>tfidf</option></select></label>
+<label>Режим <select id="mode"><option value="">Все</option><option>mutual</option><option>union</option></select></label>
+<label>Top-K <select id="k"><option value="">Все</option><option>1</option><option>3</option><option>5</option></select></label>
+<label><input id="onlyNew" type="checkbox"> Показывать только новые семантические рёбра</label>
+<p id="selected"></p><p><a id="pairs">Пары CSV</a> · <a id="neighbors">Вход для pauk gui build</a> · <a href="comparison.csv">Полная таблица CSV</a> · <a href="manifest.json">Параметры и версии</a></p>
+<div class="maps"><figure><figcaption>Исходная карта</figcaption><canvas id="before" width="800" height="600"></canvas></figure><figure><figcaption>Выбранный вариант</figcaption><canvas id="after" width="800" height="600"></canvas></figure></div>
+<p>Нажмите строку для сравнения. Нажмите заголовок столбца для сортировки. Тексты и исходные векторы находятся в inputs/, все пары, метрики и координаты — в runs/. HTML работает без сервера; ссылки на файлы доступны рядом с ним.</p>
+<div class="table"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
+<script>
+const D=__DATA__;
+const fields=[["run","Вариант"],["threshold","Порог"],["semantic_pairs","Сем. пар"],["new_pairs","Новых"],["rescued_isolates","Связаны изол."],["isolated","Изолированных"],["largest_component","Крупнейшая"],["components","Компонент"],["max_degree","Макс. степень"],["same_owner_pairs","Один владелец"],["same_known_language_pairs","Один язык"],["identical_cleaned_text_pairs","Одинаковый текст"]];
+let current=D.rows.find(r=>r.method==="bge_cleaned"&&r.mode==="mutual"&&r.top_k===3&&r.threshold===.65)||D.rows[0],sort="run",direction=1;
+const baseKeys=new Set(D.baseEdges.map(e=>e.join(":")));
+function draw(id,xy,semantic){
+ const c=document.getElementById(id),rect=c.getBoundingClientRect(),w=rect.width,h=rect.height;
+ if(!w||!h)return;
+ const ratio=window.devicePixelRatio||1,pixelWidth=Math.max(1,Math.round(w*ratio)),pixelHeight=Math.max(1,Math.round(h*ratio));
+ if(c.width!==pixelWidth||c.height!==pixelHeight){c.width=pixelWidth;c.height=pixelHeight;}
+ const ctx=c.getContext("2d");ctx.setTransform(c.width/w,0,0,c.height/h,0,0);ctx.clearRect(0,0,w,h);
+ const size=Math.max(0,Math.min(w,h)-48),left=(w-size)/2,top=(h-size)/2;
+ const X=p=>left+p[0]/1000*size,Y=p=>top+p[1]/1000*size,degrees=new Array(xy.length).fill(0);
+ function edges(es,color,width){ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();for(const [a,b] of es){degrees[a]++;degrees[b]++;ctx.moveTo(X(xy[a]),Y(xy[a]));ctx.lineTo(X(xy[b]),Y(xy[b]));}ctx.stroke();}
+ edges(D.baseEdges,"#c2c8cd",.8);
+ const filtered=document.getElementById("onlyNew").checked?semantic.filter(e=>!baseKeys.has(e.join(":"))):semantic;
+ edges(filtered,"#e47928",1.2);
+ for(let i=0;i<xy.length;i++){ctx.fillStyle=degrees[i]?"#285f83":"#bb4343";ctx.beginPath();ctx.arc(X(xy[i]),Y(xy[i]),3,0,Math.PI*2);ctx.fill();}
+ c.onmousemove=event=>{const bounds=c.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;let best=-1,dist=100;for(let i=0;i<xy.length;i++){const d=(x-X(xy[i]))**2+(y-Y(xy[i]))**2;if(d<dist){dist=d;best=i;}}c.title=best<0?"":D.nodes[best].label+" · "+D.nodes[best].id;};
+}
+function redrawMaps(){const run=D.runs.find(r=>r.id===current.run);draw("before",D.baselineXY,[]);draw("after",run.xy,run.semantic);}
+let pendingDraw=0;
+function scheduleMapsDraw(){if(!pendingDraw)pendingDraw=requestAnimationFrame(()=>{pendingDraw=0;redrawMaps();});}
+function choose(row){current=row;document.getElementById("selected").textContent=row.run+" · новых пар "+row.new_pairs+" · изолированных "+row.isolated+" (было "+D.baseline.isolated+")";for(const [id,file] of [["pairs","pairs.csv"],["neighbors","neighbors.json"]]){document.getElementById(id).href="runs/"+row.run+"/"+file;}redrawMaps();}
+for(const [key,title] of fields){const th=document.createElement("th");th.textContent=title;th.onclick=()=>{direction=sort===key?-direction:1;sort=key;render();};document.getElementById("head").append(th);}
+function render(){const body=document.getElementById("body");body.replaceChildren();const rows=D.rows.filter(r=>(!method.value||r.method===method.value)&&(!mode.value||r.mode===mode.value)&&(!k.value||r.top_k===Number(k.value)));rows.sort((a,b)=>direction*(typeof a[sort]==="number"?a[sort]-b[sort]:String(a[sort]).localeCompare(String(b[sort]))));for(const row of rows){const tr=document.createElement("tr");if(row.run===current.run)tr.className="selected";for(const [field] of fields){const td=document.createElement("td");td.textContent=String(row[field]);tr.append(td);}tr.onclick=()=>{choose(row);render();};body.append(tr);}}
+const method=document.getElementById("method"),mode=document.getElementById("mode"),k=document.getElementById("k");
+for(const control of [method,mode,k])control.onchange=render;
+document.getElementById("onlyNew").onchange=()=>choose(current);
+choose(current);render();
+if(typeof ResizeObserver!=="undefined"){const observer=new ResizeObserver(scheduleMapsDraw);for(const id of ["before","after"])observer.observe(document.getElementById(id));}
+window.addEventListener("resize",scheduleMapsDraw);
+let canvasPixelRatio=window.devicePixelRatio||1;
+function checkPixelRatio(){const ratio=window.devicePixelRatio||1;if(ratio!==canvasPixelRatio){canvasPixelRatio=ratio;scheduleMapsDraw();}}
+setInterval(checkPixelRatio,250);
+</script></html>

@@ -449,7 +449,7 @@ class Layout:
     repo_edge_w: dict[tuple[str, str], float]
     """Repository pairs -> summed signal weight after the top-K cut (real, for repo_edges; layout adds department edges)."""
     repo_edge_via: dict[tuple[str, str], list[str]]
-    """Repository pairs -> which signals linked them (`pub`/`person`/`coauthor`/`owner`)."""
+    """Repository pairs -> their ordinary and optional semantic reasons."""
     repo_similarity: dict[tuple[str, str], float] = field(default_factory=dict)
 
 
@@ -461,11 +461,13 @@ class GraphLayoutBuilder:
     """
 
     def __init__(self, db: dict[str, list[dict]], authorship: Authorship, assignment: DepartmentAssignment,
-                 similarity: Mapping[tuple[str, str], float] | None = None) -> None:
+                 similarity: Mapping[tuple[str, str], float] | None = None, *,
+                 similarity_layout: bool = True) -> None:
         self.db = db
         self.authorship = authorship
         self.assignment = assignment
         self.similarity = similarity or {}
+        self.similarity_layout = similarity_layout
 
     def build(self, seed: int) -> Layout:
         """Computes the three ForceAtlas2 layouts (authors/publications/repositories).
@@ -595,11 +597,13 @@ class GraphLayoutBuilder:
                 repo_edge_w[pair] += w
                 repo_edge_via[pair].append(kind)
         repo_edge_w = top_k_edges(repo_edge_w, REPO_EDGES.top_k)
+        repo_layout_w = dict(repo_edge_w)
         for pair, score in self.similarity.items():
             repo_edge_w[pair] = repo_edge_w.get(pair, 0) + 0.5 * score
             repo_edge_via[pair].append("semantic")
 
-        repo_layout_w = dict(repo_edge_w)
+        if self.similarity_layout:
+            repo_layout_w = dict(repo_edge_w)
         for pair, w in sparse_dept_edges(
             repo_ids,
             self.assignment.repo_dept,

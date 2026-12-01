@@ -61,7 +61,7 @@ describe("mountFilters", () => {
     }
   }
 
-  it("labels the sidebar section (\"Фильтры\"/\"Filters\") for the current language", () => {
+  it('labels the sidebar section ("Фильтры"/"Filters") for the current language', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ lang: "ru" }));
       mountFilters(store);
@@ -94,14 +94,24 @@ describe("mountFilters", () => {
     });
   });
 
-  it("on tab 2 (repositories) only the shared controls: edge zoom and regions, the panel is not hidden", () => {
+  it("on tab 2 shows five independent reasons and the shared controls", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ tab: 2 }));
       mountFilters(store);
 
       expect(container.hidden).toBe(false);
       expect(container.querySelectorAll("input[type='range']")).toHaveLength(3);
-      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(1); // only the regions toggle
+      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(6);
+      const semantic = checkboxByLabel("Сходство описаний (эксперимент)");
+      expect(semantic?.checked).toBe(false);
+      if (!semantic) throw new Error("missing semantic filter");
+      semantic.checked = true;
+      semantic.dispatchEvent(new Event("change"));
+      expect(store.get().filters.repoSignals).toMatchObject({
+        semantic: true,
+        pub: true,
+        owner: true,
+      });
     });
   });
 
@@ -194,7 +204,7 @@ describe("mountFilters", () => {
     });
   });
 
-  it("tabs 1 and 3 have the \"Показывать без департамента\" checkbox, tab 2 does not", () => {
+  it('tabs 1 and 3 have the "Показывать без департамента" checkbox, tab 2 does not', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
@@ -208,20 +218,21 @@ describe("mountFilters", () => {
     });
   });
 
-  it("unchecking the \"Показывать без департамента\" checkbox writes false to the matching filters field", () => {
+  it('unchecking the "Показывать без департамента" checkbox writes false to the matching filters field', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
       const checkbox = checkboxByLabel("Показывать без департамента");
-      if (!checkbox) throw new Error("the \"Показывать без департамента\" checkbox must be on the authors tab");
+      if (!checkbox)
+        throw new Error('the "Показывать без департамента" checkbox must be on the authors tab');
       checkbox.checked = false;
       checkbox.dispatchEvent(new Event("change"));
 
       expect(store.get().filters.showNoDeptAuthors).toBe(false);
     });
   });
-  it("the \"Показывать внешних авторов\" checkbox on the authors tab is off by default and enables the filter", () => {
+  it('the "Показывать внешних авторов" checkbox on the authors tab is off by default and enables the filter', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
@@ -236,7 +247,7 @@ describe("mountFilters", () => {
     });
   });
 
-  it("the \"Регионы департаментов\" checkbox is on every tab and toggles only the current one", () => {
+  it('the "Регионы департаментов" checkbox is on every tab and toggles only the current one', () => {
     withContainer(() => {
       const store = new Store<AppState>(
         initialState({

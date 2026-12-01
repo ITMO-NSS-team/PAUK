@@ -11,6 +11,10 @@ export function localize(ru: string, en: string | undefined, lang: Lang): string
 }
 
 export type LocaleKey =
+  | `filter.repo.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
+  | "filter.repoHint"
+  | "edge.disabled"
+  | "edge.unknownReason"
   | "tab.authors"
   | "tab.repos"
   | "tab.pubs"
@@ -124,6 +128,15 @@ export type LocaleKey =
 
 const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
   ru: {
+    "filter.repo.pub": "Общая публикация",
+    "filter.repo.person": "Общий участник ИТМО",
+    "filter.repo.coauthor": "Общий автор связанных работ",
+    "filter.repo.owner": "Общий владелец",
+    "filter.repo.semantic": "Сходство описаний (эксперимент)",
+    "filter.repoHint":
+      "Ребро видно, пока включена хотя бы одна причина. Пунктир — только сходство. Точки не перемещаются.",
+    "edge.disabled": "фильтр выключен",
+    "edge.unknownReason": "Причина связи не указана",
     "tab.authors": "Авторы",
     "tab.repos": "Репозитории",
     "tab.pubs": "Публикации",
@@ -252,6 +265,15 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "Данные графа загрузились, но при отрисовке произошла ошибка. Подробности — в консоли браузера (F12).",
   },
   en: {
+    "filter.repo.pub": "Shared publication",
+    "filter.repo.person": "Shared ITMO contributor",
+    "filter.repo.coauthor": "Shared author of related papers",
+    "filter.repo.owner": "Shared owner",
+    "filter.repo.semantic": "Similar descriptions (experimental)",
+    "filter.repoHint":
+      "An edge stays visible while any reason is enabled. Dashed: similarity only. Points stay in place.",
+    "edge.disabled": "filter off",
+    "edge.unknownReason": "Connection reason unavailable",
     "tab.authors": "Authors",
     "tab.repos": "Repositories",
     "tab.pubs": "Publications",

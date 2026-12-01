@@ -42,7 +42,8 @@ class GraphDataBuilder:
     """
 
     def __init__(self, db: dict[str, list[dict]], seed: int,
-                 similarity: dict[tuple[str, str], float] | None = None) -> None:
+                 similarity: dict[tuple[str, str], float] | None = None, *,
+                 similarity_layout: bool = True) -> None:
         """Stores the input; the actual build only happens in `build()`.
 
         Args:
@@ -52,6 +53,7 @@ class GraphDataBuilder:
         self.db = db
         self.seed = seed
         self.similarity = similarity
+        self.similarity_layout = similarity_layout
 
     def build(self) -> tuple[dict, dict[str, list[dict]]]:
         """Builds the whole graph from the snapshot.
@@ -86,7 +88,8 @@ class GraphDataBuilder:
         assignment = assigner.assign(dept_name)
         table = assigner.build_table(dept_name, dept_name_en, assignment)
         groups = repo_groups(db, assignment, table)
-        layout = GraphLayoutBuilder(db, authorship, assignment, self.similarity).build(self.seed)
+        layout = GraphLayoutBuilder(db, authorship, assignment, self.similarity,
+                                    similarity_layout=self.similarity_layout).build(self.seed)
 
         # The three node kinds are built independently but all need table
         # (dept/color) and their own slice of layout (positions).
@@ -154,7 +157,7 @@ def _similar_repositories(snapshot_digest: str, db: dict, path: Path) -> dict[st
 
 
 def write_site_data(snapshot: Path, out_dir: Path, seed: int, *, similarity: Path | None = None,
-                    similarity_layout: bool = False) -> dict[str, int]:
+                    similarity_layout: bool = False, similarity_edges: bool = False) -> dict[str, int]:
     """Builds the site data from a snapshot and writes it into `out_dir`; what `pauk gui build` runs.
 
     Args:
@@ -169,6 +172,8 @@ def write_site_data(snapshot: Path, out_dir: Path, seed: int, *, similarity: Pat
     t0 = time.time()
     if similarity_layout and not similarity:
         raise ValueError("--similarity-layout requires --similarity")
+    if similarity_edges and not similarity:
+        raise ValueError("--similarity-edges requires --similarity")
     if similarity:
         raw_snapshot = snapshot.read_bytes()
         db = json.loads(raw_snapshot)
@@ -179,11 +184,12 @@ def write_site_data(snapshot: Path, out_dir: Path, seed: int, *, similarity: Pat
     else:
         db = read_snapshot(snapshot)
         similar = {}
-    layout_pairs = {(a, row["key"]): row["score"] for a, items in similar.items() for row in items
-                    if a < row["key"]} if similarity_layout else {}
-    if any(score <= 0 for score in layout_pairs.values()):
-        raise ValueError("similarity layout requires positive scores")
-    summary, detail = GraphDataBuilder(db, seed=seed, similarity=layout_pairs).build()
+    edge_pairs = {(a, row["key"]): row["score"] for a, items in similar.items() for row in items
+                  if a < row["key"]} if similarity_layout or similarity_edges else {}
+    if any(score <= 0 for score in edge_pairs.values()):
+        raise ValueError("similarity map edges require positive scores")
+    summary, detail = GraphDataBuilder(db, seed=seed, similarity=edge_pairs,
+                                      similarity_layout=similarity_layout).build()
     for row in detail["repos"]:
         if row["key"] in similar:
             row["similar_repos"] = similar[row["key"]]
