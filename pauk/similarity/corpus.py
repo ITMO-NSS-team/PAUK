@@ -14,7 +14,7 @@ from pauk.storage.atomic import AtomicWriter, atomic_write_bytes
 from pauk.storage.readme import cached_readme, store_readme
 from pauk.urls import normalize_repo_url
 
-from .documents import prepare_document
+from .documents import CLEANER_VERSION, prepare_document
 
 
 def _repositories(snapshot: dict) -> list[dict]:
@@ -96,7 +96,7 @@ def collect(snapshot: Path, out: Path, cache: Path, client: GitHubClient, *, ref
             "fragments": [asdict(part) for part in parts], "warning": warning,
             "skip_reason": None if text else "no_descriptive_text",
         })
-    manifest = {"schema_version": 1, "cleaner_version": 1, "snapshot_sha256": snapshot_sha,
+    manifest = {"schema_version": 1, "cleaner_version": CLEANER_VERSION, "snapshot_sha256": snapshot_sha,
                 "counts": dict(counts), "repositories": records}
     encoded = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
     version = sha256(encoded).hexdigest()

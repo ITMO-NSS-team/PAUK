@@ -14,6 +14,14 @@ repository the stage does not reach), or repairs data already written
 
 The "Writes" column is the one thing worth knowing before you run a script.
 
+`repository_similarity_sweep.py` runs the offline repository similarity
+grid from a pinned corpus, two precomputed BGE indexes, the source snapshot
+and its GUI graph. It writes only the requested output directory: input
+copies and hashes, score matrices, per-run neighbors, pair CSVs, metrics and
+layouts, and an HTML comparison report. The companion
+`repository_similarity_report.html` is its standalone report template.
+See the script's `--help` for required paths. No database access is used.
+
 ## Server operations
 
 | Script | What it does | Writes |

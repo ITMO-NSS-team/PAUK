@@ -29,6 +29,14 @@ class Document:
     text_sha256: str
 
 
+def _corpus_root(source: Path) -> Path:
+    """Resolve the corpus containing either its current or a versioned manifest."""
+    source = source.resolve()
+    if source.parent.name == "versions" and source.name != "manifest.json":
+        return source.parent.parent
+    return source.parent
+
+
 def _read_corpus(path: Path) -> tuple[dict, list[Document], dict[str, str], int]:
     payload = path.read_bytes()
     corpus = json.loads(payload)
@@ -126,7 +134,7 @@ def _vectors(texts: dict[str, str], directory: Path, batch_size: int, max_tokens
 
 def _fork_texts(source: Path, documents: list[Document]) -> tuple[list[Document], dict[str, str]]:
     """Construct the fork's name/description/topics/first 4000 README characters."""
-    root = source.parent.parent if source.parent.name == "versions" else source.parent
+    root = _corpus_root(source)
     rows = {row["id"]: row for row in json.loads(source.read_bytes())["repositories"]}
     transformed = []
     texts = {}
@@ -152,19 +160,65 @@ def _fork_texts(source: Path, documents: list[Document]) -> tuple[list[Document]
     return transformed, texts
 
 
+def _metadata_texts(source: Path, documents: list[Document]) -> tuple[list[Document], dict[str, str]]:
+    """Add name and topics to verified cleaned fragments, without duplicating description."""
+    rows = {row["id"]: row for row in json.loads(source.read_bytes())["repositories"]}
+    transformed, texts = [], {}
+    for doc in documents:
+        row = rows[doc.id]
+        name, topics = row.get("name"), row.get("topics")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"invalid repository name for {doc.id}")
+        if topics is not None and (not isinstance(topics, list) or not all(isinstance(t, str) for t in topics)):
+            raise ValueError(f"invalid repository topics for {doc.id}")
+        fragments = row.get("fragments")
+        if not isinstance(fragments, list) or not fragments or any(
+            not isinstance(part, dict) or part.get("source") not in {"description", "readme"}
+            or not isinstance(part.get("text"), str) or not part["text"].strip() for part in fragments
+        ):
+            raise ValueError(f"missing or invalid cleaned fragments for {doc.id}")
+        if "\n".join(part["text"] for part in fragments) != row["text"]:
+            raise ValueError(f"cleaned fragments differ from prepared text for {doc.id}")
+        description = [part["text"] for part in fragments if part["source"] == "description"]
+        readme = [part["text"] for part in fragments if part["source"] == "readme"]
+        if fragments != [part for part in fragments if part["source"] == "description"] + [
+            part for part in fragments if part["source"] == "readme"
+        ]:
+            raise ValueError(f"description must precede README fragments for {doc.id}")
+        parts = [(name or "").strip(), *description,
+                 " ".join(topic.strip() for topic in topics or [] if topic.strip()), *readme]
+        text = "\n".join(part for part in parts if part)
+        digest = sha256(text.encode()).hexdigest()
+        transformed.append(Document(doc.id, digest))
+        texts[digest] = text
+    return transformed, texts
+
+
+def _variant_texts(source: Path, documents: list[Document], texts: dict[str, str],
+                   variant: str) -> tuple[list[Document], dict[str, str]]:
+    """Reconstruct exactly the input used by indexing, also when verifying evaluation inputs."""
+    if variant == "cleaned":
+        return documents, texts
+    if variant == "fork":
+        return _fork_texts(source, documents)
+    if variant == "metadata-cleaned":
+        return _metadata_texts(source, documents)
+    raise ValueError(f"unknown text variant: {variant}")
+
+
 def build_index(corpus: Path, out: Path, *, batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS,
                 text_variant: str = "cleaned") -> dict:
     """Commit a manifest only after all rows are available, in canonical repository ID order."""
     if batch_size < 1 or not 3 <= max_tokens <= 8192:
         raise ValueError("batch-size must be positive and max-tokens must be in [3, 8192]")
-    if text_variant not in {"cleaned", "fork"}:
+    if text_variant not in {"cleaned", "fork", "metadata-cleaned"}:
         raise ValueError("unknown text variant")
     source = corpus / "manifest.json" if corpus.is_dir() else corpus
-    if (out / "manifest.json").resolve() == source.resolve() or out.resolve() == source.parent.resolve():
+    corpus_root, output_root = _corpus_root(source), out.resolve()
+    if output_root.is_relative_to(corpus_root) or corpus_root.is_relative_to(output_root):
         raise ValueError("index output must be separate from the corpus")
     provenance, documents, texts, skipped = _read_corpus(source)
-    if text_variant == "fork":
-        documents, texts = _fork_texts(source, documents)
+    documents, texts = _variant_texts(source, documents, texts, text_variant)
     try:
         runtime = {name: package_version(name) for name in ("sentence-transformers", "transformers", "torch")}
     except PackageNotFoundError:

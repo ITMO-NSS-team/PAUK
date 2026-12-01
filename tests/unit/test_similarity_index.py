@@ -86,6 +86,70 @@ class IndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_index(self.corpus, self.corpus)
 
+    def test_cleaner_version_invalidates_cache_and_preserves_old_index_version(self):
+        self.write_corpus([("a", "Extracts audio features.")])
+        first, _ = self.build()
+        old_manifest = (self.out / "manifest.json").read_bytes()
+        path = self.corpus / "manifest.json"
+        data = json.loads(path.read_bytes())
+        data["cleaner_version"] = 2
+        path.write_text(json.dumps(data), encoding="utf8")
+        second, _ = self.build()
+        self.assertEqual(second["encoded_texts"], 1)
+        self.assertNotEqual(first["version"], second["version"])
+        self.assertEqual(json.loads((self.out / "manifest.json").read_bytes())["cleaner_version"], 2)
+        self.assertEqual((self.out / "versions" / f"{first['version']}.json").read_bytes(), old_manifest)
+
+    def test_versioned_corpus_rejects_overlapping_output_before_any_writes(self):
+        self.write_corpus([("a", "one")])
+        original = (self.corpus / "manifest.json").read_bytes()
+        version = self.corpus / "versions" / f"{sha256(original).hexdigest()}.json"
+        version.parent.mkdir()
+        version.write_bytes(original)
+        before = {p.relative_to(self.corpus): p.read_bytes() for p in self.corpus.rglob("*") if p.is_file()}
+        outputs = [self.corpus, self.corpus / "versions", self.corpus / "blobs",
+                   self.corpus / "nested" / "index", self.corpus / ".." / "corpus", self.root]
+        with patch("pauk.similarity.index._load_encoder") as loader:
+            for output in outputs:
+                with self.subTest(output=output), self.assertRaisesRegex(ValueError, "separate from the corpus"):
+                    build_index(version, output)
+            loader.assert_not_called()
+        self.assertEqual(before, {p.relative_to(self.corpus): p.read_bytes()
+                                  for p in self.corpus.rglob("*") if p.is_file()})
+        self.assertFalse((self.corpus / "nested").exists())
+        self.assertFalse((self.root / "cache").exists())
+
+    def test_versioned_corpus_can_build_external_index_and_find_raw_blobs(self):
+        self.write_corpus([("a", "cleaned")])
+        manifest = self.corpus / "manifest.json"
+        data = json.loads(manifest.read_bytes())
+        body = b"raw README"
+        digest = sha256(body).hexdigest()
+        (self.corpus / "blobs").mkdir()
+        (self.corpus / "blobs" / digest).write_bytes(body)
+        data["repositories"][0]["readme"] = {"blob": f"blobs/{digest}"}
+        manifest.write_text(json.dumps(data), encoding="utf8")
+        original = manifest.read_bytes()
+        version = self.corpus / "versions" / f"{sha256(original).hexdigest()}.json"
+        version.parent.mkdir()
+        version.write_bytes(original)
+        with patch("pauk.similarity.index._load_encoder", return_value=self.model):
+            result = build_index(version, self.out, text_variant="fork")
+        self.assertEqual(result["rows"], 1)
+        self.assertEqual(self.model.encode.call_args.args[0], ["raw README"])
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(version.read_bytes(), original)
+
+    def test_output_alias_cannot_bypass_corpus_protection(self):
+        self.write_corpus([("a", "one")])
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(self.corpus, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+        with self.assertRaisesRegex(ValueError, "separate from the corpus"):
+            build_index(self.corpus, alias)
+
     def test_fork_variant_uses_verified_raw_text_and_distinct_cache(self):
         self.write_corpus([("a", "cleaned content")])
         path = self.corpus / "manifest.json"
@@ -105,3 +169,59 @@ class IndexTests(unittest.TestCase):
         blob.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             self.build(text_variant="fork")
+
+    def test_metadata_variant_orders_fields_and_uses_cleaned_readme_once(self):
+        self.write_corpus([("a", "Extracts audio features.\nUses neural networks."), ("skip", "")])
+        path = self.corpus / "manifest.json"
+        data = json.loads(path.read_bytes())
+        data["repositories"][0].update({
+            "name": " AudioTool ", "description": "Raw description must not be used.",
+            "topics": ["audio", "machine-learning", " "],
+            "fragments": [{"source": "description", "text": "Extracts audio features."},
+                          {"source": "readme", "text": "Uses neural networks."}],
+        })
+        path.write_text(json.dumps(data), encoding="utf8")
+        result, _ = self.build(text_variant="metadata-cleaned")
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(self.model.encode.call_args.args[0], [
+            "AudioTool\nExtracts audio features.\naudio machine-learning\nUses neural networks."])
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertEqual(manifest["encoder"]["text_variant"], "metadata-cleaned")
+        self.assertEqual(manifest["rows"][0]["text_sha256"], sha256(self.model.encode.call_args.args[0][0].encode()).hexdigest())
+        result, loader = self.build(text_variant="metadata-cleaned")
+        loader.assert_not_called()
+        self.assertEqual(result["cached_texts"], 1)
+
+    def test_metadata_variant_allows_missing_metadata_but_validates_fragments(self):
+        self.write_corpus([("a", "Extracts audio features.")])
+        path = self.corpus / "manifest.json"
+        data = json.loads(path.read_bytes())
+        row = data["repositories"][0]
+        row["fragments"] = [{"source": "readme", "text": row["text"]}]
+        path.write_text(json.dumps(data), encoding="utf8")
+        self.build(text_variant="metadata-cleaned")
+        self.assertEqual(self.model.encode.call_args.args[0], [row["text"]])
+        for invalid in ({"name": 42}, {"topics": "python"}, {"topics": [None]},
+                        {"fragments": []}, {"fragments": [{"source": "readme", "text": "Other text"}]},
+                        {"fragments": [{"source": "unknown", "text": row["text"]}]}):
+            with self.subTest(invalid=invalid):
+                bad = {**row, **invalid}
+                path.write_text(json.dumps({**data, "repositories": [bad]}), encoding="utf8")
+                with self.assertRaises(ValueError):
+                    self.build(text_variant="metadata-cleaned")
+
+    def test_metadata_variant_rejects_description_after_readme_and_handles_empty_corpus(self):
+        text = "Extracts audio features.\nSupports speech analysis."
+        self.write_corpus([("a", text)])
+        path = self.corpus / "manifest.json"
+        data = json.loads(path.read_bytes())
+        data["repositories"][0]["fragments"] = [
+            {"source": "readme", "text": "Extracts audio features."},
+            {"source": "description", "text": "Supports speech analysis."}]
+        path.write_text(json.dumps(data), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "description must precede"):
+            self.build(text_variant="metadata-cleaned")
+        self.write_corpus([])
+        result, loader = self.build(text_variant="metadata-cleaned")
+        loader.assert_not_called()
+        self.assertEqual(result["rows"], 0)

@@ -9,6 +9,7 @@ import { MAP_CONFIG, NO_DEPT_COLOR } from "../core/config";
 import { grantIndex, groupIdOf, groupsById, nodeLabel } from "../core/data";
 import { localize, type Lang } from "../core/i18n";
 import { themeById } from "../core/themes";
+import { describeRepoEdge, isSemanticOnly, repoEdgeVisible } from "../core/repoEdges";
 import { isRegionMode, type AppState, type Selection, type Store, type TabId } from "../core/state";
 
 type GraphNode = AuthorNode | RepoNode | PubNode;
@@ -120,7 +121,7 @@ function tabGraphEdges(data: GraphData, tab: TabId, filters: Filters): Edge[] {
     case 1:
       return data.coauth_edges.filter((edge) => edge.w >= filters.minCoauth);
     case 2:
-      return data.repo_edges;
+      return data.repo_edges.filter((edge) => repoEdgeVisible(edge, filters.repoSignals));
     case 3:
       return data.pub_edges.filter((edge) => edge.w >= filters.minSharedAuthors);
   }
@@ -156,6 +157,9 @@ export function populateGraph(
     graph.mergeEdge(edge.s, edge.t, {
       size: MAP_CONFIG.edge.width,
       weight: edge.w,
+      via: edge.via,
+      semantic_score: edge.semantic_score,
+      type: tab === 2 ? (isSemanticOnly(edge) ? "semantic" : "repo") : "line",
     });
   }
 
@@ -339,6 +343,15 @@ function applyGraphStyling(
     if (isSelectedEdge) {
       return {
         ...data,
+        label:
+          store.get().tab === 2
+            ? describeRepoEdge(
+                { s, t, w: data.weight, via: data.via, semantic_score: data.semantic_score },
+                store.get().lang,
+                store.get().filters.repoSignals,
+              )
+            : "",
+        forceLabel: store.get().tab === 2,
         color: themeById(store.get().theme).map.edgeSelected,
         size: MAP_CONFIG.edge.widthSelected,
       };
@@ -362,7 +375,15 @@ function applyGraphStyling(
       return { ...data, hidden: true };
     }
 
-    return { ...data, color: themeById(store.get().theme).map.edge };
+    return {
+      ...data,
+      label: "",
+      forceLabel: false,
+      color:
+        data.type === "semantic"
+          ? themeById(store.get().theme).ui.accent
+          : themeById(store.get().theme).map.edge,
+    };
   });
 
   return {
@@ -458,6 +479,7 @@ export function mountReactiveGraph(
     prev = state;
 
     if (state.tab !== prevTab || state.lang !== prevLang || state.filters !== prevFilters) {
+      setHoveredNode(null);
       populateGraph(graph, data, state.lang, state.tab, state.filters, pubDetails);
       // The old selection may not exist in the rebuilt graph, and
       // areNeighbors() would throw on it and freeze the render loop.

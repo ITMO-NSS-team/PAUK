@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from pauk.similarity.evaluation import _csv_text, create_pool, score_pool
+from pauk.similarity.evaluation import _baseline_pairs, _csv_text, create_pool, score_pool
 
 
 @unittest.skipUnless(find_spec("sklearn"), "similarity extra not installed")
@@ -67,6 +67,108 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(_csv_text("  =HYPERLINK(1)"), "'  =HYPERLINK(1)")
         self.assertEqual(_csv_text("plain text"), "plain text")
         self.assertEqual(_csv_text("a\x00b"), "a\ufffdb")
+
+    def test_semantic_only_edge_remains_a_new_pair_between_isolated_repositories(self):
+        graph = json.loads(self.graph.read_bytes())
+        graph["repo_edges"] = [{"s": "0", "t": "1", "via": ["semantic"]}]
+        self.graph.write_text(json.dumps(graph), encoding="utf8")
+        result = create_pool(self.corpus, self.index, self.graph, self.out, sample_size=6, top_k=1)
+        pool = json.loads((self.out / "pool.json").read_bytes())
+        self.assertEqual(result["isolated"], 6)
+        pair = next(p for p in pool["pairs"] if {p["a"], p["b"]} == {"0", "1"})
+        self.assertFalse(pair["already_linked"])
+        self.assertTrue(any(s["method"] == "dense" for s in pair["sources"]))
+
+    def test_baseline_retains_mixed_and_legacy_edges(self):
+        for via in (["pub"], ["semantic", "pub"], ["owner", "semantic"], [], None):
+            with self.subTest(via=via):
+                edge = {"s": "1", "t": "0", "via": via}
+                self.assertEqual(_baseline_pairs([edge], {"0", "1"}), {("0", "1")})
+        self.assertEqual(_baseline_pairs([{"s": "0", "t": "1"}], {"0", "1"}), {("0", "1")})
+        semantic = {"s": "0", "t": "1", "via": ["semantic", "semantic"]}
+        self.assertEqual(_baseline_pairs([semantic], {"0", "1"}), set())
+        mixed = {"s": "1", "t": "0", "via": ["pub", "semantic"]}
+        self.assertEqual(_baseline_pairs([semantic, mixed], {"0", "1"}), {("0", "1")})
+
+    def test_baseline_validates_edges_before_excluding_semantic_links(self):
+        for edge in ({"s": "0", "t": "0", "via": ["semantic"]},
+                     {"s": "0", "t": "unknown", "via": ["semantic"]},
+                     {"s": "0", "t": "1", "via": "semantic"},
+                     {"s": "0", "t": "1", "via": [None]}):
+            with self.subTest(edge=edge), self.assertRaisesRegex(ValueError, "invalid repository edge"):
+                _baseline_pairs([edge], {"0", "1"})
+
+    def _replace_texts(self, texts):
+        """Keep fixture corpus, matrix and graph fingerprints consistent."""
+        corpus = json.loads((self.corpus / "manifest.json").read_bytes())
+        corpus["repositories"] = corpus["repositories"][:len(texts)]
+        for row, text in zip(corpus["repositories"], texts, strict=True):
+            row.update(text=text, text_sha256=sha256(text.encode()).hexdigest())
+        payload = json.dumps(corpus).encode()
+        (self.corpus / "manifest.json").write_bytes(payload)
+        index = json.loads((self.index / "manifest.json").read_bytes())
+        index["corpus_sha256"] = sha256(payload).hexdigest()
+        index["rows"] = [{"id": r["id"], "text_sha256": r["text_sha256"]} for r in corpus["repositories"]]
+        matrix = np.load(self.index / index["matrix"], allow_pickle=False)[:len(texts)]
+        stream = io.BytesIO()
+        np.save(stream, matrix)
+        digest = sha256(stream.getvalue()).hexdigest()
+        index.update(matrix_sha256=digest, matrix=f"matrices/{digest}.npy")
+        (self.index / index["matrix"]).write_bytes(stream.getvalue())
+        (self.index / "manifest.json").write_text(json.dumps(index), encoding="utf8")
+        self.graph.write_text(json.dumps({"repos": [{"key": r["id"]} for r in corpus["repositories"]],
+                                          "repo_edges": []}), encoding="utf8")
+
+    def test_unavailable_tfidf_preserves_dense_candidates_and_scoring(self):
+        for name, texts in (("empty-vocabulary", ["x"] * 6),
+                            ("pruned-vocabulary", ["same words"] * 6),
+                            ("two-documents", ["apple fruit", "ocean whales"])):
+            with self.subTest(name=name):
+                self._replace_texts(texts)
+                out = self.root / name
+                with self.assertLogs("pauk.similarity.evaluation", level="WARNING"):
+                    result = create_pool(self.corpus, self.index, self.graph, out, sample_size=6, top_k=1)
+                pool = json.loads((out / "pool.json").read_bytes())
+                self.assertFalse(result["tfidf_available"])
+                self.assertFalse(pool["tfidf"]["available"])
+                self.assertTrue(pool["tfidf"]["unavailable_reason"])
+                self.assertEqual(pool["methods"], ["dense"])
+                self.assertGreater(result["pairs"], 0)
+                with (out / "review.csv").open(encoding="utf-8-sig", newline="") as fh:
+                    reader = csv.DictReader(fh)
+                    fields, rows = reader.fieldnames, list(reader)
+                for row in rows:
+                    row.update(judgment="same_function", duplicate_or_fork="no")
+                with (out / "review.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+                    writer = csv.DictWriter(fh, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerows(rows)
+                scores = score_pool(out / "pool.json", out / "review.csv", out / "metrics.json")
+                self.assertEqual(set(scores), {"dense"})
+                self.assertEqual(scores["dense"]["precision"], 1)
+
+    def test_zero_lexical_overlap_does_not_mean_tfidf_is_unavailable(self):
+        self._replace_texts(["apple", "ocean", "solar", "lunar", "fruit", "whales"])
+        result = create_pool(self.corpus, self.index, self.graph, self.out, sample_size=6, top_k=1)
+        pool = json.loads((self.out / "pool.json").read_bytes())
+        self.assertTrue(result["tfidf_available"])
+        self.assertIn("tfidf", pool["methods"])
+        self.assertIsNone(pool["tfidf"]["unavailable_reason"])
+        self.assertFalse(any(s["method"] == "tfidf" for p in pool["pairs"] for s in p["sources"]))
+
+    def test_unavailable_tfidf_keeps_fork_candidates(self):
+        self._replace_texts(["apple fruit", "apple orchard"])
+        index = json.loads((self.index / "manifest.json").read_bytes())
+        fork = self.root / "fork"
+        (fork / "matrices").mkdir(parents=True)
+        (fork / index["matrix"]).write_bytes((self.index / index["matrix"]).read_bytes())
+        index["encoder"]["text_variant"] = "fork"
+        (fork / "manifest.json").write_text(json.dumps(index), encoding="utf8")
+        with self.assertLogs("pauk.similarity.evaluation", level="WARNING"):
+            create_pool(self.corpus, self.index, self.graph, self.out, fork_index=fork, sample_size=2)
+        pool = json.loads((self.out / "pool.json").read_bytes())
+        self.assertEqual(pool["methods"], ["dense", "fork_dense"])
+        self.assertEqual({s["method"] for p in pool["pairs"] for s in p["sources"]}, {"dense", "fork_dense"})
 
     def test_large_text_is_flagged_and_limited_for_spreadsheets(self):
         payload = json.loads((self.corpus / "manifest.json").read_bytes())
