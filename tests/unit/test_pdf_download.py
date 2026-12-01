@@ -1059,6 +1059,59 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(self.server.counts["/api/download"], 1)
 
+    def test_retired_primary_text_does_not_skip_the_crawler_after_a_blank_preprint(self):
+        arxiv_url = "https://arxiv.org/pdf/2601.00001"
+        config = Settings(**(self.config.__dict__ | {"pdf_crawler_url": self.url + "/api"}))
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="Paper", doi="10.1/test", pdf_urls=[self.url + "/old-paper"],
+            arxiv_sources=[ArxivSource(url=arxiv_url)],
+        )])
+        with pymupdf.open() as document:
+            document.new_page()
+            blank = document.tobytes()
+        stage = CodeLinksStage(self.prepared, self.raw, config)
+        perform = stage._perform_pdf_io
+
+        def network(task):
+            if isinstance(task, _PdfRequest) and task.url == arxiv_url:
+                return blank, arxiv_url
+            return perform(task)
+
+        with patch.object(stage, "_perform_pdf_io", side_effect=network):
+            stage.run()
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertIn("github.com/org/repo", pub.full_text)
+        self.assertEqual(pub.arxiv_sources[0].state.status, ProcessingStatus.COMPLETED_EMPTY)
+
+        pub.pdf_urls.clear()
+        pub.processing.pop("code_links")
+        self.prepared.upsert_models("publications", [pub])
+        with patch.object(self.server, "pdf", _pdf("crawler")):
+            CodeLinksStage(self.prepared, self.raw, config).run()
+        self.assertEqual(self.server.counts["/api/download"], 1)
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertIn("github.com/org/crawler", pub.full_text)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/crawler"])
+
+    def test_retired_primary_text_is_rebuilt_from_a_readable_cached_preprint(self):
+        arxiv_url = "https://arxiv.org/pdf/2601.00001"
+        doi = "10.1/test"
+        config = Settings(**(self.config.__dict__ | {"pdf_crawler_url": self.url + "/api"}))
+        store = PdfStore(self.db, config.pdf_dir)
+        store.save("W1", self.server.pdf, inputs_key=pdf_inputs_key([self.url + "/old-paper"], doi))
+        with pymupdf.open() as document:
+            document.new_page().insert_text((72, 72), "Current preprint text")
+            store.save_source(arxiv_url, document.tobytes())
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="Paper", doi=doi, full_text="Old primary text",
+            arxiv_sources=[ArxivSource(url=arxiv_url, state=ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY))],
+        )])
+        CodeLinksStage(self.prepared, self.raw, config).run()
+        self.assertEqual(self.server.counts, {"/api/health": 1})
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.full_text.strip(), "Current preprint text")
+
     def test_pdf_result_with_old_sources_does_not_replace_new_publication_inputs(self):
         pub = Publication(id="W1", title="Paper", pdf_urls=[self.url + "/pdf-old-source"])
         self.prepared.upsert_models("publications", [pub])

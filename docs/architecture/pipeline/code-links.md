@@ -234,6 +234,8 @@ and happens only after the PDF parsed successfully. New downloads record a
 fingerprint of the record's PDF URLs and DOI before replacing the file. A
 changed fingerprint or a mismatched file digest triggers a fresh download
 when the record has a source. Old unbound cache entries remain readable.
+After retiring a primary PDF, the stage rereads cached preprints before
+deciding whether to call the crawler.
 A cache write error retries the same bytes once. If that write
 also fails, the stage records the error and stops processing that PDF.
 If an old cached file cannot be read, direct links and the crawler are tried.

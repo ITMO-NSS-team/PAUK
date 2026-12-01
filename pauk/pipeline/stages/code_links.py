@@ -1212,7 +1212,7 @@ class CodeLinksStage(EnrichmentStage):
         def confirm(row: RepoLink) -> bool:
             def finish(current: Publication) -> None:
                 self._check_inputs(checkpoint, current)
-                if fetched.superseded_ids and (fetched.pages or not current.arxiv_sources):
+                if fetched.superseded_ids:
                     current.full_text = None
                 if (superseded_arxiv and fetched.run_main and fetched.main_finalized
                         and not fetched.pages and not fetched.error):
@@ -1377,8 +1377,12 @@ class CodeLinksStage(EnrichmentStage):
 
         result.main_finalized = not run_main or bool(result.pages)
         partial[pub.id] = pub, result
+        refresh_arxiv_text = run_main and not result.pages and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
-            if not self.needs_attempt(source.state):
+            reread = refresh_arxiv_text and source.state.status in {
+                ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY,
+            }
+            if not reread and not self.needs_attempt(source.state):
                 continue
             try:
                 pages, page_evidence, pdf_id, error = yield from self._arxiv_pdf_pages(pub, source.url)
@@ -1402,8 +1406,9 @@ class CodeLinksStage(EnrichmentStage):
         if run_main and not result.pages:
             statuses = {result.arxiv_states.get(source.url, source.state).status for source in pub.arxiv_sources}
             has_text = any("\n\n".join(pages).strip() for pages in result.supplemental_text)
+            has_text |= not refresh_arxiv_text and bool((pub.full_text or "").strip())
             if ProcessingStatus.COMPLETED in statuses or (
-                ProcessingStatus.COMPLETED_EMPTY in statuses and (has_text or (pub.full_text or "").strip())
+                ProcessingStatus.COMPLETED_EMPTY in statuses and has_text
             ):
                 result.error = None
             else:
