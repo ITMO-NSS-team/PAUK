@@ -102,6 +102,7 @@ keyed by `publication_id`.
   version changes. A `create` seed allows the callback to insert a new row.
   Both `get_models` and `modify_model` look up records by `_id`. Pass
   `in_group=True` to restrict reads and updates to the group's current members.
+  An optional confirmation can reject the edit and revert its written version.
 
 ### Versioning: `_version` and `revisions`
 

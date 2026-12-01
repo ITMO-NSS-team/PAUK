@@ -1,10 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import mongomock
 
 from pauk.storage import PdfStore
+from pauk.storage.pdf import PdfCacheMismatch, pdf_inputs_key
 
 
 class PdfStoreTest(unittest.TestCase):
@@ -90,6 +92,34 @@ class PdfStoreTest(unittest.TestCase):
         self.assertEqual(store.read_with_source("openalex:W1"), (b"legacy-v1", legacy_source))
         store.save("openalex:W1", b"explicit-v2", source_url=explicit_source)
         self.assertEqual(store.read_with_source("openalex:W1"), (b"explicit-v2", explicit_source))
+
+    def test_legacy_alias_checks_the_sources_of_a_bound_file(self):
+        store = PdfStore(self.db, self.pdf_dir)
+        key = pdf_inputs_key(["https://example.org/a.pdf", "https://example.org/b.pdf"], "10.1/test")
+        store.save("W1", b"pdf", inputs_key=key)
+        same_sources = pdf_inputs_key(
+            ["https://example.org/b.pdf", "https://example.org/a.pdf", "https://example.org/b.pdf"],
+            "10.1/test",
+        )
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                if migrated:
+                    self.db.pdfs.insert_one({"_id": "openalex:W1", "filename": "W1.pdf"})
+                self.assertEqual(store.read("openalex:W1", inputs_key=same_sources), b"pdf")
+                with self.assertRaises(PdfCacheMismatch):
+                    store.read("openalex:W1", inputs_key=pdf_inputs_key([], None))
+
+    def test_interrupted_cache_write_does_not_assign_old_bytes_to_new_inputs(self):
+        store = PdfStore(self.db, self.pdf_dir)
+        store.save("W1", b"old pdf")
+        key = pdf_inputs_key(["https://example.org/new.pdf"], None)
+        with (patch("pauk.storage.pdf.atomic_write_bytes", side_effect=OSError("disk unavailable")),
+              self.assertRaisesRegex(OSError, "disk unavailable")):
+            store.save("W1", b"new pdf", inputs_key=key)
+        with self.assertRaisesRegex(PdfCacheMismatch, "bytes differ"):
+            store.read("W1", inputs_key=key)
+        store.save("W1", b"new pdf", inputs_key=key)
+        self.assertEqual(store.read("W1", inputs_key=key), b"new pdf")
 
     def test_pointer_filename_cannot_escape_pdf_directory(self):
         outside = self.pdf_dir.parent / "outside.pdf"

@@ -1,7 +1,7 @@
-"""Expose the connected socket before urllib3 reads response headers."""
+"""Expose the socket while urllib3 reads proxy and origin headers."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import cache
 from socket import SHUT_RDWR, socket
@@ -24,12 +24,17 @@ def shutdown_socket(transport: SocketTransport) -> None:
 
 
 class _WatchedConnection:
-    def getresponse(self):
+    def _watch_connection(self):
         watch = _watch_socket.get()
-        if watch is not None and self.sock is not None:
-            with watch(self.sock):
-                return super().getresponse()
-        return super().getresponse()
+        return watch(self.sock) if watch is not None and self.sock is not None else nullcontext()
+
+    def _tunnel(self):
+        with self._watch_connection():
+            return super()._tunnel()
+
+    def getresponse(self):
+        with self._watch_connection():
+            return super().getresponse()
 
 
 @cache

@@ -214,39 +214,47 @@ The crawler has no retries and uses a 180-second read
 timeout and deadline.
 
 Results update the current publication and link records. If source inputs
-changed during a download, the stage discards the outdated result. Before
-replacing links, it makes the relevant stages retryable.
-On cancellation, the stage lets cache writes finish and saves completed
-primary and arXiv results. A later run continues with the unfinished sources.
-Cancellation interrupts header and body reads and retry/host waits. Connection
-setup uses its socket timeout. OS DNS lookup has no hard deadline.
+change, the stage discards the outdated result. Before replacing links, it
+makes the relevant stages retryable. If inputs changed during the link write,
+it reverts its own write. A subsequent edit can prevent that rollback and
+stop the stage with a write conflict.
+On cancellation, the stage saves parsed PDFs and finished results, including
+cache writes still queued. A later run continues with unfinished sources and
+any remaining crawler fallback.
+Cancellation interrupts proxy CONNECT, response reads and retry/host waits.
+TCP and TLS setup use socket timeouts. OS DNS lookup has no hard deadline.
 Sessions close after workers finish.
 
 `data/pdf/<sha256(source-record-key)>.pdf` (`PdfStore`, with a
-`{record_key, filename, fetched_at}` pointer plus optional `sha256` and
+`{record_key, filename, fetched_at}` pointer plus optional `inputs_key`, `sha256` and
 `source_url` provenance in the `pdfs` collection; crawler and other unverified
 downloads do not prove an arXiv revision). Legacy `W….pdf` files remain
 readable without renaming. The write is atomic (temporary file plus `os.replace`)
-and happens only after the PDF parsed successfully, so HTML error pages never
-reach the cache. A cache write error retries the same bytes once. If that write
+and happens only after the PDF parsed successfully. New downloads record a
+fingerprint of the record's PDF URLs and DOI before replacing the file. A
+changed fingerprint or a mismatched file digest triggers a fresh download
+when the record has a source. Old unbound cache entries remain readable.
+A cache write error retries the same bytes once. If that write
 also fails, the stage records the error and stops processing that PDF.
-If an old cached file cannot be read, direct links and the
-crawler are tried, and a successful PDF replaces the corrupt file. A valid
-cache is not downloaded again. Normalized page texts are joined into
-`Publication.full_text` with `"\n\n"`.
+If an old cached file cannot be read, direct links and the crawler are tried.
+Normalized page texts are joined into `Publication.full_text` with `"\n\n"`.
 
 After the highest-ranked source record, the stage reads already-cached files
 from the other `source_keys`, `merged_ids` and `versions[].openalex_id`.
 If no cached PDF is usable, it tries the source records' URLs and DOIs in
-rank order. If a version has a usable source, the stage downloads it again
-when its cache is corrupt or its file is missing despite saved link evidence.
+rank order. A corrupt cache or missing PDF with saved evidence can trigger a
+download, including when another group saved that evidence.
 
 Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
 disappearance of a previously used version PDF preserves its old occurrences
-and sets `failed`; evidence from a successfully reread PDF is replaced rather
-than mixed with stale evidence. URL spellings differing only by HTTP/HTTPS,
-case or cosmetic suffixes are combined into one `CodeLink` with all occurrences.
+and sets `failed`. A confirmed change to the cached PDF's sources retires its
+previous evidence, including evidence saved under a legacy cache key.
+Evidence from a successfully reread PDF replaces its previous occurrences.
+For supplemental arXiv sources, the stage records which cache key supplied
+the evidence so a refresh can replace it even if the cache key changes.
+URL spellings differing only by HTTP/HTTPS, case or cosmetic suffixes are
+combined into one `CodeLink` with all occurrences.
 
 During the compatibility release, `openalex:W…` and legacy `W….pdf` may resolve
 to the same file. Reading that file once replaces earlier link evidence under

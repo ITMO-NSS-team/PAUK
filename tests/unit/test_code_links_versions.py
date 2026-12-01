@@ -15,6 +15,7 @@ from pauk.models import (
 from pauk.pipeline.stages.code_links import CodeLinksStage
 from pauk.pipeline.stages.dedup import _merge_code_link
 from pauk.settings import Settings
+from pauk.sources.base import HttpRequestError
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
@@ -119,6 +120,27 @@ class CodeLinksVersionsTest(unittest.TestCase):
         self.assertTrue(store.exists("archive:preprint"))
         self.assertFalse(store.exists("pub_1"))
 
+    def test_alternate_pdf_completes_after_corrupt_primary_cache_and_refused_download(self):
+        primary = "https://example.org/article.pdf"
+        fallback = "https://example.org/preprint.pdf"
+        self.prepared.upsert_models("publications", [Publication(
+            id="pub_1", title="Paper", schema_version=2, source_records=[
+                {"source": "catalog", "source_id": "article", "pdf_urls": [primary]},
+                {"source": "archive", "source_id": "preprint", "pdf_urls": [fallback]},
+            ],
+        )])
+        PdfStore(self.db, self.config.pdf_dir).save("catalog:article", b"corrupt")
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.side_effect = [
+                HttpRequestError("GET", primary, status_code=403), _make_pdf_bytes("https://github.com/org/repo"),
+            ]
+            stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
+            self.assertEqual(stage.run()["publications"], 1)
+            self.assertEqual(stage.run()["publications"], 0)
+            self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list], [(primary,), (fallback,)])
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.processing["code_links"].status, "completed")
+
     def test_partial_failure_preserves_failed_version_not_replaced_main_evidence(self):
         for missing in (False, True):
             with self.subTest(missing=missing):
@@ -190,6 +212,29 @@ class CodeLinksVersionsTest(unittest.TestCase):
         self.assertEqual(link.occurrences[0].pdf_id, preprint)
         publication = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(publication.processing["code_links"].status, "completed")
+
+    def test_missing_pdf_from_another_groups_links_is_recovered_before_completion(self):
+        primary = "catalog:article"
+        version = "archive:preprint"
+        url = "https://example.org/preprint.pdf"
+        pub = Publication(id="pub_1", title="paper", schema_version=2, source_records=[
+            {"source": "catalog", "source_id": "article", "doi": "10.1/article"},
+            {"source": "archive", "source_id": "preprint", "pdf_urls": [url]},
+        ])
+        self.prepared.upsert_models("publications", [pub])
+        PdfStore(self.db, self.config.pdf_dir).save(primary, _make_pdf_bytes("Article without code"))
+        other = PreparedStore(self.db, "other")
+        other.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[
+            CodeLink(url="https://github.com/org/stale",
+                     occurrences=[LinkOccurrence(page_number=1, pdf_id=version)]),
+        ])])
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
+            self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list], [(url,)])
+        [links] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in links.links], ["https://github.com/org/recovered"])
+        self.assertCountEqual(self.db.repo_links.find_one({"_id": pub.id})["groups"], ["other", "sample"])
 
     def test_legacy_evidence_is_replaced_only_when_the_same_file_was_read(self):
         store = PdfStore(self.db, self.config.pdf_dir)
