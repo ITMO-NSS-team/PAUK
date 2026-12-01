@@ -454,6 +454,31 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertEqual({pub.id for pub in self.prepared.read_models("publications", Publication)}, {"W1", "W2"})
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    def test_supplemental_evidence_is_replaced_when_a_new_preprint_cache_is_reused(self, http: mock.Mock) -> None:
+        work_url = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="Journal", arxiv_sources=[ArxivSource(url=work_url)],
+        )])
+        http.return_value.get_bytes_with_url.return_value = (
+            _pdf("https://github.com/org/old"), work_url + "v1",
+        )
+        self._extract()
+        self.assertEqual(self._links()["https://github.com/org/old"].occurrences[0].pdf_id, work_url)
+
+        self.prepared.upsert_models("publications", [Publication(
+            id="W2", title="Preprint", type="preprint", pdf_urls=[work_url + "v2"],
+        )])
+        PdfStore(self.db, self.config.pdf_dir).save(
+            "W2", _pdf("https://github.com/org/new"), source_url=work_url + "v2",
+        )
+        self._extract(force=True)
+        self._assert_downloads(http, mock.call.get_bytes_with_url(work_url))
+        links = self._links()
+        self.assertEqual(list(links), ["https://github.com/org/new"])
+        self.assertEqual(links["https://github.com/org/new"].occurrences[0].pdf_id, "W2")
+        self.assertIn("github.com/org/new", self._work().full_text)
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_uncached_compatible_preprint_is_downloaded_once_for_both_records(self, http: mock.Mock) -> None:
         preprint_url = "https://arxiv.org/pdf/2201.06114v2"
         self.prepared.write_models("publications", [
