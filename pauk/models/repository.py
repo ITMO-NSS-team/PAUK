@@ -1,9 +1,16 @@
 from datetime import date
+from hashlib import sha256
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .processing import ClassificationStatus, ProcessingState
+
+LINK_AVAILABILITY_FIELDS = {"availability", "availability_error"}
+
+
+def relevance_title_key(title: str | None) -> str:
+    return sha256((title or "").encode()).hexdigest()
 
 
 class GitHubProfile(BaseModel):
@@ -144,29 +151,43 @@ class Repository(BaseModel):
         self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key != publication_id]
 
     def drop_automatic_claims(self, publication_ids: set[str]) -> None:
-        removable = publication_ids.difference(self.curated_publication_ids)
+        removable = publication_ids.intersection(self.automatic_publication_ids).difference(self.curated_publication_ids)
         self.publication_ids = [key for key in self.publication_ids if key not in removable]
         self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key not in removable]
 
+    def protected_publication_claims(self) -> set[str]:
+        """Return curated and untracked claims that reassessment may not withdraw."""
+        automatic = set(self.automatic_publication_ids).difference(self.curated_publication_ids)
+        return set(self.publication_ids).difference(automatic)
+
     def merge_publication_claims(self, other: "Repository") -> None:
+        protected = self.protected_publication_claims() | other.protected_publication_claims()
         self.publication_ids = list(dict.fromkeys([*self.publication_ids, *other.publication_ids]))
         self.curated_publication_ids = list(dict.fromkeys([*self.curated_publication_ids, *other.curated_publication_ids]))
-        curated = set(self.curated_publication_ids)
+        protected.update(self.curated_publication_ids)
         self.automatic_publication_ids = [
             key for key in dict.fromkeys([*self.automatic_publication_ids, *other.automatic_publication_ids])
-            if key not in curated
+            if key not in protected
         ]
 
     def repoint_publication_claims(self, aliases: dict[str, str]) -> None:
+        protected = {aliases.get(key, key) for key in self.protected_publication_claims()}
         self.publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.publication_ids))
         self.curated_publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.curated_publication_ids))
-        curated = set(self.curated_publication_ids)
+        protected.update(self.curated_publication_ids)
         self.automatic_publication_ids = [
             key for key in dict.fromkeys(aliases.get(key, key) for key in self.automatic_publication_ids)
-            if key not in curated
+            if key not in protected
         ]
 
 
 class RepoLink(BaseModel):
     publication_id: str
     links: list[CodeLink] = Field(default_factory=list)
+
+    def relevance_snapshot(self) -> str:
+        """Snapshot evidence and verdicts independently of repository availability."""
+        return self.model_dump_json(exclude={"links": {"__all__": LINK_AVAILABILITY_FIELDS}})
+
+    def relevance_key(self, title: str | None) -> str:
+        return f"{relevance_title_key(title)}:{sha256(self.relevance_snapshot().encode()).hexdigest()}"

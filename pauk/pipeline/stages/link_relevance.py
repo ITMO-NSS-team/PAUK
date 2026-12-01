@@ -9,13 +9,13 @@ from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPo
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from hashlib import sha256
 from time import monotonic
 from uuid import uuid4
 
 from pauk.jobs.locks import Busy, held, this_process
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.models.repository import LINK_AVAILABILITY_FIELDS, relevance_title_key
 from pauk.sources.llm import (
     CliFailureStreak,
     CliStoppedError,
@@ -40,7 +40,6 @@ logger = logging.getLogger(__name__)
 MODEL_CONTEXT_LIMIT = 12
 CONTEXT_OVERLAP_THRESHOLD = 0.8
 AMBIGUOUS_URL_REASON = "ambiguous_url_extraction"
-LINK_AVAILABILITY_FIELDS = {"availability", "availability_error"}
 
 PROMPT_TEMPLATE = """You help analyze scientific publications.
 
@@ -217,10 +216,6 @@ def _update_publication_code(publication: Publication, links: list[CodeLink]) ->
     publication.code_url = json.dumps(urls, ensure_ascii=False)
 
 
-def _link_snapshot(row: RepoLink) -> str:
-    return row.model_dump_json(exclude={"links": {"__all__": LINK_AVAILABILITY_FIELDS}})
-
-
 def _matching_answers(
     current: RepoLink, before: RepoLink, result: RepoLink,
 ) -> Iterator[tuple[CodeLink, CodeLink]]:
@@ -233,14 +228,6 @@ def _matching_answers(
         matches = answers.get(link.model_dump_json(exclude=LINK_AVAILABILITY_FIELDS))
         if matches:
             yield link, matches.popleft()
-
-
-def _title_key(title: str | None) -> str:
-    return sha256((title or "").encode()).hexdigest()
-
-
-def _request_key(title: str | None, row: RepoLink) -> str:
-    return f"{_title_key(title)}:{sha256(_link_snapshot(row).encode()).hexdigest()}"
 
 
 class _EvidenceChanged(Exception):
@@ -410,11 +397,11 @@ class LinkRelevanceStage(EnrichmentStage):
             return True
         if state.status not in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}:
             return False
-        title_key = _title_key(pub.title)
+        title_key = relevance_title_key(pub.title)
         return (
             any(link.classification_status != ClassificationStatus.CLASSIFIED
                 or link.llm_title_key not in (None, title_key) for link in row.links)
-            or bool(state.request_key and state.request_key != _request_key(pub.title, row))
+            or (state.request_key is not None and state.request_key != row.relevance_key(pub.title))
         )
 
     def _prepare(self, pub_id: str) -> _PublicationJob | None:
@@ -425,7 +412,7 @@ class LinkRelevanceStage(EnrichmentStage):
         state = pub.processing.get(self.name)
         if not self.force and not self._eligible(pub, row):
             return None
-        title_key = _title_key(pub.title)
+        title_key = relevance_title_key(pub.title)
         previous_title_key = state.request_key.partition(":")[0] if state and state.request_key else None
         refresh = [
             index for index, link in enumerate(row.links)
@@ -437,7 +424,7 @@ class LinkRelevanceStage(EnrichmentStage):
             if current.title != pub.title or current.processing.get(self.name) != state:
                 raise _EvidenceChanged
             current.processing[self.name] = ProcessingState(
-                request_key=_request_key(pub.title, row), attempts=state.attempts if state else 0,
+                request_key=row.relevance_key(pub.title), attempts=state.attempts if state else 0,
             )
 
         pub = self.prepared.modify_model("publications", pub_id, Publication, begin, in_group=True)
@@ -455,10 +442,10 @@ class LinkRelevanceStage(EnrichmentStage):
         return next(self.prepared.get_models("repo_links", [pub_id], RepoLink, in_group=True), None)
 
     def _save_links(self, before: RepoLink, result: RepoLink, *, keep_matching: bool = False) -> RepoLink:
-        snapshot = _link_snapshot(before)
+        snapshot = before.relevance_snapshot()
 
         def apply(current: RepoLink) -> None:
-            if _link_snapshot(current) == snapshot:
+            if current.relevance_snapshot() == snapshot:
                 answers = zip(current.links, result.links, strict=True)
             elif keep_matching:
                 answers = _matching_answers(current, before, result)
@@ -487,17 +474,17 @@ class LinkRelevanceStage(EnrichmentStage):
             # Extraction may reopen the assessment while leaving some links intact.
             check(self._current_publication(pub.id), allow_reset=True)
             row = self._save_links(job.before, job.result, keep_matching=True)
-            if _link_snapshot(row) != _link_snapshot(job.result):
+            if row.relevance_snapshot() != job.result.relevance_snapshot():
                 raise _EvidenceChanged
             resolved = sum(link.classification_status == ClassificationStatus.CLASSIFIED for link in row.links)
             incomplete = resolved != len(row.links)
             failed = any(link.classification_status == ClassificationStatus.FAILED for link in row.links)
-            key = _request_key(pub.title, row)
+            key = row.relevance_key(pub.title)
 
             def finish(current: Publication) -> None:
                 check(current)
                 latest = self._current_links(pub.id)
-                if latest is None or _request_key(pub.title, latest) != key:
+                if latest is None or latest.relevance_key(pub.title) != key:
                     raise _EvidenceChanged
                 if not incomplete:
                     _update_publication_code(current, row.links)
@@ -541,7 +528,7 @@ class LinkRelevanceStage(EnrichmentStage):
                 error = str(exc)
         if error is None:
             link.set_verdict(ClassificationStatus.CLASSIFIED, verdict, confidence, reason,
-                             title_key=_title_key(pub.title))
+                             title_key=relevance_title_key(pub.title))
         elif failure is None:
             link.set_verdict(ClassificationStatus.FAILED)
         try:

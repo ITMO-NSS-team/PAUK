@@ -8,7 +8,8 @@ from pauk.graph.jsonl_loader import extract_repo_links, load_prepared_rows, norm
 from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
-from pauk.models import Contribution, GitHubMatchResult, Person, Publication
+from pauk.models import CodeLink, Contribution, GitHubMatchResult, Person, Publication, RepoLink, Repository
+from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
@@ -444,6 +445,36 @@ class ImplementsSynchronizationTest(unittest.TestCase):
             client.edges,
         )
 
+    def test_mixed_assessment_snapshot_preserves_mentions_without_restoring_automatic_claims(self):
+        client = RecordingNeo4jClient()
+        assessed = RepoLink(publication_id="W1", links=[CodeLink(
+            url="https://github.com/org/repo", is_relevant=True, classification_status="classified",
+        )])
+        initial = self._rows(["W1"])
+        publication = initial["publications.jsonl"][0]
+        publication["merged_ids"] = ["W0"]
+        publication["_processing"]["code_links"] = {"status": "completed"}
+        publication["_processing"]["link_relevance"]["request_key"] = assessed.relevance_key("paper")
+        initial["repo_links.jsonl"] = [assessed.model_dump(mode="json")]
+        load_prepared_rows(client, initial)
+
+        mixed = {
+            **initial,
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+            "repositories.jsonl": [
+                *initial["repositories.jsonl"],
+                {"id": "stale", "name": "stale", "url": "https://github.com/org/stale",
+                 "publication_ids": ["W0", "W1"], "automatic_publication_ids": ["W0", "W1"]},
+                {"id": "curated", "name": "curated", "url": "https://github.com/org/curated",
+                 "publication_ids": ["W1"], "curated_publication_ids": ["W1"]},
+            ],
+        }
+        load_prepared_rows(client, mixed)
+        edge = "Publication", "MENTIONS_LINK", "Repository", "W1", "https://github.com/org/repo"
+        self.assertIs(client.edges.get(edge, {}).get("is_relevant"), True)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "stale", "W1"), client.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "curated", "W1"), client.edges)
+
     def test_manual_claim_survives_completed_empty_without_changing_properties(self):
         client = RecordingNeo4jClient()
         load_prepared_rows(client, self._rows(["W1"]))
@@ -465,6 +496,34 @@ class ImplementsSynchronizationTest(unittest.TestCase):
         load_prepared_rows(client, self._rows([]), claimed_relationships={claim})
 
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1"), client.edges)
+
+    def test_publish_keeps_imported_claims_from_another_group_and_resolves_aliases(self):
+        db = mongomock.MongoClient().pauk
+        prepared = PreparedStore(db, "collect")
+        row = RepoLink(publication_id="W1")
+        state = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY, request_key=row.relevance_key("paper"))
+        prepared.upsert_models("publications", [Publication(id="W1", title="paper", processing={"link_relevance": state})])
+        prepared.upsert_models("repo_links", [row])
+        import_store = PreparedStore(db, "curated-2025")
+        repositories = [
+            Repository(id="legacy", url="https://github.com/org/legacy", name="legacy", publication_ids=["W0"]),
+            Repository(id="curated", url="https://github.com/org/curated", name="curated",
+                       publication_ids=["W1"], curated_publication_ids=["W1"]),
+            Repository(id="automatic", url="https://github.com/org/automatic", name="automatic",
+                       publication_ids=["W1"], automatic_publication_ids=["W1"]),
+        ]
+        import_store.upsert_models("repositories", repositories)
+        graph = RecordingNeo4jClient()
+        graph.nodes["Publication"]["W1"] = {"merged_ids": ["W0"]}
+        for repo in repositories:
+            graph.nodes["Repository"][repo.id] = {"url": repo.url}
+            graph.edges["Repository", "IMPLEMENTS", "Publication", repo.id, "W1"] = {}
+        with (mock.patch.object(load, "audited_client", return_value=graph), mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), db, prepared.group)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "legacy", "W1"), graph.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "curated", "W1"), graph.edges)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "automatic", "W1"), graph.edges)
+        self.assertEqual(list(prepared.read_models("repositories", Repository)), [])
 
     def test_manual_claim_does_not_expand_the_cleanup_scope(self):
         client = RecordingNeo4jClient()

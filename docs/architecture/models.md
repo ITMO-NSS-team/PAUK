@@ -145,6 +145,7 @@ the relation-like models.
   - `publication_ids` are only the publications whose authors produced the
     repository. `automatic_publication_ids` and `curated_publication_ids`
     track which claims came from link assessment or curated import in MongoDB.
+    Legacy claims with neither marker are kept during reassessment and alias merges.
     Plain mentions stay in `RepoLink`.
   - `merged_ids` are ids of repositories folded into this one.
 - **`GitHubProfile`**: an account found behind a repository, as its owner or

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import mongomock
 from pymongo.errors import PyMongoError
 
+from pauk.graph import load
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
 from pauk.ingest.aggregate import build_publication
@@ -641,6 +642,54 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
         self.assertIs(edge["is_relevant"], True)
 
+    def test_publish_between_extraction_writes_preserves_a_completed_verdict(self):
+        atlas = f"Our implementation is documented at {URL}repo."
+        self.prepared.upsert_models("publications", [Publication(id="W1", title="Paper", abstract=atlas)])
+        self.prepared.upsert_models("repositories", [Repository(
+            id="github_org_repo", url=URL + "repo", name="repo", publication_ids=["W1"],
+        )])
+        graph = RecordingNeo4jClient()
+        with tempfile.TemporaryDirectory() as directory:
+            config = Settings(data_dir=Path(directory), pdf_crawler_url="")
+            extract = CodeLinksStage(self.prepared, RawStore(self.db, self.prepared.group), config)
+            extract.run()
+            self.reply(lambda prompt: ANSWER)
+            self.stage().run()
+            edge = "Publication", "MENTIONS_LINK", "Repository", "W1", URL + "repo"
+            previous = next(self.prepared.read_rows("publications"))
+            write = self.prepared.modify_model
+            observed = []
+
+            def publish_after_links(entity, identifier, model, change, **options):
+                result = write(entity, identifier, model, change, **options)
+                if entity == "repo_links":
+                    load.load_jsonl_group(config, self.db, self.prepared.group)
+                    processing = self.publication().processing
+                    observed.append((processing["code_links"].status, processing[STAGE].status, graph.edges[edge].get("is_relevant")))
+                    # A publisher can hold an earlier publication row while reading fresh links.
+                    mixed_rows = {
+                        filename: list(self.prepared.read_rows(name)) for name, filename in ENTITY_FILES.items()
+                    }
+                    mixed_rows["publications.jsonl"] = [previous]
+                    load_prepared_rows(graph, mixed_rows)
+                    observed.append(graph.edges[edge].get("is_relevant"))
+                return result
+
+            def change(pub):
+                pub.abstract = f"We used the dependency {URL}repo."
+
+            with (patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints")):
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                write("publications", "W1", Publication, change)
+                extract.force = True
+                with patch.object(self.prepared, "modify_model", publish_after_links):
+                    extract.run()
+                self.assertEqual(observed, [(ProcessingStatus.NOT_STARTED, ProcessingStatus.NOT_STARTED, True), True])
+                self.reply(lambda prompt: {**ANSWER, "is_authors_artifact": False})
+                self.stage().run()
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                self.assertIs(graph.edges[edge]["is_relevant"], False)
+
     def test_evidence_replaced_after_link_write_does_not_publish_old_verdict(self):
         self.add("W1", ["repo"])
         before = self.row()
@@ -713,7 +762,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", repo.id, "W2"), graph.edges)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_repositories_retracts_legacy_claim_backed_by_a_previous_model_verdict(self, github):
+    def test_repositories_keeps_legacy_import_even_with_a_previous_model_verdict(self, github):
         self.add("W1", ["repo"])
         self.add("W2", [])
         self.reply(lambda prompt: ANSWER)
@@ -726,5 +775,18 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         self.stage().run()
         RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
         [repo] = self.prepared.read_models("repositories", Repository)
-        self.assertEqual(repo.publication_ids, ["W2"])
+        self.assertEqual(repo.publication_ids, ["W1", "W2"])
         github.return_value.get_repository.assert_not_called()
+
+    def test_alias_merges_do_not_reclassify_untracked_legacy_claims_as_automatic(self):
+        unknown = Repository(id="old", url=URL + "repo", name="repo", publication_ids=["W1", "W3"])
+        automatic = Repository(
+            id="new", url=URL + "repo", name="repo",
+            publication_ids=["W1", "W2", "W4"], automatic_publication_ids=["W1", "W2", "W4"],
+        )
+        unknown.merge_publication_claims(automatic)
+        self.assertEqual(unknown.automatic_publication_ids, ["W2", "W4"])
+        unknown.repoint_publication_claims({"W3": "W2"})
+        self.assertEqual(unknown.automatic_publication_ids, ["W4"])
+        unknown.drop_automatic_claims({"W1", "W2", "W4"})
+        self.assertEqual(unknown.publication_ids, ["W1", "W2"])

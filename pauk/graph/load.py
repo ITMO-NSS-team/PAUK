@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 from pymongo.database import Database
@@ -9,6 +10,7 @@ from pymongo.database import Database
 from pauk.aliases import MergeAliasConflict
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
+from pauk.models import Repository
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
 
@@ -77,8 +79,10 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
                  report: Progress | None = None) -> dict[str, int]:
     """Keep both locks through loading and reapplying manual overrides."""
     prepared = PreparedStore(mongo_db, group)
+    # Legacy completed assessments have no key. Read their status after the links.
+    links = list(prepared.read_rows("repo_links"))
     rows_by_file = {
-        filename: list(prepared.read_rows(entity))
+        filename: links if entity == "repo_links" else list(prepared.read_rows(entity))
         for entity, filename in ENTITY_FILES.items()
     }
     client = audited_client(config, mongo_db)
@@ -90,7 +94,8 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
             load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
-                               claimed_relationships=claimed_relationships(mongo_db))
+                               claimed_relationships=claimed_relationships(mongo_db),
+                               protected_implements=lambda ids: _prepared_implements_claims(mongo_db, ids))
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
@@ -102,6 +107,17 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         client.close()
     return {f"rows_{filename.removesuffix('.jsonl')}": len(rows)
             for filename, rows in rows_by_file.items()} | counts
+
+
+def _prepared_implements_claims(db: Database, publication_ids: set[str]) -> Iterator[tuple[str, str]]:
+    """Keep imports outside the publishing group in the cleanup's allowlist."""
+    for row in db.repositories.find({"publication_ids": {"$in": sorted(publication_ids)}}, {
+        "id": 1, "name": 1, "url": 1, "publication_ids": 1,
+        "automatic_publication_ids": 1, "curated_publication_ids": 1,
+    }):
+        repository = Repository.model_validate(row)
+        for publication_id in publication_ids.intersection(repository.protected_publication_claims()):
+            yield repository.id, publication_id
 
 
 def _github_context(prepared: PreparedStore, client, rows_by_file: dict[str, list[dict]]) -> dict[str, list[dict]]:

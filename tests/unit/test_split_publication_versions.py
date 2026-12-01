@@ -136,6 +136,7 @@ class ApplyTest(unittest.TestCase):
             claims = ["W2", "W7"] if url == self.preprint else ["W2"]
             self.prepared.upsert_models("repositories", [Repository(
                 id=repo_id, url=url, name=name, publication_ids=claims,
+                automatic_publication_ids=["W2"] if url in {self.preprint, self.shared} else [],
                 processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)},
             )])
             self.graph.nodes["Repository"][repo_id] = {"url": url}

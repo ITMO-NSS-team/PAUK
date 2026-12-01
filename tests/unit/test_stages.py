@@ -218,6 +218,7 @@ class StagesTest(unittest.TestCase):
             name="repo",
             url="https://github.com/org/repo",
             publication_ids=["W1", "W-outside-this-group"],
+            automatic_publication_ids=["W1", "W-outside-this-group"],
             processing={
                 "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
             },

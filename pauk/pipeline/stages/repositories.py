@@ -3,12 +3,12 @@ from collections import defaultdict
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
 
-from pauk.models import CodeLink, GitHubProfile, Publication, RepoLink, Repository
+from pauk.models import GitHubProfile, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
-from pauk.storage.prepared import REVISIONS, PreparedRowMissing
+from pauk.storage.prepared import PreparedRowMissing
 
 from .base import EnrichmentStage
 
@@ -204,59 +204,22 @@ class RepositoriesStage(EnrichmentStage):
         return winner
 
     def _refresh_publication_claims(
-        self, repositories: dict[str, Repository], before: list[RepoLink], current: list[RepoLink],
-        folded_ids: dict[str, str],
+        self, repositories: dict[str, Repository], current: list[RepoLink], folded_ids: dict[str, str],
     ) -> None:
-        """Refresh IMPLEMENTS claims from the latest link verdicts."""
-        selected_repository_ids = (
-            self.selection.ids
-            if self.selection is not None and self.selection.entity == "repositories"
-            else None
-        )
-        refreshed_ids = {row.publication_id for row in current}
-        fully_assessed = set()
-        for pub in self.prepared.get_models("publications", refreshed_ids, Publication, in_group=True):
+        """Refresh tracked automatic claims from the latest completed verdicts."""
+        rows = {row.publication_id: row for row in current}
+        refreshed_ids = set(rows)
+        for pub in self.prepared.get_models("publications", rows, Publication, in_group=True):
             state = pub.processing.get("link_relevance")
             if state is None:
                 continue
-            if state.status in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}:
-                fully_assessed.add(pub.id)
-            else:
+            if (state.status not in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}
+                    or (state.request_key is not None and state.request_key != rows[pub.id].relevance_key(pub.title))):
                 refreshed_ids.discard(pub.id)
 
-        scoped_repos = [
-            repo for repo in repositories.values()
-            if selected_repository_ids is None or repo.id in selected_repository_ids
-        ]
-        repository_ids_by_citation: dict[str, set[str]] = defaultdict(set)
-        for repo in scoped_repos:
-            repository_ids_by_citation[repo.id].add(repo.id)
-            for citation in [repo.url, *repo.cited_urls]:
-                citation_id = _url_repo_id(citation)
-                if citation_id is not None:
-                    repository_ids_by_citation[citation_id].add(repo.id)
-
-        mentioned: dict[str, set[str]] = defaultdict(set)
-        for row in (*before, *current):
-            if row.publication_id not in refreshed_ids:
-                continue
-            for link in row.links:
-                repo_id = _url_repo_id(link.url)
-                if repo_id is None or not self.in_scope("repositories", repo_id):
-                    continue
-                for existing_id in repository_ids_by_citation.get(repo_id, ()):
-                    mentioned[existing_id].add(row.publication_id)
-        legacy = {
-            repo.id: fully_assessed.intersection(repo.publication_ids).difference(
-                repo.automatic_publication_ids, repo.curated_publication_ids, mentioned.get(repo.id, ()),
-            )
-            for repo in scoped_repos if repo.publication_ids
-        }
-        legacy_mentions = self._previous_automatic_claims(legacy, repository_ids_by_citation)
-        for repo in scoped_repos:
-            touched = (refreshed_ids & set(repo.automatic_publication_ids)) | mentioned[repo.id] | legacy_mentions[repo.id]
-            if touched:
-                repo.drop_automatic_claims(touched)
+        for repo in repositories.values():
+            if self.in_scope("repositories", repo.id):
+                repo.drop_automatic_claims(refreshed_ids)
         for row in current:
             if row.publication_id not in refreshed_ids:
                 continue
@@ -269,32 +232,6 @@ class RepositoriesStage(EnrichmentStage):
                         and row.publication_id not in repo.publication_ids):
                     repo.publication_ids.append(row.publication_id)
                     repo.automatic_publication_ids.append(row.publication_id)
-
-    def _previous_automatic_claims(
-        self, candidates: dict[str, set[str]], repositories_by_url: dict[str, set[str]],
-    ) -> dict[str, set[str]]:
-        """Recognize legacy claims only where a saved model verdict supports them."""
-        found: dict[str, set[str]] = defaultdict(set)
-        publications = set().union(*candidates.values())
-        if not publications:
-            return found
-        revisions = self.prepared.db[REVISIONS].find({
-            "entity_type": "repo_links",
-            "entity_id": {"$in": sorted(publications)},
-            "snapshot.links": {"$elemMatch": {"is_relevant": True, "llm_confidence": {"$ne": None}}},
-        }, {"entity_id": 1, "snapshot.links": 1})
-        for revision in revisions:
-            pub_id = revision["entity_id"]
-            for data in revision["snapshot"]["links"]:
-                if data.get("is_relevant") is not True or data.get("llm_confidence") is None:
-                    continue
-                link = CodeLink.model_validate(data)
-                if link.url_ambiguous:
-                    continue
-                for repo_id in repositories_by_url.get(_url_repo_id(link.url), ()):
-                    if pub_id in candidates.get(repo_id, ()):
-                        found[repo_id].add(pub_id)
-        return found
 
     def run(self) -> dict[str, int]:
         rows = list(self.prepared.read_models("repo_links", RepoLink))
@@ -392,7 +329,7 @@ class RepositoriesStage(EnrichmentStage):
                 except PreparedRowMissing:
                     continue
             updated_rows.append(row)
-        self._refresh_publication_claims(repositories, scoped, updated_rows, folded_ids)
+        self._refresh_publication_claims(repositories, updated_rows, folded_ids)
         # Collapse aliases to satisfy Neo4j's unique Repository.url constraint.
         canonical: dict[str, Repository] = {}
         for repo in repositories.values():

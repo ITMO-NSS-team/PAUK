@@ -1,15 +1,14 @@
-"""Remove IMPLEMENTS claims not backed by a classified positive link.
+"""Remove tracked automatic IMPLEMENTS claims without a classified positive link.
 
 The fix in `repositories.py` stops new claims from appearing and refreshes the
 ones it sees, but historical rows remain until that stage is rerun or this
 repair removes them.
 
-The rule is subtractive on purpose. A publication id is dropped only when
+The rule is subtractive on purpose. An automatic publication id is dropped only when
 *every* link from that publication to this repository was classified and none
 has `is_relevant=true`. Both `false` and a classified `null` remove an old
-claim, while `pending` and `failed` preserve it for a safe retry. Recomputing
-`publication_ids` from `repo_links` would erase the curated-CSV claims, which
-no `repo_links` row mentions, so this walks the removals instead.
+claim, while `pending` and `failed` preserve it for a safe retry. Curated
+claims and legacy claims without recorded provenance are kept.
 
 Reads every group at once: a repository can be cited by publications in several
 groups, so a per-group pass would judge a link absent merely because it belongs
@@ -118,7 +117,9 @@ def main() -> int:
         collection = db[PreparedStore.COLLECTIONS["repositories"]]
         for doc in collection.find({}):
             stored = list(doc.get("publication_ids") or [])
-            removable = set(drop.get(doc["_id"], ())).difference(doc.get("curated_publication_ids") or [])
+            removable = set(drop.get(doc["_id"], ())).intersection(
+                doc.get("automatic_publication_ids") or [],
+            ).difference(doc.get("curated_publication_ids") or [])
             remove = [p for p in stored if p in removable]
             if remove:
                 changes.append({"id": doc["_id"], "url": doc.get("url"), "groups": doc.get("groups"),

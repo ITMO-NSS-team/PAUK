@@ -281,10 +281,11 @@ limit. Confirmed OpenRouter budget or daily free quota exhaustion stops the stag
 Overlapping `link_relevance` runs take turns per publication. Link verdicts
 are saved before the publication's result. A regular run reuses valid verdicts
 after a stop. `code_links` updates evidence on the current record and keeps
-verdicts for unchanged evidence. Changed evidence reopens the assessment
-before those verdicts can be published. The saved title fingerprint also
+verdicts for unchanged evidence. Before writing changed contexts, it marks
+extraction and assessment as pending. The saved title fingerprint also
 triggers reassessment after a title change. Manual links and archived deposits keep their
 verdicts under `--force`.
 
-`repositories` withdraws automatic `IMPLEMENTS` claims when a completed
-assessment drops their last confirming link. Curated claims persist.
+`repositories` withdraws tracked automatic `IMPLEMENTS` claims when a
+completed assessment drops their last confirming link. Curated and untracked
+legacy claims persist.

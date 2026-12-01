@@ -231,12 +231,15 @@ does not delete nodes. Deletions are audited.
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
 confirmed repositories. Stale edges are removed only for publications whose
-`link_relevance` ended as `completed` or `completed_empty`. While it is
-`not_started` or `failed`, publication code fields and existing link verdicts
-retain their last published values. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
+`link_relevance` ended as `completed` or `completed_empty` and its saved key,
+when present, matches the title and link row being published. Pending, failed
+or mismatched assessments preserve the last published code fields and link
+verdicts. They also block automatic `IMPLEMENTS` upserts. A mismatched key
+defers cleanup of `MENTIONS_LINK` until the rows agree. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
 are protected from cleanup, including after publication or repository ids
 are folded. A claim neither recreates an absent edge nor expands the cleanup
-scope.
+scope. Curated imports and untracked legacy claims recorded in MongoDB are
+also protected, including when their repository belongs to another group.
 
 ## `client.py`: talking to Neo4j
 

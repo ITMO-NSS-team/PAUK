@@ -814,18 +814,29 @@ class CodeLinksStage(EnrichmentStage):
     ) -> None:
         current = next(self.prepared.get_models("publications", [pub.id], Publication, in_group=True), None)
         self._check_inputs(before, current)
+        checkpoint = before
         reopen = False
 
+        def begin(current: Publication) -> None:
+            self._check_inputs(checkpoint, current)
+            state = current.processing.get(self.name)
+            if state is not None and state.status in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}:
+                current.processing[self.name] = ProcessingState(attempts=state.attempts)
+            current.invalidate_link_relevance()
+
         def update_links(row: RepoLink) -> None:
-            nonlocal reopen
+            nonlocal reopen, checkpoint
             reopen = change(row)
+            if reopen:
+                # Publish may read the new contexts before the extraction result is finalized.
+                checkpoint = self.prepared.modify_model("publications", pub.id, Publication, begin, in_group=True)
 
         self.prepared.modify_model(
             "repo_links", pub.id, RepoLink, update_links, create=RepoLink(publication_id=pub.id),
         )
 
         def update_publication(current: Publication) -> None:
-            self._check_inputs(before, current)
+            self._check_inputs(checkpoint, current)
             if pub.full_text != before.full_text:
                 current.full_text = pub.full_text
             if pub.arxiv_sources != before.arxiv_sources:
