@@ -110,7 +110,7 @@ class GraphVersionIdentityTest(unittest.TestCase):
         self.assertEqual(client.fetch_persons_for_dedup(), [])
         self.assertNotIn("w.versions", transaction.run.call_args.args[0])
         self.assertEqual(client.fetch_person_publications_for_dedup(), [])
-        self.assertIn("w.versions AS versions", transaction.run.call_args.args[0])
+        self.assertIn("w.versions END AS versions", transaction.run.call_args.args[0])
 
     def test_historical_doi_blocks_false_independent_coauthor_in_both_modes(self):
         for resolved, order in itertools.product((False, True), itertools.permutations(range(3))):
@@ -183,10 +183,10 @@ class GraphVersionIdentityTest(unittest.TestCase):
                     details = self.details()
                     details["W1"]["versions"] = json.dumps(ordered)
                     removed, _, judge, _ = self.run_graph(details, resolved=resolved)
-                    self.assertEqual(removed, 1)
+                    self.assertEqual(removed, 0)
                     if resolved:
                         _, evidence = judge.calls[0]
-                        self.assertEqual((evidence.shared_publications, evidence.shared_coauthors), (0, 1))
+                        self.assertEqual((evidence.shared_publications, evidence.shared_coauthors), (0, 0))
 
     def test_prepared_and_graph_agree_on_historical_doi(self):
         for resolved in (False, True):

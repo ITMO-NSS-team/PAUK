@@ -9,6 +9,7 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.aliases import MergeAliasConflict
+from pauk.graph.overrides import record_relationship_override
 from pauk.graph.person_resolution import Decision
 from pauk.graph.person_resolution_single import SingleVerdict
 from pauk.models import Person, Publication, PublicationVersion, VersionAuthor
@@ -16,7 +17,7 @@ from pauk.models.person import Authorship
 from pauk.pipeline.publication_identity import normalize_publication_doi, publication_identity_map
 from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _norm_doi
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, RawStore
+from pauk.storage import PreparedStore, RawStore, review
 
 
 class MergeJudge:
@@ -90,6 +91,29 @@ class CrossGroupPublicationIdentityTest(unittest.TestCase):
         self.assertEqual(evidence.shared_coauthors, 0)
         self.assertEqual(context.source_context["nonshared_work_collaborator_paths"], [])
         self.assertEqual(set(row["id"] for row in self.current.read_rows("persons")), {"A", "B", "C"})
+
+    def test_prepared_version_confirmation_and_manual_deletion(self):
+        self.seed(second_doi="10.1234/final")
+        review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.SAME)
+        publications_before = list(self.db.publications.find())
+        removed, held, _ = self.stage._dedup_persons()
+        self.assertEqual(removed, 0)
+        self.assertGreaterEqual(held, 1)
+
+        record_relationship_override(self.db, "Publication", "IS_VERSION", "Publication", "W2", "W1")
+        removed, _, _ = self.stage._dedup_persons()
+        self.assertEqual(removed, 1)
+        self.assertEqual(list(self.db.publications.find()), publications_before)
+
+    def test_v2_empty_source_ledger_does_not_restore_stale_authorship(self):
+        legacy = {"openalex_id": "W1", "year": 2039, "authors": [{"person_id": "per_a"}]}
+        for schema in (1, 2):
+            with self.subTest(schema=schema):
+                publication = Publication.model_validate({
+                    "id": "pub_a", "title": "Article", "schema_version": schema,
+                    "source_records": [], "versions": [legacy],
+                })
+                self.assertEqual(len(publication.source_records), int(schema == 1))
 
     def test_independent_works_across_groups_still_support_a_merge(self):
         self.seed(second_doi="10.1234/another-work")

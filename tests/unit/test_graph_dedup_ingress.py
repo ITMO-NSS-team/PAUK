@@ -28,7 +28,7 @@ class GraphDedupIngressTest(unittest.TestCase):
         publication_query = transaction.run.call_args.args[0]
         self.assertIn("w.doi AS doi", publication_query)
         self.assertIn("w.merged_ids AS merged_ids", publication_query)
-        self.assertIn("w.versions AS versions", publication_query)
+        self.assertIn("w.versions END AS versions", publication_query)
 
     def test_secondary_email_overlap_has_the_same_result_as_prepared(self):
         rows = [

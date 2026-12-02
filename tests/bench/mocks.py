@@ -72,12 +72,21 @@ class MockOpenAlexClient:
             raise _http_404(f"https://api.openalex.org/authors/{normalized}")
         return payload
 
+    def get_authors(self, author_ids) -> dict:
+        return {identifier: self.get_author(identifier) for identifier in author_ids if self.authors_api.get(identifier)}
+
+    def close(self) -> None:
+        pass
+
 
 class MockGitHubClient:
     def __init__(self, universe: dict) -> None:
         self.repos = universe["github"]
         self.renamed = universe["renamed"]
         self.calls: list[tuple[str, str]] = []
+
+    def prefetch_repositories(self, pairs) -> None:
+        pass
 
     def get_repository(self, owner: str, name: str) -> dict:
         self.calls.append((owner, name))
@@ -104,6 +113,9 @@ class MockGitHubClient:
     def get_user(self, login: str) -> dict:
         return {}
 
+    def get_users(self, logins) -> dict:
+        return {login: {"login": login} for login in logins}
+
 
 class MockCrossrefClient:
     def __init__(self, universe: dict) -> None:
@@ -124,6 +136,12 @@ class MockOrcidClient:
         if orcid not in self.records:
             raise _http_404(f"https://pub.orcid.org/v3.0/{orcid}/record")
         return self.records[orcid]
+
+    def authorize(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class MockOpenRouterClient:
@@ -429,6 +447,9 @@ class RecordingNeo4jClient:
                 else:
                     continue
                 del self.edges[key]
+                if src_primary == tgt_primary and moved_key[3] == moved_key[4]:
+                    # An edge between the two halves of a fold goes with the duplicate.
+                    continue
                 existing = self.edges.get(moved_key, {})
                 merged = {**props, **existing}
                 if rel_type == "AUTHORED" and any(value is not None for value in (
@@ -455,7 +476,7 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": person_id,
                 **{field: props.get(field) for field in (
-                    "openalex_id", "name_raw", "name_variants", "orcid", "email",
+                    "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
                     "github", "google_scholar", "merged_ids")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
@@ -478,7 +499,7 @@ class RecordingNeo4jClient:
         }
         return [
             {"id": publication_id, **{field: props.get(field) for field in (
-                "doi", "title", "year", "merged_ids", "versions", "fields",
+                "doi", "title", "year", "merged_ids", "versions", "schema_version", "source_records", "fields",
             )}}
             for publication_id, props in self.nodes.get("Publication", {}).items()
             if publication_id in authored_ids
@@ -492,10 +513,12 @@ class RecordingNeo4jClient:
             if props.get("fields")
         }
 
-    def fetch_publications_for_dedup(self) -> list[dict]:
+    def fetch_publications_for_dedup(self, ids=None, *, folded_only=False) -> list[dict]:
         """Mirror of Neo4jClient.fetch_publications_for_dedup."""
         rows = []
         for publication_id, props in self.nodes.get("Publication", {}).items():
+            if (ids is not None and publication_id not in ids) or (folded_only and not props.get("merged_ids")):
+                continue
             authors = [
                 {"person_id": src_id,
                  "name": self.nodes.get("Person", {}).get(src_id, {}).get("name_raw"),
@@ -506,12 +529,45 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": publication_id,
                 **{field: props.get(field) for field in (
-                    "type", "doi", "title", "journal", "publication_date", "year",
+                    "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
                     "openalex_url", "pdf_urls", "abstract", "versions", "merged_ids")},
                 "author_count": len(authors),
                 "authors": authors,
             })
         return rows
+
+    def fetch_confirmed_version_pairs(self):
+        return [pair for pair, props in self.fetch_version_edges().items() if props.get("status") == "same"]
+
+    def fetch_version_edges(self, members=None):
+        return {(src, tgt): props.copy() for (sl, rel, tl, src, tgt), props in self.edges.items()
+                if (sl, rel, tl) == ("Publication", "IS_VERSION", "Publication")
+                and (members is None or (src in members and tgt in members))}
+
+    def fetch_canonical_id(self, label, node_id):
+        return self.fetch_merged_id_map(label).get(node_id)
+
+    def fetch_node_properties(self, label, node_id):
+        props = self.nodes.get(label, {}).get(node_id)
+        return {"id": node_id, **props} if props is not None else None
+
+    def fetch_node_relationships(self, label, node_id):
+        from pauk.graph.mutations import RELATIONSHIPS
+
+        result = []
+        for (src, rel, tgt, src_id, tgt_key), props in self.edges.items():
+            match = RELATIONSHIPS.get((src, rel, tgt), "id")
+            target = next((other for other, node in self.nodes[tgt].items()
+                           if node.get(match, other) == tgt_key), tgt_key)
+            if src == label and src_id == node_id:
+                result.append({"type": rel, "labels": [tgt], "other_id": target,
+                               "other_props": self.nodes[tgt].get(target, {}),
+                               "relationship_props": props.copy(), "outgoing": True})
+            elif tgt == label and target == node_id:
+                result.append({"type": rel, "labels": [src], "other_id": src_id,
+                               "other_props": self.nodes[src].get(src_id, {}),
+                               "relationship_props": props.copy(), "outgoing": False})
+        return result
 
     def fetch_repositories_for_dedup(self) -> list[dict]:
         """Mirror of Neo4jClient.fetch_repositories_for_dedup."""
@@ -523,6 +579,19 @@ class RecordingNeo4jClient:
                 1 for (src_primary, rel_type, _tgt, src_id, _tid) in self.edges
                 if rel_type == "IMPLEMENTS" and src_primary == "Repository" and src_id == repository_id),
         } for repository_id, props in self.nodes.get("Repository", {}).items()]
+
+    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id"):
+        """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
+        return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
+                if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
+
+    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
+                                   tgt_match_prop="id") -> int:
+        removed = 0
+        for src_id, tgt_id in pairs:
+            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
+                removed += 1
+        return removed
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""
