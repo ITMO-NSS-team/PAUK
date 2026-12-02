@@ -249,9 +249,11 @@ download, including when another group saved that evidence.
 
 Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
-disappearance of a previously used version PDF preserves its old occurrences
-and sets `failed`. A confirmed change to the cached PDF's sources retires its
-previous evidence, including evidence saved under a legacy cache key.
+disappearance of a version's cached PDF preserves its old occurrences and
+sets `failed`. A changed PDF source or removal of a known source record retires its
+occurrences. A record still referenced by `merged_ids`, the version ledger or
+an active arXiv source remains eligible for reuse. After retirement, `full_text`
+is rebuilt from available PDFs.
 Evidence from a successfully reread PDF replaces its previous occurrences.
 For supplemental arXiv sources, the stage records which cache key supplied
 the evidence so a refresh can replace it even if the cache key changes.
@@ -268,11 +270,9 @@ either key. Separate files keep separate evidence.
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`
   depending on whether links were found.
 - PDF download or parsing failed (from `pdf_urls` or the crawler): `FAILED`
-  with the error text in `error`; the abstract result is not lost. If a PDF was
-  read successfully before, its `LinkOccurrence` entries are kept until a
-  successful retry: a temporary 403 or timeout must not erase evidence
-  collected earlier. It is retried on the next `enrich` run even without
-  `--force` (`FAILED` is among the retried statuses).
+  with details in `error`. Abstract evidence and previously extracted
+  occurrences from still-active PDF sources are kept. The next `enrich`
+  run retries the failed work even without `--force`.
 - A crawler health check that itself fails does not move publications to
   `FAILED`: it disables the fallback for that run and counts as "nothing to
   try".

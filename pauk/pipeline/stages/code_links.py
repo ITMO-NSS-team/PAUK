@@ -1138,6 +1138,25 @@ class CodeLinksStage(EnrichmentStage):
             missing = {key for key in missing if self.pdf_store.cache_identity(key) not in parsed_files}
         return missing
 
+    @staticmethod
+    def _retired_pdf_ids(pub: Publication, current_ids: set[str], missing: set[str]) -> set[str]:
+        """Find removed source records among the publication's historical identifiers."""
+        if not missing:
+            return set()
+        supplemental = {source.state.request_key or source.url for source in pub.arxiv_sources}
+        retained = current_ids | supplemental
+        legacy = {*pub.merged_ids, *(version.openalex_id for version in pub.versions), *supplemental}
+        retired = set()
+        for identifier in pub.identifiers:
+            if identifier.normalized_key in retained:
+                continue
+            if identifier.scheme == "openalex":
+                if identifier.value in legacy:
+                    continue
+                retired.add(identifier.value)
+            retired.add(identifier.normalized_key)
+        return (missing & retired) - retained
+
     def _apply_results(self, results: Iterator[tuple[Publication, _PdfResult]],
                        links_by_publication: dict[str, RepoLink]) -> dict[str, int]:
         changed = 0
@@ -1477,6 +1496,7 @@ class CodeLinksStage(EnrichmentStage):
         download_errors = []
         cache_write_failed = False
         missing = self._missing_pdf_ids(previous, parsed.keys())
+        superseded.update(self._retired_pdf_ids(pub, inputs.keys() | version_ids.keys(), missing))
         # A previous occurrence may use a legacy key even after migration left two files.
         superseded.update(key for key in missing - version_ids.keys()
                           if key in inputs and self.pdf_store.sources_changed(key, inputs[key]))

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import mongomock
 
+from pauk.ingest.aggregate import build_publication
 from pauk.models import (
     CodeLink,
     LinkOccurrence,
@@ -17,6 +18,7 @@ from pauk.pipeline.stages.dedup import _merge_code_link
 from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.storage import PdfStore, PreparedStore, RawStore
+from pauk.storage.pdf import pdf_inputs_key
 from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
 
@@ -235,6 +237,110 @@ class CodeLinksVersionsTest(unittest.TestCase):
         [links] = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual([link.url for link in links.links], ["https://github.com/org/recovered"])
         self.assertCountEqual(self.db.repo_links.find_one({"_id": pub.id})["groups"], ["other", "sample"])
+
+    def test_removed_source_record_retires_only_its_pdf_evidence(self):
+        retained = PublicationSourceRecord(source="catalog", source_id="article",
+                                           pdf_urls=["https://example.org/article.pdf"])
+        removed = PublicationSourceRecord(source="archive", source_id="preprint",
+                                          pdf_urls=["https://example.org/preprint.pdf"])
+        pub = build_publication("pub_1", [retained, removed])
+        self.prepared.upsert_models("publications", [pub])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(retained.key, _make_pdf_bytes("Article https://github.com/org/shared"),
+                   inputs_key=pdf_inputs_key(retained.pdf_urls, None))
+        store.save(removed.key, _make_pdf_bytes(
+            "Preprint https://github.com/org/shared\nhttps://github.com/org/preprint-only",
+        ), inputs_key=pdf_inputs_key(removed.pdf_urls, None))
+        stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            stage.run()
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual({o.pdf_id for link in row.links for o in link.occurrences}, {retained.key, removed.key})
+            self.assertIn("https://github.com/org/preprint-only", [link.url for link in row.links])
+
+            self.prepared.upsert_models("publications", [build_publication(pub.id, [retained], pub)])
+            self.assertEqual(stage.run()["publications"], 1)
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual([link.url for link in row.links], ["https://github.com/org/shared"])
+            self.assertEqual([o.pdf_id for o in row.links[0].occurrences], [retained.key])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(saved.processing["code_links"].status, "completed")
+            self.assertIn("Article", saved.full_text)
+            self.assertNotIn("Preprint", saved.full_text)
+            self.assertEqual(stage.run()["publications"], 0)
+
+            self.prepared.upsert_models("publications", [build_publication(pub.id, [], saved)])
+            self.assertEqual(stage.run()["publications"], 1)
+            self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links, [])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertIsNone(saved.full_text)
+            self.assertEqual(saved.processing["code_links"].status, "completed_empty")
+            http.return_value.get_bytes.assert_not_called()
+
+    def test_removed_source_is_retired_while_current_source_is_retried(self):
+        retained = PublicationSourceRecord(source="catalog", source_id="article",
+                                           pdf_urls=["https://example.org/article.pdf"])
+        removed = PublicationSourceRecord(source="openalex", source_id="W2",
+                                          pdf_urls=["https://example.org/preprint.pdf"])
+        pub = build_publication("pub_1", [retained], build_publication("pub_1", [retained, removed]))
+        self.prepared.upsert_models("publications", [pub])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[
+            CodeLink(url="https://github.com/org/article",
+                     occurrences=[LinkOccurrence(pdf_id=retained.key, page_number=1)]),
+            CodeLink(url="https://github.com/org/retired",
+                     occurrences=[LinkOccurrence(pdf_id="W2", page_number=1)]),
+        ])])
+        stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config, force=True)
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.side_effect = HttpRequestError("GET", retained.pdf_urls[0], status_code=503)
+            stage.run()
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual([link.url for link in row.links], ["https://github.com/org/article"])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(saved.processing["code_links"].status, "failed")
+            self.assertNotIn("W2", saved.processing["code_links"].error)
+
+            stage.force = False
+            http.return_value.get_bytes.side_effect = None
+            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            self.assertEqual(stage.run()["publications"], 1)
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual([link.url for link in row.links], ["https://github.com/org/recovered"])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(saved.processing["code_links"].status, "completed")
+            self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list],
+                             [(retained.pdf_urls[0],)] * 2)
+
+    def test_removed_record_stays_live_as_a_legacy_merged_version(self):
+        retained = PublicationSourceRecord(source="catalog", source_id="article",
+                                           pdf_urls=["https://example.org/article.pdf"])
+        legacy = PublicationSourceRecord(source="openalex", source_id="W2")
+        pub = build_publication("pub_1", [retained], build_publication("pub_1", [retained, legacy]))
+        pub.merged_ids = [legacy.source_id]
+        self.prepared.upsert_models("publications", [pub])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[CodeLink(
+            url="https://github.com/org/version", occurrences=[LinkOccurrence(pdf_id=legacy.key, page_number=1)],
+        )])])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(retained.key, _make_pdf_bytes("Article text"), inputs_key=pdf_inputs_key(retained.pdf_urls, None))
+        stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            stage.run()
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual([link.url for link in row.links], ["https://github.com/org/version"])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(saved.processing["code_links"].status, "failed")
+
+            store.save(legacy.source_id, _make_pdf_bytes("Preprint https://github.com/org/recovered"))
+            self.assertEqual(stage.run()["publications"], 1)
+            row = next(self.prepared.read_models("repo_links", RepoLink))
+            self.assertEqual([link.url for link in row.links], ["https://github.com/org/recovered"])
+            saved = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(saved.processing["code_links"].status, "completed")
+            http.return_value.get_bytes.assert_not_called()
 
     def test_legacy_evidence_is_replaced_only_when_the_same_file_was_read(self):
         store = PdfStore(self.db, self.config.pdf_dir)
