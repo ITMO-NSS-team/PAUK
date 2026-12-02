@@ -23,6 +23,11 @@ the relation-like models.
   - `full_text` is text extracted from the PDF. It is `None` if no PDF was
     found or it could not be parsed; do not confuse it with `abstract`, which
     comes straight from OpenAlex.
+  - `abstract_provenance` binds the semantic normalization policy to a hash of
+    the exact abstract. Missing or mismatched provenance prevents automatic
+    version confirmation, including for legacy abstracts whose formula markup
+    was flattened. It is published alongside the abstract; it is not a human
+    decision or evidence that two records describe the same work.
   - `mentions_links: list[MentionsLink]` is a parallel representation of code
     links. The path that actually loads `MENTIONS_LINK` relationships into the
     graph goes through `repo_links` (`RepoLink`/`CodeLink`); see

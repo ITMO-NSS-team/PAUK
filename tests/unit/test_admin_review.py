@@ -9,6 +9,7 @@ import mongomock
 from fastapi.testclient import TestClient
 from neo4j.exceptions import ServiceUnavailable
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import deps
 from pauk.admin.app import build
 from pauk.admin.auth import create_user
@@ -1591,12 +1592,17 @@ class VersionQuestionTest(unittest.TestCase):
 
     def _make_auto_pair(self):
         for work_id in ("W1", "W2"):
-            self.graph.nodes["Publication", work_id].update({
-                "title": "Deep learning methods for spider web classification",
-                "doi": "10.1/" + work_id, "publication_date": "2026-01-01", "type": "article",
-                "authors": [{"person_id": "A1", "name": "Test Author"}],
-                "abstract": SPIDER_ABSTRACT,
-            })
+            self.graph.nodes["Publication", work_id].update(
+                {
+                    "title": "Deep learning methods for spider web classification",
+                    "doi": "10.1/" + work_id,
+                    "publication_date": "2026-01-01",
+                    "type": "article",
+                    "authors": [{"person_id": "A1", "name": "Test Author"}],
+                    "abstract": SPIDER_ABSTRACT,
+                    "abstract_provenance": semantic_abstract_provenance(SPIDER_ABSTRACT),
+                }
+            )
 
     def test_withdrawing_same_from_a_confident_pair_restores_automatic_acceptance(self):
         self._make_auto_pair()

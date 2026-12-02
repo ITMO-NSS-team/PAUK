@@ -497,7 +497,7 @@ class RecordingNeo4jClient:
                 "id": publication_id,
                 **{field: props.get(field) for field in (
                     "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
-                    "openalex_url", "pdf_urls", "abstract", "versions", "merged_ids")},
+                    "openalex_url", "pdf_urls", "abstract", "abstract_provenance", "versions", "merged_ids")},
                 "author_count": len(authors),
                 "authors": authors,
             })
@@ -548,14 +548,6 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
                 if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
-
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id") -> int:
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

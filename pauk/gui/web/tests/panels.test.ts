@@ -808,6 +808,71 @@ describe("mountPanel", () => {
     });
   });
 
+  it("shows directed versions and readable buckets on both publication cards", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      version_edges: [{ s: "P2", t: "P1", bucket: "PREPRINT_PUBLISHED" }],
+    };
+    const pubDetails = new Map<string, PubDetail>();
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P2" } }));
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("P1");
+    expect(row("Является версией")?.textContent).toContain("Препринт и опубликованная статья");
+    expect(row("Связанные версии")).toBeUndefined();
+    expect(panel.textContent).not.toContain("PREPRINT_PUBLISHED");
+
+    mergeDetailsInto(pubDetails, await loadSamplePubDetails());
+    store.notify();
+    expect(row("Является версией")?.textContent).toContain(pubDetails.get("P1")?.label);
+    row("Является версией")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P1" });
+    expect(store.get().tab).toBe(3);
+    expect(row("Является версией")).toBeUndefined();
+    expect(row("Связанные версии")?.textContent).toContain("Препринт и опубликованная статья");
+
+    store.set({ lang: "en" });
+    expect(row("Related versions")?.textContent).toContain("Preprint and published article");
+    row("Related versions")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P2" });
+    expect(row("Version of")?.textContent).toContain("Preprint and published article");
+  });
+
+  it("groups multiple incoming and outgoing versions with their own categories", async () => {
+    const sample = await loadSampleGraphData();
+    const node = sample.pubs[0];
+    if (!node) throw new Error("the fixture has no publications");
+    const data = {
+      ...sample,
+      pubs: [...sample.pubs, { ...node, key: "P3" }],
+      version_edges: [
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+        { s: "P3", t: "P1", bucket: "DOI_SIBLING" },
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+      ],
+    };
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("Русская и английская версии");
+    expect(row("Связанные версии")?.textContent).toContain("Редакции публикации со связанными DOI");
+    expect(row("Является версией")?.querySelectorAll("button.panel-entity-ref")).toHaveLength(1);
+  });
+
+  it("keeps old version edges readable and does not treat the legacy versions ledger as graph links", async () => {
+    const sample = await loadSampleGraphData();
+    const pubDetails = indexDetailsByKey((await loadSamplePubDetails()).map((detail) => ({
+      ...detail, versions: [{ id: "legacy-only", title: "Legacy ledger entry" }],
+    })));
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    const data = { ...sample, version_edges: [{ s: "P2", t: "P1" }] };
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    expect(panel.textContent).toContain("Тип версии не указан");
+    expect(panel.textContent).not.toContain("Legacy ledger entry");
+    store.set({ selection: { kind: "node", key: "P2" }, lang: "en" });
+    expect(panel.textContent).toContain("Version type not specified");
+  });
+
   it("a long abstract shows the first N words and \"читать полностью\"; a click expands it fully, another click collapses it again", async () => {
     const data = await loadSampleGraphData();
     const [detail] = await loadSamplePubDetails();

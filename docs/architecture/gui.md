@@ -29,7 +29,7 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
   fields that the site loads lazily after the map.
 
 **Publication versions.** `EdgeBuilder` reads `pub_versions` from the snapshot
-and emits `version_edges` containing only `{s: version_pid, t: pid}` for
+and emits `version_edges` containing `{s: version_pid, t: pid, bucket?}` for
 `status == "same"`, with both publications present on the map. Acceptance may
 come from the version rules or manual review; the map does not require a
 human answer for a rule-confirmed pair. Pending, missing
@@ -46,6 +46,14 @@ one line without overwriting the real shared-author weight. The card shows
 IS_VERSION with its original direction and clickable endpoints, alongside
 shared authors when applicable; a version-only link has no numeric weight.
 The same pair index supports selection URLs, including reversed endpoints.
+Publication cards list both outgoing ("Version of") and incoming ("Related
+versions") links, with clickable publication titles and a localized, readable
+bucket label. The bucket is carried by the summary edge, so this information
+is available before detail files finish loading. Missing buckets in older
+site JSON get a neutral label; unknown future buckets do not expose raw rule
+IDs. The legacy `PubDetail.versions` deduplication ledger is not treated as
+confirmed version links. Public data explicitly whitelists `s`, `t` and
+`bucket` on these edges; review and LLM metadata stay private.
 Older site JSON without `version_edges` continues to work.
 
 Both folders contain all four files. `private/` keeps full names and personal

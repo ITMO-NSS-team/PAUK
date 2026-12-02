@@ -150,6 +150,14 @@ If the live aggregate contains later content changes not explained by its source
 snapshots, undo refuses before mutation rather than overwriting that enrichment.
 Missing historical originals cannot be reconstructed without a surviving copy.
 
+`person_split_checkpoints` retains the validated reconstruction plan before
+restoration starts. Prepared rows, source-identity/reference restoration, graph
+nodes/edges and relevant overrides can be replayed after interruption. The
+graph's fold marker is removed only after restoration succeeds; retries accept
+only the planned before/after states and reject newer conflicting edits or
+source ownership. A completed checkpoint makes a lost final response retryable
+without hiding a later, different fold.
+
 ## `mongo.py`
 
 `get_mongo_client(config, timeout_ms=None) -> MongoClient` is a thin factory.
@@ -184,7 +192,7 @@ again updates the document instead of creating a second one.
 | Field | Meaning |
 |---|---|
 | `_id` | `<kind>:<id>:<id>...` with members sorted, so (a, b) and (b, a) are one question |
-| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, `publication_version`, or the read-only diagnostic `person_alias_conflict` |
+| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, `publication_version`, historical duplicate decisions `publication_pair`, or the read-only diagnostic `person_alias_conflict` |
 | `members` | who the question is about: person records, an account login, catalog records |
 | `evidence` | what the rules gathered: names, shared coauthors, departments, refusal reasons (`held_because`); refreshed on every repeated refusal so there is something to compare against |
 | `seen_at`, `source` | when the question was last asked and by whom: the collection stage (`stage`) or a graph pass (`graph`) |
@@ -195,6 +203,7 @@ again updates the document instead of creating a second one.
 | `disputed_members`, `disputed_token` | the original members involved in a GitHub discrepancy and a fingerprint of its evidence |
 | `acknowledged_dispute_token` | the GitHub evidence a reviewer explicitly accepted with "оставить как есть" |
 | `write_id` (publication versions) | opaque token advanced by evidence/answer/skip/withdraw/retirement; CAS protects snapshot-based retirement from ABA changes |
+| `version_decided_order`, `version_withdrawn_order`, `version_skipped_order` | durable cross-row human-event order, allocated in `review_event_counters`; evidence refresh never advances it |
 | `withdrawn_at`, `withdrawn_by`, `withdrawn_answer` (publication versions) | original human withdrawal provenance, separate from automatic evidence freshness |
 | `version_retired_at` (publication versions) | inactive queue marker preserving withdrawal history or a pending repair; genuine reasks reactivate it |
 | `version_repair` | obligation stored atomically with a version answer/withdrawal: unique token, unordered members, current/reopen mode, due time and last error |
@@ -202,8 +211,12 @@ again updates the document instead of creating a second one.
 Publication-version queue projection resolves aliases across original rows, so
 an old skipped source does not gain an unskipped canonical duplicate. New human
 answers/withdrawals take precedence without copying actor/time into another row;
-`seen_at` never changes human recency. `pauk/pair_rows.py::latest_pair_rows` shares
-only neutral selection mechanics with the successful LLM verdict cache.
+`seen_at` never changes human recency. A global event counter orders publication-version
+human actions even in one BSON millisecond or across clock rollback. New ordered
+actions outrank historical timestamp-only rows; an ambiguous legacy timestamp tie
+favors withdrawal. Restore `review_event_counters` together with `review_pairs`
+during selective recovery, and upgrade every writer together. The successful LLM
+verdict cache retains separate timestamp-based selection and cannot confirm a pair.
 Repair intents are also used by version relationship overrides. Worker polling
 rediscovers them independently of jobs; token-CAS acknowledgement happens after
 graph and questions both succeed. Sparse deadline indexes support this polling.
@@ -255,22 +268,25 @@ repair and validated closure are separate from this queue.
 ## PDFs: on disk, Mongo holds only a pointer (`pdf.py::PdfStore`)
 
 `pauk/pipeline/stages/code_links.py` reads and writes PDFs through
-`PdfStore(db, pdf_dir)`. The bytes are a plain file
-`<pdf_dir>/<publication_id>.pdf` (`Settings.pdf_dir`, default `data/pdf/`),
-flat with no per-group folder: like the publication itself, a PDF is tied to
-the global id. Mongo stores only a pointer: collection `pdfs`, one document
-per id, `{fetched_at}`. The path is not stored; it is derived from the id.
+`PdfStore(db, pdf_dir)` (`Settings.pdf_dir`, default `data/pdf/`). Legacy work
+IDs retain `<id>.pdf`; arbitrary source keys and URL identities use
+`<sha256(identity)>.pdf`, without per-group folders. Mongo `pdfs` holds a
+pointer per identity with `record_key`, `filename` and `fetched_at`, never PDF
+bytes. Lookup also resolves UUID-publication source metadata and legacy
+`sources/<sha256(identity)>.pdf` caches, including files without pointers.
 
-The cache is checked on disk, not in Mongo: `PdfStore.exists(id)` is
-`path.exists()`, with no database query. If the file is missing it is
-downloaded and written atomically (`atomic_write_bytes`), and only after the
-write succeeds is the pointer upserted. The order matters: if the process dies
-in between, a file may exist without a pointer, but a pointer never promises a
-file that is not there.
+Existence still requires a real file, not merely a Mongo pointer. Filename
+pointers must be basenames, and resolved paths, including symlinks, must stay
+inside the configured PDF directory. `cache_identity()` identifies the resolved
+physical file so aliases do not cause duplicate parsing. Source-specific
+fallback downloads retain their actual identity rather than replacing another
+source's bytes.
 
-`PdfStore.read()` is a single `path.read_bytes()` call, so no file handle
-outlives it (important on Windows, where an open file cannot be deleted).
-`_extract_pdf()` takes `bytes`, not a path.
+New files are written atomically (`atomic_write_bytes`), and only after the
+write succeeds is the pointer upserted. A crash may therefore leave a readable
+file without a pointer, but does not announce an unwritten file. `read()` reads
+bytes without retaining an open handle; `_extract_pdf()` consumes those bytes,
+not a path.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 

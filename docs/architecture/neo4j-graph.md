@@ -17,6 +17,11 @@ description of all nodes and relationships:
 
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
+`Publication.abstract_provenance` binds the semantic normalization policy to
+its exact abstract text. Version auto-confirmation requires a current matching
+marker on both records; unverified legacy text stays held. Publishing an
+abstract without provenance clears a previous marker rather than inheriting
+an unrelated normalization claim.
 
 | Node | Unique key | Labels |
 |---|---|---|

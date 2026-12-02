@@ -329,6 +329,7 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "openalex_url",
             "pdf_urls",
             "abstract",
+            "abstract_provenance",
             "full_text",
             "versions",
             "merged_ids",
@@ -447,6 +448,9 @@ def extract_node(row: dict, spec: NodeSpec) -> tuple[str, tuple[str, dict]]:
     """
     node_id = row[spec.id_field]
     props = {k: row[k] for k in spec.prop_fields if row.get(k) is not None}
+    if spec.labels == "Publication" and "abstract" in row and "abstract_provenance" in spec.prop_fields:
+        # Publishing unverified text must revoke a previous normalization claim.
+        props["abstract_provenance"] = row.get("abstract_provenance")
     if spec.labels == "Person" and "authored" in row:
         props["membership_source_coverage"] = _membership_source_coverage(row)
     for key in JSON_TEXT_FIELDS:

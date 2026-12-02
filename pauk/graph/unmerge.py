@@ -8,21 +8,24 @@ source stay on the survivor. Manual overrides are reapplied after reconstruction
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterable
+from copy import deepcopy
 
 from pymongo.database import Database
 
+from pauk.aliases import flatten_merges
 from pauk.models import Person
 from pauk.pipeline.membership import apply_membership
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage.person_merge_sources import snapshots
-from pauk.storage.prepared import PreparedStore
+from pauk.storage.prepared import MAX_MODEL_UPDATE_ATTEMPTS, REVISIONS, PreparedStore
 
 from .client import _merge_duplicate_properties, chunked
 from .extract import extract_node, extract_relationships, person_spec
-from .mutations import RESERVED_FIELDS, MutationError, NotFound, create_node
-from .overrides import apply_overrides, tombstoned_ids, tombstoned_relationships
+from .mutations import RESERVED_FIELDS, MutationError, NotFound, create_node, normalize_fields
+from .overrides import apply_overrides, claimed_relationships, tombstoned_ids, tombstoned_relationships
 
 logger = logging.getLogger(__name__)
 
@@ -141,8 +144,11 @@ def _give_back(client, db: Database, node_id: str, props: dict, edges: Edges) ->
 
     Returns the number of edges restored; missing targets are skipped as in publishing.
     """
-    create_node(client, "Person", node_id,
-                {name: value for name, value in props.items() if name not in RESERVED_FIELDS})
+    restored = {name: value for name, value in props.items() if name not in RESERVED_FIELDS}
+    if client.fetch_node_properties("Person", node_id) is None:
+        create_node(client, "Person", node_id, restored, from_snapshot=True)
+    else:
+        client.upsert_nodes_batch("Person", [(node_id, restored)])
     dropped = tombstoned_relationships(db)
     given_back = 0
     for (src_label, tgt_label, rel_type, match_field), rels in edges.items():
@@ -154,7 +160,8 @@ def _give_back(client, db: Database, node_id: str, props: dict, edges: Edges) ->
     return given_back
 
 
-def _take_off(client, canonical_id: str, duplicate_edges: Edges, canonical_edges: Edges) -> int:
+def _take_off(client, canonical_id: str, duplicate_edges: Edges, canonical_edges: Edges,
+              protected: set[tuple] | None = None) -> int:
     """Remove edges declared only by the duplicate and return their count.
 
     Edges declared by both sources or neither source stay on the survivor.
@@ -164,7 +171,8 @@ def _take_off(client, canonical_id: str, duplicate_edges: Edges, canonical_edges
         src_label, tgt_label, rel_type, match_field = key
         mine = {target for _src, target, _props in canonical_edges.get(key, ())}
         theirs = [target for _src, target, _props in rels if target not in mine]
-        pairs = [(canonical_id, target) for target in dict.fromkeys(theirs)]
+        pairs = [(canonical_id, target) for target in dict.fromkeys(theirs)
+                 if (src_label, rel_type, tgt_label, canonical_id, target) not in (protected or set())]
         for chunk in chunked(pairs):
             removed += client.delete_relationships_batch(
                 src_label, tgt_label, rel_type, chunk, match_field)
@@ -205,6 +213,241 @@ def _restore_corresponding(client, canonical_id: str, duplicate_edges: Edges, re
         client.set_relationship_properties_batch("Person", "Publication", "AUTHORED", chunk)
 
 
+SPLIT_CHECKPOINTS = "person_split_checkpoints"
+
+
+def _edge_checkpoint(edges: Edges) -> list[dict]:
+    """Encode tuple-keyed extractor output as durable BSON-compatible rows."""
+    return [{"key": list(key), "rels": [list(rel) for rel in rels]} for key, rels in edges.items()]
+
+
+def _identifier_keys(row: dict) -> set[str]:
+    keys = {identifier.get("normalized_key") or f"{identifier['scheme']}:{identifier['value']}"
+            for identifier in row.get("identifiers") or []
+            if identifier.get("normalized_key") or identifier.get("scheme") and identifier.get("value")}
+    for scheme, value in (("openalex", row.get("openalex_id")), ("orcid", row.get("orcid"))):
+        if value:
+            keys.add(f"{scheme}:{str(value).rstrip('/').rsplit('/', 1)[-1]}")
+    if str(row.get("id", "")).startswith("A"):
+        keys.add(f"openalex:{row['id']}")
+    return keys
+
+
+def _plan_reference_restore(db: Database, duplicate_row: dict, remaining: list[dict], canonical: str) -> dict:
+    """Restore only source identities attributable exclusively to the returning row."""
+    duplicate = duplicate_row["id"]
+    exclusive = _identifier_keys(duplicate_row) - {key for row in remaining for key in _identifier_keys(row)}
+    identities = []
+    for key in sorted(exclusive):
+        before = db.identity_keys.find_one({"_id": f"person:{key}"})
+        if before is None:
+            continue
+        if before.get("entity_id") not in {canonical, duplicate}:
+            raise NothingToRebuild(f"identity key {key} is now owned by another person; reconciliation is required")
+        identities.append({"before": before, "after": {**before, "entity_id": duplicate}})
+
+    publications = list(db.publications.find({}))
+    aliases = dict(flatten_merges([(alias, row["id"]) for row in publications
+                                  for alias in row.get("merged_ids") or []], label="Publication"))
+
+    def claims(row):
+        return {(aliases.get(item["publication_id"], item["publication_id"]), item.get("position") or 0)
+                for item in row.get("authored") or []}
+
+    exclusive_claims = claims(duplicate_row) - {claim for row in remaining for claim in claims(row)}
+    updates = []
+    for publication in publications:
+        for field in ("source_records", "versions"):
+            before = publication.get(field)
+            if not isinstance(before, list):
+                continue
+            after = deepcopy(before)
+            for record in after:
+                source = record.get("source") or "openalex"
+                for author in record.get("authors") or []:
+                    if author.get("person_id") != canonical:
+                        continue
+                    keys = _identifier_keys(author)
+                    if source_id := author.get("source_author_id"):
+                        keys.add(f"{source}:{str(source_id).rstrip('/').rsplit('/', 1)[-1]}")
+                    occurrence = (aliases.get(publication["id"], publication["id"]), author.get("position") or 0)
+                    if keys & exclusive or not keys and occurrence in exclusive_claims:
+                        author["person_id"] = duplicate
+            if after != before:
+                updates.append({"id": publication["_id"], "field": field, "before": before, "after": after})
+    return {"identities": identities, "publications": updates}
+
+
+def _check_reference_restore(db: Database, references: dict) -> None:
+    for change in references["identities"]:
+        current = db.identity_keys.find_one({"_id": change["before"]["_id"]})
+        if current != change["before"] and current != change["after"]:
+            raise NothingToRebuild("person identity ownership changed since its split checkpoint")
+    for change in references["publications"]:
+        current = db.publications.find_one({"_id": change["id"]})
+        if current is None or (current.get(change["field"]) != change["before"]
+                               and current.get(change["field"]) != change["after"]):
+            raise NothingToRebuild("publication author sources changed since the person split checkpoint")
+
+
+class _ReferenceFieldCAS:
+    """Add source-field predicates while retaining prepared-store versioning."""
+
+    def __init__(self, collection, expected: dict):
+        self.collection = collection
+        self.expected = expected
+
+    def update_one(self, query: dict, update: dict, **kwargs):
+        return self.collection.update_one({**query, **self.expected}, update, **kwargs)
+
+
+def _restore_publication_references(db: Database, changes: list[dict]) -> None:
+    identifier = changes[0]["id"]
+    for _attempt in range(MAX_MODEL_UPDATE_ATTEMPTS):
+        before = db.publications.find_one({"_id": identifier})
+        if before is None or any(before.get(change["field"]) not in (change["before"], change["after"])
+                                 for change in changes):
+            raise NothingToRebuild("publication author sources changed during the person split")
+        updated = {change["field"]: change["after"] for change in changes}
+        if all(before.get(field) == value for field, value in updated.items()):
+            return
+        groups = before.get("groups") or []
+        if not groups:
+            raise NothingToRebuild("publication has no prepared source group for reference restoration")
+        row = {key: value for key, value in before.items()
+               if key not in {"_id", "_version", "groups"} and value is not None}
+        row.update(updated)
+        expected = {change["field"]: before[change["field"]] for change in changes}
+        collection = _ReferenceFieldCAS(db.publications, expected)
+        if PreparedStore(db, groups[0])._upsert_row(
+            "publications", row, collection, db[REVISIONS], before=before, check_version=True,
+        ):
+            return
+    raise NothingToRebuild("publication author sources changed during the person split; retry the checkpoint")
+
+
+def _apply_reference_restore(db: Database, references: dict) -> None:
+    for change in references["identities"]:
+        before, after = change["before"], change["after"]
+        result = db.identity_keys.update_one(
+            {"_id": before["_id"], "entity_id": {"$in": [before["entity_id"], after["entity_id"]]}},
+            {"$set": {"entity_id": after["entity_id"]}},
+        )
+        if result.matched_count != 1:
+            raise NothingToRebuild("person identity ownership changed during its split")
+    publications: dict[object, list[dict]] = {}
+    for change in references["publications"]:
+        publications.setdefault(change["id"], []).append(change)
+    for changes in publications.values():
+        _restore_publication_references(db, changes)
+
+
+def _check_split_prepared(db: Database, plan: dict) -> None:
+    """A retry may observe our own partial writes, but never replace newer facts."""
+    def content(row):
+        return None if row is None else {key: value for key, value in row.items()
+                                         if key not in {"_id", "_version", "groups"} and value is not None}
+
+    before = {row["id"]: content(row) for row in plan["prepared_before"]}
+    restored = {row["id"]: content(row) for _groups, row in plan["prepared_updates"]}
+    for identifier in plan["person_ids"]:
+        current = content(db.persons.find_one({"id": identifier}))
+        if current != before.get(identifier) and current != restored.get(identifier, before.get(identifier)):
+            raise NothingToRebuild(
+                f"prepared person {identifier} changed since its split checkpoint; reconciliation is required")
+
+
+def _field_token(value: object) -> str:
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _check_split_graph(db: Database, plan: dict, canonical: dict, duplicate: dict | None) -> None:
+    """Do not replace newer graph edits, but allow already-reapplied manual values."""
+    for identifier, current, desired, before in (
+        (plan["canonical"], canonical, plan["patch"], plan["survivor_before"]),
+        (plan["duplicate"], duplicate, plan["duplicate_props"], {}),
+    ):
+        if current is None:
+            continue
+        override = db.graph_overrides.find_one({"_id": f"node:Person:{identifier}", "active": True}) or {}
+        manual = normalize_fields("Person", override.get("fields") or {}, from_snapshot=True)
+        for field, value in desired.items():
+            if field in RESERVED_FIELDS or field == "merged_ids":
+                continue
+            allowed = {_field_token(value)}
+            if field in before:
+                allowed.add(before[field])
+            if field in manual:
+                allowed.add(_field_token(manual[field]))
+            if _field_token(current.get(field)) not in allowed:
+                raise NothingToRebuild(f"Person {identifier}.{field} changed since its split checkpoint")
+
+
+def _resume_split(client, db: Database, plan: dict) -> dict[str, int | str]:
+    """Replay the saved reconstruction; dropping the alias is the commit point."""
+    required = {"canonical", "duplicate", "patch", "complete", "folded_ids", "prepared_before",
+                "person_ids", "prepared_updates", "references", "duplicate_props", "duplicate_edges", "canonical_edges",
+                "survivor_before"}
+    if not required <= plan.keys():
+        raise NothingToRebuild("incomplete split checkpoint; reconcile its saved reconstruction before retrying")
+    canonical_id, duplicate_id = plan["canonical"], plan["duplicate"]
+    canonical = client.fetch_node_properties("Person", canonical_id)
+    duplicate = client.fetch_node_properties("Person", duplicate_id)
+    if canonical is None:
+        raise NotFound(f"Person {canonical_id} disappeared during its split")
+    if duplicate_id not in (canonical.get("merged_ids") or []):
+        if duplicate is None or "result" not in plan:
+            raise NothingToRebuild("split checkpoint no longer matches the graph; reconciliation is required")
+        if not plan.get("completed"):
+            db[SPLIT_CHECKPOINTS].update_one({"_id": plan["_id"]}, {"$set": {"completed": True}})
+        return plan["result"]
+    if set(canonical.get("merged_ids") or []) != set(plan["folded_ids"]):
+        raise NothingToRebuild("person fold changed since its split checkpoint; reconciliation is required")
+    deleted = tombstoned_ids(db, "Person") & {duplicate_id, canonical_id}
+    if deleted:
+        raise NothingToRebuild(f"{', '.join(sorted(deleted))} was deleted by hand during its split")
+
+    _check_split_prepared(db, plan)
+    _check_reference_restore(db, plan["references"])
+    _check_split_graph(db, plan, canonical, duplicate)
+    duplicate_edges = {tuple(row["key"]): [tuple(rel) for rel in row["rels"]]
+                       for row in plan["duplicate_edges"]}
+    canonical_edges = {tuple(row["key"]): [tuple(rel) for rel in row["rels"]]
+                       for row in plan["canonical_edges"]}
+    for groups, row in plan["prepared_updates"]:
+        for group in groups:
+            PreparedStore(db, group).upsert_rows("persons", [row])
+    _apply_reference_restore(db, plan["references"])
+    given_back = _give_back(client, db, duplicate_id, plan["duplicate_props"], duplicate_edges)
+    taken_off = (_take_off(client, canonical_id, duplicate_edges, canonical_edges, claimed_relationships(db))
+                 if plan["complete"] else 0)
+    if plan["complete"]:
+        _restore_corresponding(client, canonical_id, duplicate_edges, canonical_edges)
+    source_patch = {key: value for key, value in plan["patch"].items() if key != "merged_ids"}
+    if source_patch:
+        client.upsert_nodes_batch("Person", [(canonical_id, source_patch)])
+    document_ids = [f"node:Person:{identifier}" for identifier in (canonical_id, duplicate_id)]
+    document_ids.extend(row["_id"] for row in db.graph_overrides.find({
+        "active": True, "kind": "rel", "$or": [
+            {"src_label": "Person", "src_id": {"$in": [canonical_id, duplicate_id]}},
+            {"tgt_label": "Person", "target_id": {"$in": [canonical_id, duplicate_id]}},
+        ],
+    }))
+    for document_id in document_ids:
+        summary = apply_overrides(client, db, document_id=document_id)
+        if summary["overrides_missing"]:
+            raise MutationError(f"override {document_id} could not be restored; the split remains pending")
+    result = {"duplicate": duplicate_id, "canonical": canonical_id,
+              "given_back": given_back, "taken_off": taken_off}
+    # Save the result before the commit point, including for a lost graph reply.
+    db[SPLIT_CHECKPOINTS].update_one({"_id": plan["_id"]}, {"$set": {"result": result}})
+    client.upsert_nodes_batch("Person", [(canonical_id, {"merged_ids": plan["patch"]["merged_ids"]})])
+    db[SPLIT_CHECKPOINTS].update_one({"_id": plan["_id"]}, {"$set": {"completed": True}})
+    logger.info("split %s back out of %s: %d edge(s) given back, %d taken off",
+                duplicate_id, canonical_id, given_back, taken_off)
+    return result
+
+
 def split_person(client, db: Database, members: list[str]) -> dict[str, int | str]:
     """Undo one merge: give the folded person back their node and their work.
 
@@ -226,6 +469,19 @@ def split_person(client, db: Database, members: list[str]) -> dict[str, int | st
             remain, or the person was deleted by hand afterwards.
         MutationError: Nothing was folded: both ids are live nodes.
     """
+    if len(set(members)) != 2:
+        raise MutationError("a fold is taken apart two records at a time")
+    checkpoint_id = ":".join(sorted(set(members)))
+    checkpoint = db[SPLIT_CHECKPOINTS].find_one({"_id": checkpoint_id})
+    if checkpoint is not None:
+        if not checkpoint.get("completed"):
+            return _resume_split(client, db, checkpoint)
+        current = client.fetch_node_properties("Person", checkpoint["canonical"])
+        returning = client.fetch_node_properties("Person", checkpoint["duplicate"])
+        if (current is not None and returning is not None
+                and checkpoint["duplicate"] not in (current.get("merged_ids") or [])
+                and checkpoint["canonical"] not in (returning.get("merged_ids") or [])):
+            return checkpoint["result"]
     duplicate_id, canonical_id, canonical = _folded_side(client, members)
     ids = [duplicate_id, canonical_id, *(canonical.get("merged_ids") or [])]
     live = {row["id"]: row for row in PreparedStore(db, group="").get_rows("persons", ids)}
@@ -358,23 +614,17 @@ def split_person(client, db: Database, members: list[str]) -> dict[str, int | st
             if not groups:
                 raise NothingToRebuild(f"{row['id']} has no source group for restoring prepared data")
             prepared_updates.append((groups, content | restored))
-    if patch:
-        # Source reconstruction, unlike an ordinary partial import, may retract values.
-        client.upsert_nodes_batch("Person", [(canonical_id, patch)])
-    given_back = _give_back(client, db, node_id, duplicate_props, duplicate_edges)
-    taken_off = _take_off(client, canonical_id, duplicate_edges, canonical_edges) if complete else 0
-    if complete:
-        _restore_corresponding(client, canonical_id, duplicate_edges, canonical_edges)
-    # Publishing must see the split too, otherwise the surviving aggregate
-    # would silently fold the restored person again on the next publish.
-    for groups, row in prepared_updates:
-        for group in groups:
-            PreparedStore(db, group).upsert_rows("persons", [row])
-    # Last, as in a publish: rebuilding a node from its source row is the
-    # one thing that can bury a hand-made correction under what the source
-    # says.
-    apply_overrides(client, db)
-    logger.info("split %s back out of %s: %d edge(s) given back, %d taken off",
-                duplicate_id, canonical_id, given_back, taken_off)
-    return {"duplicate": duplicate_id, "canonical": canonical_id,
-            "given_back": given_back, "taken_off": taken_off}
+    plan = {
+        "_id": checkpoint_id, "duplicate": duplicate_id, "canonical": canonical_id,
+        "duplicate_props": duplicate_props, "patch": patch, "complete": complete,
+        "duplicate_edges": _edge_checkpoint(duplicate_edges),
+        "canonical_edges": _edge_checkpoint(canonical_edges),
+        "prepared_updates": prepared_updates, "prepared_before": list(live.values()),
+        "person_ids": ids, "folded_ids": canonical.get("merged_ids") or [], "completed": False,
+        "references": _plan_reference_restore(db, duplicate_row, sources, canonical_id),
+        "survivor_before": {key: _field_token(canonical.get(key)) for key in patch if key != "merged_ids"},
+    }
+    # Reconstruction must survive even a partially restored Mongo aggregate.
+    # A retry uses this validated plan instead of inferring sources again.
+    db[SPLIT_CHECKPOINTS].replace_one({"_id": checkpoint_id}, plan, upsert=True)
+    return _resume_split(client, db, plan)

@@ -5,10 +5,10 @@ import type {
   GraphData,
   PubDetail,
   PubNode,
+  PublicationVersionEdge,
   RepoAuthorEdge,
   RepoGroup,
   RepoNode,
-  UnweightedEdge,
 } from "../contracts/graph";
 import { localize, type Lang } from "./i18n";
 
@@ -111,7 +111,7 @@ export function edgePairKey(s: string, t: string): string {
 
 export interface PublicationEdge extends Edge {
   hasSharedAuthors: boolean;
-  versionEdges: UnweightedEdge[];
+  versionEdges: PublicationVersionEdge[];
 }
 
 /** One visual edge per pair, without conflating versions with coauthor weight. */
@@ -133,6 +133,23 @@ export function buildPublicationEdgeIndex(data: GraphData): Map<string, Publicat
       edge.versionEdges.push(version);
     }
     index.set(key, edge);
+  }
+  return index;
+}
+
+/** Both publication cards see the same directed version record and its bucket. */
+export function buildPublicationVersionIndex(data: GraphData): Map<string, PublicationVersionEdge[]> {
+  const index = new Map<string, PublicationVersionEdge[]>();
+  const seen = new Set<string>();
+  for (const version of data.version_edges ?? []) {
+    const key = `${version.s}\u0000${version.t}`;
+    if (version.s === version.t || seen.has(key)) continue;
+    seen.add(key);
+    for (const endpoint of [version.s, version.t]) {
+      const versions = index.get(endpoint) ?? [];
+      versions.push(version);
+      index.set(endpoint, versions);
+    }
   }
   return index;
 }

@@ -2,6 +2,7 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.graph.version_candidates import (
     _ABSTRACT_MAX_REPEATED_TRIGRAM_SHARE,
     _ABSTRACT_MAX_WORD_SHARE,
@@ -30,6 +31,7 @@ def pub(pid, title, *, doi=None, journal=None, type="article",  # noqa: A002 (ma
         "id": pid, "title": title, "doi": doi, "journal": journal, "type": type,
         "year": year, "publication_date": pdate, "abstract": abstract, "pdf_urls": [],
         "openalex_url": None,
+        "abstract_provenance": semantic_abstract_provenance(abstract),
         "authors": [{"person_id": a, "name": a, "position": i} for i, a in enumerate(authors, 1)],
     }
 
@@ -734,6 +736,14 @@ class ClassifiedAcceptanceTest(unittest.TestCase):
             self.assertEqual((signals["venue_kind_a"], signals["venue_kind_b"]), (None, "conference"))
             self.assertTrue(can_auto_confirm_version(first, second, bucket))
 
+    def test_unknown_or_stale_normalization_provenance_never_auto_confirms(self):
+        for provenance in (None, "legacy", semantic_abstract_provenance("Different text")):
+            for bucket, a, b in self.pairs():
+                with self.subTest(bucket=bucket, provenance=provenance):
+                    b["abstract_provenance"] = provenance
+                    self.assertEqual(abstract_version_evidence(a, b)["abstract_evidence"], "match")
+                    self.assertFalse(can_auto_confirm_version(a, b, bucket))
+
     def test_normalization_is_cached_and_reused_by_classification_and_policy(self):
         _abstract_evidence_text.cache_clear()
         bucket, a, b = next(self.pairs())
@@ -744,6 +754,7 @@ class ClassifiedAcceptanceTest(unittest.TestCase):
         self.assertTrue(can_auto_confirm_version(a, b, bucket))
         self.assertEqual(_abstract_evidence_text.cache_info().misses, misses)
         b["abstract"] = _BRAIN_ABSTRACT
+        b["abstract_provenance"] = semantic_abstract_provenance(_BRAIN_ABSTRACT)
         self.assertFalse(can_auto_confirm_version(a, b, bucket))
         self.assertEqual(_abstract_evidence_text.cache_info().misses, misses + 1)
 

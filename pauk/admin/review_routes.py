@@ -167,7 +167,7 @@ def _people(row: dict, evidence: dict, back: str = "") -> list[dict]:
         name = names[index] if index < len(names) else None
         account = row["kind"] == review.GITHUB and member == login
         record = row["kind"] == review.STAFF and member != person
-        publication = row["kind"] == review.PUB_VERSION
+        publication = row["kind"] in (review.PUB_VERSION, review.PUBLICATION)
         label = "Publication" if publication else "Person"
         shown.append({
             "id": member,

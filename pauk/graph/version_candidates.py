@@ -29,6 +29,7 @@ from html import unescape
 from itertools import combinations
 from pathlib import Path
 
+from pauk.abstracts import has_semantic_abstract
 from pauk.pipeline.stages.dedup import PLACEHOLDER_TITLES, _norm_doi
 from pauk.settings import Settings
 from pauk.storage.atomic import AtomicWriter
@@ -536,6 +537,8 @@ def can_auto_confirm_version(a: dict, b: dict, bucket: str) -> bool:
     if bucket not in AUTO_CONFIRM_BUCKETS:
         return False
     if _venue_kind(a) == _venue_kind(b) == "conference":
+        return False
+    if not has_semantic_abstract(a) or not has_semantic_abstract(b):
         return False
     if abstract_version_evidence(a, b)["abstract_evidence"] != "match":
         return False

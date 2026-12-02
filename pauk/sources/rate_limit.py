@@ -77,14 +77,21 @@ class HostRateLimiter:
         return state
 
     @contextmanager
-    def slot(self, host: str, limit: RateLimit | None) -> Iterator[None]:
-        """Hold a host's concurrency slot until the request has finished."""
+    def slot(
+        self, host: str, limit: RateLimit | None, *, on_wait: Callable[[], None] | None = None,
+    ) -> Iterator[None]:
+        """Hold a concurrency slot, checking the caller's stop hook while waiting."""
         if limit is None:
+            if on_wait is not None:
+                on_wait()
             yield
             return
         state = self._state(host, limit)
-        with state.condition:
-            while True:
+        while True:
+            # Reporting can access Mongo; do not hold the host lock during it.
+            if on_wait is not None:
+                on_wait()
+            with state.condition:
                 now = self._clock()
                 ready_at = max(state.next_at, state.paused_until)
                 capacity = state.limit.max_concurrent
@@ -94,7 +101,10 @@ class HostRateLimiter:
                     state.next_at = now + 1 / state.limit.requests_per_second
                     break
                 delay = ready_at - now
-                state.condition.wait(timeout=min(delay, threading.TIMEOUT_MAX) if delay > 0 else None)
+                timeout = min(delay, threading.TIMEOUT_MAX) if delay > 0 else None
+                if on_wait is not None:
+                    timeout = min(timeout, 1.0) if timeout is not None else 1.0
+                state.condition.wait(timeout=timeout)
         try:
             yield
         finally:

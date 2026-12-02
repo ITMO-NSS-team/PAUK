@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from neo4j.exceptions import ServiceUnavailable
 from pymongo.errors import AutoReconnect
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import decision_routes, decisions, deps, feed
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
@@ -409,7 +410,9 @@ class VersionDeletionUndoTest(unittest.TestCase):
             "intervals, subgroup performance, and robustness against illumination artefacts in diabetic screening."
         )
         for work_id in ("W1", "W2"):
-            self.graph.nodes["Publication", work_id]["abstract"] = abstract
+            self.graph.nodes["Publication", work_id].update(
+                abstract=abstract, abstract_provenance=semantic_abstract_provenance(abstract)
+            )
         self.assertEqual(self.undo().status_code, 303)
         props = next(iter(self.graph.fetch_version_edges(("W1", "W2")).values()))
         self.assertEqual(props["status"], "same")

@@ -13,7 +13,11 @@ code: a backfill of coauthors' ORCIDs by the publication's DOI.
 
 For each `Person` that needs attention (`needs_attempt`):
 
-1. With an `openalex_id`, `GET /authors/{id}`: updates `name_raw`, collects name
+1. With a unique validated OpenAlex author identity, `GET /authors/{id}`:
+   `person_identity.py` recovers it from `openalex_id`, the identifier ledger or
+   a bare legacy `A…` person ID. Foreign URLs and ambiguous identities do not
+   become requests; a recovered request key also retries old `NOT_APPLICABLE`
+   states. The response updates `name_raw`, collects name
    variants (`name_variants`), the ORCID (if not yet known) and the author's
    affiliations from their own record (`affiliations` plus
    `last_known_institutions`; the latter has no years and is a fallback for a
@@ -50,6 +54,19 @@ For each `Person` that needs attention (`needs_attempt`):
    case better data with an explicit affiliation arrives later and must not
    silently lose to the filled value.
 
+ORCID employment completeness is independent of profile/display enrichment.
+Only a validated `activities-summary.employments.affiliation-group` list can
+replace prior employment evidence; an explicit empty list is authoritative.
+Missing blocks, malformed groups and partial summaries do not revoke the last
+accepted observation. Name-only affiliations without a resolved ROR may enrich
+display, but cannot certify complete negative membership coverage. The offline
+membership rebuild uses the same conservative rule.
+
+HTTP admission, rate-limit and retry waits report through the stage's existing
+progress/cancellation callback at one-second seams. Cancellation propagates as
+the original reporter exception, not as an ordinary failed source response.
+An already running HTTP request remains bounded by its configured timeout.
+
 `Person.github` is filled from the link the author gave in ORCID and by the
 `github_match` stage, which matches collected accounts to authors by e-mail,
 name and citation ([github-match.md](github-match.md)). Neither overwrites an
@@ -80,4 +97,7 @@ nothing to look up in Crossref without a DOI.
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for
 the author, dedup takes the ORCID from there, overriding (including resetting
-to `None`) whatever this Crossref backfill may have set.
+to `None`) whatever this Crossref backfill may have set. Both dedup layers
+resolve external author identities before consulting raw responses, including
+requested-author redirects. Conflicting nonempty authoritative ORCIDs fail
+closed instead of silently falling back to a permissive unknown identity.

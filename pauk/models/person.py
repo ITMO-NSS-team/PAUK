@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -87,6 +87,9 @@ class Person(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str
+    # Existing PAUK ids and their exact external keys remain durable.
+    schema_version: int = 1
+    identifiers: list[dict[str, Any]] = Field(default_factory=list)
     openalex_id: str | None = None
     orcid: str | None = None
     is_itmo: bool

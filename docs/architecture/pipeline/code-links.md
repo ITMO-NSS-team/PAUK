@@ -33,6 +33,19 @@ recomputes those fields. A repeat `code_links` run removes its old processing
 status, because a verdict on the earlier contexts is invalid once the
 occurrence list is replaced.
 
+Extraction persistence is row-scoped: first mark the attempt retryable and
+invalidate dependent relevance, then save `RepoLink` evidence, then commit the
+publication's extraction outcome. Interruption at any boundary remains retryable,
+including a forced attempt on a previously completed row. Point lookups retain
+evidence recorded by another group; unselected rows never lose group membership.
+Independent positive links with no occurrences are preserved as manual evidence,
+even when automatic extraction later rediscovers their canonical URL.
+
+PDF cache lookup accepts legacy flat work IDs, hashed source keys and their
+stored filename pointers, including source metadata on UUID publications.
+Pointers are constrained to the configured PDF directory; arbitrary paths and
+escaping symlinks are rejected.
+
 ## The regex `GITHUB_URL`
 
 ```python
@@ -166,9 +179,14 @@ footnotes and scans without a text layer are not recovered.
 
 ## Fallback through PDF-Crawler-Service
 
-Unique `pdf_urls` are tried first: `best_oa_location.pdf_url`, then the
-non-empty `locations[].pdf_url` in source order. If all direct links failed to
-download or parse (or there are none), but the publication has a `doi` and
+The selected PDF source's own URLs are tried before aggregate publication
+candidates. Those URLs come from `source_records` or the compatibility version
+ledger; aggregate fallbacks retain their actual source key, or their URL when
+ownership is unknown. A W2 fallback must never overwrite W1's cache or evidence.
+Native `10.48550/arXiv.<id>` DOIs also supply a direct `arxiv.org/pdf/<id>`
+candidate independently of the optional crawler.
+
+If all direct links failed to download or parse (or there are none), but the publication has a `doi` and
 `PAUK_PDF_CRAWLER_URL` is set, the stage probes `GET {url}/health` once per
 stage run (not per publication, no retries); on success, for such publications
 it calls `GET {url}/download?url=<urlencoded doi>`. Service details and
@@ -176,16 +194,21 @@ configuration: [../deploy.md](../deploy.md).
 
 ## Download and cache
 
-`data/pdf/<publication_id>.pdf` (`PdfStore`, with a `{fetched_at}` pointer in
-the `pdfs` collection). The write is atomic (temporary file plus `os.replace`)
-and happens only after the PDF parsed successfully, so HTML error pages never
-reach the cache. If an old cached file cannot be read, direct links and the
-crawler are tried, and a successful PDF replaces the corrupt file. A valid
+`PdfStore` accepts work IDs and durable source/URL identities; its bounded
+compatibility lookup also reads legacy `sources/<sha256(identity)>.pdf` files.
+Mongo `pdfs` records the source key, filename and fetch time (see
+[../storage.md](../storage.md#pdfs-on-disk-mongo-holds-only-a-pointer-pdfpypdfstore)).
+The write is atomic (temporary file plus `os.replace`) and happens only after
+the PDF parsed successfully, so HTML error pages never reach the cache. If an
+old cached file cannot be read, direct links and the crawler are tried; only a
+successful download for that same identity replaces its corrupt file. A valid
 cache is not downloaded again. Normalized page texts are joined into
 `Publication.full_text` with `"\n\n"`.
 
-After the primary PDF, the stage reads already-cached files from `merged_ids`
-and `versions[].openalex_id`, once per id. Versions cause no extra network
+After the primary PDF, the stage reads already-cached files from source keys,
+`merged_ids`, `versions[].openalex_id`, known PDF URLs and the previous evidence's
+`pdf_id` values, once per physical file. Previous URL-keyed arXiv caches therefore
+remain usable on retries and across groups. Versions cause no extra network
 downloads. If the primary PDF is absent but a version cache is readable, it is
 used without trying to download another primary PDF. If all version caches
 are corrupt, the normal primary sources are still tried; the version error

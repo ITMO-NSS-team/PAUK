@@ -1,4 +1,5 @@
 from datetime import date
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,6 +49,13 @@ class Publication(BaseModel):
 
     id: str
     title: str
+    # Retain source-neutral identity/provenance written by earlier releases.
+    # Opaque mappings preserve metadata unknown to this compatibility reader.
+    schema_version: int = 1
+    identifiers: list[dict[str, Any]] = Field(default_factory=list)
+    source_records: list[dict[str, Any]] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    source_keys: list[str] = Field(default_factory=list)
     # OpenAlex work type: "article", "preprint", "software", "dataset", ...
     # Not every work is a paper (e.g. a software release archived on Zenodo),
     # and the code_links stage treats those differently.
@@ -72,6 +80,7 @@ class Publication(BaseModel):
     openalex_url: str | None = None
     pdf_urls: list[str] = Field(default_factory=list)
     abstract: str | None = None
+    abstract_provenance: str | None = None
     full_text: str | None = None
     department_ids: list[str] = Field(default_factory=list)
     mentions_links: list[MentionsLink] = Field(default_factory=list)

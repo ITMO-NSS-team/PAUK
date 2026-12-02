@@ -173,7 +173,7 @@ def _add_gui_parsers(sub: argparse._SubParsersAction) -> None:
 
 
 def _add_versions_parsers(sub: argparse._SubParsersAction) -> None:
-    """Register `versions report` (journal only) and `versions link` (IS_VERSION edges)."""
+    """Register version reports, links, and source-based splits of legacy folds."""
     p = sub.add_parser("versions")
     versions_sub = p.add_subparsers(dest="versions_command", required=True)
     p = versions_sub.add_parser("report", help="report candidate version pairs the dedup stage did not catch")
@@ -182,6 +182,17 @@ def _add_versions_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--llm", action="store_true",
                    help="ask the LLM about MEDIUM_FUZZY pairs no earlier run asked about")
     p.add_argument("--force", action="store_true", help="with --llm: ask again about every MEDIUM_FUZZY pair")
+    p = versions_sub.add_parser(
+        "split", help="restore legacy PublicationVersion records with distinct DOIs as separate nodes",
+        description="Rebuild legacy folded publications from MongoDB raw sources. "
+        "Dry run by default; --apply rebuilds prepared data and graph edges and may download PDFs or call an LLM.",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="rebuild and write prepared rows and graph nodes")
+    mode.add_argument("--dry-run", dest="apply", action="store_false", help="only validate and report (default)")
+    p.set_defaults(apply=False)
+    p.add_argument("--from-report", type=Path, help="repair or resume the pairs in this JSON report")
+    p.add_argument("--report", type=Path, help="output JSON report (default: data_dir/reports/split-publication-versions.json)")
 
 
 def _add_reports_parsers(sub: argparse._SubParsersAction) -> None:
@@ -312,6 +323,22 @@ def _cmd_gui(args, parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_versions(args) -> None:
+    if args.versions_command == "split":
+        from pauk.graph.version_split import run_version_split
+
+        try:
+            with _mongo_db() as db:
+                result = run_version_split(
+                    settings, db, apply=args.apply, from_report=args.from_report, report_path=args.report,
+                )
+        except ServerSelectionTimeoutError:
+            raise SystemExit("versions split requires MongoDB with the original raw/prepared data; cannot connect") from None
+        except (OSError, ValueError) as error:
+            raise SystemExit(str(error)) from None
+        _log_result("versions split", None, result)
+        if result["split_failed"]:
+            raise SystemExit("some publication families could not be rebuilt; see the split report")
+        return
     if args.versions_command == "link":
         from pauk.graph.version_link import run_version_link
 
@@ -385,11 +412,13 @@ def _interrupt_on_termination() -> None:
             signal.signal(received, interrupt)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     configure_logging(args.verbose)
-    if args.command in _LLM_COMMANDS:
+    if args.command in _LLM_COMMANDS or (
+        args.command == "versions" and args.versions_command == "split" and args.apply
+    ):
         _interrupt_on_termination()
     try:
         _dispatch(args, parser)

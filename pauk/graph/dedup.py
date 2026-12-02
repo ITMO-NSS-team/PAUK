@@ -13,13 +13,14 @@ from datetime import date
 
 from pymongo.database import Database
 
-from pauk.aliases import MergeAliasConflict
+from pauk.aliases import MergeAliasConflict, flatten_merges
 from pauk.graph.person_resolution import DEFAULT_POLICY, MODEL_FEATURES, ResolverPolicy, _normalize_orcid
 from pauk.graph.person_resolution_model import LogisticModel, load_logistic_model
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.models import Authorship, Person
 from pauk.pipeline.normalize import _merge_person
+from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.author_names import RussianNamesCatalog, catalog_path
@@ -32,10 +33,11 @@ from pauk.pipeline.stages.dedup import (
     _union,
     plan_person_merges,
     publication_buckets,
+    publication_merge_plan,
     staff_identities,
 )
 from pauk.settings import Settings
-from pauk.storage import review
+from pauk.storage import PreparedStore, review
 from pauk.storage.atomic import AtomicWriter
 from pauk.urls import normalize_repo_url
 
@@ -157,14 +159,8 @@ def collect_raw_orcids(mongo_db: Database) -> dict[str, str | None]:
     The latest record for each author wins. Graph ORCIDs may originate from an
     ambiguous Crossref surname match and are not authoritative here.
     """
-    orcids: dict[str, str | None] = {}
     cursor = mongo_db.raw.find({"source": "openalex_authors"}).sort("fetched_at", 1)
-    for envelope in cursor:
-        payload = envelope.get("payload") or {}
-        author_id = (payload.get("id") or "").rstrip("/").rsplit("/", 1)[-1]
-        if author_id:
-            orcids[author_id] = _normalize_orcid(payload.get("orcid")) or None
-    return orcids
+    return {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_author_orcids(cursor).items()}
 
 
 def dedup_graph_persons(
@@ -176,6 +172,7 @@ def dedup_graph_persons(
     models=None,
     policy: ResolverPolicy = DEFAULT_POLICY,
     logreg_model: LogisticModel | None = None,
+    mongo_db: Database | None = None,
 ) -> tuple[int, list[dict]]:
     """Fold duplicate Person nodes across all published groups.
 
@@ -192,6 +189,8 @@ def dedup_graph_persons(
             no database.
         chosen: Catalog records people picked for the names the catalog
             cannot tell apart, read by the caller for the same reason.
+        mongo_db: Optional source of prepared identity metadata that is not
+            published as graph properties; reads are global point lookups.
 
     Returns:
         (removed, report): the number of folded nodes and the review
@@ -201,7 +200,8 @@ def dedup_graph_persons(
     people = [
         Person(
             id=row["id"],
-            openalex_id=row.get("openalex_id") or row["id"],
+            openalex_id=row.get("openalex_id"),
+            identifiers=list(row.get("identifiers") or []),
             is_itmo=bool(row.get("is_itmo")),
             name_raw=row.get("name_raw"),
             name_variants=list(row.get("name_variants") or []),
@@ -223,7 +223,22 @@ def dedup_graph_persons(
         )
         for row in client.fetch_persons_for_dedup()
     ]
-    trusted_orcid = {person.id: raw_orcids.get(person.id, person.orcid) for person in people}
+    if mongo_db is not None:
+        by_reference: dict[str, list[Person]] = defaultdict(list)
+        for person in people:
+            for reference in (person.id, *person.merged_ids):
+                by_reference[reference].append(person)
+        prepared = PreparedStore(mongo_db, "__graph__")
+        for source in prepared.get_models("persons", by_reference, Person, include_merged=True):
+            for reference in (source.id, *source.merged_ids):
+                for person in by_reference.get(reference, []):
+                    person.identifiers.extend(
+                        {"scheme": "openalex", "value": identifier} for identifier in person_openalex_ids(source)
+                    )
+    raw_orcids = {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_orcids.items()}
+    trusted_orcid = {
+        person.id: _normalize_orcid(trusted_person_orcid(person, raw_orcids)) or None for person in people
+    }
     planner = plan_person_merges_resolved if models is not None else plan_person_merges
     options = (
         {"models": models, "policy": policy, "decisions": decisions, "logreg_model": logreg_model}
@@ -257,10 +272,15 @@ def dedup_graph_persons(
         # These Person objects are projections for matching, not full graph
         # records. Serializing their defaults would erase fields never read.
         # The fold below merges the complete stored properties transactionally.
-        canonical_nodes.append((canonical.id, {
-            "name_variants": canonical.name_variants,
-            "merged_ids": canonical.merged_ids,
-        }))
+        canonical_nodes.append(
+            (
+                canonical.id,
+                {
+                    "name_variants": canonical.name_variants,
+                    "merged_ids": canonical.merged_ids,
+                },
+            )
+        )
 
     for chunk in chunked(canonical_nodes):
         client.upsert_person_nodes_batch(chunk)
@@ -270,13 +290,13 @@ def dedup_graph_persons(
     return removed, report
 
 
-def dedup_graph_publications(client) -> tuple[int, list[dict]]:
+def dedup_graph_publications(client, mongo_db: Database | None = None) -> tuple[int, list[dict]]:
     """Fold duplicate Publication nodes across all published groups.
 
-    Same evidence and representative ranking as the per-group stage:
-    records sharing a DOI or non-placeholder title are one work; an article
-    wins over other types, which win over a preprint, then date and author
-    count break ties.
+    Shared DOI or compatible DOI-less title evidence follows the per-group
+    rules, including saved duplicate refusals. Distinct DOI versions stay
+    separate. Durable alias owners outrank reintroduced aliases; otherwise
+    article status, date and author count determine the representative.
     """
     rows = client.fetch_publications_for_dedup()
     by_id = {row["id"]: row for row in rows}
@@ -286,21 +306,40 @@ def dedup_graph_publications(client) -> tuple[int, list[dict]]:
         lambda row: title if (title := _norm(row.get("title"))) not in PLACEHOLDER_TITLES else None,
     )
     pairs, pair_rules = _bucket_pairs((rule, [row["id"] for row in bucket]) for rule, bucket in buckets)
+    historical = [(alias, row["id"]) for row in rows for alias in row.get("merged_ids") or []]
+    aliases = dict(flatten_merges(historical, label="Publication"))
+    answers = (review.decisions(mongo_db, aliases, kinds=(review.PUBLICATION,))
+               if mongo_db is not None else {})
+    pair_rules.update(
+        {
+            members: "manual"
+            for members, verdict in answers.items()
+            if verdict == review.SAME and members <= by_id.keys()
+        }
+    )
+    plan = publication_merge_plan(
+        by_id,
+        pairs,
+        historical,
+        lambda identifier: _publication_rank_key(
+            by_id[identifier].get("type"),
+            _ordinal(by_id[identifier].get("publication_date")),
+            by_id[identifier].get("author_count") or 0,
+            identifier,
+        ),
+        answers,
+        doi_of=lambda identifier: _norm_doi(by_id[identifier].get("doi")),
+    )
+    planned: dict[str, list[str]] = defaultdict(list)
+    for duplicate, canonical in plan:
+        planned[canonical].append(duplicate)
 
     merges: list[tuple[str, str]] = []
     canonical_updates: list[tuple[str, dict]] = []
     report: list[dict] = []
-    for members in _grouped(pairs):
-        ranked = sorted(
-            (by_id[member] for member in members),
-            key=lambda row: _publication_rank_key(
-                row.get("type"),
-                _ordinal(row.get("publication_date")),
-                row.get("author_count") or 0,
-                row["id"],
-            ),
-        )
-        canonical, duplicates = ranked[0], ranked[1:]
+    for canonical_id, duplicate_ids in planned.items():
+        canonical = by_id[canonical_id]
+        duplicates = [by_id[identifier] for identifier in duplicate_ids]
         merged_ids = list(canonical.get("merged_ids") or [])
         for duplicate in duplicates:
             logger.debug(
@@ -466,8 +505,9 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
                     merge_from=config.person_resolution_merge_from,
                 ),
                 logreg_model=logreg_model,
+                mongo_db=mongo_db,
             )
-            publications_removed, publication_report = dedup_graph_publications(client)
+            publications_removed, publication_report = dedup_graph_publications(client, mongo_db)
             repositories_removed, repository_report = dedup_graph_repositories(client)
 
         report = [

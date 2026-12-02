@@ -62,8 +62,8 @@ def apply_pending_version_repair_locked(
             reopen=intent["mode"] == "reopen",
             previous=previous,
         )
-        if done == "version_missing" and source.get("active") and source.get("op") == "link":
-            raise NotFound("a manually claimed version endpoint is missing")
+        if done == "version_missing":
+            raise NotFound("a version endpoint is missing")
         acknowledged = version_repair.ack(db, collection_name, document_id, token)
     except Exception as error:
         if defer_on_error:

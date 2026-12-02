@@ -3,6 +3,7 @@ import type { RepoDetail } from "../src/contracts/graph";
 import {
   assertGraphData,
   buildPublicationEdgeIndex,
+  buildPublicationVersionIndex,
   edgePairKey,
   grantIndex,
   toCsv,
@@ -67,6 +68,26 @@ describe("publication edge index", () => {
       s: "P1", t: "P4", w: 0, hasSharedAuthors: false, versionEdges: [{ s: "P4", t: "P1" }],
     });
     expect(JSON.stringify(data)).toBe(before);
+  });
+});
+
+describe("publication version index", () => {
+  it("indexes both ends without reversing directed records or duplicating them", async () => {
+    const first = { s: "P2", t: "P1", bucket: "PREPRINT_PUBLISHED" };
+    const second = { s: "P1", t: "P3", bucket: "RU_EN_TRANSLATION" };
+    const data = {
+      ...(await loadSampleGraphData()),
+      version_edges: [first, second, first, { s: "P1", t: "P1" }],
+    };
+    const index = buildPublicationVersionIndex(data);
+    expect(index.get("P1")).toEqual([first, second]);
+    expect(index.get("P2")).toEqual([first]);
+    expect(index.get("P3")).toEqual([second]);
+    expect(index.get("unknown")).toBeUndefined();
+  });
+
+  it("accepts old datasets without a version collection", async () => {
+    expect(buildPublicationVersionIndex(await loadSampleGraphData()).size).toBe(0);
   });
 });
 

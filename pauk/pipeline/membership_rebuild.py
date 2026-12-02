@@ -276,6 +276,9 @@ def rebuild_from_global_sources(
             except (ValueError, TypeError, AttributeError):
                 complete = False
                 continue
+            if any(affiliation.ror is None for affiliation in affiliations):
+                complete = False
+                continue
             observed_at = source_observed_at(envelope["fetched_at"])
             previous = [row for row in person.membership_orcid_sources
                         if (row.source_person_id, row.source_id) == (owner, source_id)]

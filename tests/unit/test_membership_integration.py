@@ -300,7 +300,7 @@ class MembershipIntegrationTest(unittest.TestCase):
         self.prepared.write_models("persons", [person])
         graph = FakePanelGraph()
         load_prepared_rows(graph, {"persons.jsonl": [person.model_dump(mode="json")]})
-        result = self.profile_stage(orcid={})
+        result = self.profile_stage(orcid={"activities-summary": {"employments": {"affiliation-group": []}}})
         self.assertEqual(result.membership_evidence, [])
         self.assertEqual(result.name_raw, person.name_raw)
         self.assertEqual(result.email, person.email)

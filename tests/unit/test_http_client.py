@@ -4,6 +4,7 @@ from unittest import mock
 
 import requests
 
+from pauk.jobs.worker import Cancelled
 from pauk.sources.base import HttpClient, HttpRequestError
 from pauk.sources.github import GitHubClient
 
@@ -90,6 +91,60 @@ class GetTextTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertNotIn("SECRET123", message)
         self.assertIn("REDACTED", message)  # url-encoded as %5BREDACTED%5D by redact_url
+
+
+class CancellationWaitTest(unittest.TestCase):
+    def test_cancelled_before_request_never_sends_or_retries(self):
+        client = HttpClient(5)
+        client.session = _FakeSession([_Resp(200, text="unused")])
+        stopped = Cancelled("stop")
+        client.on_wait = mock.Mock(side_effect=stopped)
+        with mock.patch("pauk.sources.base.time.sleep") as sleep, self.assertRaises(Cancelled) as caught:
+            client.get_text("https://example.org/page")
+        self.assertIs(caught.exception, stopped)
+        self.assertEqual(client.session.calls, 0)
+        sleep.assert_not_called()
+
+    def test_retry_after_and_network_backoff_stop_after_one_wait_slice(self):
+        for failure in (_Resp(503, headers={"Retry-After": "3600"}), requests.ConnectionError("offline")):
+            with self.subTest(failure=failure):
+                client = HttpClient(5)
+                client.session = _FakeSession([failure, _Resp(200, text="unused")])
+                stopped = Cancelled("stop during wait")
+                cancelled = [False]
+
+                def report(cancelled=cancelled, stopped=stopped):
+                    if cancelled[0]:
+                        raise stopped
+
+                def wait(_seconds, cancelled=cancelled):
+                    cancelled[0] = True
+
+                client.on_wait = report
+                with mock.patch("pauk.sources.base.time.sleep", side_effect=wait) as sleep, self.assertRaises(Cancelled) as caught:
+                    client.get_text("https://example.org/page")
+                self.assertIs(caught.exception, stopped)
+                self.assertEqual(client.session.calls, 1)
+                self.assertEqual(len(sleep.call_args_list), 1)
+                self.assertLessEqual(sleep.call_args.args[0], 1.0)
+
+    def test_successful_wait_reports_each_second_without_catchup_retries(self):
+        client = HttpClient(5)
+        client.session = _FakeSession([_Resp(503, headers={"Retry-After": "3"}), _Resp(200, text="ok")])
+        clock = [100.0]
+        reports = []
+        client.on_wait = lambda: reports.append(clock[0])
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        with mock.patch("pauk.sources.base.time.monotonic", side_effect=lambda: clock[0]), mock.patch(
+            "pauk.sources.base.time.sleep", side_effect=wait,
+        ) as sleep:
+            self.assertEqual(client.get_text("https://example.org/page"), "ok")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 1.0, 1.0])
+        self.assertTrue({100.0, 101.0, 102.0, 103.0} <= set(reports))
+        self.assertEqual(client.session.calls, 2)
 
 
 class WaitLogTest(unittest.TestCase):

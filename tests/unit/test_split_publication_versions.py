@@ -1,12 +1,6 @@
-"""The repair that takes apart publications folded on a title under two DOIs.
+"""Source-based repair of legacy PublicationVersion records with distinct DOIs."""
 
-Loaded from scripts/ by path: the directory is a collection of operator
-tools, not an importable package.
-"""
-
-import importlib.util
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +9,7 @@ from unittest.mock import patch
 import mongomock
 import pymupdf
 
+from pauk.graph import version_split as split
 from pauk.graph.overrides import LINK, record_relationship_override
 from pauk.models import CodeLink, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
@@ -23,12 +18,6 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
 from tests.bench.mocks import RecordingNeo4jClient
-
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "split_publication_versions.py"
-_spec = importlib.util.spec_from_file_location("split_publication_versions", SCRIPT)
-split = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = split
-_spec.loader.exec_module(split)
 
 TITLE = "Deep learning for spider web classification"
 
@@ -56,13 +45,19 @@ class PlanSplitsTest(unittest.TestCase):
     def test_same_doi_or_no_doi_stays_folded(self):
         self.assertEqual(self.plan(entry("W1", "https://doi.org/10.3390/S1"), entry("W3", None)), [])
 
-    def test_a_pair_the_rules_drop_stays_folded(self):
-        self.assertEqual(self.plan(entry("W1", "10.1/x", title="Introduction"),
-                                   raw={"W1": ({}, "q1")}), [])
+    def test_distinct_doi_is_split_even_without_a_version_candidate_bucket(self):
+        (found,) = self.plan(entry("W1", "10.1/x", title="Introduction"), raw={"W1": ({}, "q1")})
+        self.assertEqual(found["id"], "W1")
+        self.assertIsNone(found["bucket"])
 
-    def test_a_record_without_raw_stays_folded(self):
-        # Its ledger entry is the last copy: nothing could rebuild it.
-        self.assertEqual(self.plan(entry("W1", "10.48550/arxiv.1", "P1", "P2")), [])
+    def test_missing_raw_is_reported_for_preflight_instead_of_silently_skipped(self):
+        (found,) = self.plan(entry("W1", "10.48550/arxiv.1", "P1", "P2"))
+        self.assertEqual(found["id"], "W1")
+        self.assertEqual(found["groups"], [])
+
+    def test_serialized_merged_ids_are_rejected_instead_of_iterating_characters(self):
+        with self.assertRaisesRegex(split.CannotRebuild, "merged_ids must be an array"):
+            split.plan_splits(self.canonical, [entry("W1", "10.1/x")], "['W1']", lambda _: None)
 
     def test_without_the_survivors_own_entry_no_authorship_is_taken(self):
         (found,) = split.plan_splits(
@@ -83,6 +78,7 @@ class ApplyTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.report_path = Path(folder.name) / "report.json"
+        self.config = Settings(data_dir=self.report_path.parent, pdf_crawler_url="")
         static = self.report_path.parent / "static"
         static.mkdir()
         (static / "departments.jsonl").write_text("\n".join(json.dumps({
@@ -94,7 +90,7 @@ class ApplyTest(unittest.TestCase):
         self.raw = RawStore(self.db, "old")
         self.prepared = PreparedStore(self.db, "old")
         self.report = {"mongo": [{"survivor": "W2", "id": "W1"}],
-                       "graph": [{"survivor": "W2", "id": "W1"}]}
+                       "graph": [{"survivor": "W2", "id": "W1"}], "source_db": self.db.name}
 
     def add_work(self, work_id, doi, author, links, *, preprint=False):
         url = f"https://example.org/{work_id}.pdf"
@@ -162,10 +158,10 @@ class ApplyTest(unittest.TestCase):
 
     def repair(self, *, already_split, fail_graph=False):
         pdfs = self.seed(already_split)
-        config = Settings(data_dir=self.report_path.parent, pdf_crawler_url="")
+        config = self.config
         cache = PdfStore(self.db, config.pdf_dir)
         cache.save("W2", pdfs["https://example.org/W1.pdf"])
-        with patch.object(split, "settings", config), patch(
+        with patch(
             "pauk.pipeline.stages.code_links.HttpClient"
         ) as http, patch("pauk.pipeline.stages.link_relevance.llm_client") as llm:
             http.return_value.get_bytes.side_effect = lambda url, **kwargs: pdfs[url]
@@ -175,10 +171,17 @@ class ApplyTest(unittest.TestCase):
             llm.return_value.last_usage = None
             if fail_graph:
                 with patch.object(split, "apply_graph_repair", side_effect=RuntimeError("Neo4j down")):
-                    self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 1)
+                    self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path, self.config), 1)
                 self.assertEqual(self.report["progress"]["W2"]["status"], "prepared")
                 self.report = json.loads(self.report_path.read_text())
-            self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 0)
+            source = self.report_path.with_name("plan.json")
+            source.write_text(json.dumps(self.report))
+            with patch.object(split, "audited_client", return_value=self.graph):
+                result = split.run_version_split(
+                    config, self.db, apply=True, from_report=source, report_path=self.report_path,
+                )
+            self.assertEqual((result["split_completed"], result["split_failed"]), (1, 0))
+            self.report = json.loads(self.report_path.read_text())
             self.assertEqual(http.return_value.get_bytes.call_count, 3)
         self.assertEqual(self.report["progress"]["W2"]["status"], "done")
         self.assertEqual(cache.read("W2"), pdfs["https://example.org/W2.pdf"])
@@ -212,7 +215,7 @@ class ApplyTest(unittest.TestCase):
     def test_missing_source_keeps_the_original_fold_and_repository_claim(self):
         self.seed(already_split=False)
         self.db.raw.delete_one({"payload.id": "https://openalex.org/W9"})
-        self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 1)
+        self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path, self.config), 1)
         self.assertIn("W9", self.report["progress"]["W2"]["error"])
         self.assertEqual(self.db.publications.find_one("W2")["merged_ids"], ["W1", "W9"])
         self.assertEqual(self.db.repositories.find_one("github_lab_preprint")["publication_ids"], ["W2", "W7"])
@@ -221,7 +224,7 @@ class ApplyTest(unittest.TestCase):
         self.repair(already_split=True, fail_graph=True)
         self.assert_rebuilt()
         before = self.db.publications.find_one("W2")["_version"]
-        self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 0)
+        self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path, self.config), 0)
         self.assertEqual(self.db.publications.find_one("W2")["_version"], before)
 
 

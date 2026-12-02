@@ -41,10 +41,10 @@ from hashlib import sha256
 from itertools import combinations
 from uuid import uuid4
 
+from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from pauk.pair_rows import latest_pair_rows
 from pauk.storage import version_repair
 
 logger = logging.getLogger(__name__)
@@ -59,8 +59,10 @@ GITHUB = "github_person"
 STAFF = "staff_record"
 #: Two publications linked as versions of one work.
 PUB_VERSION = "publication_version"
+#: Historical duplicate-identity decisions, never publication-version relations.
+PUBLICATION = "publication_pair"
 ALIAS = "person_alias_conflict"
-KINDS = (PAIR, GROUP, GITHUB, STAFF, PUB_VERSION, ALIAS)
+KINDS = (PAIR, GROUP, GITHUB, STAFF, PUB_VERSION, PUBLICATION, ALIAS)
 
 #: What the merge rules read: the kinds that pair two records of one person.
 PERSON_KINDS = (PAIR, GROUP)
@@ -89,6 +91,23 @@ def _now() -> datetime:
     """
     moment = datetime.now(UTC)
     return moment.replace(microsecond=moment.microsecond // 1000 * 1000)
+
+
+def _next_version_event_order(db: Database) -> int:
+    """Order human version events across alias rows, independently of clock precision.
+
+    Allocation is the ordering point, not a later document write. A delayed
+    answer therefore cannot supersede a withdrawal or a genuinely newer answer.
+    Gaps after failed writes are harmless; evidence refreshes never allocate.
+    """
+    collection = db["review_event_counters"]
+    query = {"_id": PUB_VERSION}
+    update = {"$inc": {"value": 1}}
+    try:
+        row = collection.find_one_and_update(query, update, upsert=True, return_document=ReturnDocument.AFTER)
+    except DuplicateKeyError:
+        row = collection.find_one_and_update(query, update, return_document=ReturnDocument.AFTER)
+    return row["value"]
 
 
 def question_id(kind: str, members: list[str]) -> str:
@@ -441,7 +460,19 @@ def _write_answer(db: Database, key: str, update: dict, *, dispute_token: str = 
         update["$set"]["acknowledged_dispute_token"] = dispute_token
     else:
         update["$unset"]["acknowledged_dispute_token"] = ""
-    result = db[COLLECTION].update_one(query, update, upsert=not bool(dispute_token))
+    order = update["$set"].get("version_decided_order")
+    if order is not None:
+        query.update(
+            {field: {"$not": {"$gte": order}} for field in ("version_decided_order", "version_withdrawn_order")}
+        )
+    try:
+        result = db[COLLECTION].update_one(query, update, upsert=not bool(dispute_token))
+    except DuplicateKeyError:
+        if order is None:
+            raise
+        result = db[COLLECTION].update_one(query, update)
+    if order is not None and not result.matched_count and result.upserted_id is None:
+        raise ReviewError("вопрос уже изменён более новым решением; откройте его заново")
     if dispute_token and not result.matched_count:
         current = db[COLLECTION].find_one({"_id": key}) or {}
         if (not current.get("disputed_at") and current.get("acknowledged_dispute_token") == dispute_token
@@ -530,23 +561,40 @@ def record_verdict(db: Database, kind: str, members: list[str], verdict: str,
                           "choosing one; see record_account_choice")
     key = question_id(kind, members)
     moment = _now()
-    version_changes = ({"write_id": uuid4().hex,
-                        version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="current")}
-                       if kind == PUB_VERSION else {})
+    version_changes = (
+        {
+            "write_id": uuid4().hex,
+            "version_decided_order": _next_version_event_order(db),
+            version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="current"),
+        }
+        if kind == PUB_VERSION
+        else {}
+    )
     _write_answer(
-        db, key,
-        {"$set": {"verdict": verdict, "actor": actor, "note": note,
-                  "decided_at": moment, **version_changes},
-         # An answer settles what a skip postponed and what the rules disputed.
-         "$unset": {"skipped_at": "", "skipped_by": "",
-                    # A binary answer replaces a choice made from an older form.
-                    "chosen": "",
-                    "auto_resolved_at": "", "auto_resolution": ""},
-         "$setOnInsert": {"kind": kind, "members": sorted(set(members)),
-                          # A pair answered before any run held it has no evidence.
-                          "evidence": {"names": names} if names else {},
-                          "seen_at": moment, "source": STAGE}},
-        dispute_token=dispute_token)
+        db,
+        key,
+        {
+            "$set": {"verdict": verdict, "actor": actor, "note": note, "decided_at": moment, **version_changes},
+            # An answer settles what a skip postponed and what the rules disputed.
+            "$unset": {
+                "skipped_at": "",
+                "skipped_by": "",
+                # A binary answer replaces a choice made from an older form.
+                "chosen": "",
+                "auto_resolved_at": "",
+                "auto_resolution": "",
+            },
+            "$setOnInsert": {
+                "kind": kind,
+                "members": sorted(set(members)),
+                # A pair answered before any run held it has no evidence.
+                "evidence": {"names": names} if names else {},
+                "seen_at": moment,
+                "source": STAGE,
+            },
+        },
+        dispute_token=dispute_token,
+    )
     logger.info("review: %s answered %s by %s", key, verdict, actor)
     return db[COLLECTION].find_one({"_id": key})
 
@@ -561,10 +609,11 @@ def skip(db: Database, kind: str, members: list[str], actor: str = "unknown") ->
     """
     require_answerable(db, kind, members)
     changes = {"skipped_at": _now(), "skipped_by": actor}
+    query = {"_id": question_id(kind, members)}
     if kind == PUB_VERSION:
-        changes["write_id"] = uuid4().hex
-    result = db[COLLECTION].update_one(
-        {"_id": question_id(kind, members)}, {"$set": changes})
+        changes.update(write_id=uuid4().hex, version_skipped_order=_next_version_event_order(db))
+        query["version_skipped_order"] = {"$not": {"$gte": changes["version_skipped_order"]}}
+    result = db[COLLECTION].update_one(query, {"$set": changes})
     return result.matched_count > 0
 
 
@@ -659,8 +708,13 @@ def withdraw(db: Database, kind: str, members: list[str], *, actor: str = "unkno
         if asked is None:
             return False
         moment = _now()
-        changes = {"withdrawn_at": moment, "withdrawn_by": actor, "write_id": uuid4().hex,
-                   version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="reopen")}
+        changes = {
+            "withdrawn_at": moment,
+            "withdrawn_by": actor,
+            "write_id": uuid4().hex,
+            "version_withdrawn_order": _next_version_event_order(db),
+            version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="reopen"),
+        }
         if "verdict" in asked:
             changes["withdrawn_answer"] = {
                 field: asked[field] for field in ("verdict", "actor", "note", "decided_at") if field in asked
@@ -669,9 +723,24 @@ def withdraw(db: Database, kind: str, members: list[str], *, actor: str = "unkno
             changes[VERSION_RETIRED] = moment
         result = db[COLLECTION].update_one(
             _version_cas(asked),
-            {"$set": changes,
-             "$unset": dict.fromkeys(("verdict", "actor", "note", "decided_at", "applied_at", "chosen",
-                                      "skipped_at", "skipped_by", *DISPUTE_FIELDS, "acknowledged_dispute_token"), "")},
+            {
+                "$set": changes,
+                "$unset": dict.fromkeys(
+                    (
+                        "verdict",
+                        "actor",
+                        "note",
+                        "decided_at",
+                        "applied_at",
+                        "chosen",
+                        "skipped_at",
+                        "skipped_by",
+                        *DISPUTE_FIELDS,
+                        "acknowledged_dispute_token",
+                    ),
+                    "",
+                ),
+            },
         )
         return result.matched_count > 0
     if asked is not None and not (evidence.get("held_because") or evidence.get("bucket")):
@@ -918,22 +987,28 @@ def _version_has_human_state(row: dict) -> bool:
     return any(field in row for field in ("verdict", "skipped_at", *VERSION_WITHDRAWAL_FIELDS))
 
 
-def _version_human_event(row: dict) -> tuple[datetime | None, int]:
-    """Evidence observation never makes an old skip, answer or withdrawal newer."""
-    events = [(row.get("decided_at"), 2)] if "verdict" in row else []
+def _version_human_event(row: dict, *, include_skips: bool = True) -> tuple[int, datetime, int]:
+    """Rank durable human events, using timestamps only for pre-ordering legacy data.
+
+    Withdrawal wins ambiguous legacy timestamp ties rather than resurrecting
+    another alias's answer. A new answer has its own later durable order.
+    """
+    events = []
+    if row.get("verdict") in VERDICTS:
+        events.append((row.get("version_decided_order", 0), _utc_time(row.get("decided_at")), 1))
     if row.get("withdrawn_at") is not None:
-        events.append((row["withdrawn_at"], 1))
-    if "verdict" not in row and row.get("skipped_at") is not None:
-        events.append((row["skipped_at"], 0))
-    return max(events, key=lambda event: (_utc_time(event[0]), event[1])) if events else (None, -1)
+        events.append((row.get("version_withdrawn_order", 0), _utc_time(row["withdrawn_at"]), 2))
+    if include_skips and "verdict" not in row and row.get("skipped_at") is not None:
+        events.append((row.get("version_skipped_order", 0), _utc_time(row["skipped_at"]), 0))
+    return max(events) if events else (0, _utc_time(None), -1)
 
 
 def version_queue_state(rows: list[dict], aliases: dict[str, str] | None = None) -> dict[frozenset[str], dict]:
     """Select effective original questions, including retired reopen provenance.
 
-    A human action outranks a mere evidence refresh. Explicit answers and
-    withdrawals beat an equally old skip; current IDs and the original key
-    deterministically break other ties. No human state is copied between rows.
+    A human action outranks a mere evidence refresh. Durable event order resolves
+    same-millisecond alias actions; current IDs and the original key break legacy
+    ties. No human state is copied between rows.
     """
     aliases = aliases or {}
     found = {}
@@ -943,9 +1018,7 @@ def version_queue_state(rows: list[dict], aliases: dict[str, str] | None = None)
         pair = frozenset(aliases.get(member, member) for member in original)
         if len(pair) != 2:
             continue
-        event, explicit = _version_human_event(row)
-        rank = (_version_has_human_state(row), _utc_time(event), explicit,
-                original == pair, row["_id"])
+        rank = (_version_has_human_state(row), _version_human_event(row), original == pair, row["_id"])
         if pair not in ranks or rank > ranks[pair]:
             ranks[pair], found[pair] = rank, row
     found.update(_version_answer_rows(rows, aliases))
@@ -954,17 +1027,30 @@ def version_queue_state(rows: list[dict], aliases: dict[str, str] | None = None)
 
 def _version_answer_rows(rows: list[dict], aliases: dict[str, str] | None) -> dict[frozenset[str], dict]:
     """A skip postpones a question; unlike withdrawal it cannot revoke an answer."""
-    found = latest_pair_rows((row for row in rows if row.get("verdict") in VERDICTS), aliases,
-                             timestamp_field="decided_at")
-    withdrawn = latest_pair_rows((row for row in rows if "verdict" not in row and row.get("withdrawn_at")),
-                                 aliases, timestamp_field="withdrawn_at")
-    return {pair: row for pair, row in found.items()
-            if pair not in withdrawn or _utc_time(row.get("decided_at")) >= _utc_time(withdrawn[pair]["withdrawn_at"])}
+    aliases = aliases or {}
+    found = {}
+    ranks = {}
+    for row in rows:
+        event = _version_human_event(row, include_skips=False)
+        if event[2] == -1:
+            continue
+        original = frozenset(row["members"])
+        pair = frozenset(aliases.get(member, member) for member in original)
+        if len(pair) != 2:
+            continue
+        rank = (event, original == pair, row["_id"])
+        if pair not in ranks or rank > ranks[pair]:
+            ranks[pair], found[pair] = rank, row
+    return {pair: row for pair, row in found.items() if ranks[pair][0][2] == 1}
 
 
-def version_answers(db: Database, aliases: dict[str, str] | None = None,
-                    scope: tuple[set[str], set[str]] | None = None, *,
-                    snapshot: list[dict] | None = None) -> dict[frozenset[str], dict]:
+def version_answers(
+    db: Database,
+    aliases: dict[str, str] | None = None,
+    scope: tuple[set[str], set[str]] | None = None,
+    *,
+    snapshot: list[dict] | None = None,
+) -> dict[frozenset[str], dict]:
     """Resolve answers without letting an older alias answer outlive a newer withdrawal."""
     return _version_answer_rows(version_snapshot(db, scope) if snapshot is None else snapshot, aliases)
 

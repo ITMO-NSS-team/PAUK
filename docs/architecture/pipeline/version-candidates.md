@@ -135,8 +135,24 @@ case. There is no finite whitelist of measurement units: `5 mS` and `5 MS`,
 bare/composite units and chemical symbols must not become equal by casefolding.
 It does **not** use `_fold_title`: punctuation, numbers, negation and word order
 remain. Compatibility folding does not flatten `m²` to `m2`; semantic
-sub/superscript markup is not stripped as mere presentation. Only legal-fragment
-recognition and quality word counting ignore case; ordinary case-only abstract
+sub/superscript markup is not stripped as mere presentation. Raw OpenAlex
+abstract normalization also preserves superscripts/subscripts as explicit
+`^(...)` / `_(...)` markers, so ingest cannot turn `10<sup>3</sup>` into
+plain `103` before the acceptance check sees it. Fenced MathML retains its
+separators and child boundaries rather than flattening an ordered pair into
+an unseparated product.
+
+Automatic acceptance additionally requires `abstract_provenance` on both
+records: the current semantic-parser policy plus a hash of the exact text.
+An equal legacy string without that provenance stays held, because its
+scientific notation may already have been lost. Replaying the **same** raw
+observation with `normalize` regenerates its abstract even when its observation
+watermark is unchanged; an older observation cannot replace newer text.
+Republish the affected groups before running `versions link` to make the
+repaired abstracts and provenance available in Neo4j. A normal link run
+reevaluates previous automatic confirmations; human decisions are preserved.
+
+Only legal-fragment recognition and quality word counting ignore case; ordinary case-only abstract
 differences deliberately stay held, rather than claiming semantic equivalence.
 Only narrow known copyright, Creative Commons and missing-abstract fragments
 are removed before checking residual text. Unrecognized or differently worded
@@ -243,6 +259,10 @@ The repair intent is part of the source decision, not dependent on inserting a
 job afterwards. Version answers/withdrawals use the same protocol in review rows.
 Worker polling rediscovers due intents, dispatches existing VERSIONS jobs and
 acknowledges only the matching intent after graph **and** question success.
+Every planned `IS_VERSION` upsert must match all of its endpoints; a short
+write count fails projection before stale-edge deletion or question updates.
+The durable obligation remains pending for retry instead of being acknowledged
+when an endpoint disappears between reading and writing.
 Failures, lost job replies, cancellation and stale attempts retain the obligation
 with backoff; obsolete attempts cannot acknowledge a newer one. Explicit
 `current` versus `reopen` modes prevent undo repair from inheriting withdrawal
@@ -250,7 +270,12 @@ semantics. Legacy member-only jobs retain their earlier reopen default. Pending
 repairs remain visible/retryable on the manual-decisions page even without a
 worker; retrying the original undo form cannot withdraw a newer decision.
 
-Version review rows have opaque `write_id` mutation tokens. Full/scoped
+Version review rows have opaque `write_id` mutation tokens. Human answers,
+withdrawals and skips also receive a durable cross-row order from
+`review_event_counters`, independent of millisecond timestamps; evidence refresh
+never advances that order. New ordered actions outrank legacy timestamp-only
+rows, with withdrawal winning ambiguous legacy ties. Restore the counter with
+`review_pairs` and upgrade all writers together. Full/scoped
 reconciliation captures original rows before deriving answers and retires only
 snapshot-open rows whose token is unchanged. Same-millisecond answer/withdrawal
 ABA changes are therefore protected. Pending repair or withdrawal provenance
@@ -308,6 +333,7 @@ paid-for pair new again.
 ```
 pauk versions link [--llm] [--force]
 pauk versions report [--output <path>]
+pauk versions split [--apply | --dry-run] [--from-report <path>] [--report <path>]
 ```
 
 `link` takes the graph lock, like `pauk dedup graph`, and compares the
@@ -383,12 +409,25 @@ claims. The version ledger preserves bibliographic clues. The repair uses
 each record's raw OpenAlex response and attributable PDFs to recover its data.
 
 ```sh
-uv run python scripts/split_publication_versions.py
-uv run python scripts/split_publication_versions.py --from-report path/to/split-report.json --apply
+uv run pauk versions split --report data/reports/split-plan.json
+uv run pauk versions split --from-report data/reports/split-plan.json --apply
 ```
 
-Dry run reports the pairs and checks their raw sources. With `--apply`, the
-script stages each survivor and its versions in a temporary Mongo database
+`pauk/graph/version_split.py` owns this repair; the old
+`scripts/split_publication_versions.py` delegates to the same CLI command.
+A ledger record with a different nonempty DOI is restored independently of
+whether the version classifier recognizes a relationship. Same-DOI and DOI-less
+aliases remain folded. Restoring a node does not automatically accept an
+`IS_VERSION` edge.
+
+Dry run is the default (`--dry-run` is explicit). It reports the pairs and
+checks their raw sources, without external API calls or entity writes; it
+still takes operational locks and writes its report. Missing sources are
+reported as blocked families, not silently skipped as "nothing to split".
+Serialized non-array `merged_ids` cause an explicit data-validation error.
+A Neo4j dump without matching MongoDB raw data is not enough for reconstruction.
+
+With `--apply`, the command stages each survivor and its versions in a temporary Mongo database
 and a private PDF cache. It replaces the affected prepared rows with revision
 history, updates the PDF cache, and reconciles the publications' incident
 edges. It keeps repository claims outside the split and claims with separate
@@ -396,7 +435,12 @@ manual or imported evidence. The repair records per-family progress in a
 separate report when given `--from-report`. To resume after interruption, run
 the same command or pass the repair report as input from the same data
 directory. A failed reconstruction leaves its source rows available and
-reports which source or stage failed.
+reports which source or stage failed. Applying may download PDFs, query GitHub
+and invoke the configured link-relevance LLM; it is not an offline-only node
+copy. Back up both databases and stop other writers before applying. Run
+`pauk versions link` afterwards to discover links involving the restored nodes,
+then export a fresh snapshot and rebuild GUI data. Full options and exit behavior:
+[../cli.md](../cli.md#versions-link--versions-report--versions-split).
 
 ## Where this goes next
 

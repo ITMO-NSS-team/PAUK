@@ -106,6 +106,17 @@ class VersionEdgesTest(unittest.TestCase):
                     "version_pid": "P2", "pid": "P1", "status": "same", "confirmation_source": source,
                 }]), [{"s": "P2", "t": "P1"}])
 
+    def test_bucket_is_kept_without_review_metadata(self):
+        self.assertEqual(self._edges([{
+            "version_pid": "P2", "pid": "P1", "status": "same", "bucket": "PREPRINT_PUBLISHED",
+            "confirmation_source": "auto", "reviewer": "private", "llm_reason": "private reasoning",
+        }]), [{"s": "P2", "t": "P1", "bucket": "PREPRINT_PUBLISHED"}])
+        for bucket in (None, "", {"private": "note"}):
+            with self.subTest(bucket=bucket):
+                self.assertEqual(self._edges([{
+                    "version_pid": "P2", "pid": "P1", "status": "same", "bucket": bucket,
+                }]), [{"s": "P2", "t": "P1"}])
+
     def test_missing_table_is_compatible_with_old_snapshots(self):
         self.assertEqual(self._edges(), [])
 

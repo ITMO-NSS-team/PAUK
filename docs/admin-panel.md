@@ -327,6 +327,12 @@ be reconciled make it refuse rather than overwrite enrichment. Merges done by de
 and merges via `pauk admin merge` are not in the queue and cannot be undone
 from the panel.
 
+A person split saves its reconstruction in `person_split_checkpoints` before
+writing restored data. Retries resume that plan even if a returning node or
+some prepared rows already exist. The survivor keeps its graph fold marker
+until restored rows, graph edges and relevant manual overrides succeed. Newer
+conflicting edits or source ownership stop replay instead of being overwritten.
+
 ## Queue and cancellation
 
 Only one writer touches the graph at a time. Publish, dedup, publication

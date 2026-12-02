@@ -45,6 +45,25 @@ class QuestionIdTest(unittest.TestCase):
         self.assertEqual(key, "person_group:A1:A2:A3")
 
 
+class PublicationIdentityDecisionCompatibilityTest(unittest.TestCase):
+    def test_historical_duplicate_identity_decision_is_separate_from_versions(self):
+        db = mongomock.MongoClient().db
+        db.review_pairs.insert_one({
+            "_id": "publication_pair:W1:W2", "kind": "publication_pair",
+            "members": ["W1", "W2"], "verdict": "different",
+            "actor": "reviewer", "decided_at": datetime(2025, 1, 1, tzinfo=UTC),
+        })
+        aliases = {"W1": "canonical"}
+        self.assertEqual(review.question_id(review.PUBLICATION, ["W2", "W1"]), "publication_pair:W1:W2")
+        self.assertEqual(review.decisions(db, aliases, kinds=(review.PUBLICATION,)),
+                         {frozenset({"canonical", "W2"}): review.DIFFERENT})
+        self.assertEqual(review.decisions(db, aliases), {})
+        self.assertEqual(review.version_decisions(db, aliases), {})
+        row = review.record_verdict(db, review.PUBLICATION, ["W1", "W2"], review.SAME)
+        self.assertNotIn("version_repair", row)
+        self.assertEqual(review.version_decisions(db, aliases), {})
+
+
 class RecordHeldTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]

@@ -10,6 +10,7 @@ from pauk.pipeline.membership import (
     orcid_source_owner,
     refresh_orcid_membership,
 )
+from pauk.pipeline.person_identity import person_openalex_id
 from pauk.redaction import redact_text
 from pauk.sources import OpenAlexClient
 from pauk.sources.crossref import CrossrefClient
@@ -109,15 +110,22 @@ def _orcid_other_names(record: dict, known: list[str]) -> list[str]:
 
 def _orcid_affiliations(record: dict) -> list[Affiliation]:
     """Employments the author listed on their own ORCID profile."""
-    employments = ((record.get("activities-summary") or {}).get("employments") or {})
+    activities = record.get("activities-summary")
+    employments = activities.get("employments") if isinstance(activities, dict) else None
+    groups = employments.get("affiliation-group") if isinstance(employments, dict) else None
+    if not isinstance(groups, list):
+        raise ValueError("ORCID employments are missing or malformed")
     affiliations = []
-    for group in employments.get("affiliation-group") or []:
-        for summary in group.get("summaries") or []:
-            employment = summary.get("employment-summary") or {}
-            organization = employment.get("organization") or {}
-            name = organization.get("name")
-            if not name:
-                continue
+    for group in groups:
+        summaries = group.get("summaries") if isinstance(group, dict) else None
+        if not isinstance(summaries, list) or not summaries:
+            raise ValueError("ORCID employment group has no summaries")
+        for summary in summaries:
+            employment = summary.get("employment-summary") if isinstance(summary, dict) else None
+            organization = employment.get("organization") if isinstance(employment, dict) else None
+            name = organization.get("name") if isinstance(organization, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("ORCID employment has no organization name")
             disambiguated = organization.get("disambiguated-organization") or {}
             ror = None
             if (disambiguated.get("disambiguation-source") or "").upper() == "ROR":
@@ -245,26 +253,28 @@ class PersonsStage(EnrichmentStage):
                     status=ProcessingStatus.NOT_APPLICABLE, request_key="", attempts=self._next_attempt(state),
                     finished_at=datetime.now(UTC), result_count=0)
             else:
-                try:
-                    payload = crossref.get_work(publication.doi)
-                    self.raw.append("crossref", payload, {"doi": publication.doi})
-                    matches_count = 0
-                    for author in payload.get("message", {}).get("author", []):
-                        family = (author.get("family") or "").casefold()
-                        orcid = (author.get("ORCID") or "").rstrip("/").split("/")[-1] or None
-                        matches = [p for p in authors if p.name_raw and p.name_raw.split()[-1].casefold() == family]
-                        if orcid and len(matches) == 1 and not matches[0].orcid:
-                            matches[0].orcid = orcid
-                            extend_owner_sources(matches[0], orcid_source_owner(matches[0], orcid), orcid_id=orcid)
-                            matches_count += 1
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.COMPLETED if matches_count else ProcessingStatus.COMPLETED_EMPTY,
-                        request_key=key, attempts=self._next_attempt(state), finished_at=datetime.now(UTC),
-                        result_count=matches_count)
-                except Exception as exc:
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.FAILED, request_key=key, attempts=self._next_attempt(state),
-                        finished_at=datetime.now(UTC), error=redact_text(exc))
+                with self.request_window(crossref, label="Crossref: finding author ORCIDs",
+                                         done=crossref_changed, total=len(by_publication)):
+                    try:
+                        payload = crossref.get_work(publication.doi)
+                        self.raw.append("crossref", payload, {"doi": publication.doi})
+                        matches_count = 0
+                        for author in payload.get("message", {}).get("author", []):
+                            family = (author.get("family") or "").casefold()
+                            orcid = (author.get("ORCID") or "").rstrip("/").split("/")[-1] or None
+                            matches = [p for p in authors if p.name_raw and p.name_raw.split()[-1].casefold() == family]
+                            if orcid and len(matches) == 1 and not matches[0].orcid:
+                                matches[0].orcid = orcid
+                                extend_owner_sources(matches[0], orcid_source_owner(matches[0], orcid), orcid_id=orcid)
+                                matches_count += 1
+                        publication.processing[self.crossref_name] = ProcessingState(
+                            status=ProcessingStatus.COMPLETED if matches_count else ProcessingStatus.COMPLETED_EMPTY,
+                            request_key=key, attempts=self._next_attempt(state), finished_at=datetime.now(UTC),
+                            result_count=matches_count)
+                    except Exception as exc:
+                        publication.processing[self.crossref_name] = ProcessingState(
+                            status=ProcessingStatus.FAILED, request_key=key, attempts=self._next_attempt(state),
+                            finished_at=datetime.now(UTC), error=redact_text(exc))
             self.prepared.upsert_models("publications", [publication])
             self.prepared.upsert_models("persons", authors)
             crossref_changed += 1
@@ -277,7 +287,9 @@ class PersonsStage(EnrichmentStage):
             for source, request in ((self.openalex_name, openalex), (self.orcid_name, orcid)):
                 # OpenAlex can supply an ORCID, so calculate the second key
                 # after the first source has completed rather than up front.
-                key = person.openalex_id or "" if source == self.openalex_name else person.orcid or ""
+                key = (person_openalex_id(person) or "") if source == self.openalex_name else person.orcid or ""
+                if source == self.openalex_name and key:
+                    person.openalex_id = key
                 state = person.processing.get(source)
                 if not self._needs_source(state, key):
                     continue
@@ -285,51 +297,60 @@ class PersonsStage(EnrichmentStage):
                     person.processing[source] = ProcessingState(status=ProcessingStatus.NOT_APPLICABLE, request_key="",
                         attempts=self._next_attempt(state), finished_at=datetime.now(UTC), result_count=0)
                 else:
-                    try:
-                        if source == self.openalex_name:
-                            payload = request.get_author(key)
-                            self.raw.append("openalex_authors", payload, {"author_id": key})
-                            person.name_raw = payload.get("display_name") or person.name_raw
-                            person.name_variants = list(dict.fromkeys([*person.name_variants,
-                                                                       *(payload.get("display_name_alternatives") or [])]))
-                            person.orcid = person.orcid or ((payload.get("orcid") or "").rstrip("/").split("/")[-1] or None)
-                            extend_owner_sources(person, orcid_source_owner(person, person.orcid or ""),
-                                                 orcid_id=person.orcid)
-                            person.affiliations = _merge_affiliations(person.affiliations, _openalex_affiliations(payload))
-                        else:
-                            payload = request.get_record(key)
-                            observed_at = self.raw.append("orcid", payload, {"orcid": key})
-                            emails = (((payload.get("person") or {}).get("emails") or {}).get("email") or [])
-                            # Every address ORCID lists is kept: a third of the
-                            # people who list any list more than one, and the
-                            # matcher recognises an account by whichever it used.
-                            stated = [item["email"].strip().lower() for item in emails if item.get("email")]
-                            person.emails = sorted(set(person.emails) | set(stated))
-                            if not person.email and stated:
-                                person.email = stated[0]
-                            # Names the author publishes under besides the one
-                            # ORCID shows: a credit name they prefer, and the
-                            # spellings they registered themselves. A commit
-                            # signed "Dangana, RS" is only recognisable through
-                            # these.
-                            person.other_names = _orcid_other_names(payload, person.other_names)
-                            for field, url in _orcid_profiles(payload).items():
-                                value = _github_login(url) if field == "github" else url
-                                if value and not getattr(person, field):
-                                    setattr(person, field, value)
-                                if (field == "github" and value and person.github_match
-                                        and person.github and value.casefold() == person.github.casefold()):
-                                    # ORCID now confirms this independently of account matching.
-                                    person.github_match.github = None
-                            refresh_orcid_membership(
-                                person, _orcid_affiliations(payload), orcid_source_owner(person, key), key,
-                                observed_at=observed_at,
-                            )
-                        person.processing[source] = ProcessingState(status=ProcessingStatus.COMPLETED, request_key=key,
-                            attempts=self._next_attempt(state), finished_at=datetime.now(UTC))
-                    except Exception as exc:
-                        person.processing[source] = ProcessingState(status=ProcessingStatus.FAILED, request_key=key,
-                            attempts=self._next_attempt(state), finished_at=datetime.now(UTC), error=redact_text(exc))
+                    with self.request_window(request, label=f"Authors: {source}",
+                                             done=changed, total=2 * len(eligible_people)):
+                        try:
+                            if source == self.openalex_name:
+                                payload = request.get_author(key)
+                                self.raw.append("openalex_authors", payload, {"author_id": key})
+                                person.name_raw = payload.get("display_name") or person.name_raw
+                                person.name_variants = list(dict.fromkeys([*person.name_variants,
+                                                                           *(payload.get("display_name_alternatives") or [])]))
+                                person.orcid = person.orcid or ((payload.get("orcid") or "").rstrip("/").split("/")[-1] or None)
+                                extend_owner_sources(person, orcid_source_owner(person, person.orcid or ""),
+                                                     orcid_id=person.orcid)
+                                person.affiliations = _merge_affiliations(person.affiliations, _openalex_affiliations(payload))
+                            else:
+                                payload = request.get_record(key)
+                                observed_at = self.raw.append("orcid", payload, {"orcid": key})
+                                emails = (((payload.get("person") or {}).get("emails") or {}).get("email") or [])
+                                # Every address ORCID lists is kept: a third of the
+                                # people who list any list more than one, and the
+                                # matcher recognises an account by whichever it used.
+                                stated = [item["email"].strip().lower() for item in emails if item.get("email")]
+                                person.emails = sorted(set(person.emails) | set(stated))
+                                if not person.email and stated:
+                                    person.email = stated[0]
+                                # Names the author publishes under besides the one
+                                # ORCID shows: a credit name they prefer, and the
+                                # spellings they registered themselves. A commit
+                                # signed "Dangana, RS" is only recognisable through
+                                # these.
+                                person.other_names = _orcid_other_names(payload, person.other_names)
+                                for field, url in _orcid_profiles(payload).items():
+                                    value = _github_login(url) if field == "github" else url
+                                    if value and not getattr(person, field):
+                                        setattr(person, field, value)
+                                    if (field == "github" and value and person.github_match
+                                            and person.github and value.casefold() == person.github.casefold()):
+                                        # ORCID now confirms this independently of account matching.
+                                        person.github_match.github = None
+                                affiliations = _orcid_affiliations(payload)
+                                owner = orcid_source_owner(person, key)
+                                if any(affiliation.ror is None for affiliation in affiliations):
+                                    for affiliation in affiliations:
+                                        affiliation.source_person_id = owner
+                                        affiliation.source_id = key
+                                    person.affiliations = _merge_affiliations(person.affiliations, affiliations)
+                                else:
+                                    refresh_orcid_membership(
+                                        person, affiliations, owner, key, observed_at=observed_at,
+                                    )
+                            person.processing[source] = ProcessingState(status=ProcessingStatus.COMPLETED, request_key=key,
+                                attempts=self._next_attempt(state), finished_at=datetime.now(UTC))
+                        except Exception as exc:
+                            person.processing[source] = ProcessingState(status=ProcessingStatus.FAILED, request_key=key,
+                                attempts=self._next_attempt(state), finished_at=datetime.now(UTC), error=redact_text(exc))
                 apply_membership(person)
                 self._fill_missing_affiliations(person, publications)
                 self._save_person(person)

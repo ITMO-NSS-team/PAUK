@@ -105,14 +105,15 @@ Neo4j from different runs and never sat side by side in one group. It is not
 part of `run`; run it by hand once several groups have accumulated. See
 [pipeline/dedup.md](pipeline/dedup.md).
 
-## `versions link` / `versions report`
+## `versions link` / `versions report` / `versions split`
 
 ```
 pauk versions link [--llm] [--force]
 pauk versions report [--output <path>]
+pauk versions split [--apply | --dry-run] [--from-report <path>] [--report <path>]
 ```
 
-Both find publication pairs that look like versions of one work under
+`link` and `report` find publication pairs that look like versions of one work under
 different DOIs, which `dedup` keeps as separate nodes (preprint → publication,
 original → translation, conference paper → journal article, a revision under
 its own DOI), plus look-alikes explained by their bucket (an erratum, a cover,
@@ -136,6 +137,35 @@ about; `--force` asks again. The admin panel runs it as the `versions` job.
 (by default `data/cache/version_candidates_report.jsonl`, MEDIUM_FUZZY
 unrouted); `link` writes its own routed one to `data/cache/version_candidates.jsonl`.
 See [pipeline/version-candidates.md](pipeline/version-candidates.md).
+
+`split` restores legacy `PublicationVersion` ledger records with different
+nonempty DOIs as separate `Publication` nodes. Same-DOI and DOI-less aliases
+remain folded; finding a version-candidate bucket is not required to restore
+a distinct record. The implementation is `pauk/graph/version_split.py`.
+It needs the original MongoDB raw sources as well as Neo4j, not just a graph dump.
+
+By default (or with `--dry-run`) it validates families and writes
+`<data_dir>/reports/split-publication-versions.json` without changing prepared
+entities or graph data, downloading PDFs or calling an LLM. Operational locks
+and the report are still written. Missing raw sources stay visible in the
+plan and make the command fail instead of producing a misleading empty plan.
+Malformed serialized `merged_ids` are rejected, not iterated as characters.
+
+`--apply` stages source-specific reconstruction before replacing prepared rows
+and incident graph edges; it may download PDFs, query GitHub and classify code
+links through the configured LLM. Back up both databases and keep other writers
+stopped while applying. Graph and affected group locks, source validation,
+manual overrides and checkpointed per-family progress are retained.
+`--from-report` selects or resumes an existing plan; the output defaults to a
+separate `<input-stem>.repair.json`, and `--report` overrides it. Input and
+output cannot be the same file. Repeat the same apply command after an
+interruption, using the same source database and data directory.
+
+Splitting does not declare every restored pair a confirmed version. The scoped
+repair reconciles known `IS_VERSION` pairs using the ordinary rules/review;
+run `versions link` afterwards to discover other pairs, then `cache export`
+and `gui build` to refresh the map. The old script is a compatibility wrapper
+for this command, not another implementation.
 
 ## `admin`: manual graph edits
 

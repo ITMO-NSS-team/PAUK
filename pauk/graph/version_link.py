@@ -36,6 +36,7 @@ from pauk.storage.atomic import AtomicWriter
 from .audit import actor_context, audited_client
 from .client import chunked, resolve_folded_id
 from .dedup import _ordinal
+from .mutations import NotFound
 from .overrides import DELETE, LINK, apply_overrides, relationship_override_id
 from .version_candidates import (
     AUTO_CONFIRM_POLICY,
@@ -266,8 +267,12 @@ def _confirmation_counts(edges):
 
 
 def _write_diff(client, stale, updates):
-    written = sum(client.upsert_relationships_batch("Publication", "Publication", REL_TYPE, chunk)
-                  for chunk in chunked(updates))
+    written = 0
+    for chunk in chunked(updates):
+        matched = client.upsert_relationships_batch("Publication", "Publication", REL_TYPE, chunk)
+        if matched != len(chunk):
+            raise NotFound(f"IS_VERSION: wrote {matched}/{len(chunk)} relationships; an endpoint disappeared")
+        written += matched
     removed = sum(client.delete_relationships_batch("Publication", "Publication", REL_TYPE, chunk)
                   for chunk in chunked(stale))
     return written, removed

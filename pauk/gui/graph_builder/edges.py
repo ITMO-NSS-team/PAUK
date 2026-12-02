@@ -77,15 +77,20 @@ class EdgeBuilder:
         repo_pub_edges = [
             {"s": row["rid"], "t": row["pid"]} for row in db["repo_pubs"] if row["pid"] in authorship.pub_ids
         ]
-        version_pairs = {
-            (row.get("version_pid"), row.get("pid"))
-            for row in db.get("pub_versions", [])
-            if row.get("status") == "same"
-            and row.get("version_pid") in authorship.pub_ids
-            and row.get("pid") in authorship.pub_ids
-            and row.get("version_pid") != row.get("pid")
-        }
-        version_edges = [{"s": source, "t": target} for source, target in sorted(version_pairs)]
+        version_pairs: dict[tuple[str, str], dict] = {}
+        for row in db.get("pub_versions", []):
+            source, target = row.get("version_pid"), row.get("pid")
+            if (
+                row.get("status") != "same"
+                or source not in authorship.pub_ids
+                or target not in authorship.pub_ids
+                or source == target
+            ):
+                continue
+            edge = version_pairs.setdefault((source, target), {"s": source, "t": target})
+            if isinstance(bucket := row.get("bucket"), str) and bucket:
+                edge["bucket"] = bucket
+        version_edges = [version_pairs[pair] for pair in sorted(version_pairs)]
 
         # Author-publication (AUTHORED), ITMO and external alike; db["authorship"]
         # is already cut down to pub_ids in builder.py.

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import mongomock
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.cache.graph_snapshot import write_snapshot
 from pauk.graph import version_link
 from pauk.graph.overrides import (
@@ -36,6 +37,7 @@ def pub(client, pid, title, *, doi=None, journal=None, venue_type=None, type="ar
     client.nodes.setdefault("Publication", {})[pid] = {
         "title": title, "doi": doi, "journal": journal, "venue_type": venue_type,
         "type": type, "publication_date": day, "abstract": abstract,
+        "abstract_provenance": semantic_abstract_provenance(abstract),
     }
     for position, person_id in enumerate(authors, start=1):
         client.nodes.setdefault("Person", {}).setdefault(person_id, {"name_raw": person_id})
@@ -168,16 +170,20 @@ class VersionLinkTest(unittest.TestCase):
         self.assertEqual(versions(self.graph), {("W1", "W2"): {
             "bucket": "STRONG_FUZZY", "status": "same", "confirmation_source": "review"}})
 
-    def test_the_newest_answer_wins_when_original_pairs_fold_onto_one(self):
+    def test_the_newest_legacy_answer_wins_when_original_pairs_fold_onto_one(self):
         pub(self.graph, "W1", "One work about spider webs and neural nets", doi="10.1/a")
         pub(self.graph, "W2", "One work about spider webs and neural nets", doi="10.1/b")
         self.graph.nodes["Publication"]["W2"]["merged_ids"] = ["W9"]
         newer = review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.DIFFERENT)
         older = review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W9"], review.SAME)
         moment = datetime(2026, 1, 1, tzinfo=UTC)
-        self.db[review.COLLECTION].update_one({"_id": older["_id"]}, {"$set": {"decided_at": moment}})
-        self.db[review.COLLECTION].update_one({"_id": newer["_id"]}, {
-            "$set": {"decided_at": moment + timedelta(days=1)}})
+        self.db[review.COLLECTION].update_one(
+            {"_id": older["_id"]}, {"$set": {"decided_at": moment}, "$unset": {"version_decided_order": ""}}
+        )
+        self.db[review.COLLECTION].update_one(
+            {"_id": newer["_id"]},
+            {"$set": {"decided_at": moment + timedelta(days=1)}, "$unset": {"version_decided_order": ""}},
+        )
         self.run_link()
         self.assertEqual(versions(self.graph), {})
         self.db[review.COLLECTION].update_one({"_id": newer["_id"]}, {"$set": {"decided_at": moment}})
@@ -513,7 +519,9 @@ class VersionLinkTest(unittest.TestCase):
             for variant in ("private", "public"):
                 graph = json.loads((output / variant / "graph-data.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(graph["version_edges"]), accepted)
-                self.assertTrue(all(set(edge) == {"s", "t"} for edge in graph["version_edges"]))
+                self.assertTrue(all(set(edge) == {"s", "t", "bucket"} for edge in graph["version_edges"]))
+                for edge in graph["version_edges"]:
+                    self.assertEqual(edge["bucket"], versions(self.graph)[(edge["s"], edge["t"])]["bucket"])
                 self.assertNotIn("confirmation_source", json.dumps(graph))
                 self.assertNotIn("confirmation_policy", json.dumps(graph))
             if accepted == 1:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pauk.cache.graph_snapshot import write_snapshot
 from pauk.gui.graph_builder.builder import write_site_data
-from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels
+from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels, to_public
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 
 PERSONAL_FIELDS = {
@@ -126,7 +126,7 @@ class PublicBuildTest(unittest.TestCase):
         db["publications"].append({**db["publications"][0], "id": "P2"})
         db["authorship"].append({"pid": "P2", "per": "A1", "position": 1, "is_corresponding": False})
         db["pub_versions"] = [{
-            "version_pid": "P2", "pid": "P1", "status": "same", "mergeable": True,
+            "version_pid": "P2", "pid": "P1", "status": "same", "mergeable": True, "bucket": "PREPRINT_PUBLISHED",
             "reviewer": "petrov@itmo.ru", "evidence": {"note": "private evidence"}, "llm_reason": "private reasoning",
         }]
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,9 +134,19 @@ class PublicBuildTest(unittest.TestCase):
             write_snapshot(snapshot, db)
             write_site_data(snapshot, Path(tmp) / "gui", seed=1)
             text = (Path(tmp) / "gui" / "public" / "graph-data.json").read_text(encoding="utf-8")
-            self.assertEqual(json.loads(text)["version_edges"], [{"s": "P2", "t": "P1"}])
+            self.assertEqual(json.loads(text)["version_edges"], [{"s": "P2", "t": "P1", "bucket": "PREPRINT_PUBLISHED"}])
             for secret in ("reviewer", "evidence", "llm_reason", "petrov@itmo.ru", "private reasoning"):
                 self.assertNotIn(secret, text)
+
+    def test_public_version_edges_have_an_explicit_field_whitelist(self):
+        summary = {
+            "authors": [], "repos": [], "pubs": [], "all_edges": [], "coauth_edges": [], "repo_author_edges": [],
+            "version_edges": [{
+                "s": "P2", "t": "P1", "bucket": "RU_EN_TRANSLATION", "reviewer": "private", "llm_reason": "secret",
+            }],
+        }
+        public, _ = to_public(summary, {"authors": [], "repos": [], "pubs": []}, [])
+        self.assertEqual(public["version_edges"], [{"s": "P2", "t": "P1", "bucket": "RU_EN_TRANSLATION"}])
 
     def test_publication_and_repository_cards_keep_what_the_site_shows(self):
         pub = self.files["pubs-detail.json"][0]
