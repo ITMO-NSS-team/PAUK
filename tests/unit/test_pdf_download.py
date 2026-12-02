@@ -499,6 +499,35 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(rows["W2"].processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(self.server.counts["/pdf"], 0)
 
+    def test_crawler_health_check_does_not_block_cached_publications(self):
+        self.prepared.upsert_models("publications", [
+            Publication(id="W1", title="Needs crawler", doi="10.1/test"),
+            Publication(id="W2", title="Cached"),
+        ])
+        PdfStore(self.db, self.config.pdf_dir).save("W2", self.server.pdf)
+        config = Settings(**(self.config.__dict__ | {"pdf_crawler_url": self.url + "/api"}))
+        cached_saved = threading.Event()
+        probe_results = []
+        get_bytes = HttpClient.get_bytes
+
+        def read(client, url, **kwargs):
+            if url == config.pdf_crawler_url + "/health":
+                probe_results.append(cached_saved.wait(timeout=2))
+            return get_bytes(client, url, **kwargs)
+
+        def progress(_label, done, _total):
+            if done and any(pub.processing.get("code_links") for pub in
+                            self.prepared.get_models("publications", ["W2"], Publication)):
+                cached_saved.set()
+
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with patch.object(HttpClient, "get_bytes", read):
+            self.assertEqual(stage.run()["publications"], 2)
+
+        self.assertEqual(probe_results, [True])
+        self.assertEqual(self.server.counts, {"/api/health": 1, "/api/download": 1})
+
     def test_waiting_for_admission_does_not_spend_the_attempt_deadline(self):
         records = [Publication(id=f"W{i}", title="paper", pdf_urls=[self.url + "/pdf"]) for i in range(8)]
         self.prepared.write_models("publications", records)
@@ -1140,6 +1169,41 @@ class PdfStageTest(LocalPdfTest):
         [row] = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual([link.url for link in row.links], ["https://github.com/org/crawler"])
 
+    def test_preprint_does_not_hide_failure_to_restore_previous_primary_evidence(self):
+        arxiv_url = "https://arxiv.org/pdf/2601.00001"
+        primary_url = self.url + "/recover-existing-primary"
+        pub = Publication(id="W1", title="Paper", pdf_urls=[primary_url],
+                          arxiv_sources=[ArxivSource(url=arxiv_url)])
+        self.prepared.upsert_models("publications", [pub])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save("W1", _pdf("old-primary"))
+        store.save_source(arxiv_url, _pdf("preprint"))
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+        (self.config.pdf_dir / "W1.pdf").unlink()
+
+        stage = CodeLinksStage(self.prepared, self.raw, self.config, force=True)
+        perform = stage._perform_pdf_io
+
+        def unavailable(task):
+            if isinstance(task, _PdfRequest) and task.url == primary_url:
+                raise HttpRequestError("GET", primary_url, status_code=503)
+            return perform(task)
+
+        with patch.object(stage, "_perform_pdf_io", side_effect=unavailable):
+            stage.run()
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.arxiv_sources[0].state.status, ProcessingStatus.COMPLETED)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.FAILED)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual({link.url.rsplit("/", 1)[-1] for link in row.links}, {"old-primary", "preprint"})
+
+        with patch.object(self.server, "pdf", _pdf("restored-primary")):
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+        [saved] = self.prepared.read_models("publications", Publication)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual({link.url.rsplit("/", 1)[-1] for link in row.links}, {"restored-primary", "preprint"})
+
     def test_retired_primary_text_is_rebuilt_from_a_readable_cached_preprint(self):
         arxiv_url = "https://arxiv.org/pdf/2601.00001"
         doi = "10.1/test"
@@ -1154,7 +1218,7 @@ class PdfStageTest(LocalPdfTest):
             arxiv_sources=[ArxivSource(url=arxiv_url, state=ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY))],
         )])
         CodeLinksStage(self.prepared, self.raw, config).run()
-        self.assertEqual(self.server.counts, {"/api/health": 1})
+        self.assertEqual(self.server.counts, {})
         [pub] = self.prepared.read_models("publications", Publication)
         self.assertEqual(pub.full_text.strip(), "Current preprint text")
 

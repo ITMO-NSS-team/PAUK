@@ -952,7 +952,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertNotIn(url, reset.pdf_urls)
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
-    def test_arxiv_cache_write_failure_leaves_crawler_for_a_later_run(self, http: mock.Mock) -> None:
+    def test_arxiv_cache_write_failure_retries_without_calling_the_crawler(self, http: mock.Mock) -> None:
         source = "https://arxiv.org/pdf/2201.06114"
         crawler = "https://crawler.example"
         self.prepared.write_models("publications", [Publication(
@@ -967,8 +967,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
             stage.run()
 
         self.assertEqual(save.call_args_list, [mock.call(source, pdf)] * 2)
-        self.assertEqual(http.return_value.get_bytes.call_args.args, (f"{crawler}/health",))
-        http.return_value.get_bytes.assert_called_once()
+        http.return_value.get_bytes.assert_not_called()
         self.assertEqual(self._source_state(source).status, ProcessingStatus.FAILED)
         self.assertEqual(self._work().processing["code_links"].status, ProcessingStatus.FAILED)
         self.assertEqual(self._links(), {})
@@ -977,6 +976,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertEqual(self._source_state(source).status, ProcessingStatus.COMPLETED)
         self.assertEqual(self._work().processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertIn("https://github.com/org/preprint", self._links())
+        http.return_value.get_bytes.assert_not_called()
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_textless_arxiv_pdf_does_not_block_crawler_or_clear_primary_error(self, http: mock.Mock) -> None:

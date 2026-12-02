@@ -621,6 +621,7 @@ class _PdfResult:
     run_main: bool = True
     main_finalized: bool = False
     cache_write_failed: bool = False
+    missing_primary_evidence: bool = False
     superseded_ids: set[str] = field(default_factory=set)
     supplemental_text: list[list[str]] = field(default_factory=list)
     supplemental_evidence: dict[str, list[LinkOccurrence]] = field(default_factory=dict)
@@ -647,6 +648,7 @@ class _PdfRequest:
     url: str
     options: dict[str, int]
     state: DownloadState = field(default_factory=DownloadState)
+    crawler_probe: bool = False
 
     @property
     def host(self) -> str:
@@ -919,6 +921,7 @@ class CodeLinksStage(EnrichmentStage):
         self.preprints = (
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
+        self.crawler_available: bool | None = None
         self.http = PdfDownloader(self.config, client_factory=HttpClient)
         with closing(self.http), closing(self._fetch_all(candidates, previous_links)) as results:
             return self._apply_results(results, links_by_publication)
@@ -970,6 +973,7 @@ class CodeLinksStage(EnrichmentStage):
         workflows: dict[_PdfWorkflow, set[str]] = {}
         completed: deque[tuple[Publication, _PdfResult]] = deque()
         partial: dict[str, tuple[Publication, _PdfResult]] = {}
+        crawler_waiters: list[tuple[Publication, _PdfWorkflow]] = []
         publications = self._group_by_primary_host(candidates)
         active_arxiv: set[str] = set()
         waiting_arxiv: dict[str, list[tuple[Publication, set[str]]]] = defaultdict(list)
@@ -1010,7 +1014,23 @@ class CodeLinksStage(EnrichmentStage):
                 else:
                     logger.info("code_links: inputs changed for %s", publication.id)
             else:
+                if isinstance(task, _PdfRequest) and task.crawler_probe:
+                    crawler_waiters.append((publication, workflow))
+                    if len(crawler_waiters) > 1:
+                        return
                 remaining.setdefault(task.host, deque()).append((workflow, task))
+
+        def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
+                        data: _PdfResponse = None, error: Exception | None = None) -> None:
+            if isinstance(task, _PdfRequest) and task.crawler_probe:
+                self.crawler_available = error is None
+                if error is not None:
+                    logger.warning("code_links: PDF-Crawler-Service unavailable: %s", redact_text(error))
+                for publication, waiter in crawler_waiters:
+                    advance(publication, waiter)
+                crawler_waiters.clear()
+            else:
+                advance(task.publication, workflow, data=data, error=error)
 
         def fill_window():
             checked = 0
@@ -1074,11 +1094,6 @@ class CodeLinksStage(EnrichmentStage):
                 return
             with self.progress_bar(total=len(candidates)) as bar:
                 try:
-                    probe = pool.submit(self._crawler_available)
-                    while not probe.done() and heartbeat():
-                        wait((probe,), timeout=PDF_POLL_SECONDS)
-                    if stopped is None:
-                        self.crawler_available = probe.result()
                     while (pending or remaining or deferred or completed or publications or released_arxiv) and heartbeat():
                         fill_window()
                         while completed and stopped is None:
@@ -1110,9 +1125,9 @@ class CodeLinksStage(EnrichmentStage):
                                     host_ready_at[retry.host] = max(retry.ready_at, host_ready_at.get(retry.host, 0))
                                 heappush(deferred, (retry.ready_at, next(sequence), workflow, task))
                             except Exception as error:
-                                advance(task.publication, workflow, error=error)
+                                finish_task(workflow, task, error=error)
                             else:
-                                advance(task.publication, workflow, data=data)
+                                finish_task(workflow, task, data=data)
                     heartbeat()
                 except KeyboardInterrupt as error:
                     stopped = error
@@ -1395,23 +1410,6 @@ class CodeLinksStage(EnrichmentStage):
         _tag_pdf_occurrences(evidence, pdf_id)
         return pages, evidence, pdf_id, None
 
-    def _crawler_available(self) -> bool:
-        """Cheap, no-retry probe - PAUK_PDF_CRAWLER_URL unset means the fallback is off."""
-        if not self.config.pdf_crawler_url:
-            return False
-        try:
-            self.http.get_bytes(f"{self.config.pdf_crawler_url}/health", retries=0)
-            return True
-        except CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "code_links: PDF-Crawler-Service unavailable at %s: %s",
-                self.config.pdf_crawler_url,
-                exc,
-            )
-            return False
-
     def _pdf_workflow(
         self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
     ) -> _PdfWorkflow:
@@ -1459,7 +1457,8 @@ class CodeLinksStage(EnrichmentStage):
             if ProcessingStatus.COMPLETED in statuses or (
                 ProcessingStatus.COMPLETED_EMPTY in statuses and has_text
             ):
-                result.error = None
+                if not result.missing_primary_evidence:
+                    result.error = None
             else:
                 yield from self._try_arxiv_crawler_fallback(pub, result)
         result.main_finalized = True
@@ -1472,10 +1471,9 @@ class CodeLinksStage(EnrichmentStage):
         for record in targets or [None]:
             key = record.key if record else pub.id
             doi = record.doi if record else pub.doi
+            sources = yield from self._crawler_sources(pub, doi)
             try:
-                pages, occurrences, error = yield from self._download_primary_pdf(
-                    pub, record, self._crawler_sources(doi),
-                )
+                pages, occurrences, error = yield from self._download_primary_pdf(pub, record, sources)
             except _PdfCacheWriteError as exc:
                 result.error = "; ".join(filter(None, (result.error, str(exc))))
                 return
@@ -1572,6 +1570,7 @@ class CodeLinksStage(EnrichmentStage):
         missing = self._missing_pdf_ids(previous, result.parsed_ids, superseded)
         if pub.arxiv_sources:
             missing.intersection_update(version_ids)
+        result.missing_primary_evidence = bool(missing)
         if missing:
             messages.append(f"PDF evidence unavailable: {', '.join(sorted(missing))}")
         if not result.parsed_ids:
@@ -1594,12 +1593,23 @@ class CodeLinksStage(EnrichmentStage):
             native_url = f"https://arxiv.org/pdf/{''.join(identity)}"
             if native_url not in supplemental:
                 sources.append((native_url, {}))
-        if not supplemental:
-            sources.extend(self._crawler_sources(doi))
-        return (yield from self._download_primary_pdf(pub, record, sources))
+        pages, evidence, direct_error = yield from self._download_primary_pdf(pub, record, sources)
+        if pages or supplemental:
+            return pages, evidence, direct_error
+        fallback = yield from self._crawler_sources(pub, doi)
+        pages, evidence, error = yield from self._download_primary_pdf(pub, record, fallback)
+        if pages:
+            return pages, evidence, None
+        return [], [], "; ".join(filter(None, (direct_error, error))) or None
 
-    def _crawler_sources(self, doi: str | None) -> list[tuple[str, dict[str, int]]]:
-        if not self.crawler_available or not doi:
+    def _crawler_sources(
+        self, pub: Publication, doi: str | None,
+    ) -> Generator[_PdfTask, _PdfResponse, list[tuple[str, dict[str, int]]]]:
+        if not doi or not self.config.pdf_crawler_url:
+            return []
+        if self.crawler_available is None:
+            yield _PdfRequest(pub, f"{self.config.pdf_crawler_url}/health", {"retries": 0}, crawler_probe=True)
+        if not self.crawler_available:
             return []
         return [(
             f"{self.config.pdf_crawler_url}/download?" + urlencode({"url": doi}),

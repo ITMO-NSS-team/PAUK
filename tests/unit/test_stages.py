@@ -814,8 +814,8 @@ class StagesTest(unittest.TestCase):
         for crawler, responses in [
             (False, [RuntimeError("403"), valid_pdf]),
             (False, [b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", RuntimeError("timeout")]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", valid_pdf]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", RuntimeError("timeout")]),
         ]:
             with self.subTest(crawler=crawler, failure=isinstance(responses[-1], Exception)):
                 self.db.drop_collection("publications")
@@ -832,10 +832,12 @@ class StagesTest(unittest.TestCase):
                     http_client.return_value.get_bytes.side_effect = responses
                     CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
                     calls = http_client.return_value.get_bytes.call_args_list
-                    direct = calls[1:] if crawler else calls
-                    self.assertEqual(direct[0].args[0], "https://example.org/first.pdf")
-                    self.assertEqual(direct[1].args[0], "https://example.org/second.pdf")
+                    self.assertEqual(calls[0].args[0], "https://example.org/first.pdf")
+                    self.assertEqual(calls[1].args[0], "https://example.org/second.pdf")
                     self.assertEqual(len(calls), len(responses))
+                    if crawler:
+                        self.assertEqual(calls[2].args[0], "http://crawler/api/health")
+                        self.assertTrue(calls[3].args[0].startswith("http://crawler/api/download?"))
                     [pub] = list(prepared.read_models("publications", Publication))
                     if isinstance(responses[-1], Exception):
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)

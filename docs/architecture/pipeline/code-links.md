@@ -172,11 +172,11 @@ processed separately, even if a primary PDF was read. They are tried before
 falling back to the crawler and use the same download queue, with arXiv paced
 at one request every 15 seconds per host. Publications that share an arXiv
 work check the cache after the first one finishes, so a verified PDF can be
-reused. If no PDF could be read, but the publication has a `doi` and
-`PAUK_PDF_CRAWLER_URL` is set, the stage probes `GET {url}/health` once per
-stage run (not per publication, no retries); on success, for such publications
-it calls `GET {url}/download?url=<urlencoded doi>`. Service details and
-configuration: [../deploy.md](../deploy.md).
+reused. If a publication needs the crawler, has a DOI and
+`PAUK_PDF_CRAWLER_URL` is set, the stage queues `GET {url}/health`. All
+publications needing the crawler share that check. On success they queue
+`GET {url}/download?url=<urlencoded doi>`. Cached PDFs and direct downloads
+can proceed while the check is pending. See [../deploy.md](../deploy.md).
 
 ## Download and cache
 
@@ -252,7 +252,8 @@ download, including when another group saved that evidence.
 Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
 disappearance of a version's cached PDF preserves its old occurrences and
-sets `failed`. A changed PDF source or removal of a known source record retires its
+keeps it retryable even when a supplemental arXiv PDF succeeded. A changed
+PDF source or removal of a known source record retires its
 occurrences. A record still referenced by `merged_ids`, the version ledger or
 an active arXiv source remains eligible for reuse. After retirement, `full_text`
 is rebuilt from available PDFs.
