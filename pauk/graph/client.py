@@ -8,7 +8,7 @@ from neo4j.exceptions import ConstraintError
 from pauk.aliases import flatten_merges
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
 
-from .validation import CsvNodeError, validate_repository_name
+from .validation import CsvNodeError, usable_repository_name, validate_repository_name
 
 logger = logging.getLogger(__name__)
 
@@ -251,10 +251,7 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
             continue
         canonical_value = canonical.get(key)
         if label == "Repository" and key == "name":
-            missing = canonical_value is None or (
-                isinstance(canonical_value, str) and not canonical_value.strip()
-            )
-            if missing and isinstance(duplicate_value, str) and duplicate_value.strip():
+            if not usable_repository_name(canonical_value) and usable_repository_name(duplicate_value):
                 updates[key] = duplicate_value
         elif key in bool_fields:
             if canonical_value is not None or duplicate_value is not None:
@@ -372,13 +369,15 @@ class Neo4jClient:
         """Close the underlying driver connection."""
         self.driver.close()
 
-    def upsert_nodes_batch(self, labels: str | list[str], nodes: list[tuple[str, dict]]):
+    def upsert_nodes_batch(self, labels: str | list[str], nodes: list[tuple[str, dict]],
+                           *, csv_ordered: bool = False):
         """Create or update a batch of nodes in one query.
 
         Args:
             labels: A single label ("Publication") or a list of labels to
                 combine (["Repository", "Deprecated"]).
             nodes: List of (node_id, properties) tuples.
+            csv_ordered: Apply CSV rows in order and roll back ambiguous matches.
         """
         if not nodes:
             return
@@ -386,22 +385,31 @@ class Neo4jClient:
         label_str = ":".join(labels) if isinstance(labels, list) else labels
 
         batch = []
-        for node_id, properties in nodes:
+        for idx, (node_id, properties) in enumerate(nodes):
             props_clean = {k: v for k, v in properties.items() if k not in ("id", "created_at", "updated_at")}
             batch.append({"node_id": node_id, "properties": props_clean})
+            if csv_ordered:
+                batch[-1]["idx"] = idx
 
         query = cast(
             LiteralString,
             f"""
             UNWIND $batch AS row
+            {"WITH row ORDER BY row.idx" if csv_ordered else ""}
             MERGE (n:{label_str} {{id: row.node_id}})
             ON CREATE SET n += row.properties, n.created_at = datetime(), n.updated_at = datetime()
             ON MATCH SET  n += row.properties, n.updated_at = datetime()
+            {"RETURN count(n) AS matched" if csv_ordered else ""}
             """,
         )
 
+        def write(tx):
+            result = tx.run(query, batch=batch)
+            if csv_ordered and result.single(strict=True)["matched"] != len(batch):
+                raise CsvNodeError("CSV labels and id match more than one node")
+
         with self.driver.session() as session:
-            session.execute_write(lambda tx: tx.run(query, batch=batch))
+            session.execute_write(write)
 
     def upsert_csv_node(self, labels: str, node_id: str, properties: dict) -> None:
         """Guard repository names, including matches through secondary labels.
@@ -414,7 +422,7 @@ class Neo4jClient:
         if repository_requested and "name" in properties:
             validate_repository_name(properties["name"])
             try:
-                self.upsert_nodes_batch(labels, [(node_id, properties)])
+                self.upsert_nodes_batch(labels, [(node_id, properties)], csv_ordered=True)
             except ConstraintError as exc:
                 raise CsvNodeError("CSV node violates a uniqueness constraint") from exc
             return
@@ -1061,7 +1069,7 @@ class Neo4jClient:
         Missing target nodes are not auto-created: if `MATCH` can't find the
         target, that relationship silently doesn't materialize. This method
         makes that observable by counting the batch rows whose source and
-        target both matched (`RETURN count(r)`). Neo4j's
+        target both matched, including when parallel edges already exist. Neo4j's
         `relationships_created` counter is NOT usable for this: it stays 0
         when MERGE finds an already-existing relationship (re-runs, duplicate
         rows in one batch), which is not an error.
@@ -1157,11 +1165,14 @@ class Neo4jClient:
             UNWIND $batch AS row
             MATCH (src:{src_label} {{id: row.src_id}})
             MATCH (tgt:{tgt_label} {{{tgt_match_prop}: row.tgt_id}})
-            MERGE (src)-[r:{rel_type}]->(tgt)
-            ON CREATE SET r.created_at = datetime()
-            WITH r, row{corresponding_snapshot}
-            SET r += row.rel_properties, r.updated_at = datetime()
-            {corresponding_merge}
+            CALL {{
+                WITH src, tgt, row
+                MERGE (src)-[r:{rel_type}]->(tgt)
+                ON CREATE SET r.created_at = datetime()
+                WITH r, row{corresponding_snapshot}
+                SET r += row.rel_properties, r.updated_at = datetime()
+                {corresponding_merge}
+            }}
             RETURN sum(row.input_count) AS matched
             """,
         )

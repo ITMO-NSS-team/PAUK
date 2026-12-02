@@ -6,6 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from neo4j.exceptions import ConstraintError, ServiceUnavailable
+
 from pauk.graph.csv_loader import load_csv_dir, load_nodes_from_csv, load_relationships_from_csv
 from pauk.graph.load import main
 from pauk.graph.validation import CsvNodeError, validate_repository_name
@@ -23,7 +25,7 @@ class MemoryGraph:
         return next((key for key in self.nodes if key[1] == node_id and wanted <= key[0]),
                     (wanted, node_id))
 
-    def upsert_nodes_batch(self, labels, rows):
+    def upsert_nodes_batch(self, labels, rows, *, csv_ordered=False):
         for node_id, props in rows:
             stored = self.nodes.setdefault(self.key(labels, node_id), {"id": node_id})
             for name, value in props.items():
@@ -303,6 +305,52 @@ class CsvRepositoryNamesTest(unittest.TestCase):
         self.assertEqual(report.issues[0]["id"], "R1")
         self.assertIn("uniqueness", report.issues[0]["reason"])
         self.assertEqual(self.client.node("R2")["name"], "Valid")
+
+    def test_named_rows_batch_by_size_and_preserve_order_across_partial_updates(self):
+        path = self.write_nodes("nodes.csv", [
+            ("R1", "Repository", {"name": "First"}),
+            ("R2", "Repository", {"name": "Other"}),
+            ("R1", "Repository", {"name": "Last", "id": "ignored"}),
+            ("R1", "Repository", {"description": "Later"}),
+            ("P1", "Person", {"name": "One"}),
+            ("P2", "Person", {"name": "Two"}),
+        ])
+        with patch.object(self.client, "upsert_nodes_batch", wraps=self.client.upsert_nodes_batch) as writes:
+            report = load_nodes_from_csv(self.client, str(path), batch_size=2)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (6, 0))
+        self.assertEqual([len(call.args[1]) for call in writes.call_args_list], [2, 1, 1, 2])
+        self.assertEqual(self.client.node("R1"), {"id": "R1", "name": "Last", "description": "Later"})
+
+    def test_batch_conflict_replays_in_order_but_connection_errors_propagate(self):
+        path = self.write_nodes("nodes.csv", [
+            ("R1", "Repository", {"name": "First"}),
+            ("bad", "Repository", {"name": "Duplicate URL"}),
+            ("R1", "Repository", {"name": "Last"}),
+        ])
+        original = self.client.upsert_csv_node
+
+        def replay(labels, node_id, properties):
+            if node_id == "bad":
+                raise CsvNodeError("uniqueness constraint")
+            return original(labels, node_id, properties)
+
+        original_batch = self.client.upsert_nodes_batch
+
+        def insert(labels, rows, **kwargs):
+            if len(rows) > 1:
+                raise ConstraintError("duplicate URL")
+            return original_batch(labels, rows, **kwargs)
+
+        with patch.object(self.client, "upsert_nodes_batch", side_effect=insert), \
+                patch.object(self.client, "upsert_csv_node", side_effect=replay):
+            report = load_nodes_from_csv(self.client, str(path))
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (2, 1))
+        self.assertEqual((report.issues[0]["id"], report.issues[0]["line"]), ("bad", 3))
+        self.assertEqual(self.client.node("R1")["name"], "Last")
+        with patch.object(self.client, "upsert_nodes_batch", side_effect=ServiceUnavailable("offline")), \
+                patch.object(self.client, "upsert_csv_node") as retry, self.assertRaises(ServiceUnavailable):
+            load_nodes_from_csv(self.client, str(path))
+        retry.assert_not_called()
 
     def test_diagnostics_use_physical_line_numbers_for_multiline_csv(self):
         path = self.write_nodes("repos_nodes.csv", [

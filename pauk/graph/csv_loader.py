@@ -8,8 +8,10 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from neo4j.exceptions import ConstraintError
+
 from .client import CHUNK_SIZE, Neo4jClient
-from .validation import CsvNodeError
+from .validation import CsvNodeError, usable_repository_name
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +79,40 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
                         report: CsvImportReport | None = None) -> CsvImportReport:
     """Skip malformed rows; preserve omitted properties on valid partial updates.
 
-    Every row is checked against the actual labels of the matched node. A
-    secondary-label update can otherwise bypass a repository name check.
+    Rows with usable names can be written together. Other updates check
+    the actual labels to protect repositories matched by a secondary label.
     Database failures propagate: an unavailable graph is not a malformed row.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     report = report if report is not None else CsvImportReport()
+    batch = []
+    batch_labels = ""
+
+    def write_one(labels, line, node_id, properties):
+        try:
+            client.upsert_csv_node(labels, node_id, properties)
+        except CsvNodeError as exc:
+            report.reject("node", csv_path, line, node_id, str(exc))
+        else:
+            report.nodes_loaded += 1
+
+    def flush():
+        if len(batch) > 1:
+            try:
+                client.upsert_nodes_batch(batch_labels, [(key, props) for _, key, props in batch],
+                                          csv_ordered=True)
+            except (ConstraintError, CsvNodeError):
+                # The driver rolled back this batch. Replay in file order for row diagnostics.
+                pass
+            else:
+                report.nodes_loaded += len(batch)
+                batch.clear()
+                return
+        for line, node_id, properties in batch:
+            write_one(batch_labels, line, node_id, properties)
+        batch.clear()
+
     with open(csv_path, encoding="utf-8", newline="") as file:
         reader = csv.DictReader(file)
         for row in reader:
@@ -93,15 +122,19 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
                 labels = _labels(row, "labels")
                 properties = _properties(row)
             except ValueError as exc:
+                flush()
                 report.reject("node", csv_path, line, row.get("id") or "", str(exc))
                 continue
 
-            try:
-                client.upsert_csv_node(labels, node_id, properties)
-            except CsvNodeError as exc:
-                report.reject("node", csv_path, line, node_id, str(exc))
-                continue
-            report.nodes_loaded += 1
+            if labels != batch_labels or len(batch) == batch_size:
+                flush()
+                batch_labels = labels
+            if usable_repository_name(properties.get("name")):
+                batch.append((line, node_id, properties))
+            else:
+                flush()
+                write_one(labels, line, node_id, properties)
+        flush()
     return report
 
 
@@ -112,6 +145,7 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
         raise ValueError("batch_size must be positive")
     report = report if report is not None else CsvImportReport()
     batches_by_rel = defaultdict(list)
+    last_key_by_type = {}
 
     def flush(key):
         batch = batches_by_rel[key]
@@ -152,9 +186,13 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
                 report.reject("relationship", csv_path, line, row_id, str(exc))
                 continue
             key = (src_label, tgt_label, rel_type)
-            for pending_key in batches_by_rel:
-                if pending_key != key:
-                    flush(pending_key)
+            # Different labels can identify the same endpoints. Preserve input
+            # order for one edge type, but unrelated types can batch independently.
+            previous = last_key_by_type.get(rel_type)
+            if previous is not None and previous != key:
+                flush(previous)
+                del batches_by_rel[previous]
+            last_key_by_type[rel_type] = key
             batches_by_rel[key].append((line, (src_id, tgt_id, properties)))
             if len(batches_by_rel[key]) >= batch_size:
                 flush(key)

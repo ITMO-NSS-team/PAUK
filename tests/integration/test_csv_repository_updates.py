@@ -218,6 +218,118 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         self.assertEqual(self.client.fetch_node_properties("Repository", "R1")["name"], "Before")
         self.assertEqual(self.client.fetch_node_properties("Repository", "R2")["name"], "Valid")
 
+    def test_interleaved_authored_rows_combine_and_later_file_can_correct(self):
+        self.client.upsert_nodes_batch("Person:Reviewed", [("P1", {})])
+        self.client.upsert_nodes_batch("Publication", [("W1", {})])
+        self.client.upsert_nodes_batch("Repository", [("R1", {"name": "Repo"})])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "a_rels.csv"
+            fields = ["start_id", "end_id", "src_label", "tgt_label", "type", "properties"]
+            authored = ("P1", "W1", "Person", "Publication", "AUTHORED")
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(fields)
+                writer.writerows([
+                    (*authored, '{"is_corresponding":true,"position":1}'),
+                    ("R1", "W1", "Repository", "Publication", "IMPLEMENTS", "{}"),
+                    (*authored, '{"is_corresponding":false,"position":2}'),
+                ])
+            for _ in range(2):
+                report = load_csv_dir(self.client, path.parent)
+                self.assertEqual((report.relationships_loaded, report.relationships_skipped), (3, 0))
+                with self.client.driver.session() as session:
+                    flags = session.run("MATCH ()-[r:AUTHORED]->() RETURN r.is_corresponding, r.position").values()
+                    self.assertEqual(flags, [[True, 2]])
+
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(fields)
+                writer.writerow((*authored, '{"is_corresponding":false}'))
+            load_csv_dir(self.client, path.parent)
+            with self.client.driver.session() as session:
+                self.assertEqual(session.run("MATCH ()-[r:AUTHORED]->() RETURN r.is_corresponding").value(), [False])
+
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(fields)
+                for src_label, position in (("Person", 1), ("Reviewed", 2), ("Person", 3)):
+                    writer.writerow(("P1", "W1", src_label, "Publication", "AUTHORED",
+                                     json.dumps({"position": position})))
+            load_csv_dir(self.client, path.parent)
+            with self.client.driver.session() as session:
+                self.assertEqual(session.run("MATCH ()-[r:AUTHORED]->() RETURN r.position").value(), [3])
+
+    def test_parallel_edges_count_input_rows_and_continue_to_next_file(self):
+        with self.client.driver.session() as session:
+            session.run("CREATE (a:Person:Reviewed {id:'P1'}), (b:Publication {id:'W1'}), "
+                        "(:Person:Reviewed {id:'shared'}), (:Organization:Reviewed {id:'shared'}), "
+                        "(a)-[:AUTHORED]->(b), (a)-[:AUTHORED]->(b)").consume()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            fields = ["start_id", "end_id", "src_label", "tgt_label", "type", "properties"]
+            for filename, rows in (
+                ("a_rels.csv", [
+                    ("P1", "W1", "Reviewed", "Publication", "AUTHORED", '{"position":4}'),
+                    ("missing", "W1", "Reviewed", "Publication", "AUTHORED", "{}"),
+                    ("shared", "W1", "Reviewed", "Publication", "AUTHORED", "{}"),
+                    ("P1", "W1", "Reviewed", "Publication", "AUTHORED", '{"position":5}'),
+                ]),
+                ("b_rels.csv", [("P1", "W1", "Person", "Publication", "IMPLEMENTS", "{}")]),
+            ):
+                with (directory / filename).open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(fields)
+                    writer.writerows(rows)
+            report = load_csv_dir(self.client, directory)
+        self.assertEqual((report.relationships_loaded, report.relationships_skipped), (3, 2))
+        self.assertEqual([(issue["line"], issue["reason"]) for issue in report.issues],
+                         [(3, "missing endpoints"), (4, "ambiguous endpoints")])
+        with self.client.driver.session() as session:
+            self.assertEqual(session.run("MATCH ()-[r:AUTHORED]->() RETURN r.position").value(), [5, 5])
+            self.assertEqual(session.run("MATCH ()-[r:IMPLEMENTS]->() RETURN count(r)").single()[0], 1)
+
+
+    def test_bad_url_in_batch_skips_one_row_and_replays_its_neighbors_in_order(self):
+        self.client.upsert_csv_node("Repository", "owner", {"name": "Owner", "url": "reserved"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "repos_nodes.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["id", "labels", "properties"])
+                writer.writerows([
+                    ("R1", "Repository", '{"name":"First","description":"Kept"}'),
+                    ("R2", "Repository", '{"name":"Bad","url":"reserved"}'),
+                    ("R1", "Repository", '{"name":"Last","id":"wrong"}'),
+                    ("R3", "Repository", '{"name":"End"}'),
+                ])
+            report = load_csv_dir(self.client, path.parent)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (3, 1))
+        self.assertEqual([(i["id"], i["line"]) for i in report.issues], [("R2", 3)])
+        node = self.client.fetch_node_properties("Repository", "R1")
+        self.assertEqual((node["id"], node["name"], node["description"]), ("R1", "Last", "Kept"))
+        self.assertIsNone(self.client.fetch_node_properties("Repository", "R2"))
+        self.assertEqual(self.client.fetch_node_properties("Repository", "R3")["name"], "End")
+
+    def test_ambiguous_named_row_rolls_back_without_overwriting_either_node(self):
+        for label in ("Person", "Organization"):
+            self.client.upsert_nodes_batch(label + ":Reviewed", [("shared", {"name": label})])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reviewed_nodes.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["id", "labels", "properties"])
+                writer.writerows([
+                    ("unique", "Reviewed", '{"name":"Before"}'),
+                    ("shared", "Reviewed", '{"name":"Wrong"}'),
+                    ("unique", "Reviewed", '{"name":"After"}'),
+                ])
+            report = load_csv_dir(self.client, path.parent)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (2, 1))
+        self.assertEqual([(i["id"], i["line"]) for i in report.issues], [("shared", 3)])
+        for label in ("Person", "Organization"):
+            self.assertEqual(self.client.fetch_node_properties(label, "shared")["name"], label)
+        self.assertEqual(self.client.fetch_node_properties("Reviewed", "unique")["name"], "After")
+
 
 if __name__ == "__main__":
     unittest.main()

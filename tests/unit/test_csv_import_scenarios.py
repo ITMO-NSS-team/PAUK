@@ -36,10 +36,10 @@ class StrictPropertyGraph(MemoryGraph):
                 if len(kinds) > 1 and not kinds <= {int, float}:
                     raise RuntimeError("Neo4j property arrays must have homogeneous element types")
 
-    def upsert_nodes_batch(self, labels, rows):
+    def upsert_nodes_batch(self, labels, rows, *, csv_ordered=False):
         for _, properties in rows:
             self.validate_properties(properties)
-        return super().upsert_nodes_batch(labels, rows)
+        return super().upsert_nodes_batch(labels, rows, csv_ordered=csv_ordered)
 
     def upsert_relationships_batch(self, src_label, tgt_label, rel_type, rows):
         for _, _, properties in rows:

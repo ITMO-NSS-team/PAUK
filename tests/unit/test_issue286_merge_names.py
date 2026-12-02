@@ -6,7 +6,8 @@ from pauk.graph.client import _merge_duplicate_properties
 
 class RepositoryMergeNamesTest(unittest.TestCase):
     def test_missing_or_blank_name_uses_known_duplicate_name(self):
-        for canonical in ({}, {"name": None}, {"name": ""}, {"name": " \t\n\u00a0"}):
+        for canonical in ({}, {"name": None}, {"name": ""}, {"name": " \t\n\u00a0"},
+                          {"name": 42}, {"name": True}, {"name": ["legacy"]}):
             with self.subTest(canonical=canonical):
                 duplicate = {"id": "duplicate", "name": "Known-Repository"}
                 self.assertEqual(

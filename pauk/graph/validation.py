@@ -9,7 +9,11 @@ class RepositoryNameError(CsvNodeError):
     """A repository row would leave the node without a usable name."""
 
 
+def usable_repository_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def validate_repository_name(value: object) -> None:
     """Require a supplied name without inventing or rewriting its value."""
-    if not isinstance(value, str) or not value.strip():
+    if not usable_repository_name(value):
         raise RepositoryNameError("Repository.name must be a non-empty string")

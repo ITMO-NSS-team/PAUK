@@ -42,9 +42,11 @@ reporting the file, physical line, ID and reason. A repository update may omit
 `name` only if the exact matched node already has a valid name; this check and
 the update share a write transaction. Explicit invalid names reject the whole
 row, including updates addressed through a repository's secondary label.
-Ambiguous label/ID matches are rejected. CSV nodes are checked and written in
-input order, one row at a time, so an update through a secondary label cannot
-bypass repository validation. Relationship batches check both endpoints for
+Ambiguous label/ID matches are rejected. Consecutive CSV nodes with identical
+labels and an explicit nonblank string name are written in input order in a
+batch. If a constraint or ambiguous match rolls back that batch, its rows are
+retried individually for diagnostics. Partial updates check the matched node
+in the write transaction. Relationship batches check both endpoints for
 each input row in the same transaction as their writes; missing or ambiguous
 endpoints are reported on that row.
 Correct rows and subsequent files continue; the final report counts loaded
@@ -53,8 +55,8 @@ Uniqueness conflicts reject only the affected node row; database failures
 abort the import rather than being hidden as bad input rows.
 Admin forms treat repository names as text, including numeric-looking strings.
 Unchanged invalid legacy fields remain untouched during unrelated edits.
-Repository merges fill a missing or blank survivor name from a nonblank
-duplicate name without replacing an existing name. Historical snapshot and
+Repository merges use the duplicate's nonblank string name if the survivor's
+name is missing, blank or has a legacy non-string value. Historical snapshot and
 override restoration keep stored values unchanged. These checks do not
 repair existing nodes; restoration of historical decisions can reintroduce
 historical empty values and must be audited separately.

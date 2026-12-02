@@ -28,7 +28,7 @@ class CsvRepositoryClientTest(unittest.TestCase):
         properties = {"name": " Kept verbatim ", "description": "Changed"}
         self.client.upsert_csv_node("Reviewed:Repository", "R1", properties)
         self.client.upsert_nodes_batch.assert_called_once_with(
-            "Reviewed:Repository", [("R1", properties)],
+            "Reviewed:Repository", [("R1", properties)], csv_ordered=True,
         )
         self.client.driver.session.assert_not_called()
 
