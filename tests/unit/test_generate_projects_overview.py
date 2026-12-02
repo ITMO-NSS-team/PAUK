@@ -1,7 +1,9 @@
 import copy
 import io
 import json
+import os
 import random
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -34,7 +36,7 @@ def snapshot():
 
 class CollectProjectsTest(unittest.TestCase):
     def projects(self, graph):
-        projects, rejected = collect_projects(graph)
+        projects, rejected = collect_projects(graph, itmo_orgs=())
         self.assertEqual(rejected, 0)
         return projects
 
@@ -86,6 +88,157 @@ class CollectProjectsTest(unittest.TestCase):
         self.assertTrue(all(project.year is None for project in projects))
         self.assertIn("### Без года", render_overview(projects))
 
+    def test_catalog_organizations_qualify_without_papers_or_departments(self):
+        graph = snapshot()
+        graph["repo_pubs"] = []
+        for owner in ("ITMO-NSS-team", "AIMClub"):
+            with self.subTest(owner=owner):
+                graph["repositories"][0].update({"owner": owner, "owner_type": "Organization"})
+                projects, rejected = collect_projects(graph, itmo_orgs={"itmo-nss-team", "aimclub"})
+                self.assertEqual(len(projects), 1)
+                self.assertIsNone(projects[0].year)
+                self.assertEqual(rejected, 0)
+        for metadata in (
+            {"owner": "aimclub", "owner_type": "user"},
+            {"owner": "aimclub", "owner_type": None},
+            {"owner": "unconfirmed-org", "owner_type": "organization"},
+            {"owner": None, "owner_type": "organization"},
+            {"owner": "aimclub", "owner_type": "organization", "url": "https://example.org/aimclub/study"},
+        ):
+            with self.subTest(metadata=metadata):
+                graph["repositories"][0].update(metadata)
+                projects, _ = collect_projects(graph, itmo_orgs={"aimclub"})
+                self.assertEqual(projects, [])
+
+    def test_work_affiliation_takes_precedence_over_historical_membership(self):
+        for membership, rors, expected in (
+            (True, ["https://ror.org/04txgxn49"], True),
+            (False, ["04TXGXN49"], True),
+            (False, ["https://ror.org/04txgxn49/", "03yrm5c26"], True),
+            (True, ["03yrm5c26"], False),
+            (True, [], False),
+            (True, None, True),
+            (False, None, False),
+            (True, "04txgxn49", False),
+        ):
+            with self.subTest(membership=membership, rors=rors):
+                graph = snapshot()
+                graph["persons"][0]["is_itmo"] = membership
+                graph["authorship"][0]["institution_rors"] = rors
+                self.assertEqual(bool(self.projects(graph)), expected)
+        graph = snapshot()
+        graph["persons"] = []
+        graph["authorship"][0]["institution_rors"] = ["04txgxn49"]
+        self.assertEqual(self.projects(graph), [])
+
+    def test_one_itmo_affiliation_suffices_among_external_coauthors(self):
+        graph = snapshot()
+        graph["authorship"][0]["institution_rors"] = ["03yrm5c26"]
+        graph["persons"].append({"id": "coauthor", "is_itmo": False})
+        graph["authorship"].append({"pid": "publication", "per": "coauthor", "institution_rors": ["04txgxn49"]})
+        self.assertEqual(len(self.projects(graph)), 1)
+
+    def test_repository_authors_are_confirmed_contributors_not_paper_authors(self):
+        graph = snapshot()
+        graph["persons"][0]["name_ru"] = "PAPER-ONLY-AUTHOR"
+        graph["persons"].extend(
+            [
+                {"id": "owner", "name_ru": "Автор [один]", "email": "PRIVATE-EMAIL"},
+                {"id": "contributor", "name_en": "Another Author", "affiliations": ["PRIVATE-AFFILIATION"]},
+                {"id": "login-only", "github": "public-login"},
+                {"id": "unnamed"},
+            ]
+        )
+        graph["repo_persons"] = [
+            {"rid": "repo", "per": "owner", "role": "owner"},
+            {"rid": "repo", "per": "contributor", "role": "contributor"},
+            {"rid": "repo", "per": "owner", "role": "contributor"},
+            {"rid": "repo", "per": "login-only", "role": "contributor"},
+            {"rid": "repo", "per": "unnamed", "role": "contributor"},
+            {"rid": "repo", "per": "missing", "role": "contributor"},
+        ]
+        [project] = self.projects(graph)
+        self.assertEqual(
+            tuple(author.name for author in project.authors), ("Another Author", "public-login", "Автор [один]")
+        )
+        markdown = render_overview([project])
+        self.assertIn(
+            "авторы: Another Author, [public\\-login](https://github.com/public-login), Автор \\[один\\]", markdown
+        )
+        for value in ("PAPER-ONLY-AUTHOR", "PRIVATE-EMAIL", "PRIVATE-AFFILIATION", "unnamed", "missing"):
+            self.assertNotIn(value, markdown)
+        graph["repo_persons"].reverse()
+        self.assertEqual(render_overview(self.projects(graph)), markdown)
+
+    def test_repository_author_structured_names(self):
+        graph = snapshot()
+        graph["persons"][0].update({"surname_ru": "Фамилия", "first_name_ru": "Имя", "second_name_ru": "Отчество"})
+        graph["repo_persons"] = [{"rid": "repo", "per": "person", "role": "owner"}]
+        [project] = self.projects(graph)
+        self.assertEqual(tuple(author.name for author in project.authors), ("Фамилия Имя Отчество",))
+        self.assertIsNone(project.authors[0].github_url)
+        self.assertIn("; авторы: Фамилия Имя Отчество\n", render_overview([project]))
+
+    def test_repository_author_links_to_known_github_profile(self):
+        for github, expected_url in (
+            ("known-author", "https://github.com/known-author"),
+            ("https://github.com/Known-Author", "https://github.com/Known-Author"),
+            ("http://www.GITHUB.com/known-author/", "https://github.com/known-author"),
+        ):
+            with self.subTest(github=github):
+                graph = snapshot()
+                graph["persons"][0].update({"name_ru": "Автор [один]", "github": github})
+                graph["repo_persons"] = [{"rid": "repo", "per": "person", "role": "owner"}]
+                [project] = self.projects(graph)
+                self.assertEqual(project.authors[0].github_url, expected_url)
+                self.assertIn(f"; авторы: [Автор \\[один\\]]({expected_url})", render_overview([project]))
+
+    def test_invalid_github_values_leave_author_name_as_plain_text(self):
+        for github in (
+            None,
+            "",
+            "javascript:alert(1)",
+            "https://example.org/known-author",
+            "https://github.com.evil.example/known-author",
+            "https://user:password@github.com/known-author",
+            "https://github.com/owner/repository",
+            "https://github.com/known-author?tab=repositories",
+            "https://github.com/known-author#section",
+            "https://github.com/known-author\nother",
+            "known-author](https://example.org)",
+            "-author",
+            "author-",
+            "double--hyphen",
+            "a" * 40,
+        ):
+            with self.subTest(github=github):
+                graph = snapshot()
+                graph["persons"][0].update({"name_en": "Known Author", "github": github})
+                graph["repo_persons"] = [{"rid": "repo", "per": "person", "role": "owner"}]
+                [project] = self.projects(graph)
+                self.assertIsNone(project.authors[0].github_url)
+                self.assertTrue(render_overview([project]).endswith("; авторы: Known Author\n"))
+
+    def test_different_github_profiles_with_the_same_name_remain_distinct(self):
+        graph = snapshot()
+        graph["persons"][0].update({"name_en": "Same Name", "github": "first-author"})
+        graph["persons"].append({"id": "other", "name_en": "Same Name", "github": "second-author"})
+        graph["repo_persons"] = [
+            {"rid": "repo", "per": "person", "role": "owner"},
+            {"rid": "repo", "per": "other", "role": "contributor"},
+            {"rid": "repo", "per": "person", "role": "contributor"},
+        ]
+        [project] = self.projects(graph)
+        self.assertEqual(len(project.authors), 2)
+        markdown = render_overview([project])
+        self.assertIn(
+            "; авторы: [Same Name](https://github.com/first-author), [Same Name](https://github.com/second-author)",
+            markdown,
+        )
+        graph["persons"].reverse()
+        graph["repo_persons"].reverse()
+        self.assertEqual(render_overview(self.projects(graph)), markdown)
+
     def test_metadata_does_not_exclude_projects(self):
         graph = snapshot()
         graph["repositories"][0].update(
@@ -111,7 +264,7 @@ class CollectProjectsTest(unittest.TestCase):
 
     def test_duplicate_urls_and_edges_merge_papers_and_use_first_year(self):
         graph = snapshot()
-        graph["publications"].append({"id": "older", "title": "Earlier study", "year": 2020})
+        graph["publications"].append({"id": "older", "title": "Earlier study", "year": 2020, "doi": "10.1234/earlier"})
         graph["repositories"].extend(
             [
                 {"id": "renamed", "url": "http://WWW.GITHUB.COM/LAB/STUDY.git", "name": "study"},
@@ -178,6 +331,110 @@ class CollectProjectsTest(unittest.TestCase):
         self.assertEqual(project.year, 2019)
         self.assertEqual(project.title, "First named study")
         self.assertEqual(project.paper_url, "https://doi.org/10.1234/first")
+
+    def test_project_year_includes_confirmed_preprint_versions_transitively(self):
+        graph = snapshot()
+        graph["publications"].extend(
+            [
+                {"id": "preprint", "title": "Preprint", "year": 2022, "type": "preprint"},
+                {"id": "first-version", "publication_date": "2020-03-01"},
+                {"id": "unconfirmed", "year": 2010},
+            ]
+        )
+        graph["pub_versions"] = [
+            {"version_pid": "preprint", "pid": "publication", "status": "same"},
+            {"version_pid": "preprint", "pid": "first-version", "status": "same"},
+            {"version_pid": "publication", "pid": "first-version", "status": "same"},
+            {"version_pid": "unconfirmed", "pid": "first-version", "status": "held", "mergeable": True},
+            {"version_pid": "missing", "pid": "publication", "status": "same"},
+        ]
+        [project] = self.projects(graph)
+        self.assertEqual(project.year, 2020)
+        self.assertEqual(project.title, "Study")
+        self.assertEqual(project.paper_url, "https://doi.org/10.1234/study")
+        graph["pub_versions"].reverse()
+        self.assertEqual(self.projects(graph), [project])
+
+    def test_unconfirmed_versions_do_not_change_project_year(self):
+        for status in (None, "held", "different", "pending"):
+            with self.subTest(status=status):
+                graph = snapshot()
+                graph["publications"].append({"id": "earlier", "year": 2010})
+                graph["pub_versions"] = [
+                    {"version_pid": "earlier", "pid": "publication", "status": status, "mergeable": True}
+                ]
+                [project] = self.projects(graph)
+                self.assertEqual(project.year, 2024)
+
+    def test_version_evidence_does_not_replace_direct_work_affiliation(self):
+        graph = snapshot()
+        graph["authorship"][0]["institution_rors"] = ["03yrm5c26"]
+        graph["publications"].append({"id": "preprint", "year": 2020})
+        graph["authorship"].append({"pid": "preprint", "per": "person", "institution_rors": ["04txgxn49"]})
+        graph["pub_versions"] = [{"version_pid": "preprint", "pid": "publication", "status": "same"}]
+        self.assertEqual(self.projects(graph), [])
+
+    def test_gefest_link_falls_back_to_addressable_paper_without_changing_year(self):
+        graph = snapshot()
+        graph["repositories"][0].update({"name": "GEFEST", "url": "https://github.com/aimclub/GEFEST"})
+        graph["publications"] = [
+            {"id": "earliest", "title": "Earlier GEFEST study", "year": 2021},
+            {"id": "linked", "title": "Linked GEFEST study", "year": 2024, "doi": "10.1007/978-3-031-53025-8_13"},
+        ]
+        graph["authorship"] = [{"pid": "earliest", "per": "person"}]
+        graph["repo_pubs"] = [{"rid": "repo", "pid": pid} for pid in ("earliest", "linked")]
+        [project] = self.projects(graph)
+        self.assertEqual(project.year, 2021)
+        self.assertEqual(project.title, "Linked GEFEST study")
+        self.assertEqual(project.paper_url, "https://doi.org/10.1007/978-3-031-53025-8_13")
+        markdown = render_overview([project])
+        self.assertIn("### 2021", markdown)
+        self.assertIn("[Linked GEFEST study]", markdown)
+        self.assertIn("[статья](https://doi.org/10.1007/978-3-031-53025-8_13)", markdown)
+        self.assertNotIn("Earlier GEFEST study", markdown)
+
+    def test_no_addressable_paper_keeps_earliest_title(self):
+        graph = snapshot()
+        graph["publications"][0]["doi"] = None
+        graph["publications"].append({"id": "earlier", "year": 2020, "title": "Earlier study"})
+        graph["repo_pubs"].append({"rid": "repo", "pid": "earlier"})
+        [project] = self.projects(graph)
+        self.assertEqual(project.title, "Earlier study")
+        self.assertIsNone(project.paper_url)
+
+    def test_preprint_label_uses_the_selected_publication_type(self):
+        for publication_type, label in (("preprint", "препринт"), ("article", "статья"), (None, "статья")):
+            with self.subTest(publication_type=publication_type):
+                graph = snapshot()
+                graph["publications"][0].update({"doi": "10.21203/rs.3.rs-3540876/v1", "type": publication_type})
+                [project] = self.projects(graph)
+                self.assertEqual(project.paper_type, publication_type or "")
+                self.assertIn(f"[{label}](https://doi.org/10.21203/rs.3.rs-3540876/v1)", render_overview([project]))
+        graph = snapshot()
+        graph["publications"][0].update({"doi": None, "type": "preprint", "year": 2020})
+        graph["publications"].append(
+            {"id": "journal", "title": "Journal version", "year": 2024, "type": "article", "doi": "10.1234/journal"}
+        )
+        graph["repo_pubs"].append({"rid": "repo", "pid": "journal"})
+        markdown = render_overview(self.projects(graph))
+        self.assertIn("### 2020", markdown)
+        self.assertIn("[статья](https://doi.org/10.1234/journal)", markdown)
+        self.assertNotIn("[препринт]", markdown)
+
+    def test_invalid_version_tables_are_rejected(self):
+        for versions in (
+            None,
+            {},
+            ["PRIVATE-RECORD"],
+            [{"version_pid": "publication"}],
+            [{"version_pid": "", "pid": "x"}],
+        ):
+            with self.subTest(versions=versions):
+                graph = snapshot()
+                graph["pub_versions"] = versions
+                with self.assertRaisesRegex(ValueError, "pub_versions") as caught:
+                    collect_projects(graph)
+                self.assertNotIn("PRIVATE", str(caught.exception))
 
     def test_repository_name_and_description_fallback(self):
         graph = snapshot()
@@ -301,8 +558,8 @@ class CollectProjectsTest(unittest.TestCase):
         graph["persons"].append({"id": "other-person", "is_itmo": False})
         graph["publications"].extend(
             [
-                {"id": "earlier-a", "title": "A study", "year": 2020},
-                {"id": "earlier-b", "title": "B study", "year": 2020},
+                {"id": "earlier-a", "title": "A study", "year": 2020, "doi": "10.1234/a"},
+                {"id": "earlier-b", "title": "B study", "year": 2020, "doi": "10.1234/b"},
             ]
         )
         graph["repositories"].extend(
@@ -401,7 +658,10 @@ class OverviewCliTest(unittest.TestCase):
         newer = self.root / "graph_snapshot_01-01-2026.json"
         newer.write_bytes(self.cache.read_bytes())
         older.write_text(json.dumps({table: [] for table in snapshot()}), encoding="utf-8")
-        with patch("scripts.generate_projects_overview.settings", SimpleNamespace(cache_dir=self.root)):
+        with patch(
+            "scripts.generate_projects_overview.settings",
+            SimpleNamespace(cache_dir=self.root, static_dir=self.root / "static"),
+        ):
             stdout, stderr = self.run_main([])
         self.assertIn("[Study]", stdout)
         self.assertIn(newer.name, stderr)
@@ -422,6 +682,38 @@ class OverviewCliTest(unittest.TestCase):
             self.run_main(args)
         writer.assert_not_called()
         self.assertEqual(target.read_bytes().decode(), updated)
+
+    def test_template_preserves_permissions_before_atomic_replacement(self):
+        target = self.root / "page.md"
+        replace = os.replace
+        for mode in (0o644, 0o640):
+            with self.subTest(mode=oct(mode)):
+                target.write_text(f"{START_MARKER}\nOld\n{END_MARKER}\n", encoding="utf-8")
+                target.chmod(mode)
+
+                def replace_with_checked_mode(source, destination, expected_mode=mode):
+                    self.assertEqual(stat.S_IMODE(Path(source).stat().st_mode), expected_mode)
+                    replace(source, destination)
+
+                with patch("pauk.storage.atomic.os.replace", side_effect=replace_with_checked_mode) as replacement:
+                    self.run_main(["--cache", str(self.cache), "--template", str(target)])
+                replacement.assert_called_once()
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+
+    def test_cli_uses_configured_itmo_organization_catalog(self):
+        static = self.root / "static"
+        static.mkdir()
+        (static / "itmo_github_orgs.json").write_text(json.dumps({"organizations": [{"login": "LOCAL-ORG"}]}))
+        graph = snapshot()
+        graph["repo_pubs"] = []
+        graph["repositories"][0].update({"owner": "local-org", "owner_type": "organization"})
+        self.cache.write_text(json.dumps(graph))
+        with patch(
+            "scripts.generate_projects_overview.settings", SimpleNamespace(cache_dir=self.root, static_dir=static)
+        ):
+            stdout, _ = self.run_main(["--cache", str(self.cache)])
+        self.assertIn("### Без года", stdout)
+        self.assertIn("[study]", stdout)
 
     def test_invalid_template_and_snapshot_leave_target_unchanged(self):
         target = self.root / "page.md"
@@ -454,7 +746,7 @@ class OverviewCliTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as empty,
             patch(
                 "scripts.generate_projects_overview.settings",
-                SimpleNamespace(cache_dir=Path(empty)),
+                SimpleNamespace(cache_dir=Path(empty), static_dir=self.root / "static"),
             ),
         ):
             self.assertIn("pauk cache export", self.assert_failure([]))

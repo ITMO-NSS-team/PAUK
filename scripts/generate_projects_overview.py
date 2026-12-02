@@ -10,9 +10,12 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
+import stat
 import sys
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -20,8 +23,10 @@ from urllib.parse import quote, urlsplit
 
 from pauk.cache.graph_snapshot import latest_snapshot, read_snapshot
 from pauk.models.identity import normalize_external_value
+from pauk.pipeline.membership import ITMO_ROR_ID, normalize_ror
 from pauk.settings import settings
 from pauk.storage.atomic import AtomicWriter
+from pauk.storage.static import StaticStore
 from pauk.urls import normalize_repo_url
 
 START_MARKER = "<!-- PAUK:PROJECTS:START -->"
@@ -35,12 +40,21 @@ _TABLE_KEYS = {
     "repo_pubs": ("rid", "pid"),
     "repo_persons": ("rid", "per"),
     "repo_depts": ("rid", "did"),
+    "pub_versions": ("version_pid", "pid"),
 }
 
 
 @dataclass(frozen=True)
+class Author:
+    """A confirmed repository author's display name and optional GitHub profile."""
+
+    name: str
+    github_url: str | None = None
+
+
+@dataclass(frozen=True)
 class Project:
-    """Public catalog fields only; no person records or internal identifiers."""
+    """Catalog metadata and confirmed repository authors, without private contacts."""
 
     name: str
     url: str
@@ -48,6 +62,8 @@ class Project:
     title: str = ""
     description: str = ""
     paper_url: str | None = None
+    paper_type: str = ""
+    authors: tuple[Author, ...] = ()
 
 
 def _text(value: object) -> str:
@@ -132,7 +148,7 @@ def _year(publication: dict) -> int | None:
 
 def _validate(snapshot: dict) -> None:
     for table, keys in _TABLE_KEYS.items():
-        rows = snapshot.get(table)
+        rows = snapshot.get(table, [] if table == "pub_versions" else None)
         if not isinstance(rows, list):
             raise ValueError(f"snapshot requires table '{table}' as a list; use a complete graph snapshot")
         ids = set()
@@ -148,33 +164,114 @@ def _validate(snapshot: dict) -> None:
                 ids.add(row["id"])
 
 
-def collect_projects(snapshot: dict) -> tuple[list[Project], int]:
+def _publication_years(publications: dict[str, dict], versions: list[dict]) -> dict[str, int | None]:
+    """Compute each confirmed version family's earliest year in one graph traversal."""
+    neighbors: dict[str, set[str]] = defaultdict(set)
+    for row in versions:
+        left, right = row["version_pid"], row["pid"]
+        if row.get("status") == "same" and left in publications and right in publications:
+            neighbors[left].add(right)
+            neighbors[right].add(left)
+    years = {}
+    for pid in publications:
+        if pid in years:
+            continue
+        family = set()
+        pending = [pid]
+        while pending:
+            member = pending.pop()
+            if member in family:
+                continue
+            family.add(member)
+            pending.extend(neighbors.get(member, set()) - family)
+        year = min((value for member in family if (value := _year(publications[member])) is not None), default=None)
+        years.update(dict.fromkeys(family, year))
+    return years
+
+
+def _itmo_authorship(row: dict, person: dict) -> bool:
+    """Prefer the institution on this work over a person's historical membership."""
+    rors = row.get("institution_rors")
+    if rors is not None:
+        return isinstance(rors, list) and any(normalize_ror(ror) == ITMO_ROR_ID for ror in rors)
+    return person.get("is_itmo") is True
+
+
+def _github_profile_url(value: object) -> str | None:
+    """Accept only known GitHub logins or direct profile URLs, never arbitrary links."""
+    if not isinstance(value, str):
+        return None
+    login = value.strip()
+    if "://" in login:
+        url = _safe_url(login)
+        if url is None:
+            return None
+        parsed = urlsplit(url)
+        if parsed.netloc.casefold() not in {"github.com", "www.github.com"} or parsed.query or parsed.fragment:
+            return None
+        login = parsed.path.strip("/")
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", login) or "--" in login:
+        return None
+    return f"https://github.com/{login}"
+
+
+def _author(person: dict) -> Author | None:
+    """Expose only a confirmed contributor's name and known public GitHub profile."""
+    github_url = _github_profile_url(person.get("github"))
+    for language in ("ru", "en"):
+        if name := _text(person.get(f"name_{language}")):
+            return Author(name, github_url)
+        parts = [_text(person.get(f"{part}_{language}")) for part in ("surname", "first_name", "second_name")]
+        if name := " ".join(part for part in parts if part):
+            return Author(name, github_url)
+    name = _text(person.get("name_raw")) or (github_url.rsplit("/", 1)[-1] if github_url else "")
+    return Author(name, github_url) if name else None
+
+
+def collect_projects(snapshot: dict, *, itmo_orgs: Collection[str] | None = None) -> tuple[list[Project], int]:
     """Return positively identified ITMO projects and the count of rejected URLs."""
     _validate(snapshot)
-    itmo_persons = {row["id"] for row in snapshot["persons"] if row.get("is_itmo") is True}
+    if itmo_orgs is None:
+        itmo_orgs = StaticStore(settings.static_dir).itmo_github_orgs
+    itmo_orgs = {login.casefold() for login in itmo_orgs}
+    persons = {row["id"]: row for row in snapshot["persons"]}
+    itmo_persons = {pid for pid, row in persons.items() if row.get("is_itmo") is True}
     publications = {row["id"]: row for row in snapshot["publications"]}
+    publication_years = _publication_years(publications, snapshot.get("pub_versions", []))
     itmo_papers = {
-        row["pid"] for row in snapshot["authorship"] if row["per"] in itmo_persons and row["pid"] in publications
+        row["pid"]
+        for row in snapshot["authorship"]
+        if row["per"] in persons and row["pid"] in publications and _itmo_authorship(row, persons[row["per"]])
     }
     repo_papers: dict[str, set[str]] = defaultdict(set)
     for row in snapshot["repo_pubs"]:
         if row["pid"] in publications:
             repo_papers[row["rid"]].add(row["pid"])
     eligible = {rid for rid, pids in repo_papers.items() if pids & itmo_papers}
-    eligible.update(
-        row["rid"] for row in snapshot["repo_persons"] if row["per"] in itmo_persons and row.get("role") == "owner"
-    )
+    repo_authors: dict[str, set[str]] = defaultdict(set)
+    for row in snapshot["repo_persons"]:
+        if row["per"] in persons:
+            repo_authors[row["rid"]].add(row["per"])
+            if row["per"] in itmo_persons and row.get("role") == "owner":
+                eligible.add(row["rid"])
     departments = {row["id"] for row in snapshot["departments"]}
     eligible.update(row["rid"] for row in snapshot["repo_depts"] if row["did"] in departments)
 
     groups: dict[str, list[dict]] = defaultdict(list)
     skipped_urls = 0
     for row in snapshot["repositories"]:
+        catalog_owner = (
+            _text(row.get("owner_type")).casefold() == "organization"
+            and _text(row.get("owner")).casefold() in itmo_orgs
+        )
         url = _safe_url(row.get("url"))
         if url is None:
-            skipped_urls += row["id"] in eligible
+            skipped_urls += row["id"] in eligible or catalog_owner
             continue
-        key = normalize_repo_url(url) if urlsplit(url).hostname.lower() in {"github.com", "www.github.com"} else url
+        github = urlsplit(url).hostname.lower() in {"github.com", "www.github.com"}
+        if github and catalog_owner:
+            eligible.add(row["id"])
+        key = normalize_repo_url(url) if github else url
         groups[key].append(row)
 
     projects = []
@@ -183,10 +280,11 @@ def collect_projects(snapshot: dict) -> tuple[list[Project], int]:
             continue
         pids = {pid for row in rows for pid in repo_papers[row["id"]]}
         papers = [publications[pid] for pid in pids]
-        years = [year for paper in papers if (year := _year(paper)) is not None]
+        years = [year for pid in pids if (year := publication_years[pid]) is not None]
         paper = min(
             papers,
             key=lambda pub: (
+                not bool(_paper_url(pub)),
                 not bool(_text(pub.get("title"))),
                 _year(pub) or 10000,
                 _text(pub.get("title")).casefold(),
@@ -218,6 +316,18 @@ def collect_projects(snapshot: dict) -> tuple[list[Project], int]:
                 title=_text(paper.get("title")),
                 description=description,
                 paper_url=_paper_url(paper),
+                paper_type=_text(paper.get("type")).casefold(),
+                authors=tuple(
+                    sorted(
+                        {
+                            author
+                            for row in rows
+                            for pid in repo_authors[row["id"]]
+                            if (author := _author(persons[pid]))
+                        },
+                        key=lambda author: (author.name.casefold(), author.name, author.github_url or ""),
+                    )
+                ),
             )
         )
     return projects, skipped_urls
@@ -247,7 +357,13 @@ def render_overview(projects: list[Project]) -> str:
             elif project.description:
                 line += f" — {_markdown(project.description)}"
             if project.paper_url:
-                line += f", [статья]({project.paper_url})"
+                label = "препринт" if project.paper_type == "preprint" else "статья"
+                line += f", [{label}]({project.paper_url})"
+            if project.authors:
+                line += "; авторы: " + ", ".join(
+                    f"[{_markdown(author.name)}]({author.github_url})" if author.github_url else _markdown(author.name)
+                    for author in project.authors
+                )
             lines.append(line)
         sections.append("\n".join(lines))
     return "\n\n".join(sections) + "\n"
@@ -288,15 +404,19 @@ def main(argv: list[str] | None = None) -> int:
         projects, skipped_urls = collect_projects(read_snapshot(cache))
         result = render_overview(projects)
         original = None
+        mode = None
         if args.template:
             with target.open(encoding="utf-8", newline="") as handle:
                 original = handle.read()
+                mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
             result = replace_projects_block(original, result)
         if target is None:
             sys.stdout.write(result)
         elif result != original:
             with AtomicWriter(target) as handle:
                 handle.write(result)
+                if mode is not None:
+                    os.fchmod(handle.fileno(), mode)
         print(f"Snapshot: {cache}; projects: {len(projects)}; skipped invalid URLs: {skipped_urls}", file=sys.stderr)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
