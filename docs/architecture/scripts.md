@@ -134,7 +134,93 @@ to the checkout.
 | Script | What it does | Writes |
 |---|---|---|
 | `build_department_catalog.py` | One-off generation of a draft catalog of ITMO units from the structure page: faculties, institutes, centers, laboratories | draft in `data/static/` |
+| `generate_projects_overview.py` | Builds a Markdown catalog of ITMO projects by year from a complete local graph snapshot; optionally updates a marked page in place | stdout, `--output` file, or `--template` file only; no database/network access |
 | `export_link_labels.py` | Exports links (or whole papers) to CSV for manual labelling; the only tooling in the repository for measuring precision and recall of link extraction | no |
+
+### Project overview
+
+Run from the PAUK checkout. The default input is the latest dated graph snapshot
+in `settings.cache_dir`; `--cache` selects an explicit snapshot. The generator
+never exports or refreshes the graph itself. If needed, create a snapshot
+separately with `pauk cache export` (see [cache.md](cache.md)).
+
+```bash
+# Markdown list only, without a page introduction; diagnostics go to stderr.
+uv run python -m scripts.generate_projects_overview
+uv run python -m scripts.generate_projects_overview --cache /path/snapshot.json --output /path/projects.md
+
+# Copy the starter page once, then refresh only its project list in place.
+cp scripts/templates/projects_overview.md /path/projects.md
+uv run python -m scripts.generate_projects_overview --cache /path/snapshot.json --template /path/projects.md
+```
+
+`--output` and `--template` are mutually exclusive. A template must contain
+exactly one `<!-- PAUK:PROJECTS:START -->` and one
+`<!-- PAUK:PROJECTS:END -->`, each on its own line, in that order. The script
+replaces only the text between them, preserving the rest of the page, its line
+endings and EOF newline. Repeated runs replace the previous list; an unchanged
+page is not rewritten. Malformed input/markers fail before writing. Output uses
+an atomic replacement and cannot overwrite the input snapshot. Template updates
+copy the existing page's permission bits to the temporary file before replacement;
+they do not change a readable `0644` page into a private `0600` file.
+
+A project qualifies through `IMPLEMENTS` to an ITMO publication, a confirmed
+ITMO `CONTRIBUTED_TO` owner, `DEVELOPED_BY` to an existing catalog department,
+or a GitHub organization owner listed in `data/static/itmo_github_orgs.json`
+(`settings.static_dir` respects `PAUK_DATA_DIR`). The organization criterion
+requires `owner_type=organization`; logins are matched case-insensitively and
+personal accounts with the same login do not qualify. It reuses `StaticStore`;
+a missing catalog adds no organization-based projects.
+
+For each publication author, an explicit `AUTHORED.institution_rors` list takes
+precedence over `Person.is_itmo`. It must contain ITMO's ROR; an empty or
+external-only list does not qualify. Only an absent/null list falls back to
+the person's historical flag. Mentions alone, unknown authors and
+contributor-only links do not qualify. There are no discipline, license,
+fork/archive, language or popularity filters. Projects without papers can
+qualify through ownership, a catalog organization or a department.
+
+One normalized repository URL appears once. This local linear-time grouping
+is a presentation guard for legacy snapshots and alternate URL spellings,
+not another graph-level identity resolution or a database operation.
+A project's year is the earliest known year among its `IMPLEMENTS` papers
+and all their transitively connected confirmed versions in `pub_versions`
+(`status="same"` only, independent of edge direction). Unconfirmed and dangling
+version links do not affect it; `publication_date` is a fallback. The year is
+**not** the repository creation date. Unknown years appear under «Без года»,
+after dated projects. Years descend; entries are sorted by title.
+
+The earliest titled directly linked paper with a usable address supplies the
+entry title and bibliographic link (DOI first, then an explicitly stored source
+URL, then OpenAlex). If no addressed paper has a title, an untitled addressed
+paper can still supply the link. If no linked paper has an address, the earliest
+titled paper supplies the title without a bibliographic link. Selecting a later
+paper for its link never changes the project's year. The label is «препринт»
+for the selected paper's `type="preprint"`, otherwise «статья». With no paper
+title, the entry uses the repository name and a short existing description.
+No new descriptions or translations are generated.
+
+The optional «авторы» suffix lists names from confirmed `CONTRIBUTED_TO`
+relationships (`repo_persons`), not the paper's authors or an inferred owner.
+Names fall back to a known GitHub login; unnamed and dangling person references
+are omitted. If `Person.github` contains a known login or a direct GitHub profile
+URL, the name links to that profile; otherwise it stays plain text. Arbitrary
+external URLs and malformed logins never become author links. Author entries
+are deduplicated and sorted; different GitHub profiles with the same display
+name remain distinct. Private contacts, affiliations, internal IDs and source
+provenance are never rendered.
+
+The snapshot must contain `persons`, `publications`, `repositories`,
+`authorship`, `repo_pubs`, `repo_persons`, `repo_depts` and `departments`, even if
+some tables are empty. `pub_versions` is optional for older snapshots; when
+present it must be a valid table. The snapshot is private input: do not publish
+it alongside the page. Output contains repository metadata, bibliographic
+fields and the explicitly requested repository-author names, not person records
+or raw source provenance. The starter page is intended for
+`aimclub/open-source-ops` and covers all ITMO fields, not only AIM/AI/ML.
+Publishing the generated page is a separate manual operation.
+
+### Link labelling
 
 `export_link_labels.py` has two modes: `links` measures precision over links
 already extracted, and `papers` measures recall, which cannot be seen from the

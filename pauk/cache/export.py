@@ -110,8 +110,8 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
     Returns:
         A flat dict of fourteen tables. The first ten are what
         `pauk/gui/graph_builder/builder.py::GraphDataBuilder` expects;
-        `organizations`, `mentions_repos`, `mentions_candidates` and
-        `pub_versions` have no consumer yet.
+        additional relationship tables support other snapshot consumers, including
+        the offline project overview's confirmed publication versions.
     """
     # Deferred so `tables` can pick a subset without running the rest.
     queries: dict[str, Callable[[], list[dict]]] = {}
@@ -249,6 +249,7 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
         "p.id AS per, "
         # public
         "rel.position AS position, "
+        "rel.institution_rors AS institution_rors, "
         "rel.is_corresponding AS is_corresponding",
     )
 
@@ -397,7 +398,9 @@ class GraphSnapshotExporter:
             missing = all_tables - tables - base.keys()
             if missing:
                 raise ValueError(f"{base_path} has no {sorted(missing)} - run a full 'pauk cache export'")
-            logger.info("cache export --only %s: re-reading %s, the rest from %s", ",".join(only), sorted(tables), base_path)
+            logger.info(
+                "cache export --only %s: re-reading %s, the rest from %s", ",".join(only), sorted(tables), base_path
+            )
 
         # Resolved so a relative --output does not depend on the working directory.
         target = (path or dated_snapshot_path(self.config.cache_dir)).resolve()

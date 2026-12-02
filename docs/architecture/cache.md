@@ -51,11 +51,17 @@ attempts with a growing pause. Two thin wrappers sit on top of it:
 `authorship`, `person_depts`, `pub_depts`, `repo_pubs`, `mentions_repos`,
 `mentions_candidates`, `repo_persons`, `repo_depts`, `pub_versions`. The
 first ten are what `pauk/gui/graph_builder/builder.py::GraphDataBuilder`
-consumes; `organizations`, `mentions_repos`, `mentions_candidates` and
-`pub_versions` (IS_VERSION: `version_pid` is a version of `pid`, with its
-`bucket`, `mergeable` and review `status`) have no consumer yet. Author departments and repository owners are relationships
-(`BELONGS_TO`, `OWNED_BY`) in the graph model, not columns, so each gets its
-own query with `OPTIONAL MATCH`.
+consumes. The offline project overview also reads `pub_versions` (IS_VERSION:
+`version_pid` is a version of `pid`, with its `bucket`, `mergeable` and review
+`status`); only `status: "same"` affects the project's earliest year.
+`authorship.institution_rors` preserves the work-specific institution list:
+`null` means unknown and `[]` means explicitly empty. The overview prefers it
+over a person's historical `is_itmo` flag; older snapshots without the field
+fall back to that flag. Refresh `persons` or `publications` (both include
+`authorship`), or export a full snapshot, to add the field to existing data.
+Author departments and repository owners are relationships (`BELONGS_TO`,
+`OWNED_BY`) in the graph model, not columns, so each gets its own query with
+`OPTIONAL MATCH`.
 
 ## `graph_snapshot.py`
 
