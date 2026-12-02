@@ -13,6 +13,7 @@ from pauk.jobs.models import GITHUB_MATCH, GRAPH
 from pauk.models import Repository
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
+from pauk.urls import normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -95,7 +96,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
                                claimed_relationships=claimed_relationships(mongo_db),
-                               protected_implements=lambda ids: _prepared_implements_claims(mongo_db, ids))
+                               accepted_implements=lambda keys: _prepared_implements_claims(mongo_db, keys))
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
@@ -109,15 +110,20 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             for filename, rows in rows_by_file.items()} | counts
 
 
-def _prepared_implements_claims(db: Database, publication_ids: set[str]) -> Iterator[tuple[str, str]]:
-    """Keep imports outside the publishing group in the cleanup's allowlist."""
-    for row in db.repositories.find({"publication_ids": {"$in": sorted(publication_ids)}}, {
+def _prepared_implements_claims(db: Database, confirmed: dict[str, set[str] | None]) -> Iterator[tuple[str, str]]:
+    """Keep manual imports and confirmed automatic claims across groups."""
+    for row in db.repositories.find({"publication_ids": {"$in": sorted(confirmed)}}, {
         "id": 1, "name": 1, "url": 1, "publication_ids": 1,
         "automatic_publication_ids": 1, "curated_publication_ids": 1,
+        "cited_urls": 1, "merged_ids": 1,
     }):
         repository = Repository.model_validate(row)
-        for publication_id in publication_ids.intersection(repository.protected_publication_claims()):
-            yield repository.id, publication_id
+        protected = repository.protected_publication_claims()
+        keys = {repository.id, *repository.merged_ids}
+        keys.update(normalize_repo_url(url) for url in (repository.url, *repository.cited_urls))
+        for publication_id in set(repository.publication_ids).intersection(confirmed):
+            if publication_id in protected or not keys.isdisjoint(confirmed[publication_id] or ()):
+                yield repository.id, publication_id
 
 
 def _github_context(prepared: PreparedStore, client, rows_by_file: dict[str, list[dict]]) -> dict[str, list[dict]]:

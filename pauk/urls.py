@@ -24,6 +24,22 @@ def normalize_repo_url(url: str) -> str:
     return urlunparse(parsed)
 
 
+def github_owner_name(url: str | None) -> tuple[str, str] | None:
+    """Extract owner and name from a two-segment GitHub URL."""
+    parsed = urlparse((url or "").rstrip("/"))
+    parts = parsed.path.strip("/").split("/")
+    if parsed.netloc.lower() in {"github.com", "www.github.com"} and len(parts) == 2:
+        return parts[0], parts[1]
+    return None
+
+
+def github_repo_id(url: str | None) -> str | None:
+    """Derive a prepared repository ID from a GitHub URL."""
+    if url and (parts := github_owner_name(normalize_repo_url(url))):
+        return f"github_{parts[0]}_{parts[1]}"
+    return None
+
+
 def deduplicate_repo_urls(urls: Iterable[str]) -> list[str]:
     """Keep the first spelling of each repository URL identity."""
     unique: dict[str, str] = {}

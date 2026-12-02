@@ -27,24 +27,14 @@ import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from pauk.models import ClassificationStatus, CodeLink, Repository
-from pauk.pipeline.stages.repositories import GITHUB_HOSTS
 from pauk.settings import settings
 from pauk.storage import PreparedStore
 from pauk.storage.mongo import get_mongo_client
-from pauk.urls import normalize_repo_url
+from pauk.urls import github_repo_id, normalize_repo_url
 
 logger = logging.getLogger(__name__)
-
-
-def repo_id_from_url(url: str) -> str | None:
-    parsed = urlparse((url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() not in GITHUB_HOSTS or len(parts) != 2:
-        return None
-    return f"github_{parts[0].lower()}_{parts[1].lower()}"
 
 
 def url_to_repo_id(db) -> dict[str, str]:
@@ -86,7 +76,7 @@ def unsupported_claims(db) -> dict[str, set[str]]:
             url = link.get("url") or ""
             # The stored row wins; the URL-derived id is only for links that
             # never became a repository row at all, which own no claim anyway.
-            repo_id = known.get(normalize_repo_url(url)) or repo_id_from_url(url)
+            repo_id = known.get(normalize_repo_url(url)) or github_repo_id(url)
             if repo_id:
                 evidence[repo_id][publication].append(link)
     return {

@@ -288,4 +288,5 @@ verdicts under `--force`.
 
 `repositories` withdraws tracked automatic `IMPLEMENTS` claims when a
 completed assessment drops their last confirming link. Curated and untracked
-legacy claims persist.
+legacy claims persist. Scoped runs resolve older GitHub URLs through
+`cited_urls` and `merged_ids` before selecting the repository to update.

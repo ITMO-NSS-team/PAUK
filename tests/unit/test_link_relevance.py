@@ -25,6 +25,7 @@ from pauk.models import (
     Repository,
 )
 from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.code_links import CodeLinksStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.pipeline.stages.repositories import RepositoriesStage
@@ -760,6 +761,67 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         })
         self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", repo.id, "W1"), graph.edges)
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", repo.id, "W2"), graph.edges)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_scoped_run_preserves_a_claim_for_a_renamed_repository(self, github):
+        self.add("W1", ["old"])
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "new", "name": "new", "id": 1, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        raw = RawStore(self.db, self.prepared.group)
+        self.reply(lambda _: ANSWER)
+        self.stage().run()
+        RepositoriesStage(self.prepared, raw).run()
+        [repo] = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(repo.id, "github_org_new")
+        self.assertEqual(repo.automatic_publication_ids, ["W1"])
+        selected = PreparedSelection("repositories", frozenset({repo.id}))
+        graph = RecordingNeo4jClient()
+        edge = "Repository", "IMPLEMENTS", "Publication", repo.id, "W1"
+
+        for field in ("cited_urls", "merged_ids"):
+            with self.subTest(without=field):
+                self.prepared.upsert_models("repositories", [repo.model_copy(update={field: []})])
+                RepositoriesStage(self.prepared, raw, selection=selected).run()
+                [saved] = self.prepared.read_models("repositories", Repository)
+                self.assertEqual(saved.automatic_publication_ids, ["W1"])
+                load_prepared_rows(graph, {
+                    filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
+                })
+                self.assertIn(edge, graph.edges)
+        github.return_value.get_repository.assert_called_once_with("org", "old")
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_publishing_another_group_preserves_then_withdraws_a_confirmed_claim(self, github):
+        self.add("W1", ["old"])
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "new", "name": "new", "id": 1, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        self.reply(lambda _: ANSWER)
+        self.stage().run()
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        other = PreparedStore(self.db, "second")
+        other.upsert_models("publications", [self.publication()])
+        other.upsert_models("repo_links", [self.row()])
+        self.assertEqual(list(other.read_models("repositories", Repository)), [])
+        graph = RecordingNeo4jClient()
+        config = Settings()
+        edge = "Repository", "IMPLEMENTS", "Publication", "github_org_new", "W1"
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(config, self.db, other.group)
+            self.assertNotIn(edge, graph.edges)
+            load.load_jsonl_group(config, self.db, self.prepared.group)
+            self.assertIn(edge, graph.edges)
+            load.load_jsonl_group(config, self.db, other.group)
+            self.assertIn(edge, graph.edges)
+
+            self.reply(lambda _: {**ANSWER, "is_authors_artifact": False})
+            self.stage(other, force=True).run()
+            for group in (other.group, self.prepared.group):
+                load.load_jsonl_group(config, self.db, group)
+                self.assertNotIn(edge, graph.edges)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_repositories_keeps_legacy_import_even_with_a_previous_model_verdict(self, github):

@@ -240,6 +240,9 @@ are protected from cleanup, including after publication or repository ids
 are folded. A claim neither recreates an absent edge nor expands the cleanup
 scope. Curated imports and untracked legacy claims recorded in MongoDB are
 also protected, including when their repository belongs to another group.
+Cross-group automatic claims are preserved when the current assessment confirms
+the repository URL or an alias. An already rejected automatic claim is skipped
+even if the repositories stage has yet to refresh its record.
 
 ## `client.py`: talking to Neo4j
 

@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from pauk.aliases import flatten_merges
 from pauk.models import RepoLink
-from pauk.urls import normalize_repo_url
+from pauk.urls import github_repo_id, normalize_repo_url
 
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, chunked
@@ -53,10 +53,13 @@ def _stage_succeeded(row: dict, stage: str) -> bool:
     return state.get("status") in {"completed", "completed_empty"}
 
 
-def _relevance_scopes(publications: list[dict], repo_links: list[dict]) -> tuple[set[str], set[str], set[str]]:
+def _relevance_scopes(
+    publications: list[dict], repo_links: list[dict],
+) -> tuple[set[str], set[str], set[str], dict[str, set[str]]]:
     """Choose publications whose assessed links match the rows being published."""
     links_by_publication = {row["publication_id"]: row for row in repo_links}
     complete, incomplete, mismatched = set(), set(), set()
+    confirmed: dict[str, set[str]] = {}
     for pub in publications:
         state = (pub.get("_processing") or {}).get("link_relevance") or {}
         status = state.get("status")
@@ -65,19 +68,26 @@ def _relevance_scopes(publications: list[dict], repo_links: list[dict]) -> tuple
         elif status in {"completed", "completed_empty"}:
             row = links_by_publication.get(pub["id"]) or {}
             key = state.get("request_key")
+            try:
+                assessment = RepoLink.model_validate(row) if isinstance(row.get("links"), list) else None
+            except ValidationError:
+                assessment = None
             if key is not None:
-                try:
-                    matches = (isinstance(row.get("links"), list)
-                               and RepoLink.model_validate(row).relevance_key(pub.get("title")) == key)
-                except ValidationError:
-                    matches = False
+                matches = assessment is not None and assessment.relevance_key(pub.get("title")) == key
                 if not matches:
                     mismatched.add(pub["id"])
             else:
                 matches = not any(link.get("classification_status") in {"pending", "failed"}
                                   for link in row.get("links") or [])
             (complete if matches else incomplete).add(pub["id"])
-    return complete, incomplete, mismatched
+            if matches and assessment is not None:
+                keys = confirmed[pub["id"]] = set()
+                for link in assessment.links:
+                    if link.is_relevant is True and not link.url_ambiguous:
+                        keys.add(normalize_repo_url(link.url))
+                        if repo_id := github_repo_id(link.url):
+                            keys.add(repo_id)
+    return complete, incomplete, mismatched, confirmed
 
 
 def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
@@ -256,7 +266,7 @@ def load_prepared_rows(
     dropped_candidates: set[str] | None = None,
     report: Progress | None = None,
     claimed_relationships: set[tuple[str, str, str, str, str]] | None = None,
-    protected_implements: Callable[[set[str]], Iterable[tuple[str, str]]] | None = None,
+    accepted_implements: Callable[[dict[str, set[str] | None]], Iterable[tuple[str, str]]] | None = None,
 ) -> None:
     """Load nodes, relationships, then folds and explicit withdrawals in batches.
 
@@ -267,7 +277,7 @@ def load_prepared_rows(
         dropped_candidates: Manually deleted LinkCandidate ids.
         report: Progress callback; may raise to cancel between batches.
         claimed_relationships: Edges added by hand, protected from automatic cleanup.
-        protected_implements: Look up non-automatic (repository, publication) claims across groups.
+        accepted_implements: Look up cross-group claims given each assessed publication's accepted link keys.
     """
     node_batches: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     person_nodes: list[tuple[str, dict]] = []
@@ -283,7 +293,7 @@ def load_prepared_rows(
         if isinstance(row.get("links"), list)
     }
     node_merges: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    implements_scope, incomplete_relevance_scope, mismatched_relevance_scope = _relevance_scopes(
+    implements_scope, incomplete_relevance_scope, mismatched_relevance_scope, confirmed_links = _relevance_scopes(
         rows_by_file.get("publications.jsonl") or [], rows_by_file.get("repo_links.jsonl") or [],
     )
     mentions_scope.difference_update(mismatched_relevance_scope)
@@ -392,15 +402,35 @@ def load_prepared_rows(
             ("Repository", node_merges["repository"]),
         )
     }
-    if incomplete_relevance_scope and automatic_claims:
-        publications = dict(merge_plans["Publication"])
-        incomplete = {publications.get(key, key) for key in incomplete_relevance_scope}
+    merged_id_maps = {label: dict(plan) for label, plan in merge_plans.items()}
+    publication_aliases = merged_id_maps["Publication"]
+    repository_aliases = merged_id_maps["Repository"]
+    incomplete = {publication_aliases.get(key, key) for key in incomplete_relevance_scope}
+    prepared_claims: dict[str, set[str]] = defaultdict(set)
+    confirmed_by_publication: dict[str, set[str]] = defaultdict(set)
+    if accepted_implements is not None:
+        scope = {publication_aliases.get(key, key) for key in implements_scope} - incomplete
+        for key, links in confirmed_links.items():
+            confirmed_by_publication[publication_aliases.get(key, key)].update(links)
+        related = {key: confirmed_by_publication.get(key) for key in scope}
+        related.update({alias: related[canonical] for alias, canonical in publication_aliases.items() if canonical in scope})
+        if related:
+            for repo, pub in accepted_implements(related):
+                prepared_claims[publication_aliases.get(pub, pub)].add(repository_aliases.get(repo, repo))
+
+    def keep_implements(repo: str, pub: str) -> bool:
+        if pub not in automatic_claims.get(repo, ()):
+            return True
+        canonical_pub = publication_aliases.get(pub, pub)
+        return canonical_pub not in incomplete and (
+            canonical_pub not in confirmed_by_publication
+            or repository_aliases.get(repo, repo) in prepared_claims.get(canonical_pub, ())
+        )
+
+    if automatic_claims and (incomplete or confirmed_by_publication):
         for key, rels in rel_batches.items():
             if key[2] == "IMPLEMENTS":
-                rels[:] = [
-                    (repo, pub, props) for repo, pub, props in rels
-                    if pub not in automatic_claims.get(repo, ()) or publications.get(pub, pub) not in incomplete
-                ]
+                rels[:] = [(repo, pub, props) for repo, pub, props in rels if keep_implements(repo, pub)]
     _keep_graph_merges(client, "Person", person_nodes, known_merges["Person"])
     for label in ("Publication", "Repository"):
         _keep_graph_merges(client, label, node_batches.get(label) or [], known_merges[label])
@@ -456,19 +486,14 @@ def load_prepared_rows(
         client.merge_repository_nodes_batch(chunk)
 
     # Reapply graph-only folds after an older group's rows recreated their aliases.
-    merged_id_maps: dict[str, dict[str, str]] = {}
     for label, fold in (
         ("Person", client.merge_person_nodes_batch),
         ("Publication", client.merge_publication_nodes_batch),
         ("Repository", client.merge_repository_nodes_batch),
     ):
-        merged_id_map = dict(merge_plans[label])
-        merged_id_maps[label] = merged_id_map
         for chunk in chunked(merge_plans[label]):
             fold(chunk)
 
-    publication_aliases = merged_id_maps["Publication"]
-    repository_aliases = merged_id_maps["Repository"]
     _sync_github_withdrawals(client, rows_by_file.get("persons.jsonl") or [],
                              merged_id_maps["Person"], repository_aliases,
                              dropped_relationships, claimed_relationships)
@@ -521,17 +546,13 @@ def load_prepared_rows(
         resolved_implements[canonical_publication_id].update(
             repository_aliases.get(repository_id, repository_id)
             for repository_id in repository_ids
+            if keep_implements(repository_id, publication_id)
         )
-    for publication_id in incomplete_relevance_scope:
-        resolved_implements.pop(publication_aliases.get(publication_id, publication_id), None)
-    if protected_implements is not None and resolved_implements:
-        related = set(resolved_implements) | {
-            alias for alias, canonical in publication_aliases.items() if canonical in resolved_implements
-        }
-        for repository_id, publication_id in protected_implements(related):
-            canonical_publication_id = publication_aliases.get(publication_id, publication_id)
-            if canonical_publication_id in resolved_implements:
-                resolved_implements[canonical_publication_id].add(repository_aliases.get(repository_id, repository_id))
+    for publication_id in incomplete:
+        resolved_implements.pop(publication_id, None)
+    for publication_id, repositories in prepared_claims.items():
+        if publication_id in resolved_implements:
+            resolved_implements[publication_id].update(repositories)
     # Manual claims are independent provenance, not stale model verdicts.
     for src_label, rel_type, tgt_label, src_id, tgt_id in claimed_relationships or ():
         if (src_label, rel_type, tgt_label) != ("Repository", "IMPLEMENTS", "Publication"):

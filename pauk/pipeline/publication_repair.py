@@ -27,11 +27,11 @@ from pauk.pipeline.stages.dedup import (
 from pauk.pipeline.stages.departments import _context_names, _match_names, _match_person
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.pipeline.stages.persons import PersonsStage
-from pauk.pipeline.stages.repositories import RepositoriesStage, _url_repo_id
+from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
 from pauk.storage.static import StaticStore
-from pauk.urls import normalize_repo_url
+from pauk.urls import github_repo_id, normalize_repo_url
 
 STAGING_GROUP = "publication-split"
 REPOSITORY_CLAIM_FIELDS = {"publication_ids", "automatic_publication_ids", "curated_publication_ids"}
@@ -211,11 +211,11 @@ def _repo_sources(db, old_urls, links):
     urls = set().union(*old_urls.values()) | {
         normalize_repo_url(link.url) for row in links for link in row.links
     }
-    ids = sorted({repo_id for url in urls if (repo_id := _url_repo_id(url))})
+    ids = sorted({repo_id for url in urls if (repo_id := github_repo_id(url))})
     patterns = [
         re.compile(r"^https?://(?:www\.)?" + re.escape(urlsplit(url).netloc + urlsplit(url).path)
                    + r"(?:\.git)?/*$", re.IGNORECASE)
-        for url in sorted(urls) if _url_repo_id(url)
+        for url in sorted(urls) if github_repo_id(url)
     ]
     query = {"$or": [
         {"publication_ids": {"$in": sorted(old_urls)}}, {"_id": {"$in": ids}},
@@ -233,7 +233,7 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
         for link in row.links:
             key = normalize_repo_url(link.url)
             doc = by_url.get(key)
-            repo_id = _url_repo_id(key)
+            repo_id = github_repo_id(key)
             if doc and repo_id:
                 seeded[repo_id] = Repository.model_validate({
                     **doc, "id": repo_id, **dict.fromkeys(REPOSITORY_CLAIM_FIELDS, []),

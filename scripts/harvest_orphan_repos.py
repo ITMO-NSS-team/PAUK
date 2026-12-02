@@ -21,26 +21,16 @@ import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from pauk.models import GitHubProfile, RepoLink, Repository
 from pauk.pipeline.stages.repo_people import RepoPeopleStage
-from pauk.pipeline.stages.repositories import GITHUB_HOSTS
 from pauk.settings import settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.mongo import get_mongo_client
+from pauk.urls import github_owner_name, github_repo_id
 
 logger = logging.getLogger("harvest_orphan_repos")
-
-
-def repo_id_from_url(url: str) -> str | None:
-    """`github_{owner}_{name}` for a plain repository URL, else None."""
-    parsed = urlparse((url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() not in GITHUB_HOSTS or len(parts) != 2:
-        return None
-    return f"github_{parts[0].lower()}_{parts[1].lower()}"
 
 
 def reachable_ids(db) -> set[str]:
@@ -52,7 +42,7 @@ def reachable_ids(db) -> set[str]:
     found: set[str] = set()
     for row in db[PreparedStore.COLLECTIONS["repo_links"]].find({}, {"links": 1}):
         for link in row.get("links") or []:
-            repo_id = repo_id_from_url(link.get("url") or "")
+            repo_id = github_repo_id(link.get("url"))
             if repo_id:
                 found.add(repo_id)
     return found
@@ -60,10 +50,8 @@ def reachable_ids(db) -> set[str]:
 
 def owner_and_name(repo: Repository) -> tuple[str, str] | None:
     """Owner and name to query GitHub with, preferring the canonical URL."""
-    parsed = urlparse((repo.url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() in GITHUB_HOSTS and len(parts) == 2:
-        return parts[0], parts[1]
+    if parts := github_owner_name(repo.url):
+        return parts
     if repo.owner_login and repo.name:
         return repo.owner_login, repo.name
     return None
