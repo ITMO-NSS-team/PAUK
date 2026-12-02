@@ -17,6 +17,7 @@ from typing import cast
 from urllib.parse import urlencode, urlparse
 
 import pymupdf as fitz
+from pydantic import ValidationError
 from pymongo.errors import PyMongoError
 
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
@@ -27,7 +28,7 @@ from pauk.sources.pdf import PdfDownloader
 from pauk.sources.rate_limit import RequestDeferred
 from pauk.storage import PdfStore
 from pauk.storage.pdf import PdfCacheMismatch, PdfSourcesChanged, pdf_inputs_key
-from pauk.storage.prepared import PreparedRowMissing, PreparedWriteRejected
+from pauk.storage.prepared import REVISIONS, PreparedRowMissing, PreparedWriteRejected
 from pauk.urls import normalize_repo_url
 
 from .arxiv_versions import ArxivPreprint, arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints
@@ -614,17 +615,30 @@ class _PdfInputsChanged(Exception):
 
 @dataclass
 class _PdfResult:
-    pages: list[str]
-    occurrences: list[dict[str, list[LinkOccurrence]]]
-    error: str | None
-    parsed_ids: set[str]
+    primary: dict[str, tuple[list[str], PdfEvidence] | None] = field(default_factory=dict)
+    error: str | None = None
+    parsed_ids: set[str] = field(default_factory=set)
     run_main: bool = True
-    main_finalized: bool = True
+    main_finalized: bool = False
     cache_write_failed: bool = False
     superseded_ids: set[str] = field(default_factory=set)
     supplemental_text: list[list[str]] = field(default_factory=list)
     supplemental_evidence: dict[str, list[LinkOccurrence]] = field(default_factory=dict)
     arxiv_states: dict[str, ProcessingState] = field(default_factory=dict)
+
+    def add_primary(self, key: str, pages: list[str], occurrences: PdfEvidence) -> None:
+        _tag_pdf_occurrences(occurrences, key)
+        self.primary[key] = pages, occurrences
+        self.parsed_ids.add(key)
+
+    def primary_content(self) -> tuple[list[str], PdfEvidence]:
+        pages, occurrences = [], []
+        for document in self.primary.values():
+            if document is not None:
+                text, evidence = document
+                pages.extend(text)
+                occurrences.extend(evidence)
+        return pages, occurrences
 
 
 @dataclass(frozen=True)
@@ -675,6 +689,18 @@ def _pdf_record_ids(pub: Publication, primary_id: str) -> dict[str, None]:
         *pub.merged_ids,
         *(version.openalex_id for version in pub.versions),
     ])
+
+
+def _pdf_input_keys(pub: Publication, *, primary_only: bool = False) -> dict[str, str]:
+    keys = {version.openalex_id: pdf_inputs_key(version.pdf_urls, version.doi) for version in pub.versions}
+    supplemental = {source.url for source in pub.arxiv_sources} if primary_only else set()
+    keys[pub.id] = pdf_inputs_key((url for url in pub.pdf_urls if url not in supplemental), pub.doi)
+    for record in pub.source_records:
+        key = pdf_inputs_key(record.pdf_urls, record.doi)
+        keys[record.key] = key
+        if record.source == "openalex":
+            keys[record.source_id] = key
+    return keys
 
 
 def _arxiv_work_ids(pub: Publication) -> set[str]:
@@ -1178,9 +1204,10 @@ class CodeLinksStage(EnrichmentStage):
 
     def _save_result(self, pub: Publication, fetched: _PdfResult) -> RepoLink:
         archived = _archived_repository_url(pub)
+        pages, occurrences = fetched.primary_content()
         evidence = {}
         if fetched.run_main:
-            evidence = _collect_occurrences(_normalize_ligatures(pub.abstract or ""), fetched.occurrences)
+            evidence = _collect_occurrences(_normalize_ligatures(pub.abstract or ""), occurrences)
             if archived and (pub.arxiv_sources or archived not in evidence):
                 evidence = {
                     archived: [LinkOccurrence(source="deposit_title"), *evidence.pop(archived, [])],
@@ -1190,7 +1217,7 @@ class CodeLinksStage(EnrichmentStage):
             evidence.setdefault(url, []).extend(occurrences)
 
         checkpoint = pub
-        replace = self.force and not pub.arxiv_sources
+        replace = self.force and fetched.main_finalized and not pub.arxiv_sources
         superseded_arxiv = self._superseded_arxiv_ids(pub, fetched)
 
         def update_links(row: RepoLink) -> None:
@@ -1234,9 +1261,10 @@ class CodeLinksStage(EnrichmentStage):
                 if fetched.superseded_ids:
                     current.full_text = None
                 if (superseded_arxiv and fetched.run_main and fetched.main_finalized
-                        and not fetched.pages and not fetched.error):
+                        and not pages and not fetched.error):
                     current.full_text = None
-                self._update_full_text(current, fetched.pages, fetched.error, fetched.supplemental_text)
+                if fetched.main_finalized or not (current.full_text or "").strip():
+                    self._update_full_text(current, pages, fetched.error, fetched.supplemental_text)
                 if fetched.run_main and fetched.main_finalized:
                     current.processing[self.name] = self._extraction_state(
                         current.processing.get(self.name), len(row.links), fetched.error,
@@ -1388,15 +1416,17 @@ class CodeLinksStage(EnrichmentStage):
         self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
     ) -> _PdfWorkflow:
         run_main = self.needs_attempt(pub.processing.get(self.name))
-        result = (yield from self._primary_pdf_workflow(pub, previous)) if run_main else _PdfResult(
-            [], [], None, set(), run_main=False,
-        )
+        result = _PdfResult(run_main=run_main)
+        partial[pub.id] = pub, result
+        if run_main:
+            yield from self._primary_pdf_workflow(pub, previous, result)
         if not pub.arxiv_sources or result.cache_write_failed:
+            result.main_finalized = True
             return result
 
-        result.main_finalized = not run_main or bool(result.pages)
-        partial[pub.id] = pub, result
-        refresh_arxiv_text = run_main and not result.pages and bool(result.superseded_ids)
+        has_primary = bool(result.parsed_ids)
+        result.main_finalized = not run_main or has_primary
+        refresh_arxiv_text = run_main and not has_primary and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
             reread = refresh_arxiv_text and source.state.status in {
                 ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY,
@@ -1408,7 +1438,7 @@ class CodeLinksStage(EnrichmentStage):
             except _PdfCacheWriteError as exc:
                 cache_error = str(exc)
                 result.arxiv_states[source.url] = self._extraction_state(source.state, 0, cache_error)
-                if run_main and not result.pages:
+                if run_main and not has_primary:
                     result.error = "; ".join(filter(None, (result.error, cache_error)))
                 result.main_finalized = True
                 return result
@@ -1422,7 +1452,7 @@ class CodeLinksStage(EnrichmentStage):
                 for url, occurrences in evidence.items():
                     result.supplemental_evidence.setdefault(url, []).extend(occurrences)
 
-        if run_main and not result.pages:
+        if run_main and not has_primary:
             statuses = {result.arxiv_states.get(source.url, source.state).status for source in pub.arxiv_sources}
             has_text = any("\n\n".join(pages).strip() for pages in result.supplemental_text)
             has_text |= not refresh_arxiv_text and bool((pub.full_text or "").strip())
@@ -1450,37 +1480,51 @@ class CodeLinksStage(EnrichmentStage):
                 result.error = "; ".join(filter(None, (result.error, str(exc))))
                 return
             if pages:
-                _tag_pdf_occurrences(occurrences, key)
-                result.pages, result.occurrences, result.error = pages, occurrences, None
-                result.parsed_ids.add(key)
+                result.add_primary(key, pages, occurrences)
+                result.error = None
                 return
             if error:
                 result.error = "; ".join(filter(None, (result.error, error)))
 
-    def _primary_pdf_workflow(self, pub: Publication, previous: RepoLink | None) -> _PdfWorkflow:
+    def _primary_pdf_workflow(
+        self, pub: Publication, previous: RepoLink | None, result: _PdfResult,
+    ) -> Generator[_PdfTask, _PdfResponse, None]:
         """Collect source-record and cached-version evidence across queued I/O."""
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
-        inputs = {version.openalex_id: pdf_inputs_key(version.pdf_urls, version.doi) for version in pub.versions}
-        inputs[pub.id] = pdf_inputs_key(pub.pdf_urls, pub.doi)
-        for record in pub.source_records:
-            inputs[record.key] = pdf_inputs_key(record.pdf_urls, record.doi)
-            if record.source == "openalex":
-                inputs[record.source_id] = inputs[record.key]
-        parsed = {}
+        inputs = _pdf_input_keys(pub)
+        history: dict[str, dict[str, str]] = {}
+        primary_inputs = _pdf_input_keys(pub, primary_only=True) if pub.arxiv_sources else inputs
+
+        def legacy_changed(key: str, fetched_at: str) -> bool:
+            if fetched_at not in history:
+                # The first revision written after the fetch archives the inputs that preceded it.
+                revision = self.prepared.db[REVISIONS].find_one(
+                    {"entity_type": "publications", "entity_id": pub.id, "replaced_at": {"$gte": fetched_at}},
+                    {"snapshot.full_text": 0}, sort=[("version", 1)],
+                )
+                history[fetched_at] = {}
+                if revision is not None:
+                    with suppress(ValidationError):
+                        snapshot = Publication.model_validate(revision.get("snapshot"))
+                        history[fetched_at] = _pdf_input_keys(snapshot, primary_only=True)
+            before, current = history[fetched_at].get(key), primary_inputs.get(key)
+            return before is not None and current is not None and before != current
+
+        result.primary.update(version_ids)
         seen_files = set()
         stale = set()
-        superseded = set()
+        superseded = result.superseded_ids
         errors: dict[str, str] = {}
         for key in version_ids:
             identity = self.pdf_store.cache_identity(key)
             if identity in seen_files:
                 continue
             try:
-                data = self.pdf_store.read(key, inputs_key=inputs.get(key))
+                data = self.pdf_store.read(key, inputs_key=inputs.get(key), legacy_changed=legacy_changed)
                 seen_files.add(identity)
-                parsed[key] = _extract_pdf(data)
+                result.add_primary(key, *_extract_pdf(data))
             except FileNotFoundError:
                 continue
             except PdfSourcesChanged:
@@ -1494,26 +1538,27 @@ class CodeLinksStage(EnrichmentStage):
                 errors[key] = f"{key}: {redact_text(exc)}"
 
         download_errors = []
-        cache_write_failed = False
-        missing = self._missing_pdf_ids(previous, parsed.keys())
+        missing = self._missing_pdf_ids(previous, result.parsed_ids)
         superseded.update(self._retired_pdf_ids(pub, inputs.keys() | version_ids.keys(), missing))
         # A previous occurrence may use a legacy key even after migration left two files.
         superseded.update(key for key in missing - version_ids.keys()
-                          if key in inputs and self.pdf_store.sources_changed(key, inputs[key]))
+                          if key in inputs and self.pdf_store.sources_changed(
+                              key, inputs[key], legacy_changed=legacy_changed,
+                          ))
         missing.difference_update(superseded)
         records = [record for record in pub.source_records if record.pdf_urls or record.doi]
         for record in records or [None]:
             key = record.key if record else pub.id
-            if parsed and key not in errors and key not in missing and key not in stale:
+            if result.parsed_ids and key not in errors and key not in missing and key not in stale:
                 continue
             try:
                 pages, occurrences, error = yield from self._download_record(pub, record)
             except _PdfCacheWriteError as exc:
                 errors[key] = str(exc)
-                cache_write_failed = True
+                result.cache_write_failed = True
                 break
             if pages:
-                parsed[key] = pages, occurrences
+                result.add_primary(key, pages, occurrences)
                 errors.pop(key, None)
                 if key != primary_id and primary_id not in missing:
                     errors.pop(primary_id, None)
@@ -1523,23 +1568,15 @@ class CodeLinksStage(EnrichmentStage):
                 else:
                     download_errors.append(error)
 
-        pages, occurrences = [], []
-        for key in dict.fromkeys([*version_ids, *parsed]):
-            if key in parsed:
-                texts, found = parsed[key]
-                _tag_pdf_occurrences(found, key)
-                pages.extend(texts)
-                occurrences.extend(found)
         messages = list(errors.values())
-        missing = self._missing_pdf_ids(previous, parsed.keys(), superseded)
+        missing = self._missing_pdf_ids(previous, result.parsed_ids, superseded)
         if pub.arxiv_sources:
             missing.intersection_update(version_ids)
         if missing:
             messages.append(f"PDF evidence unavailable: {', '.join(sorted(missing))}")
-        if not parsed:
+        if not result.parsed_ids:
             messages.extend(download_errors)
-        return _PdfResult(pages, occurrences, "; ".join(messages) or None, set(parsed),
-                          cache_write_failed=cache_write_failed, superseded_ids=superseded)
+        result.error = "; ".join(messages) or None
 
     def _download_record(
         self, pub: Publication, record: PublicationSourceRecord | None,

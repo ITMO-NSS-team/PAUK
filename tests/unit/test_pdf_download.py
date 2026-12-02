@@ -22,7 +22,8 @@ import pymupdf
 import requests
 from pymongo.errors import AutoReconnect
 
-from pauk.models import CodeLink, Publication, RepoLink
+from pauk.ingest.aggregate import build_publication
+from pauk.models import CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
 from pauk.pipeline.stages.code_links import CodeLinksStage, _extract_pdf, _PdfRequest
@@ -139,7 +140,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.flush()
-        if path == "/held" or (path == "/api/download" and query.get("url") == ["https://doi.org/10.1/held"]):
+        if path in {"/held", "/held-second-source"} or (path == "/api/download" and query.get("url") == ["https://doi.org/10.1/held"]):
             self.server.held.set()
             self.server.release.wait(2)
         if path == "/stall":
@@ -933,6 +934,51 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
         self.assertEqual(self.server.counts["/pdf"], 1)
 
+    def test_cancellation_after_first_primary_pdf_leaves_second_retryable(self):
+        first = PublicationSourceRecord(source="openalex", source_id="W1", type="article",
+                                        pdf_urls=[self.url + "/primary-before-cancel"])
+        second = PublicationSourceRecord(source="openalex", source_id="W2", type="preprint",
+                                         pdf_urls=[self.url + "/held-second-source"])
+        pub = build_publication("W1", [first, second])
+        pub.processing["code_links"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+        pub.full_text = "Earlier complete text"
+        self.prepared.upsert_models("publications", [pub])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[CodeLink(
+            url="https://github.com/org/prior-second",
+            occurrences=[LinkOccurrence(pdf_id=second.key, page_number=1)],
+        )])])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(second.key, b"corrupt PDF")
+
+        def progress(*_args):
+            if self.server.held.is_set():
+                raise CancelledError
+
+        stage = CodeLinksStage(self.prepared, self.raw, self.config, on_progress=progress, force=True)
+        stage.REPORT_SECONDS = 0
+        with patch.object(self.server, "pdf", _pdf("first")), self.assertRaises(CancelledError):
+            stage.run()
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertCountEqual([link.url for link in row.links], [
+            "https://github.com/org/first", "https://github.com/org/prior-second",
+        ])
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.NOT_STARTED)
+        self.assertEqual(saved.full_text, pub.full_text)
+        self.assertTrue(store.exists(first.key))
+
+        self.server.release.set()
+        with patch.object(self.server, "pdf", _pdf("second")):
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertCountEqual([link.url for link in row.links], [
+            "https://github.com/org/first", "https://github.com/org/second",
+        ])
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(self.server.counts["/primary-before-cancel"], 1)
+        self.assertEqual(self.server.counts["/held-second-source"], 2)
+
     def test_pdf_save_preserves_edits_from_another_group(self):
         pub = Publication(id="W1", title="Paper", pdf_urls=[self.url + "/pdf-concurrent-edit"])
         current = PreparedStore(self.db, "other")
@@ -1180,6 +1226,33 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(self.server.counts["/pdf-new-source"], 1)
         [links] = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual([link.url for link in links.links], ["https://github.com/org/new"])
+
+    def test_legacy_pdf_is_reused_until_its_source_changes(self):
+        record = PublicationSourceRecord(source="openalex", source_id="W1", title="Original",
+                                         pdf_urls=[self.url + "/legacy-old-source"])
+        pub = build_publication("W1", [record])
+        self.prepared.upsert_models("publications", [pub])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(pub.id, _pdf("old"))
+
+        record = record.model_copy(update={"title": "Updated title"})
+        self.prepared.upsert_models("publications", [build_publication(pub.id, [record], pub)])
+        stage = CodeLinksStage(self.prepared, self.raw, self.config)
+        self.assertEqual(stage.run()["publications"], 1)
+        self.assertEqual(self.server.counts, {})
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/old"])
+
+        [pub] = self.prepared.read_models("publications", Publication)
+        record = record.model_copy(update={"pdf_urls": [self.url + "/legacy-new-source"]})
+        self.prepared.upsert_models("publications", [build_publication(pub.id, [record], pub)])
+        with patch.object(self.server, "pdf", _pdf("new")):
+            self.assertEqual(stage.run()["publications"], 1)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/new"])
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(self.server.counts, {"/legacy-new-source": 1})
 
     def test_updating_one_source_keeps_other_pdf_versions_cached(self):
         old_url = self.url + "/pdf-old-source"

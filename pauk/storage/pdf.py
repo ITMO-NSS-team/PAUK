@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -10,6 +10,8 @@ from pathlib import Path
 from pymongo.database import Database
 
 from .atomic import atomic_write_bytes
+
+LegacyPdfChanged = Callable[[str, str], bool]
 
 
 def pdf_inputs_key(urls: Iterable[str], doi: str | None) -> str:
@@ -59,8 +61,8 @@ class PdfStore:
         """Cache validated PDF bytes without creating a record pointer."""
         atomic_write_bytes(self._source_path(source_url), data)
 
-    def _location(self, record_key: str) -> tuple[Path, str, str | None]:
-        pointer = self.pointers.find_one({"_id": record_key}, {"filename": 1, "inputs_key": 1}) or {}
+    def _location(self, record_key: str) -> tuple[Path, str, dict]:
+        pointer = self.pointers.find_one({"_id": record_key}, {"filename": 1, "inputs_key": 1, "fetched_at": 1}) or {}
         filename = pointer.get("filename") or self._filename(record_key)
         if not isinstance(filename, str) or Path(filename).name != filename:
             filename = self._filename(record_key)
@@ -71,11 +73,11 @@ class PdfStore:
             if self.LEGACY_ID.fullmatch(legacy):
                 # Migration can point directly at the legacy file.
                 if filename == self._filename(legacy):
-                    _, _, legacy_inputs = self._location(legacy)
-                    return path, legacy, legacy_inputs
+                    _, _, legacy_pointer = self._location(legacy)
+                    return path, legacy, legacy_pointer
                 if not path.exists():
                     return self._location(legacy)
-        return path, record_key, inputs_key
+        return path, record_key, pointer
 
     def exists(self, record_key: str) -> bool:
         return self._location(record_key)[0].exists()
@@ -84,30 +86,39 @@ class PdfStore:
         """Stable identity of the file a record key currently resolves to."""
         return str(self._location(record_key)[0].resolve())
 
-    def sources_changed(self, record_key: str, inputs_key: str) -> bool:
+    def sources_changed(self, record_key: str, inputs_key: str, *, legacy_changed: LegacyPdfChanged | None = None) -> bool:
         """Check the provenance of previously recorded evidence without rereading the file."""
-        _, _, saved_inputs = self._location(record_key)
-        return self._sources_changed(saved_inputs, inputs_key)
+        _, resolved_key, pointer = self._location(record_key)
+        return self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed)
 
     @staticmethod
-    def _sources_changed(saved_inputs: str | None, inputs_key: str | None) -> bool:
-        return saved_inputs is not None and inputs_key is not None and saved_inputs != inputs_key
+    def _sources_changed(record_key: str, pointer: dict, inputs_key: str | None,
+                         legacy_changed: LegacyPdfChanged | None) -> bool:
+        if inputs_key is None:
+            return False
+        saved = pointer.get("inputs_key")
+        if saved is not None:
+            return saved != inputs_key
+        fetched_at = pointer.get("fetched_at")
+        return legacy_changed is not None and isinstance(fetched_at, str) and legacy_changed(record_key, fetched_at)
 
-    def read(self, record_key: str, *, inputs_key: str | None = None) -> bytes:
+    def read(self, record_key: str, *, inputs_key: str | None = None,
+             legacy_changed: LegacyPdfChanged | None = None) -> bytes:
         """Return the cached PDF, checking recorded inputs when supplied."""
-        return self.read_with_source(record_key, inputs_key=inputs_key)[0]
+        return self.read_with_source(record_key, inputs_key=inputs_key, legacy_changed=legacy_changed)[0]
 
-    def read_with_source(self, record_key: str, *, inputs_key: str | None = None) -> tuple[bytes, str | None]:
+    def read_with_source(self, record_key: str, *, inputs_key: str | None = None,
+                         legacy_changed: LegacyPdfChanged | None = None) -> tuple[bytes, str | None]:
         """Return bytes and their recorded source only if the recorded digest agrees."""
-        path, resolved_key, observed_inputs = self._location(record_key)
-        if self._sources_changed(observed_inputs, inputs_key):
+        path, resolved_key, pointer = self._location(record_key)
+        if self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed):
             raise PdfSourcesChanged("PDF source inputs changed")
         data = path.read_bytes()
         # A writer publishes the binding before replacing the file.
         metadata = self.pointers.find_one({"_id": resolved_key}) or {}
         saved_inputs = metadata.get("inputs_key")
         source = metadata.get("source_url")
-        if self._sources_changed(saved_inputs, inputs_key):
+        if self._sources_changed(resolved_key, metadata, inputs_key, legacy_changed):
             raise PdfSourcesChanged("PDF source inputs changed")
         matches_digest = (saved_inputs or isinstance(source, str)) and metadata.get("sha256") == sha256(data).hexdigest()
         if saved_inputs and not matches_digest:

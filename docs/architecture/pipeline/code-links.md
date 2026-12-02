@@ -218,9 +218,9 @@ change, the stage discards the outdated result. Before replacing links, it
 makes the relevant stages retryable. If inputs changed during the link write,
 it reverts its own write. A subsequent edit can prevent that rollback and
 stop the stage with a write conflict.
-On cancellation, the stage saves parsed PDFs and finished results, including
-cache writes still queued. A later run continues with unfinished sources and
-any remaining crawler fallback.
+On cancellation, the stage finishes queued cache writes and saves each parsed
+PDF's evidence. Publications with unfinished primary sources stay retryable.
+A later run reuses saved PDFs and continues pending sources and crawler fallback.
 Cancellation interrupts proxy CONNECT, response reads and retry/host waits.
 TCP and TLS setup use socket timeouts. OS DNS lookup has no hard deadline.
 Sessions close after workers finish.
@@ -233,7 +233,9 @@ readable without renaming. The write is atomic (temporary file plus `os.replace`
 and happens only after the PDF parsed successfully. New downloads record a
 fingerprint of the record's PDF URLs and DOI before replacing the file. A
 changed fingerprint or a mismatched file digest triggers a fresh download
-when the record has a source. Old unbound cache entries remain readable.
+when the record has a source. For older entries without a fingerprint, the
+stage uses the publication revision at the cache's fetch date to detect changes
+in primary PDF URLs or DOI. If history is unavailable, the old cache stays usable.
 After retiring a primary PDF, the stage rereads cached preprints before
 deciding whether to call the crawler.
 A cache write error retries the same bytes once. If that write
