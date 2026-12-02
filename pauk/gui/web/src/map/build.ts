@@ -84,8 +84,12 @@ export function isAuthorShown(data: GraphData, author: AuthorNode, filters: Filt
   );
 }
 
-export function isNodeShown(data: GraphData, node: GraphNode, filters: Filters): boolean {
-  const excludedDept = noDeptId(data);
+export function isNodeShown(
+  data: GraphData,
+  node: GraphNode,
+  filters: Filters,
+  excludedDept = noDeptId(data),
+): boolean {
   if (node.kind === "author") {
     return (
       isAuthorShown(data, node, filters) &&
@@ -101,9 +105,22 @@ export function isNodeShown(data: GraphData, node: GraphNode, filters: Filters):
   return true;
 }
 
+const NODE_FILTERS = [
+  "yearMax",
+  "showNoDeptAuthors",
+  "showNoDeptPubs",
+  "showExternalAuthors",
+  "showIsolatedAuthors",
+] as const;
+
+export function nodeFiltersChanged(previous: Filters, next: Filters): boolean {
+  return NODE_FILTERS.some((key) => previous[key] !== next[key]);
+}
+
 export function tabGraphNodes(data: GraphData, tab: TabId, filters: Filters): GraphNode[] {
   const nodes = tab === 1 ? data.authors : tab === 2 ? data.repos : data.pubs;
-  return nodes.filter((node) => isNodeShown(data, node, filters));
+  const excludedDept = noDeptId(data);
+  return nodes.filter((node) => isNodeShown(data, node, filters, excludedDept));
 }
 
 function tabGraphEdges(data: GraphData, tab: TabId, filters: Filters): Edge[] {
@@ -129,7 +146,8 @@ export function populateGraph(
 
   const groups = groupsById(data);
 
-  for (const node of tabGraphNodes(data, tab, filters)) {
+  const nodes = tabGraphNodes(data, tab, filters);
+  for (const node of nodes) {
     graph.addNode(node.key, {
       x: node.gx,
       y: node.gy,
@@ -149,7 +167,7 @@ export function populateGraph(
     });
   }
 
-  addDeptLabelAnchors(graph, data, tab, filters, lang);
+  addDeptLabelAnchors(graph, groups, nodes, data.dept_edges, lang);
 }
 
 /**
@@ -159,19 +177,17 @@ export function populateGraph(
  */
 function addDeptLabelAnchors(
   graph: Graph,
-  data: GraphData,
-  tab: TabId,
-  filters: Filters,
+  deptById: ReturnType<typeof groupsById>,
+  visibleNodes: GraphNode[],
+  deptEdges: GraphData["dept_edges"],
   lang: Lang,
 ): void {
   const nodesByDept = new Map<number, GraphNode[]>();
-  for (const node of tabGraphNodes(data, tab, filters)) {
+  for (const node of visibleNodes) {
     const list = nodesByDept.get(groupIdOf(node)) ?? [];
     list.push(node);
     nodesByDept.set(groupIdOf(node), list);
   }
-
-  const deptById = groupsById(data);
 
   for (const [deptId, nodes] of nodesByDept) {
     const dept = deptById.get(deptId);
@@ -189,7 +205,7 @@ function addDeptLabelAnchors(
     });
   }
 
-  for (const edge of data.dept_edges) {
+  for (const edge of deptEdges) {
     if (!graph.hasNode(deptNodeKey(edge.s)) || !graph.hasNode(deptNodeKey(edge.t))) continue;
     graph.mergeEdge(deptNodeKey(edge.s), deptNodeKey(edge.t), {
       size: MAP_CONFIG.edge.width,
@@ -206,7 +222,10 @@ function applyGraphStyling(
   roots: Set<string>,
   neighborhood: Set<string>,
   hideUnrelated: () => boolean,
-): { setHoveredNode: (key: string | null) => void; setCameraRatio: (ratio: number) => void } {
+): {
+  setHoveredNode: (key: string | null, refresh?: boolean) => void;
+  setCameraRatio: (ratio: number) => void;
+} {
   const graph = renderer.getGraph();
   let hoveredNode: string | null = null;
   let cameraRatio = 1;
@@ -254,8 +273,12 @@ function applyGraphStyling(
   function outsideSelection(nodeKey: string): boolean {
     if (!hideUnrelated()) return false;
     const selected = selectionFocusKey();
-    return selected !== null && selected !== nodeKey && !neighborhood.has(nodeKey) &&
-      !isNeighborOf(selected, nodeKey);
+    return (
+      selected !== null &&
+      selected !== nodeKey &&
+      !neighborhood.has(nodeKey) &&
+      !isNeighborOf(selected, nodeKey)
+    );
   }
 
   renderer.setSetting("nodeReducer", (nodeKey, data): Partial<NodeDisplayData> => {
@@ -337,7 +360,8 @@ function applyGraphStyling(
 
     const selKey = selectionFocusKey();
     const edgeEndpoints = selectionEdgeEndpoints();
-    const touchesSelection = roots.has(s) || roots.has(t) || (selKey !== null && (s === selKey || t === selKey));
+    const touchesSelection =
+      roots.has(s) || roots.has(t) || (selKey !== null && (s === selKey || t === selKey));
     const touchesEdgeSelectionEndpoint =
       edgeEndpoints !== null && (edgeEndpoints.includes(s) || edgeEndpoints.includes(t));
     const touchesHover = hoveredNode !== null && (s === hoveredNode || t === hoveredNode);
@@ -356,16 +380,16 @@ function applyGraphStyling(
   });
 
   return {
-    setHoveredNode(key) {
+    setHoveredNode(key, refresh = true) {
       if (hoveredNode === key) return;
       hoveredNode = key;
-      renderer.refresh();
+      if (refresh) renderer.refresh({ schedule: true });
     },
     setCameraRatio(ratio) {
       if (cameraRatio === ratio) return;
       const state = store.get();
       const threshold = state.filters.edgeZoomThreshold;
-      const edgeVisibilityChanged = (cameraRatio > threshold) !== (ratio > threshold);
+      const edgeVisibilityChanged = cameraRatio > threshold !== ratio > threshold;
       cameraRatio = ratio;
 
       const clearHover = hoveredNode !== null && isRegionMode(state, ratio);
@@ -450,35 +474,52 @@ export function mountReactiveGraph(
     if (rebuild) {
       neighborhood.clear();
       for (const key of roots) {
-        if (!graph.hasNode(key)) { roots.delete(key); continue; }
+        if (!graph.hasNode(key)) {
+          roots.delete(key);
+          continue;
+        }
         neighborhood.add(key);
-        graph.forEachNeighbor(key, neighbor => neighborhood.add(neighbor));
+        graph.forEachNeighbor(key, (neighbor) => neighborhood.add(neighbor));
       }
     }
-    if (expandSelection && selection?.kind === "node" && graph.hasNode(selection.key) && !roots.has(selection.key)) {
+    if (
+      expandSelection &&
+      selection?.kind === "node" &&
+      graph.hasNode(selection.key) &&
+      !roots.has(selection.key)
+    ) {
       if (roots.size && !neighborhood.has(selection.key)) {
         roots.clear();
         neighborhood.clear();
       }
       roots.add(selection.key);
       neighborhood.add(selection.key);
-      graph.forEachNeighbor(selection.key, neighbor => neighborhood.add(neighbor));
+      graph.forEachNeighbor(selection.key, (neighbor) => neighborhood.add(neighbor));
     }
     if (toggle) {
       toggle.textContent = lang === "ru" ? "Сохранять ветви" : "Keep branches";
-      toggle.setAttribute("aria-pressed",String(!!expandSelection));
+      toggle.setAttribute("aria-pressed", String(!!expandSelection));
     }
-    if (count) count.textContent = expandSelection ? (lang === "ru" ? "Раскрыто: " : "Expanded: ") + roots.size : "";
+    if (count)
+      count.textContent = expandSelection
+        ? (lang === "ru" ? "Раскрыто: " : "Expanded: ") + roots.size
+        : "";
     if (clear) {
       clear.hidden = !roots.size;
       clear.textContent = lang === "ru" ? "Сбросить" : "Clear";
     }
   }
-  if (toggle) toggle.onclick = () => store.set({expandSelection: !store.get().expandSelection});
-  if (clear) clear.onclick = () => store.set({selection:null});
+  if (toggle) toggle.onclick = () => store.set({ expandSelection: !store.get().expandSelection });
+  if (clear) clear.onclick = () => store.set({ selection: null });
   syncExpansion(false);
   const { setHoveredNode, setCameraRatio } = applyGraphStyling(
-    renderer, store, pubDetails, proximitySize, roots, neighborhood, () => hideUnrelated,
+    renderer,
+    store,
+    pubDetails,
+    proximitySize,
+    roots,
+    neighborhood,
+    () => hideUnrelated,
   );
 
   function onEnterNode({ node }: { node: string }): void {
@@ -507,7 +548,23 @@ export function mountReactiveGraph(
     const previousExpansion = prev.expandSelection;
     prev = state;
 
-    if (state.tab !== prevTab || state.lang !== prevLang || state.filters !== prevFilters) {
+    const tabChanged = state.tab !== prevTab;
+    const selectionChanged = state.selection !== prevSelection;
+    const graphChanged =
+      tabChanged ||
+      state.lang !== prevLang ||
+      nodeFiltersChanged(prevFilters, state.filters) ||
+      prevFilters.minCoauth !== state.filters.minCoauth ||
+      prevFilters.minSharedAuthors !== state.filters.minSharedAuthors;
+    if (tabChanged) {
+      roots.clear();
+      neighborhood.clear();
+    }
+    const wasHidden = hideUnrelated;
+    if (tabChanged) hideUnrelated = false;
+
+    if (graphChanged) {
+      setHoveredNode(null, false);
       populateGraph(graph, data, state.lang, state.tab, state.filters, pubDetails);
       // The old selection may not exist in the rebuilt graph, and
       // areNeighbors() would throw on it and freeze the render loop.
@@ -517,17 +574,12 @@ export function mountReactiveGraph(
       }
     }
 
-    const wasHidden = hideUnrelated;
-    if (prevTab !== state.tab) {
-      roots.clear();
-      neighborhood.clear();
-      hideUnrelated = false;
-    }
     syncVisibility(state);
-    syncExpansion(state.filters !== prevFilters || state.tab !== prevTab);
-    if (state.expandSelection !== previousExpansion || roots.size || hideUnrelated !== wasHidden) renderer.refresh();
+    const expansionChanged = state.expandSelection !== previousExpansion;
+    if (graphChanged || selectionChanged || expansionChanged) syncExpansion(graphChanged);
 
-    if (pubDetails.size !== detailCount) {
+    const detailsChanged = pubDetails.size !== detailCount;
+    if (detailsChanged) {
       detailCount = pubDetails.size;
       graph.forEachNode((key) => {
         const detail = pubDetails.get(key);
@@ -538,13 +590,25 @@ export function mountReactiveGraph(
             truncateLabel(detail.label, MAP_CONFIG.node.labelMaxLength),
           );
       });
-      renderer.refresh();
     }
 
-    if (state.selection !== prevSelection) {
+    const enteredRegionMode =
+      isRegionMode(state, camera.getState().ratio) &&
+      !isRegionMode({ ...state, tab: prevTab, filters: prevFilters }, camera.getState().ratio);
+    if (enteredRegionMode) setHoveredNode(null, false);
+    const edgeVisibilityChanged = state.filters.edgeZoomThreshold !== prevFilters.edgeZoomThreshold;
+    // Node reducers need the completed edge set after a rebuild.
+    if (
+      graphChanged ||
+      enteredRegionMode ||
+      selectionChanged ||
+      expansionChanged ||
+      edgeVisibilityChanged ||
+      detailsChanged ||
+      hideUnrelated !== wasHidden
+    )
       renderer.refresh();
-      flyToSelection(renderer, state.selection);
-    }
+    if (selectionChanged) flyToSelection(renderer, state.selection);
   });
 
   return () => {

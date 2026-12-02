@@ -13,6 +13,7 @@ export type LocaleKey =
   | "mobile.details"
   | "mobile.close"
   | "details.failed"
+  | "details.unavailable"
   | "details.retry"
   | "tab.authors"
   | "tab.repos"
@@ -86,6 +87,7 @@ export type LocaleKey =
   | "field.corresponding"
   | "field.authorPosition"
   | "section.general"
+  | "section.authorConnections"
   | "section.private"
   | "section.service"
   | "search.placeholder"
@@ -134,6 +136,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "mobile.list": "Список и фильтры",
     "mobile.details": "Обзор и карточка",
     "mobile.close": "Закрыть панель",
+    "details.unavailable": "Подробности недоступны.",
     "details.failed": "Не удалось загрузить подробности.",
     "details.retry": "Повторить",
     "tab.authors": "Авторы",
@@ -210,6 +213,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "автор для переписки",
     "field.authorPosition": "{n}-й автор",
     "section.general": "Общее",
+    "section.authorConnections": "Связи автора",
     "section.private": "Приватное",
     "section.service": "Служебное",
     "overview.title": "Обзор",
@@ -236,7 +240,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.showNoDept": "Показывать без департамента",
     "filter.showExternal": "Показывать внешних авторов",
     "filter.showIsolated": "Показывать изолированных авторов",
-    "filter.showIsolatedHint": "Не больше одной публикации, без соавторов и репозиториев. Внешние соавторы учитываются, если включен их показ.",
+    "filter.showIsolatedHint":
+      "Не больше одной публикации, без соавторов и репозиториев. Внешние соавторы учитываются, если включен их показ.",
     "filter.edgeZoom": "Порог показа рёбер",
     "filter.labelZoom": "Порог показа подписей",
     "map.zoomIn": "Приблизить",
@@ -268,6 +273,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "mobile.list": "List and filters",
     "mobile.details": "Overview and details",
     "mobile.close": "Close panel",
+    "details.unavailable": "Details unavailable.",
     "details.failed": "Could not load details.",
     "details.retry": "Retry",
     "tab.authors": "Authors",
@@ -343,6 +349,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "corresponding",
     "field.authorPosition": "author #{n}",
     "section.general": "General",
+    "section.authorConnections": "Author connections",
     "section.private": "Private",
     "section.service": "Service",
     "overview.title": "Overview",
@@ -369,7 +376,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.showNoDept": "Show without department",
     "filter.showExternal": "Show external authors",
     "filter.showIsolated": "Show isolated authors",
-    "filter.showIsolatedHint": "At most one publication, no co-authors or repositories. External co-authors count when shown.",
+    "filter.showIsolatedHint":
+      "At most one publication, no co-authors or repositories. External co-authors count when shown.",
     "filter.edgeZoom": "Edge visibility threshold",
     "filter.labelZoom": "Label visibility threshold",
     "map.zoomIn": "Zoom in",

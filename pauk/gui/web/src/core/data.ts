@@ -196,7 +196,11 @@ export function githubProfileUrl(username: string): string {
   return `${GITHUB_URL_PREFIX}${username}`;
 }
 
-export function nodeLabel(node: GraphNode, lang: Lang, pubDetails?: Map<string, PubDetail>): string {
+export function nodeLabel(
+  node: GraphNode,
+  lang: Lang,
+  pubDetails?: Map<string, PubDetail>,
+): string {
   if (!("label" in node)) return pubDetails?.get(node.key)?.label ?? node.key;
   const labelEn = "label_en" in node ? node.label_en : undefined;
   return localize(node.label, labelEn, lang);

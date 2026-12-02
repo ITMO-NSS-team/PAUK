@@ -2,7 +2,10 @@ import type Sigma from "sigma";
 import { MAP_CONFIG } from "../core/config";
 import { isRegionMode, type AppState, type Store } from "../core/state";
 
-export function mountNodeProximity(renderer: Sigma, store: Store<AppState>): (key: string) => number | undefined {
+export function mountNodeProximity(
+  renderer: Sigma,
+  store: Store<AppState>,
+): (key: string) => number | undefined {
   const graph = renderer.getGraph();
   const container = renderer.getContainer();
   const { radius, radiusNearCursor, proximityDistance } = MAP_CONFIG.node;
@@ -20,7 +23,8 @@ export function mountNodeProximity(renderer: Sigma, store: Store<AppState>): (ke
     const nodes = [];
     if (previous && previous !== key && graph.hasNode(previous)) nodes.push(previous);
     if (key) nodes.push(key);
-    if (nodes.length) renderer.refresh({ partialGraph: { nodes }, skipIndexation: true, schedule: true });
+    if (nodes.length)
+      renderer.refresh({ partialGraph: { nodes }, skipIndexation: true, schedule: true });
   }
 
   function update(): void {
@@ -35,7 +39,9 @@ export function mountNodeProximity(renderer: Sigma, store: Store<AppState>): (ke
     }
     // The camera has rotation disabled. Search only the nearby x range.
     const center = renderer.viewportToGraph(pointer);
-    const limit = Math.abs(renderer.viewportToGraph({ x: pointer.x + proximityDistance, y: pointer.y }).x - center.x);
+    const limit = Math.abs(
+      renderer.viewportToGraph({ x: pointer.x + proximityDistance, y: pointer.y }).x - center.x,
+    );
     let lo = 0;
     let hi = sorted.length;
     while (lo < hi) {
@@ -56,7 +62,10 @@ export function mountNodeProximity(renderer: Sigma, store: Store<AppState>): (ke
         nearest = node.key;
       }
     }
-    resize(nearest, limit > 0 ? radius + (radiusNearCursor - radius) * (1 - distance / limit) : radius);
+    resize(
+      nearest,
+      limit > 0 ? radius + (radiusNearCursor - radius) * (1 - distance / limit) : radius,
+    );
   }
 
   function clear(): void {
@@ -77,5 +86,5 @@ export function mountNodeProximity(renderer: Sigma, store: Store<AppState>): (ke
     sorted = null;
     clear();
   });
-  return (key) => key === active ? activeSize : undefined;
+  return (key) => (key === active ? activeSize : undefined);
 }

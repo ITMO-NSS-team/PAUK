@@ -47,7 +47,7 @@ export function mountSelection(
       // Small peripheral nodes can fall between pixels in the picking buffer.
       let nearest: string | null = null;
       let bestDistance = 7;
-      graph.forEachNode(key => {
+      graph.forEachNode((key) => {
         const node = renderer.getNodeDisplayData(key);
         if (!node || node.hidden || node.size <= 0) return;
         const point = renderer.framedGraphToViewport(node);

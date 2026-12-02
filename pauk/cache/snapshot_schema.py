@@ -82,7 +82,15 @@ SNAPSHOT_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
-def validate_snapshot(graph: Any, *, tables: Collection[str] | None = None) -> None:
+EXPORT_COLUMNS = {
+    **SNAPSHOT_COLUMNS,
+    "publications": SNAPSHOT_COLUMNS["publications"] + ("sources", "source_keys", "identifiers", "source_records"),
+}
+
+
+def validate_snapshot(
+    graph: Any, *, tables: Collection[str] | None = None, fresh_export: bool = False
+) -> None:
     """Reject missing tables/columns before layout; null values and extra keys are allowed.
 
     ``tables`` limits validation to a partial export's fresh or retained tables.
@@ -95,8 +103,9 @@ def validate_snapshot(graph: Any, *, tables: Collection[str] | None = None) -> N
 
     if not isinstance(graph, dict):
         fail("expected a JSON object")
-    names = set(SNAPSHOT_COLUMNS) if tables is None else set(tables)
-    unknown = names - SNAPSHOT_COLUMNS.keys()
+    columns = EXPORT_COLUMNS if fresh_export else SNAPSHOT_COLUMNS
+    names = set(columns) if tables is None else set(tables)
+    unknown = names - columns.keys()
     if unknown:
         fail(f"unknown tables {sorted(unknown)}")
     missing = names - graph.keys()
@@ -106,7 +115,7 @@ def validate_snapshot(graph: Any, *, tables: Collection[str] | None = None) -> N
         rows = graph[name]
         if not isinstance(rows, list):
             fail(f"table '{name}' must be a list")
-        required = set(SNAPSHOT_COLUMNS[name])
+        required = set(columns[name])
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 fail(f"table '{name}', row {index + 1} must be an object")

@@ -1,4 +1,8 @@
-export function renderList<T>(container: HTMLElement, items: T[], renderItem: (item: T) => HTMLElement): void {
+export function renderList<T>(
+  container: HTMLElement,
+  items: T[],
+  renderItem: (item: T) => HTMLElement,
+): void {
   container.replaceChildren(...items.map(renderItem));
 }
 

@@ -107,20 +107,21 @@ export function mountFilters(store: Store<AppState>): () => void {
 
   let prevTab: AppState["tab"] | null = null;
   let prevLang: Lang | null = null;
+  let prevScreen: AppState["screen"] | null = null;
 
   function setFilter(patch: Partial<AppState["filters"]>): void {
     store.set({ filters: { ...store.get().filters, ...patch } });
   }
 
   function render(state: AppState): void {
-    if (state.tab === prevTab && state.lang === prevLang) {
+    if (state.tab === prevTab && state.lang === prevLang && state.screen === prevScreen) {
       for (const input of container.querySelectorAll<HTMLInputElement>("input[data-filter]")) {
         const key = input.dataset.filter as keyof AppState["filters"];
         const next =
           key === "showRegions"
             ? state.filters.showRegions[state.tab]
             : key === "labelZoomThreshold"
-              ? state.filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default
+              ? (state.filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default)
               : state.filters[key];
         if (input.dataset.syncedValue === String(next)) continue;
         input.dataset.syncedValue = String(next);
@@ -135,6 +136,7 @@ export function mountFilters(store: Store<AppState>): () => void {
     }
     prevTab = state.tab;
     prevLang = state.lang;
+    prevScreen = state.screen;
 
     const { lang, filters } = state;
     sectionLabel.textContent = t("section.filters", lang);
@@ -262,6 +264,9 @@ export function mountFilters(store: Store<AppState>): () => void {
       }
       return true;
     });
+    for (const slider of container.querySelectorAll('input[type="range"]')) {
+      slider.dispatchEvent(new Event("filter-sync"));
+    }
     container.replaceChildren(...basic, advanced);
   }
 

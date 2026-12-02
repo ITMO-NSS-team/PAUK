@@ -49,7 +49,12 @@ function drawNodeLabels(
     const right = x + metrics.actualBoundingBoxRight + pad;
     const top = y - metrics.actualBoundingBoxAscent - pad;
     const bottom = y + metrics.actualBoundingBoxDescent + pad;
-    if (placed.some(box => left < box.right && right > box.left && top < box.bottom && bottom > box.top)) continue;
+    if (
+      placed.some(
+        (box) => left < box.right && right > box.left && top < box.bottom && bottom > box.top,
+      )
+    )
+      continue;
     placed.push({ left, right, top, bottom });
     context.strokeText(node.label, x, y);
     context.fillStyle = node.color;
@@ -134,18 +139,19 @@ function renderApp(data: GraphData): void {
   populateGraph(graph, data, initial.lang, initial.tab, initial.filters, pubDetailsByKey);
 
   const candidates: LabelNode[] = [];
-  const priority: LabelNode[] = [];
+  const selected: LabelNode[] = [];
+  const hovered: LabelNode[] = [];
+  const forced: LabelNode[] = [];
   const renderer = new Sigma(graph, container, {
     stagePadding: MAP_CONFIG.fitPadding,
     enableEdgeEvents: true,
     enableCameraRotation: false,
     defaultDrawNodeHover: (_context, nodeData) => {
       const ratio = renderer.getCamera().getState().ratio;
-      if (nodeData.highlighted || !isRegionMode(store.get(), ratio)) {
-        priority.push(nodeData);
-      }
+      if (nodeData.highlighted) selected.push(nodeData);
+      else if (!isRegionMode(store.get(), ratio)) hovered.push(nodeData);
     },
-    defaultDrawNodeLabel: (_context, node) => candidates.push(node),
+    defaultDrawNodeLabel: (_context, node) => (node.forceLabel ? forced : candidates).push(node),
     // The camera threshold and collision check decide which candidate labels fit.
     labelRenderedSizeThreshold: 0,
     labelDensity: MAP_CONFIG.node.labelDensity,
@@ -155,13 +161,16 @@ function renderApp(data: GraphData): void {
 
   renderer.on("beforeRender", () => {
     candidates.length = 0;
-    priority.length = 0;
+    selected.length = 0;
+    hovered.length = 0;
+    forced.length = 0;
   });
   renderer.on("afterRender", () => {
     const threshold = store.get().filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default;
     if (renderer.getCamera().getState().ratio > threshold) return;
     const context = renderer.getCanvases().labels?.getContext("2d");
-    if (context) drawNodeLabels(context, priority.concat(candidates), renderer.getSettings());
+    if (context)
+      drawNodeLabels(context, selected.concat(hovered, forced, candidates), renderer.getSettings());
   });
 
   // Before mountReactiveGraph, which drops a selection missing from the graph.

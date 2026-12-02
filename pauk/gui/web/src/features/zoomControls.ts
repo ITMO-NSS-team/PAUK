@@ -4,7 +4,10 @@ import { requireElement } from "../core/dom";
 import { t } from "../core/i18n";
 import type { AppState, Store } from "../core/state";
 
-export function mountZoomControls(camera: ReturnType<Sigma["getCamera"]>, store: Store<AppState>): void {
+export function mountZoomControls(
+  camera: ReturnType<Sigma["getCamera"]>,
+  store: Store<AppState>,
+): void {
   const out = requireElement("zoom-out");
   const reset = requireElement("zoom-reset");
   const zoomIn = requireElement("zoom-in");

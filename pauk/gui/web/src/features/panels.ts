@@ -418,6 +418,11 @@ export function mountPanel(
                     ? "repo"
                     : "pub";
           const resource = kind ? resources?.[kind] : undefined;
+          if (resource?.status === "loaded") {
+            const message = document.createElement("span");
+            message.textContent = t("details.unavailable", state.lang);
+            return message;
+          }
           if (resource?.status !== "failed") return createLoadingIndicator();
           const message = document.createElement("span");
           message.append(`${t("details.failed", state.lang)} `);
@@ -704,7 +709,10 @@ export function mountPanel(
               : "";
             return meta ? { ...ref, meta } : ref;
           });
-          connections.push([t("tab.pubs", lang), { kind: "list", nodeKind: "pub", items: pubRefs }]);
+          connections.push([
+            t("tab.pubs", lang),
+            { kind: "list", nodeKind: "pub", items: pubRefs },
+          ]);
         }
 
         const coauthors = topCoauthorKeys(node.key);
@@ -727,7 +735,7 @@ export function mountPanel(
           title,
           kindLabel(node.kind, lang),
           [
-            { title: lang === "ru" ? "Связи автора" : "Author connections", rows: connections },
+            { title: t("section.authorConnections", lang), rows: connections },
             { title: t("section.general", lang), rows: general },
             { title: t("section.private", lang), rows: privateRows },
             { title: t("section.service", lang), rows: service },
@@ -1084,15 +1092,17 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     const toggleItem = document.createElement("li");
     toggleItem.className = "panel-list__toggle";
     let extra: HTMLLIElement[] = [];
-    toggleItem.append(disclosureButton((expanded) => {
-      if (expanded) {
-        extra = value.items.slice(limit).map(listItemElement);
-        toggleItem.before(...extra);
-      } else {
-        for (const item of extra) item.remove();
-        extra = [];
-      }
-    }));
+    toggleItem.append(
+      disclosureButton((expanded) => {
+        if (expanded) {
+          extra = value.items.slice(limit).map(listItemElement);
+          toggleItem.before(...extra);
+        } else {
+          for (const item of extra) item.remove();
+          extra = [];
+        }
+      }),
+    );
     ul.append(toggleItem);
     return ul;
   }
@@ -1108,9 +1118,13 @@ function buildCard(options: PanelCardOptions): HTMLElement {
 
     const preview = `${words.slice(0, limit).join(" ")}…`;
     const text = document.createTextNode(preview);
-    el.append(text, " ", disclosureButton((expanded) => {
-      text.data = expanded ? value.text : preview;
-    }));
+    el.append(
+      text,
+      " ",
+      disclosureButton((expanded) => {
+        text.data = expanded ? value.text : preview;
+      }),
+    );
     return el;
   }
 

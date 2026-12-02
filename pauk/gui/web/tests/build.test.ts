@@ -922,7 +922,21 @@ describe("mountReactiveGraph", () => {
     expect(realNodeKeys(graph)).toHaveLength(data.repos.length);
 
     store.set({ filters: { ...store.get().filters, minCoauth: 5 } });
-    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps the graph intact when changing the label threshold", async () => {
+    const data = await loadSampleGraphData();
+    const graph = new Graph();
+    populateGraph(graph, data, "ru", 1, NO_FILTER, NO_PUB_DETAILS);
+    const store = new Store<AppState>(initialState());
+    const { renderer } = fakeRenderer(graph);
+    const cleared = vi.fn();
+    graph.on("cleared", cleared);
+
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    store.set({ filters: { ...store.get().filters, labelZoomThreshold: 0.1 } });
+    expect(cleared).not.toHaveBeenCalled();
   });
 
   it("changing a filter that hides the selected publication (filters.yearMax) also clears the stale selection", async () => {

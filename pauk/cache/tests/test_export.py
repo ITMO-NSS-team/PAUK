@@ -16,7 +16,7 @@ from unittest import mock
 from neo4j.exceptions import ServiceUnavailable
 
 from pauk.cache.export import SNAPSHOT_GROUPS, GraphSnapshotExporter, cypher_dict, load_db
-from pauk.cache.snapshot_schema import SNAPSHOT_COLUMNS
+from pauk.cache.snapshot_schema import EXPORT_COLUMNS
 from pauk.cache.tests.fixtures import complete_snapshot
 from pauk.settings import Settings
 
@@ -113,7 +113,7 @@ class LoadDbTest(unittest.TestCase):
     def test_maps_each_query_response_to_its_own_table(self):
         # Tagged with table names: a stub driver can't verify Cypher field names,
         # only that response N lands under the right key.
-        responses = [[{**dict.fromkeys(SNAPSHOT_COLUMNS[name]), "table": name}] for name in TABLE_ORDER]
+        responses = [[{**dict.fromkeys(EXPORT_COLUMNS[name]), "table": name}] for name in TABLE_ORDER]
         db = load_db(SequentialFakeDriver(responses))
         for name in TABLE_ORDER:
             self.assertEqual(db[name], responses[TABLE_ORDER.index(name)])
@@ -122,7 +122,7 @@ class LoadDbTest(unittest.TestCase):
         driver = SequentialFakeDriver([[] for _ in TABLE_ORDER])
         load_db(driver)
         for name, query in zip(TABLE_ORDER, driver.queries, strict=True):
-            self.assertEqual(set(re.findall(r" AS (\w+)", query)), set(SNAPSHOT_COLUMNS[name]), name)
+            self.assertEqual(set(re.findall(r" AS (\w+)", query)), set(EXPORT_COLUMNS[name]), name)
 
     def test_rejects_missing_column_in_exported_rows(self):
         with self.assertRaisesRegex(ValueError, "persons.*row 1.*missing columns"):
@@ -151,7 +151,7 @@ class LoadDbTest(unittest.TestCase):
 
 class LoadDbSubsetTest(unittest.TestCase):
     def test_runs_only_the_requested_queries(self):
-        responses = [[dict.fromkeys(SNAPSHOT_COLUMNS[name])] for name in ("repositories", "repo_pubs")]
+        responses = [[dict.fromkeys(EXPORT_COLUMNS[name])] for name in ("repositories", "repo_pubs")]
         driver = SequentialFakeDriver(responses)
         db = load_db(driver, {"repo_pubs", "repositories"})
         self.assertEqual(db, dict(zip(("repositories", "repo_pubs"), responses, strict=True)))
@@ -239,10 +239,14 @@ class PartialExportTest(unittest.TestCase):
             self.export([], ["repos"], self.cache_dir / "out.json")
 
     def test_can_replace_incompatible_tables_in_base(self):
-        self.base["repositories"] = [{"id": "old"}]
-        self.base_path.write_text(json.dumps(self.base))
-        tables = set(SNAPSHOT_GROUPS["repos"])
-        self.export([[] for name in TABLE_ORDER if name in tables], ["repos"], self.cache_dir / "out.json")
+        for invalid in ([{"id": "old"}], None):
+            with self.subTest(invalid=invalid):
+                self.base["repositories"] = invalid
+                self.base_path.write_text(json.dumps(self.base))
+                tables = set(SNAPSHOT_GROUPS["repos"])
+                output = self.cache_dir / "out.json"
+                self.export([[] for name in TABLE_ORDER if name in tables], ["repos"], output)
+                self.assertEqual(json.loads(output.read_text())["repositories"], [])
 
     def test_rejects_incompatible_retained_rows_before_connecting(self):
         del self.base["persons"][0]["surname_en"]

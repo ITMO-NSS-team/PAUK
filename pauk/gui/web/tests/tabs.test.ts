@@ -275,9 +275,12 @@ describe("pubsTab", () => {
 
     pubsTab.mount(container, store, fakeRenderer(), data, pubDetails, NO_REPO_DETAILS);
 
-    const readLabels = () => Array.from(container.querySelectorAll(".tab-list-item__label"), el => el.textContent);
+    const readLabels = () =>
+      Array.from(container.querySelectorAll(".tab-list-item__label"), (el) => el.textContent);
     const labels = readLabels();
-    container.querySelector<HTMLButtonElement>('.tab-pagination__button[aria-label="Следующая страница"]')?.click();
+    container
+      .querySelector<HTMLButtonElement>('.tab-pagination__button[aria-label="Следующая страница"]')
+      ?.click();
     labels.push(...readLabels());
     for (const pub of data.pubs) {
       expect(labels).toContain(pubDetails.get(pub.key)?.label);

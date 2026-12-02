@@ -198,6 +198,22 @@ describe("mountFilters", () => {
     });
   });
 
+  it("discards pending slider input when its tab is replaced", () => {
+    withContainer(() => {
+      const store = new Store<AppState>(initialState());
+      mountFilters(store);
+      const input = container.querySelector<HTMLInputElement>('[data-filter="edgeZoomThreshold"]');
+      if (!input) throw new Error("edge slider missing");
+      input.value = "0.1";
+      input.dispatchEvent(new Event("input"));
+
+      store.set({ tab: 2 });
+      store.set({ tab: 1 });
+      vi.advanceTimersByTime(FILTER_CONFIG.debounceMs);
+      expect(store.get().filters.edgeZoomThreshold).toBe(0.2);
+    });
+  });
+
   it("switching tabs rebuilds the tab-specific controls, but the shared edge zoom stays", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
@@ -286,8 +302,11 @@ describe("mountFilters", () => {
       const labelZoom = ranges.find((input) => input.dataset.filter === "labelZoomThreshold");
       expect([edgeZoom?.min, labelZoom?.min]).toEqual(["0.01", "0.01"]);
       expect([edgeZoom?.max, labelZoom?.max, regionZoom?.min]).toEqual(["0.25", "0.25", "0.25"]);
-      expect([FILTER_CONFIG.edgeZoom.default, FILTER_CONFIG.labelZoom.default, FILTER_CONFIG.regionZoom.default])
-        .toEqual([0.25, 0.25, 0.25]);
+      expect([
+        FILTER_CONFIG.edgeZoom.default,
+        FILTER_CONFIG.labelZoom.default,
+        FILTER_CONFIG.regionZoom.default,
+      ]).toEqual([0.25, 0.25, 0.25]);
 
       if (!regionZoom || !minNodes) throw new Error("the region sliders must be in the filters");
       regionZoom.value = "0.4";

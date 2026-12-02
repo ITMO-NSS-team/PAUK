@@ -28,7 +28,11 @@ function tabEdges(data: GraphData, tab: TabId): Edge[] {
   }
 }
 
-export function serializeUrlState(state: { screen: Screen; tab: TabId; selection: Selection }): string {
+export function serializeUrlState(state: {
+  screen: Screen;
+  tab: TabId;
+  selection: Selection;
+}): string {
   if (state.screen === "menu") return new URLSearchParams({ tab: MENU_SLUG }).toString();
 
   const params = new URLSearchParams({ tab: TAB_SLUGS[state.tab] });
@@ -52,7 +56,10 @@ export function serializeUrlState(state: { screen: Screen; tab: TabId; selection
   return params.toString();
 }
 
-export function parseUrlState(search: string, data: GraphData): { screen: Screen; tab: TabId; selection: Selection } {
+export function parseUrlState(
+  search: string,
+  data: GraphData,
+): { screen: Screen; tab: TabId; selection: Selection } {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
   const tab = rawTab !== null ? SLUG_TO_TAB[rawTab] : undefined;

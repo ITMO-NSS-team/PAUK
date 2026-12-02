@@ -11,8 +11,14 @@ export function mountPanelToggles(store: Store<AppState>): void {
     function render(): void {
       const open = !panel.classList.contains("is-collapsed");
       const russian = store.get().lang === "ru";
-      const name = russian ? (left ? "левую панель" : "правую панель") : (left ? "left panel" : "right panel");
-      const action = russian ? (open ? "Скрыть" : "Показать") : (open ? "Hide" : "Show");
+      const name = russian
+        ? left
+          ? "левую панель"
+          : "правую панель"
+        : left
+          ? "left panel"
+          : "right panel";
+      const action = russian ? (open ? "Скрыть" : "Показать") : open ? "Hide" : "Show";
       button.title = `${action} ${name}`;
       button.setAttribute("aria-label", button.title);
       button.setAttribute("aria-expanded", String(open));

@@ -109,13 +109,17 @@ describe("mountUrlSync", () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
     if (!author) throw new Error("missing author fixture");
-    const store = new Store<AppState>(initialState({ selection: { kind: "node", key: author.key } }));
+    const store = new Store<AppState>(
+      initialState({ selection: { kind: "node", key: author.key } }),
+    );
     const initial = store.get();
     const position = { x: 0.2, y: 0.6, ratio: 0.3, angle: 0 };
     let current = position;
     const camera = {
       getState: () => current,
-      async animate(state: typeof position) { current = state; },
+      async animate(state: typeof position) {
+        current = state;
+      },
     };
     const button = document.createElement("button");
     const unmount = mountUrlSync(store, data, { camera, button });
@@ -125,7 +129,9 @@ describe("mountUrlSync", () => {
       expect(button.textContent).toContain("Авторы");
       current = { ...position, x: 0.9 };
       store.set({ filters: { ...initial.filters, minCoauth: 3 } });
-      const popped = new Promise<void>((done) => window.addEventListener("popstate", () => done(), { once: true }));
+      const popped = new Promise<void>((done) =>
+        window.addEventListener("popstate", () => done(), { once: true }),
+      );
       button.click();
       await popped;
       expect(store.get()).toEqual(initial);

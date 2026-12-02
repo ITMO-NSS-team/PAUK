@@ -31,7 +31,9 @@ export function mountMobilePanels(store: Store<AppState>): () => void {
   const showDetails = () => setPane(pane === "panel" ? null : "panel");
   const hide = () => setPane(null);
   function keydown(event: KeyboardEvent): void {
-    if (event.key === "Escape") hide();
+    if (event.key === "Escape" && document.getElementById("global-search")?.hidden !== false) {
+      hide();
+    }
   }
   list.addEventListener("click", showList);
   details.addEventListener("click", showDetails);

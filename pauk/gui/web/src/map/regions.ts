@@ -13,7 +13,7 @@ import { localize } from "../core/i18n";
 import { isRegionMode, type AppState, type Store } from "../core/state";
 import { groupIdOf, groupsById } from "../core/data";
 import { themeById } from "../core/themes";
-import { noDeptId, tabGraphNodes } from "./build";
+import { noDeptId, nodeFiltersChanged, tabGraphNodes } from "./build";
 
 export interface RegionPoint {
   x: number;
@@ -453,7 +453,12 @@ export function mountRegions(
   let prev = store.get();
   const unsubscribe = store.subscribe((state) => {
     if (state.tab !== prev.tab || state.filters !== prev.filters) {
-      rebuild(state);
+      if (
+        state.tab !== prev.tab ||
+        nodeFiltersChanged(prev.filters, state.filters) ||
+        state.filters.regionMinNodes !== prev.filters.regionMinNodes
+      )
+        rebuild(state);
       renderer.scheduleRender();
     }
     prev = state;

@@ -192,6 +192,7 @@ describe("mountGlobalSearch", () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 
     expect((document.getElementById("global-search") as HTMLElement).hidden).toBe(true);
+    expect(document.activeElement?.id).toBe("global-search-trigger");
   });
 
   it("clicking the dimmed backdrop (not the dialog itself) closes the search", async () => {

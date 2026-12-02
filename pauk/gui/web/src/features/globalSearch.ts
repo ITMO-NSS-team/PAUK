@@ -43,7 +43,7 @@ export function mountGlobalSearch(
   }
   renderTrigger(store.get().lang);
   const unsubscribeTrigger = store.subscribe((state) => {
-    renderTrigger(state.lang);
+    if (state.lang !== indexedLang) renderTrigger(state.lang);
     const nextVersion = `${pubDetails.size}/${repoDetails.size}/${authorDetails.size}`;
     if (state.lang !== indexedLang || nextVersion !== detailVersion) {
       indexedLang = state.lang;
@@ -119,46 +119,50 @@ export function mountGlobalSearch(
     }
 
     const lang = store.get().lang;
-    resultsEl.replaceChildren(...Array.from(groups, ([kind, group]) => {
-      const section = document.createElement("section");
-      section.className = "global-search-group";
-      const heading = document.createElement("h2");
-      heading.className = "global-search-hint";
-      heading.textContent = t(GROUP_TITLES[kind], lang);
-      const list = document.createElement("div");
-      renderHits(list, group.slice(0, GROUP_PREVIEW_LIMIT));
-      section.append(heading, list);
-      const remaining = group.slice(GROUP_PREVIEW_LIMIT);
-      if (remaining.length) {
-        const extra = document.createElement("div");
-        renderHits(extra, remaining);
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "global-search-more";
+    resultsEl.replaceChildren(
+      ...Array.from(groups, ([kind, group]) => {
+        const section = document.createElement("section");
+        section.className = "global-search-group";
+        const heading = document.createElement("h2");
+        heading.className = "global-search-hint";
+        heading.textContent = t(GROUP_TITLES[kind], lang);
+        const list = document.createElement("div");
+        renderHits(list, group.slice(0, GROUP_PREVIEW_LIMIT));
+        section.append(heading, list);
+        const remaining = group.slice(GROUP_PREVIEW_LIMIT);
+        if (remaining.length) {
+          const extra = document.createElement("div");
+          renderHits(extra, remaining);
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "global-search-more";
 
-        function syncGroup(): void {
-          const expanded = expandedGroups.has(kind);
-          extra.hidden = !expanded;
-          toggle.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
-          toggle.setAttribute("aria-expanded", String(expanded));
-        }
+          function syncGroup(): void {
+            const expanded = expandedGroups.has(kind);
+            extra.hidden = !expanded;
+            toggle.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
+            toggle.setAttribute("aria-expanded", String(expanded));
+          }
 
-        toggle.addEventListener("click", () => {
-          if (expandedGroups.has(kind)) expandedGroups.delete(kind);
-          else expandedGroups.add(kind);
+          toggle.addEventListener("click", () => {
+            if (expandedGroups.has(kind)) expandedGroups.delete(kind);
+            else expandedGroups.add(kind);
+            syncGroup();
+          });
           syncGroup();
-        });
-        syncGroup();
-        section.append(extra, toggle);
-      }
-      return section;
-    }));
+          section.append(extra, toggle);
+        }
+        return section;
+      }),
+    );
     resultsEl.scrollTop = 0;
   }
 
-  function open(): void {
+  let returnFocus: HTMLElement | null = null;
+
+  function open(invoker: Element | null): void {
     const lang = store.get().lang;
-    index = buildIndex();
+    returnFocus = invoker instanceof HTMLElement ? invoker : null;
     input.placeholder = t("search.placeholder", lang);
     overlay.hidden = false;
     input.value = "";
@@ -167,25 +171,29 @@ export function mountGlobalSearch(
     input.focus();
   }
 
-  function close(): void {
+  function close(restoreFocus = false): void {
     overlay.hidden = true;
+    if (restoreFocus) returnFocus?.focus();
+    returnFocus = null;
   }
 
   input.addEventListener("input", () => {
     expandedGroups.clear();
     render();
   });
-  trigger.addEventListener("click", open);
+  trigger.addEventListener("click", () => open(trigger));
   overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) close();
+    if (event.target === overlay) close(true);
   });
 
   function onKeydown(event: KeyboardEvent): void {
     if (!overlay.hidden && event.key === "Escape") {
-      close();
+      event.preventDefault();
+      close(true);
       return;
     }
     if (!overlay.hidden && event.key === "Enter" && event.target === input) {
+      event.preventDefault();
       resultsEl.querySelector<HTMLButtonElement>(".tab-list-item")?.click();
       return;
     }
@@ -193,7 +201,7 @@ export function mountGlobalSearch(
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA";
     if (overlay.hidden && event.key === "/" && !typing) {
       event.preventDefault();
-      open();
+      open(document.activeElement);
     }
   }
   document.addEventListener("keydown", onKeydown);

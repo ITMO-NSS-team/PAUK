@@ -48,6 +48,17 @@ describe("mountPanel", () => {
     return () => panel.remove();
   });
 
+  it("stops showing progress when the loaded file lacks the selected author", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState({ selection: { kind: "node", key: "A1" } }));
+    const unmount = mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS, {
+      author: { status: "loaded", load: vi.fn() },
+    });
+    expect(panel.querySelector(".loading-indicator")).toBeNull();
+    expect(panel.textContent).toContain("Подробности недоступны.");
+    unmount();
+  });
+
   it("replaces the loading spinner with an error and retry for failed author details", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ selection: { kind: "node", key: "A1" } }));
@@ -400,7 +411,7 @@ describe("mountPanel", () => {
     expect(labels).not.toContain("Email");
   });
 
-  it('long list: shows three items, expands above the toggle and collapses back', async () => {
+  it("long list: shows three items, expands above the toggle and collapses back", async () => {
     const data = await loadSampleGraphData();
     const [a1] = await loadSampleAuthorDetails();
     if (!a1) throw new Error("the fixture must contain author A1");
