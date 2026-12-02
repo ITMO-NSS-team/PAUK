@@ -8,11 +8,18 @@ from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.storage.prepared import PreparedRowMissing
-from pauk.urls import github_owner_name, github_repo_id
+from pauk.urls import RepositoryLookup, github_owner_name, github_repo_id
 
 from .base import EnrichmentStage
 
 logger = logging.getLogger(__name__)
+
+REPOSITORY_METADATA_FIELDS = (
+    "url", "name", "github_id", "description", "stars_num", "topics", "language",
+    "forks_num", "archived", "is_fork", "last_updated", "license", "has_readme",
+    "owner_login", "access_date",
+)
+OWNER_PROFILE_FIELDS = ("html_url", "type", "name", "description", "location", "company", "profile_fetched")
 
 
 def _payload_date(value: str | None) -> date | None:
@@ -24,21 +31,15 @@ def _payload_date(value: str | None) -> date | None:
         return None
 
 
-def _repository_aliases(repositories: dict[str, Repository]) -> dict[str, str]:
-    aliases = {}
-    for repo in repositories.values():
-        for alias in repo.merged_ids:
-            aliases.setdefault(alias, repo.id)
-        for url in repo.cited_urls:
-            if alias := github_repo_id(url):
-                aliases.setdefault(alias, repo.id)
-    # A retired URL can be reused by an independent repository.
-    return {alias: repo_id for alias, repo_id in aliases.items() if alias not in repositories}
-
-
-def _resolve_repo_id(url: str, aliases: dict[str, str]) -> str | None:
-    repo_id = github_repo_id(url)
-    return aliases.get(repo_id, repo_id) if repo_id else None
+def _resolve_repo_id(url: str, lookup: RepositoryLookup) -> str | None:
+    if (repo_id := github_repo_id(url)) is None:
+        return None
+    matches = lookup.matches(url)
+    if not matches:
+        return repo_id
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None
 
 
 def _fold_into(winner: Repository, loser: Repository) -> None:
@@ -154,14 +155,14 @@ class RepositoriesStage(EnrichmentStage):
 
     def _pending_repository_urls(
         self, rows: list[RepoLink], repositories: dict[str, Repository],
-        unlinked: dict[str, list[Repository]], aliases: dict[str, str],
+        unlinked: dict[str, list[Repository]], lookup: RepositoryLookup,
     ) -> dict[str, str]:
         pending: dict[str, str] = {}
         for row in rows:
             if not self._row_in_scope(row):
                 continue
             for link in row.links:
-                repo_id = _resolve_repo_id(link.url, aliases)
+                repo_id = _resolve_repo_id(link.url, lookup)
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
                 repo = repositories.get(repo_id)
@@ -169,7 +170,8 @@ class RepositoriesStage(EnrichmentStage):
                     current_url = repo.url if repo and github_repo_id(repo.url) else link.url
                     pending.setdefault(repo_id, current_url)
         for url_id, group in unlinked.items():
-            pending.setdefault(url_id, group[0].url)
+            url = group[0].url
+            pending.setdefault(_resolve_repo_id(url, lookup) or url_id, url)
         return pending
 
     def _unlinked_repositories(
@@ -208,7 +210,7 @@ class RepositoriesStage(EnrichmentStage):
 
     def _refresh_publication_claims(
         self, repositories: dict[str, Repository], current: list[RepoLink],
-        aliases: dict[str, str], folded_ids: dict[str, str],
+        lookup: RepositoryLookup, folded_ids: dict[str, str],
     ) -> None:
         """Refresh tracked automatic claims from the latest completed verdicts."""
         rows = {row.publication_id: row for row in current}
@@ -220,6 +222,10 @@ class RepositoriesStage(EnrichmentStage):
             if (state.status not in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}
                     or (state.request_key is not None and state.request_key != rows[pub.id].relevance_key(pub.title))):
                 refreshed_ids.discard(pub.id)
+        for row in current:
+            if any(link.is_relevant is True and not link.url_ambiguous and len(lookup.matches(link.url)) > 1
+                   for link in row.links):
+                refreshed_ids.discard(row.publication_id)
 
         for repo in repositories.values():
             if self.in_scope("repositories", repo.id):
@@ -228,7 +234,7 @@ class RepositoriesStage(EnrichmentStage):
             if row.publication_id not in refreshed_ids:
                 continue
             for link in row.links:
-                repo_id = _resolve_repo_id(link.url, aliases)
+                repo_id = _resolve_repo_id(link.url, lookup)
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
                 repo = repositories.get(folded_ids.get(repo_id, repo_id))
@@ -237,13 +243,100 @@ class RepositoriesStage(EnrichmentStage):
                     repo.publication_ids.append(row.publication_id)
                     repo.automatic_publication_ids.append(row.publication_id)
 
+    def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository]) -> None:
+        retired_ids = original.keys() - repositories.keys()
+        retired_rows = {row["id"]: row for row in self.prepared.get_rows(
+            "repositories", retired_ids, in_group=True, include_version=True,
+        )}
+        for repo in repositories.values():
+            self._save_repository(repo, original, [retired_rows[key] for key in repo.merged_ids if key in retired_rows])
+
+    def _save_repository(self, repo: Repository, original: dict[str, Repository], source_rows: list[dict]) -> None:
+        before = original.get(repo.id)
+        sources = [Repository.model_validate(row) for row in source_rows]
+        previously_automatic = {key for source in sources for key in original[source.id].automatic_publication_ids}
+        if before is not None:
+            previously_automatic.update(before.automatic_publication_ids)
+        removed = previously_automatic.difference(repo.automatic_publication_ids)
+        added = [key for key in repo.automatic_publication_ids if key not in previously_automatic]
+        changed = {
+            field: getattr(repo, field) for field in REPOSITORY_METADATA_FIELDS
+            if before is None or getattr(repo, field) != getattr(before, field)
+        }
+        cited = [url for url in repo.cited_urls if before is None or url not in before.cited_urls]
+        aliases = [key for key in repo.merged_ids if before is None or key not in before.merged_ids]
+        state = repo.processing.get(self.name)
+        if before is not None and state == before.processing.get(self.name):
+            state = None
+        if before is not None and not (changed or removed or added or cited or aliases or sources or state):
+            return
+
+        def update(current: Repository) -> None:
+            for field, value in changed.items():
+                setattr(current, field, value)
+            if state is not None:
+                current.processing[self.name] = state
+            for source in sources:
+                _fold_into(current, source)
+                current.contributors = list(dict.fromkeys([*current.contributors, *source.contributors]))
+                current.department_ids = list(dict.fromkeys([*current.department_ids, *source.department_ids]))
+                for stage, source_state in source.processing.items():
+                    current.processing.setdefault(stage, source_state)
+            current.cited_urls = list(dict.fromkeys([*current.cited_urls, *cited]))
+            current.merged_ids = list(dict.fromkeys([*current.merged_ids, *aliases]))
+            current.drop_automatic_claims(removed)
+            for key in added:
+                if key not in current.publication_ids:
+                    current.publication_ids.append(key)
+                    current.automatic_publication_ids.append(key)
+
+        seed = None
+        if before is None:
+            seed = repo.model_copy(update={
+                "publication_ids": [], "automatic_publication_ids": [], "curated_publication_ids": [],
+                "contributors": [], "department_ids": [], "processing": {},
+            })
+        try:
+            self.prepared.modify_model(
+                "repositories", repo.id, Repository, update, create=seed, in_group=before is not None,
+            )
+        except PreparedRowMissing:
+            return
+        for row in source_rows:
+            self.prepared.detach_row("repositories", row["id"], row.get("_version"))
+
+    def _save_profiles(self, profiles: dict[str, GitHubProfile], original: dict[str, GitHubProfile]) -> None:
+        for profile in profiles.values():
+            before = original.get(profile.id)
+            baseline = before or GitHubProfile(id=profile.id, login=profile.login)
+            changed = {field: getattr(profile, field) for field in OWNER_PROFILE_FIELDS
+                       if getattr(profile, field) != getattr(baseline, field)}
+            if before is not None and not changed:
+                continue
+
+            def update(current: GitHubProfile, changed=changed) -> None:
+                for field, value in changed.items():
+                    setattr(current, field, value)
+
+            try:
+                self.prepared.modify_model(
+                    "github_profiles", profile.id, GitHubProfile, update,
+                    create=profile if before is None else None, in_group=before is not None,
+                )
+            except PreparedRowMissing:
+                continue
+
     def run(self) -> dict[str, int]:
         rows = list(self.prepared.read_models("repo_links", RepoLink))
         repositories = {
             repository.id: repository for repository in self.prepared.read_models("repositories", Repository)
         }
-        aliases = _repository_aliases(repositories)
+        lookup = RepositoryLookup()
+        for repo in repositories.values():
+            lookup.add(repo.id, repo.url, repo.cited_urls, repo.merged_ids, github_id=repo.github_id)
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
+        original_repositories = {key: repo.model_copy(deep=True) for key, repo in repositories.items()}
+        original_profiles = {key: profile.model_copy(deep=True) for key, profile in profiles.items()}
         client = GitHubClient(self.config.request_timeout, self.config.github_token)
         changed = 0
         attempted_repo_ids: set[str] = set()
@@ -255,7 +348,7 @@ class RepositoriesStage(EnrichmentStage):
             for repo in repositories.values():
                 if self.in_scope("repositories", repo.id):
                     self._queue_unfilled_organization(repo, profiles, pending_orgs)
-        pending = self._pending_repository_urls(rows, repositories, unlinked, aliases)
+        pending = self._pending_repository_urls(rows, repositories, unlinked, lookup)
         client.prefetch_repositories(pair for url in pending.values() if (pair := github_owner_name(url)))
         progress = self.progress_bar(total=len(pending), unit="repository")
         for row in rows:
@@ -263,7 +356,7 @@ class RepositoriesStage(EnrichmentStage):
                 continue
             for link in row.links:
                 url = link.url.rstrip("/")
-                repo_id = _resolve_repo_id(url, aliases)
+                repo_id = _resolve_repo_id(url, lookup)
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
                 request_url = pending.get(repo_id, url)
@@ -319,20 +412,20 @@ class RepositoriesStage(EnrichmentStage):
 
         def update_availability(row: RepoLink) -> None:
             for link in row.links:
-                result = availability.get(_resolve_repo_id(link.url, aliases))
+                result = availability.get(_resolve_repo_id(link.url, lookup))
                 if result is not None:
                     link.availability, link.availability_error = result
 
         updated_rows = []
         for row in current:
-            if any(_resolve_repo_id(link.url, aliases) in availability for link in row.links):
+            if any(_resolve_repo_id(link.url, lookup) in availability for link in row.links):
                 try:
                     row = self.prepared.modify_model("repo_links", row.publication_id, RepoLink,
                                                      update_availability, in_group=True)
                 except PreparedRowMissing:
                     continue
             updated_rows.append(row)
-        self._refresh_publication_claims(repositories, updated_rows, aliases, folded_ids)
+        self._refresh_publication_claims(repositories, updated_rows, lookup, folded_ids)
         # Collapse aliases to satisfy Neo4j's unique Repository.url constraint.
         canonical: dict[str, Repository] = {}
         for repo in repositories.values():
@@ -350,8 +443,6 @@ class RepositoriesStage(EnrichmentStage):
             winner.merged_ids = [
                 alias for alias in dict.fromkeys(aliases) if alias != canonical_id
             ]
-        repositories = canonical
-
-        self.prepared.write_models("repositories", repositories.values())
-        self.prepared.write_models("github_profiles", profiles.values())
+        self._save_repositories(canonical, original_repositories)
+        self._save_profiles(profiles, original_profiles)
         return {"repositories": changed, "github_profiles": len(profiles)}

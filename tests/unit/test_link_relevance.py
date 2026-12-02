@@ -801,6 +801,9 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         github.return_value.has_readme.return_value = True
         self.reply(lambda _: ANSWER)
         self.stage().run()
+        self.prepared.modify_model("publications", "W1", Publication, lambda pub: pub.processing.update(
+            code_links=ProcessingState(status=ProcessingStatus.COMPLETED),
+        ))
         RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
         other = PreparedStore(self.db, "second")
         other.upsert_models("publications", [self.publication()])
@@ -809,6 +812,8 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         graph = RecordingNeo4jClient()
         config = Settings()
         edge = "Repository", "IMPLEMENTS", "Publication", "github_org_new", "W1"
+        mention = "Publication", "MENTIONS_LINK", "Repository", "W1", URL + "new"
+        candidate = "Publication", "MENTIONS_LINK", "LinkCandidate", "W1", URL + "old"
         with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
             load.load_jsonl_group(config, self.db, other.group)
             self.assertNotIn(edge, graph.edges)
@@ -816,12 +821,129 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             self.assertIn(edge, graph.edges)
             load.load_jsonl_group(config, self.db, other.group)
             self.assertIn(edge, graph.edges)
+            self.assertIn(mention, graph.edges)
+            self.assertNotIn(candidate, graph.edges)
 
             self.reply(lambda _: {**ANSWER, "is_authors_artifact": False})
             self.stage(other, force=True).run()
             for group in (other.group, self.prepared.group):
                 load.load_jsonl_group(config, self.db, group)
                 self.assertNotIn(edge, graph.edges)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_metadata_refresh_preserves_curated_claims_written_during_fetch(self, github):
+        self.add("W1", ["repo"], completed=True)
+        repo_id = "github_org_repo"
+        self.prepared.upsert_models("repositories", [Repository(id=repo_id, name="repo", url=URL + "repo")])
+        curated = PreparedStore(self.db, "curated")
+
+        def fetch(*_args):
+            curated.modify_model("repositories", repo_id, Repository, lambda repo: repo.add_curated_publication("W2"))
+            return {"html_url": URL + "repo", "name": "repo", "owner": {"login": "org"}}
+
+        github.return_value.get_repository.side_effect = fetch
+        github.return_value.has_readme.return_value = True
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        [repo] = curated.read_models("repositories", Repository)
+        self.assertEqual(repo.curated_publication_ids, ["W2"])
+        self.assertEqual(repo.automatic_publication_ids, ["W1"])
+        self.assertCountEqual(repo.publication_ids, ["W1", "W2"])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_rename_keeps_a_source_edited_before_removing_it(self, github):
+        old_id = "github_org_old"
+        new_id = "github_org_new"
+        self.add("W1", ["old"], completed=True)
+        self.prepared.upsert_models("repositories", [Repository(id=old_id, name="old", url=URL + "old")])
+        def fetch(*_args):
+            def save_contributors(repo):
+                repo.contributors = ["contributor"]
+                repo.processing["repo_people"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+
+            self.prepared.modify_model("repositories", old_id, Repository, save_contributors)
+            return {"html_url": URL + "new", "name": "new", "id": 1, "owner": {"login": "org"}}
+
+        github.return_value.get_repository.side_effect = fetch
+        github.return_value.has_readme.return_value = True
+        detach_row = self.prepared.detach_row
+
+        def claim_then_detach(entity, identifier, version):
+            self.prepared.modify_model(entity, identifier, Repository, lambda repo: repo.add_curated_publication("W2"))
+            return detach_row(entity, identifier, version)
+
+        stage = RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group))
+        with patch.object(self.prepared, "detach_row", side_effect=claim_then_detach):
+            stage.run()
+        self.assertEqual({repo.id for repo in self.prepared.read_models("repositories", Repository)}, {old_id, new_id})
+        stage.run()
+        [repo] = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(repo.id, new_id)
+        self.assertEqual(repo.curated_publication_ids, ["W2"])
+        self.assertEqual(repo.automatic_publication_ids, ["W1"])
+        self.assertEqual(repo.contributors, ["contributor"])
+        self.assertEqual(repo.processing["repo_people"].status, ProcessingStatus.COMPLETED)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_current_repository_address_wins_over_a_historical_alias(self, github):
+        self.add("W1", ["old"], completed=True)
+        self.prepared.modify_model("publications", "W1", Publication, lambda pub: pub.processing.update(
+            code_links=ProcessingState(status=ProcessingStatus.COMPLETED),
+        ))
+        source_id = "github_org_old"
+        moved_id = "github_org_new"
+        completed = {"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)}
+        moved = Repository(id=moved_id, name="new", url=URL + "new", github_id=1,
+                           cited_urls=[URL + "old"], merged_ids=[source_id], processing=completed)
+        current = Repository(id=source_id, name="old", url=URL + "old", github_id=2, processing=completed)
+        self.prepared.upsert_models("repositories", [moved, current])
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        [saved] = self.prepared.get_models("repositories", [source_id], Repository)
+        self.assertEqual(saved.automatic_publication_ids, ["W1"])
+        github.return_value.get_repository.assert_not_called()
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Repository", [(moved_id, moved.model_dump(mode="json"))])
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+        self.assertCountEqual(graph.nodes["Repository"], [source_id, moved_id])
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "old"), graph.edges)
+        self.assertNotIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "new"), graph.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", source_id, "W1"), graph.edges)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_publish_waits_to_remove_mentions_until_reassessment_finishes(self, github):
+        self.prepared.upsert_models("publications", [Publication(id="W1", title="Paper", abstract=URL + "repo")])
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "repo", "name": "repo", "id": 1, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        with tempfile.TemporaryDirectory() as directory:
+            config = Settings(data_dir=Path(directory), pdf_crawler_url="")
+            raw = RawStore(self.db, self.prepared.group)
+            extraction = CodeLinksStage(self.prepared, raw, config)
+            extraction.run()
+            self.reply(lambda _: ANSWER)
+            self.stage().run()
+            RepositoriesStage(self.prepared, raw, config).run()
+            graph = RecordingNeo4jClient()
+            mention = "Publication", "MENTIONS_LINK", "Repository", "W1", URL + "repo"
+            implementation = "Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1"
+            with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                self.assertIn(mention, graph.edges)
+                self.prepared.modify_model("publications", "W1", Publication,
+                                           lambda pub: setattr(pub, "abstract", "No code mentioned."))
+                extraction.force = True
+                extraction.run()
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                self.assertIs(graph.edges[mention]["is_relevant"], True)
+                self.assertIn(implementation, graph.edges)
+                self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
+
+                self.stage().run()
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                self.assertNotIn(mention, graph.edges)
+                self.assertNotIn(implementation, graph.edges)
+                self.assertFalse(graph.nodes["Publication"]["W1"]["has_code"])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_repositories_keeps_legacy_import_even_with_a_previous_model_verdict(self, github):

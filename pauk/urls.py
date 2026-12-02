@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable
 from urllib.parse import urlparse, urlunparse
 
@@ -26,7 +27,7 @@ def normalize_repo_url(url: str) -> str:
 
 def github_owner_name(url: str | None) -> tuple[str, str] | None:
     """Extract owner and name from a two-segment GitHub URL."""
-    parsed = urlparse((url or "").rstrip("/"))
+    parsed = urlparse((url or "").strip().rstrip("/"))
     parts = parsed.path.strip("/").split("/")
     if parsed.netloc.lower() in {"github.com", "www.github.com"} and len(parts) == 2:
         return parts[0], parts[1]
@@ -38,6 +39,40 @@ def github_repo_id(url: str | None) -> str | None:
     if url and (parts := github_owner_name(normalize_repo_url(url))):
         return f"github_{parts[0]}_{parts[1]}"
     return None
+
+
+class RepositoryLookup:
+    """Resolve repository URLs with current addresses ahead of historical aliases."""
+
+    def __init__(self) -> None:
+        self._current: dict[str, set[str]] = defaultdict(set)
+        self._citations: dict[str, set[str]] = defaultdict(set)
+        self._ids: dict[str, set[str]] = defaultdict(set)
+        self._github_ids: dict[str, int | None] = {}
+
+    def add(self, repo_id: str, url: str, cited_urls: Iterable[str], merged_ids: Iterable[str],
+            *, github_id: int | None = None) -> None:
+        self._current[normalize_repo_url(url)].add(repo_id)
+        self._github_ids[repo_id] = github_id
+        self._ids[repo_id].add(repo_id)
+        for alias in merged_ids:
+            self._ids[alias].add(repo_id)
+        for cited in cited_urls:
+            self._citations[normalize_repo_url(cited)].add(repo_id)
+
+    def matches(self, url: str) -> set[str]:
+        key = normalize_repo_url(url)
+        repo_id = github_repo_id(key)
+        if current := self._current.get(key):
+            return {repo_id} if repo_id in current else current
+        ids = self._ids.get(repo_id, set())
+        matches = self._citations.get(key, set()) | ids
+        if len(matches) > 1:
+            github_ids = {self._github_ids[match] for match in matches}
+            if len(github_ids) == 1 and None not in github_ids:
+                # Pending dedup may leave several rows for one GitHub identity.
+                return {min(ids or matches)}
+        return matches
 
 
 def deduplicate_repo_urls(urls: Iterable[str]) -> list[str]:

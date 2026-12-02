@@ -858,6 +858,17 @@ class Neo4jClient:
             return session.execute_read(
                 lambda tx: [dict(record) for record in tx.run(query)])
 
+    def fetch_repository_references(self) -> list[dict]:
+        """Fetch the identifiers used to resolve citations to published repositories."""
+        query = """
+            MATCH (r:Repository)
+            WHERE r.id IS NOT NULL AND r.url IS NOT NULL
+            RETURN r.id AS id, r.url AS url, r.github_id AS github_id,
+                   r.cited_urls AS cited_urls, r.merged_ids AS merged_ids
+        """
+        with self.driver.session(default_access_mode="READ") as session:
+            return session.execute_read(lambda tx: [dict(record) for record in tx.run(query)])
+
     def fetch_node_ids(self, label: str) -> set[str]:
         """Return all ids for a label for set-based graph/source comparisons."""
         query = cast(LiteralString, f"MATCH (n:{label}) RETURN n.id AS id")

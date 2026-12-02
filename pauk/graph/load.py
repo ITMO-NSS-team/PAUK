@@ -13,7 +13,6 @@ from pauk.jobs.models import GITHUB_MATCH, GRAPH
 from pauk.models import Repository
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
-from pauk.urls import normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -91,12 +90,17 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         create_constraints(client)
         rows_by_file = _github_context(prepared, client, rows_by_file)
         rows_by_file = _drop_tombstoned(rows_by_file, mongo_db)
+        references = []
+        if links or rows_by_file["repositories.jsonl"]:
+            deleted = tombstoned_ids(mongo_db, "Repository")
+            references = [row for row in client.fetch_repository_references() if row["id"] not in deleted]
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
             load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
                                claimed_relationships=claimed_relationships(mongo_db),
-                               accepted_implements=lambda keys: _prepared_implements_claims(mongo_db, keys))
+                               accepted_implements=lambda ids: _prepared_implements_claims(mongo_db, ids),
+                               repository_references=references)
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
@@ -115,14 +119,11 @@ def _prepared_implements_claims(db: Database, confirmed: dict[str, set[str] | No
     for row in db.repositories.find({"publication_ids": {"$in": sorted(confirmed)}}, {
         "id": 1, "name": 1, "url": 1, "publication_ids": 1,
         "automatic_publication_ids": 1, "curated_publication_ids": 1,
-        "cited_urls": 1, "merged_ids": 1,
     }):
         repository = Repository.model_validate(row)
         protected = repository.protected_publication_claims()
-        keys = {repository.id, *repository.merged_ids}
-        keys.update(normalize_repo_url(url) for url in (repository.url, *repository.cited_urls))
         for publication_id in set(repository.publication_ids).intersection(confirmed):
-            if publication_id in protected or not keys.isdisjoint(confirmed[publication_id] or ()):
+            if publication_id in protected or repository.id in (confirmed[publication_id] or ()):
                 yield repository.id, publication_id
 
 

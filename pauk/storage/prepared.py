@@ -113,7 +113,7 @@ class PreparedStore:
             yield model.model_validate(row)
 
     def get_rows(self, entity: str, ids: Iterable[str], *, include_merged: bool = False,
-                 in_group: bool = False) -> Iterator[dict]:
+                 in_group: bool = False, include_version: bool = False) -> Iterator[dict]:
         """Look up specific rows by their key field, across every group.
 
         Unlike read_rows, this isn't scoped to self.group - it's for a
@@ -122,6 +122,7 @@ class PreparedStore:
         has touched".
         include_merged also matches ids preserved in merged_ids by dedup.
         in_group restricts the lookup to existing group members.
+        include_version returns the version needed for conditional removal.
         """
         ids = [i for i in ids if i]
         if not ids:
@@ -131,10 +132,10 @@ class PreparedStore:
             query = {"$or": [query, {"merged_ids": {"$in": ids}}]}
         if in_group:
             query["groups"] = self.group
-        cursor = self._collection(entity).find(
-            query,
-            {"_id": False, "groups": False, "_version": False},
-        )
+        projection = {"_id": False, "groups": False}
+        if not include_version:
+            projection["_version"] = False
+        cursor = self._collection(entity).find(query, projection)
         yield from cursor
 
     def get_models(self, entity: str, ids: Iterable[str], model: type[M], *,
@@ -188,6 +189,13 @@ class PreparedStore:
         revisions = self.db[REVISIONS]
         for row in rows:
             self._upsert_row(entity, row, collection, revisions)
+
+    def detach_row(self, entity: str, identifier: str, version: int | None) -> None:
+        """Release a folded row only if it still has the version carried into its replacement."""
+        collection = self._collection(entity)
+        query = {"_id": identifier, "_version": version if version is not None else {"$exists": False}}
+        if collection.update_one({**query, "groups": self.group}, {"$pull": {"groups": self.group}}).matched_count:
+            collection.delete_one({**query, "groups": {"$size": 0}})
 
     def modify_model(self, entity: str, identifier: str, model: type[M], change: Callable[[M], None],
                      *, create: M | None = None, in_group: bool = False) -> M:
