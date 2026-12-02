@@ -332,14 +332,19 @@ class PairPackingTest(unittest.TestCase):
         verdicts = self.run_models(self.models(1), [1, 2])
 
         context, pair_evidence = self.items([1])[0]
-        self.assertEqual(self.calls[0], (SYSTEM_PROMPT, full_payload(context, pair_evidence)))
+        by_id = {body["id"]: (system, body) for system, body in self.calls}
+        self.assertEqual(set(by_id), {1, 2})
+        self.assertEqual(by_id[1], (SYSTEM_PROMPT, full_payload(context, pair_evidence)))
         self.assertEqual(len(self.calls), 2)
         self.assertEqual({verdict.decision for verdict in verdicts.values()}, {Decision.MERGE})
 
     def test_pairs_are_packed_and_matched_back_by_id(self):
         verdicts = self.run_models(self.models(3), [1, 2, 3, 4, 5])
 
-        self.assertEqual([len(body["pairs"]) for _, body in self.calls], [3, 2])
+        self.assertCountEqual(
+            [tuple(pair["id"] for pair in body["pairs"]) for _, body in self.calls],
+            [(1, 2, 3), (4, 5)],
+        )
         self.assertEqual({system for system, _ in self.calls}, {BATCH_SYSTEM_PROMPT})
         self.assertEqual(sorted(verdicts), [1, 2, 3, 4, 5])
         self.assertTrue(all(verdict.decision is Decision.MERGE for verdict in verdicts.values()))

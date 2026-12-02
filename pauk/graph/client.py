@@ -246,6 +246,8 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
             continue
         if label == "Person" and key in MEMBERSHIP_FIELDS:
             continue
+        if label == "Publication" and key == "abstract_provenance":
+            continue
         canonical_value = canonical.get(key)
         if key in bool_fields:
             if canonical_value is not None or duplicate_value is not None:
@@ -276,6 +278,8 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
                     updates[key] = encoded
         elif canonical_value is None:
             updates[key] = duplicate_value
+    if label == "Publication" and "abstract" in updates:
+        updates["abstract_provenance"] = duplicate.get("abstract_provenance")
     if label == "Person":
         updates.update(_merge_membership_properties(canonical, duplicate))
         addresses = updates.get("emails", canonical.get("emails")) or []
@@ -756,6 +760,7 @@ class Neo4jClient:
                    p.publication_date AS publication_date,
                    p.year AS year, p.openalex_url AS openalex_url,
                    p.pdf_urls AS pdf_urls, p.abstract AS abstract,
+                   p.abstract_provenance AS abstract_provenance,
                    p.versions AS versions,
                    p.merged_ids AS merged_ids, count(a) AS author_count,
                    collect(CASE WHEN a IS NULL THEN NULL ELSE

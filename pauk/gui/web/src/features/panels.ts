@@ -15,8 +15,11 @@ import {
   buildAuthorRepoIndex,
   buildCoauthIndex,
   buildDeptEdgeIndex,
+  buildPublicationEdgeIndex,
+  buildPublicationVersionIndex,
   buildRepoAuthorIndex,
   buildRepoPubIndex,
+  edgePairKey,
   githubProfileUrl,
   githubShortPath,
   grantIndex,
@@ -27,7 +30,7 @@ import {
   type GrantInfo,
 } from "../core/data";
 import { createLoadingIndicator, requireElement } from "../core/dom";
-import { kindLabel, localize, t } from "../core/i18n";
+import { kindLabel, localize, publicationVersionBucketLabel, t } from "../core/i18n";
 import { TAB_FOR_KIND, type AppState, type Selection, type Store } from "../core/state";
 
 /** The detail file has not arrived yet; differs from an empty value. */
@@ -323,6 +326,8 @@ export function mountPanel(
   );
   const { authorPubs, pubAuthors } = buildAuthorPubIndex(data);
   const coauthIndex = buildCoauthIndex(data);
+  const publicationEdgeIndex = buildPublicationEdgeIndex(data);
+  const publicationVersionIndex = buildPublicationVersionIndex(data);
   const authorRepoIndex = buildAuthorRepoIndex(data);
   const deptEdgeIndex = buildDeptEdgeIndex(data);
   const repoAuthorIndex = buildRepoAuthorIndex(data);
@@ -789,6 +794,22 @@ export function mountPanel(
           node.year === null ? t("field.yearUnknown", lang) : String(node.year),
         ]);
 
+        const versions = publicationVersionIndex.get(node.key) ?? [];
+        for (const [endpoint, label] of [
+          ["s", "field.versionOf"],
+          ["t", "field.hasVersions"],
+        ] as const) {
+          const related = versions
+            .filter((version) => version[endpoint] === node.key)
+            .flatMap((version) =>
+              entityRefsOf([endpoint === "s" ? version.t : version.s], lang).map((ref) => ({
+                ...ref,
+                meta: publicationVersionBucketLabel(version.bucket, lang),
+              })),
+            );
+          if (related.length > 0) rows.push([t(label, lang), { kind: "list", items: related }]);
+        }
+
         const detail = pubDetails.get(node.key);
         if (detail?.doi) rows.push([t("field.doi", lang), [doiLink(detail.doi)]]);
         if (detail?.source_links && detail.source_links.length > 0)
@@ -843,15 +864,25 @@ export function mountPanel(
     }
 
     if (selection.kind === "edge") {
-      const from = index.get(selection.s);
-      const to = index.get(selection.t);
+      const publicationEdge = publicationEdgeIndex.get(edgePairKey(selection.s, selection.t));
+      const versions = publicationEdge?.versionEdges ?? [];
+      const direction = versions.length === 1 ? (versions[0] ?? selection) : selection;
+      const from = index.get(direction.s);
+      const to = index.get(direction.t);
       if (!from || !to) return hide();
 
       const rows: PanelRow[] = [
         [t("field.edgeFrom", lang), entityRefsOf([from.key], lang)],
         [t("field.edgeTo", lang), entityRefsOf([to.key], lang)],
-        [t("field.edgeWeight", lang), String(selection.w)],
       ];
+      if (!publicationEdge || publicationEdge.hasSharedAuthors)
+        rows.push([t("field.edgeWeight", lang), String(selection.w)]);
+      for (const version of versions) {
+        rows.push([
+          t("field.publicationVersion", lang),
+          [...entityRefsOf([version.s], lang), { kind: "text", text: "→" }, ...entityRefsOf([version.t], lang)],
+        ]);
+      }
 
       const via = repoEdgeVia.get(`${from.key}\u0000${to.key}`) ?? [];
       if (via.length > 0)

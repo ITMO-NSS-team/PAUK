@@ -35,6 +35,9 @@ class FakeAdapter(PublicationAdapter):
             title=payload["title"],
             type=payload.get("type"),
             doi=payload.get("doi"),
+            pdf_urls=payload.get("pdf_urls") or [],
+            abstract=payload.get("abstract"),
+            abstract_provenance=payload.get("abstract_provenance"),
             authors=[
                 IncomingAuthor(
                     source_author_id=author.get("source_author_id"),
@@ -69,7 +72,9 @@ class SourceNeutralIngestTest(unittest.TestCase):
 
     def normalize(self, source="catalog"):
         return PublicationNormalizer(
-            self.raw, self.prepared, self.registry,
+            self.raw,
+            self.prepared,
+            self.registry,
         ).run(source)
 
     def test_fake_source_has_no_openalex_fields_and_gets_pauk_ids(self):
@@ -84,7 +89,9 @@ class SourceNeutralIngestTest(unittest.TestCase):
 
     def test_fake_source_contract_reaches_enrichment_and_graph_mapping(self):
         self.append(
-            "catalog", "P1", title="Workshop paper",
+            "catalog",
+            "P1",
+            title="Workshop paper",
             authors=[{"name": "Ada", "source_author_id": "author-1"}],
         )
         self.normalize()
@@ -101,12 +108,14 @@ class SourceNeutralIngestTest(unittest.TestCase):
             id="pub_1",
             title="Paper",
             schema_version=2,
-            source_records=[{
-                "source": "openalex",
-                "source_id": "W1",
-                "title": "Paper",
-                "authors": [{"person_id": "per_1", "name": "Ada", "position": 1}],
-            }],
+            source_records=[
+                {
+                    "source": "openalex",
+                    "source_id": "W1",
+                    "title": "Paper",
+                    "authors": [{"person_id": "per_1", "name": "Ada", "position": 1}],
+                }
+            ],
             versions=[{"openalex_id": "W1", "authors": []}],
         )
         self.assertEqual(
@@ -124,25 +133,37 @@ class SourceNeutralIngestTest(unittest.TestCase):
             },
             {},
         )
-        self.prepared.write_models("publications", [Publication(
-            id="pub_1",
-            title="Paper",
-            schema_version=2,
-            source_records=[{
-                "source": "openalex",
-                "source_id": "W1",
-                "title": "Paper",
-                "authors": [{"person_id": "per_1", "name": "Ada", "position": 1}],
-            }],
-        )])
-        self.prepared.write_models("persons", [Person(
-            id="per_1",
-            schema_version=2,
-            identifiers=[{"scheme": "openalex", "value": "A1"}],
-            openalex_id="A1",
-            is_itmo=False,
-            name_raw="Ada",
-        )])
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_1",
+                    title="Paper",
+                    schema_version=2,
+                    source_records=[
+                        {
+                            "source": "openalex",
+                            "source_id": "W1",
+                            "title": "Paper",
+                            "authors": [{"person_id": "per_1", "name": "Ada", "position": 1}],
+                        }
+                    ],
+                )
+            ],
+        )
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="per_1",
+                    schema_version=2,
+                    identifiers=[{"scheme": "openalex", "value": "A1"}],
+                    openalex_id="A1",
+                    is_itmo=False,
+                    name_raw="Ada",
+                )
+            ],
+        )
         DedupStage(self.prepared, self.raw, self.config).run()
         publication = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(
@@ -164,11 +185,19 @@ class SourceNeutralIngestTest(unittest.TestCase):
 
     def test_rerunning_one_of_two_sources_compares_records_without_order(self):
         self.append(
-            "catalog", "P1", title="Article", type="article", doi="10.1/same",
+            "catalog",
+            "P1",
+            title="Article",
+            type="article",
+            doi="10.1/same",
         )
         self.normalize("catalog")
         self.append(
-            "archive", "A1", title="Preprint", type="preprint", doi="10.1/same",
+            "archive",
+            "A1",
+            title="Preprint",
+            type="preprint",
+            doi="10.1/same",
         )
         self.normalize("archive")
         publication = next(self.prepared.read_models("publications", Publication))
@@ -201,6 +230,155 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertFalse(changed.has_code)
         self.assertEqual(changed.processing, {})
 
+    def test_newer_identical_observation_preserves_completed_enrichment(self):
+        self.append("catalog", "P1", title="Same paper", authors=[{"name": "Ada"}])
+        self.normalize()
+        publication = next(self.prepared.read_models("publications", Publication))
+        publication.full_text = "Parsed source"
+        publication.processing["code_links"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+        self.prepared.write_models("publications", [publication])
+        self.append("catalog", "P1", title="Same paper", authors=[{"name": "Ada"}])
+        self.normalize()
+        refreshed = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(refreshed.full_text, "Parsed source")
+        self.assertEqual(refreshed.processing["code_links"].status, ProcessingStatus.COMPLETED)
+
+    def test_pdf_candidates_union_all_attached_typed_records(self):
+        self.append(
+            "catalog",
+            "P1",
+            title="Article",
+            type="article",
+            doi="10.1/same",
+            pdf_urls=["https://example.invalid/a.pdf"],
+        )
+        self.normalize()
+        self.append(
+            "archive",
+            "A1",
+            title="Preprint",
+            type="preprint",
+            doi="10.1/same",
+            pdf_urls=["https://example.invalid/b.pdf"],
+        )
+        self.normalize("archive")
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.title, "Article")
+        self.assertEqual(publication.pdf_urls, ["https://example.invalid/a.pdf", "https://example.invalid/b.pdf"])
+        self.assertEqual(len(publication.source_records), 2)
+        self.normalize()
+        self.assertEqual(next(self.prepared.read_models("publications", Publication)).pdf_urls, publication.pdf_urls)
+
+    def test_unmarked_source_abstract_does_not_inherit_other_sources_provenance(self):
+        from pauk.abstracts import semantic_abstract_provenance
+
+        text = "Equivalent-looking legacy text"
+        self.append(
+            "archive",
+            "A1",
+            title="Preprint",
+            type="preprint",
+            doi="10.1/same",
+            abstract=text,
+            abstract_provenance=semantic_abstract_provenance(text),
+        )
+        self.normalize("archive")
+        self.append("catalog", "P1", title="Article", type="article", doi="10.1/same", abstract=text)
+        self.normalize()
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.abstract, text)
+        self.assertIsNone(publication.abstract_provenance)
+
+    def normalize_openalex_observation(self, source_id, author_id, stamp, *, institutions):
+        authorship = {"author": {"id": f"https://openalex.org/{author_id}", "display_name": f"Author {author_id}"}}
+        if institutions is not None:
+            authorship["institutions"] = [{"ror": value} for value in institutions]
+        self.db.raw.insert_one(
+            {
+                "source": "openalex_works",
+                "provider": "openalex",
+                "record_type": "publication",
+                "record_key": f"openalex:{source_id}",
+                "schema_version": 2,
+                "group": self.raw.group,
+                "request": {},
+                "fetched_at": stamp,
+                "payload": {
+                    "id": f"https://openalex.org/{source_id}",
+                    "title": source_id,
+                    "authorships": [authorship],
+                },
+            }
+        )
+        PublicationNormalizer(self.raw, self.prepared).run("openalex")
+
+    def test_v2_membership_negative_requires_fully_covered_original_source_owner(self):
+        self.normalize_openalex_observation(
+            "W1", "A1", "2025-01-01T00:00:00+00:00", institutions=["https://ror.org/04txgxn49"]
+        )
+        person = next(self.prepared.read_models("persons", Person))
+        self.assertTrue(person.id.startswith("per_"))
+        self.assertEqual(person.membership_status, "supported")
+        self.normalize_openalex_observation("W1", "A1", "2025-02-01T00:00:00+00:00", institutions=None)
+        person = next(self.prepared.read_models("persons", Person))
+        self.assertTrue(person.is_itmo)
+        self.normalize_openalex_observation("W1", "A1", "2025-03-01T00:00:00+00:00", institutions=[])
+        person = next(self.prepared.read_models("persons", Person))
+        self.assertFalse(person.is_itmo)
+        self.assertEqual(person.membership_status, "unsupported")
+        self.assertEqual([row.source_person_id for row in person.membership_owner_sources], ["A1"])
+        self.assertEqual([row.work_ids for row in person.membership_owner_sources], [["W1"]])
+
+    def test_v2_older_raw_cannot_restore_newer_prepared_membership_observation(self):
+        from datetime import UTC, datetime
+
+        self.normalize_openalex_observation(
+            "W1", "A1", "2025-01-01T00:00:00+00:00", institutions=["https://ror.org/04txgxn49"]
+        )
+        person = next(self.prepared.read_models("persons", Person))
+        for source in [*person.membership_work_sources, *person.authored]:
+            source.institution_rors = []
+            source.institution_observed_at = datetime(2025, 2, 1, tzinfo=UTC)
+        person.membership_evidence = []
+        person.membership_status = "unsupported"
+        person.is_itmo = False
+        self.prepared.write_models("persons", [person])
+        self.normalize_openalex_observation(
+            "W1", "A1", "2025-01-15T00:00:00+00:00", institutions=["https://ror.org/04txgxn49"]
+        )
+        refreshed = next(self.prepared.read_models("persons", Person))
+        self.assertFalse(refreshed.is_itmo)
+        self.assertEqual(refreshed.membership_status, "unsupported")
+        self.assertEqual(refreshed.membership_work_sources[0].institution_rors, [])
+        self.assertEqual(
+            refreshed.membership_work_sources[0].institution_observed_at, datetime(2025, 2, 1, tzinfo=UTC)
+        )
+
+    def test_merged_v2_membership_retains_both_original_owners_through_rebuild(self):
+        from pauk.pipeline.membership_rebuild import rebuild_from_global_sources
+        from pauk.pipeline.normalize import _merge_person
+
+        for work, author in (("W1", "A1"), ("W2", "A2")):
+            self.normalize_openalex_observation(
+                work, author, "2025-01-01T00:00:00+00:00", institutions=["https://ror.org/04txgxn49"]
+            )
+        people = list(self.prepared.read_models("persons", Person))
+        merged = _merge_person(people[0], people[1])
+        self.prepared.write_models("persons", [merged])
+        self.normalize_openalex_observation("W1", "A1", "2025-02-01T00:00:00+00:00", institutions=[])
+        self.assertTrue(next(self.prepared.read_models("persons", Person)).is_itmo)
+        self.normalize_openalex_observation("W2", "A2", "2025-02-01T00:00:00+00:00", institutions=[])
+        person = next(self.prepared.read_models("persons", Person))
+        self.assertEqual(person.membership_status, "unsupported")
+        self.assertEqual({row.source_person_id for row in person.membership_owner_sources}, {"A1", "A2"})
+        reassessed = rebuild_from_global_sources(self.db, person)
+        self.assertFalse(reassessed.is_itmo)
+        self.assertEqual(reassessed.membership_status, "unsupported")
+        self.assertEqual(
+            {row.institution_source_id for row in reassessed.membership_work_sources},
+            {"W1", "W2"},
+        )
+
     def test_v2_openalex_record_keeps_w_id_external(self):
         raw = RawStore(self.db, "openalex-sample")
         prepared = PreparedStore(self.db, "openalex-sample")
@@ -222,9 +400,7 @@ class SourceNeutralIngestTest(unittest.TestCase):
         PublicationNormalizer(raw, prepared).run("openalex")
         publication = next(prepared.read_models("publications", Publication))
         self.assertTrue(publication.id.startswith("pub_"))
-        self.assertIn("openalex:W99", {
-            identifier.normalized_key for identifier in publication.identifiers
-        })
+        self.assertIn("openalex:W99", {identifier.normalized_key for identifier in publication.identifiers})
         self.assertEqual(publication.venue_type, "conference")
         self.assertEqual(publication.source_records[0].venue_type, "conference")
 
@@ -236,12 +412,14 @@ class SourceNeutralIngestTest(unittest.TestCase):
             {
                 "id": "https://openalex.org/W99",
                 "title": "Paper",
-                "authorships": [{
-                    "author": {
-                        "id": "https://openalex.org/A99",
-                        "display_name": "Ada",
-                    },
-                }],
+                "authorships": [
+                    {
+                        "author": {
+                            "id": "https://openalex.org/A99",
+                            "display_name": "Ada",
+                        },
+                    }
+                ],
             },
             {},
             provider="openalex",
@@ -257,19 +435,29 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertEqual(person.openalex_id, "A99")
 
     def test_new_doi_source_preserves_unmigrated_legacy_authors(self):
-        self.prepared.write_models("publications", [Publication(
-            id="W1",
-            title="Legacy article",
-            type="article",
-            doi="10.1/same",
-        )])
-        self.prepared.write_models("persons", [Person(
-            id="A1",
-            openalex_id="A1",
-            is_itmo=False,
-            name_raw="Legacy Author",
-            authored=[{"publication_id": "W1", "position": 1}],
-        )])
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="W1",
+                    title="Legacy article",
+                    type="article",
+                    doi="10.1/same",
+                )
+            ],
+        )
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="A1",
+                    openalex_id="A1",
+                    is_itmo=False,
+                    name_raw="Legacy Author",
+                    authored=[{"publication_id": "W1", "position": 1}],
+                )
+            ],
+        )
         self.append(
             "archive",
             "A1",
@@ -282,10 +470,7 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.normalize("archive")
 
         publication = next(self.prepared.read_models("publications", Publication))
-        legacy_record = next(
-            record for record in publication.source_records
-            if record.key == "openalex:W1"
-        )
+        legacy_record = next(record for record in publication.source_records if record.key == "openalex:W1")
         self.assertEqual(publication.title, "Legacy article")
         self.assertEqual(
             [author.person_id for author in legacy_record.authors],
@@ -316,13 +501,15 @@ class SourceNeutralIngestTest(unittest.TestCase):
             return original_claim(entity, identifier, entity_id)
 
         resolver.keys.claim = racing_claim
-        owner = resolver.publication_id(IncomingPublication(
-            source="catalog",
-            source_id="P1",
-            record_key="catalog:P1",
-            title="Race",
-            doi="10.1/race",
-        ))
+        owner = resolver.publication_id(
+            IncomingPublication(
+                source="catalog",
+                source_id="P1",
+                record_key="catalog:P1",
+                title="Race",
+                doi="10.1/race",
+            )
+        )
         self.assertEqual(owner, "pub_winner")
         self.assertEqual(
             {row["entity_id"] for row in self.db.identity_keys.find({})},
@@ -330,45 +517,60 @@ class SourceNeutralIngestTest(unittest.TestCase):
         )
 
     def test_new_source_uses_deterministic_owner_of_legacy_duplicate_doi(self):
-        self.prepared.write_models("publications", [
-            Publication(
-                id="W1", title="New preprint", type="preprint", doi="10.1/same",
-                publication_date="2026-12-01",
-            ),
-            Publication(
-                id="W2", title="Older article", type="article", doi="10.1/same",
-                publication_date="2026-01-01",
-            ),
-        ])
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="W1",
+                    title="New preprint",
+                    type="preprint",
+                    doi="10.1/same",
+                    publication_date="2026-12-01",
+                ),
+                Publication(
+                    id="W2",
+                    title="Older article",
+                    type="article",
+                    doi="10.1/same",
+                    publication_date="2026-01-01",
+                ),
+            ],
+        )
         self.append("archive", "A1", title="Archive copy", doi="10.1/same")
         self.normalize("archive")
         owner = self.db.identity_keys.find_one({"_id": "publication:archive:A1"})
         self.assertEqual(owner["entity_id"], "W2")
 
     def test_v2_doi_resolution_uses_identity_keys_not_publication_scan(self):
-        self.db.publications.insert_one({
-            "_id": "pub_existing",
-            "id": "pub_existing",
-            "title": "Existing",
-            "schema_version": 2,
-            "doi": "10.1/existing",
-        })
+        self.db.publications.insert_one(
+            {
+                "_id": "pub_existing",
+                "id": "pub_existing",
+                "title": "Existing",
+                "schema_version": 2,
+                "doi": "10.1/existing",
+            }
+        )
         resolver = IdentityResolver(self.db)
         self.assertIsNone(resolver._publication_by_doi("10.1/existing"))
-        self.db.identity_keys.insert_one({
-            "_id": "publication:doi:10.1/existing",
-            "entity": "publication",
-            "scheme": "doi",
-            "normalized_value": "10.1/existing",
-            "entity_id": "pub_existing",
-        })
-        owner = resolver.publication_id(IncomingPublication(
-            source="archive",
-            source_id="A1",
-            record_key="archive:A1",
-            title="Copy",
-            doi="10.1/existing",
-        ))
+        self.db.identity_keys.insert_one(
+            {
+                "_id": "publication:doi:10.1/existing",
+                "entity": "publication",
+                "scheme": "doi",
+                "normalized_value": "10.1/existing",
+                "entity_id": "pub_existing",
+            }
+        )
+        owner = resolver.publication_id(
+            IncomingPublication(
+                source="archive",
+                source_id="A1",
+                record_key="archive:A1",
+                title="Copy",
+                doi="10.1/existing",
+            )
+        )
         self.assertEqual(owner, "pub_existing")
 
     def test_same_title_and_author_without_doi_is_review_only(self):
@@ -402,31 +604,46 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.normalize("archive")
         ids = sorted(self.db.publications.distinct("id"))
         review.record_verdict(
-            self.db, review.PUBLICATION, ids, review.SAME, actor="test",
+            self.db,
+            review.PUBLICATION,
+            ids,
+            review.SAME,
+            actor="test",
         )
         DedupStage(self.prepared, self.raw, self.config).run()
         self.assertEqual(self.db.publications.count_documents({}), 1)
         self.assertTrue(review.applied(self.db, review.PUBLICATION, ids))
         canonical = self.db.publications.find_one({})["id"]
-        self.assertTrue(all(
-            row["entity_id"] == canonical
-            for row in self.db.identity_keys.find({"entity": "publication"})
-        ))
+        self.assertTrue(
+            all(row["entity_id"] == canonical for row in self.db.identity_keys.find({"entity": "publication"}))
+        )
 
     def test_conflicting_publication_review_chain_honours_negative_edge(self):
-        self.prepared.write_models("publications", [
-            Publication(id="pub_a", title="A", schema_version=2),
-            Publication(id="pub_b", title="B", schema_version=2),
-            Publication(id="pub_c", title="C", schema_version=2),
-        ])
-        review.record_verdict(
-            self.db, review.PUBLICATION, ["pub_a", "pub_b"], review.SAME,
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(id="pub_a", title="A", schema_version=2),
+                Publication(id="pub_b", title="B", schema_version=2),
+                Publication(id="pub_c", title="C", schema_version=2),
+            ],
         )
         review.record_verdict(
-            self.db, review.PUBLICATION, ["pub_b", "pub_c"], review.SAME,
+            self.db,
+            review.PUBLICATION,
+            ["pub_a", "pub_b"],
+            review.SAME,
         )
         review.record_verdict(
-            self.db, review.PUBLICATION, ["pub_a", "pub_c"], review.DIFFERENT,
+            self.db,
+            review.PUBLICATION,
+            ["pub_b", "pub_c"],
+            review.SAME,
+        )
+        review.record_verdict(
+            self.db,
+            review.PUBLICATION,
+            ["pub_a", "pub_c"],
+            review.DIFFERENT,
         )
 
         DedupStage(self.prepared, self.raw, self.config).run()
@@ -440,36 +657,54 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertEqual(separate.id, "pub_c")
 
     def test_person_dedup_repoints_identity_keys_and_source_authors(self):
-        self.prepared.write_models("publications", [Publication(
-            id="pub_1",
-            title="Paper",
-            schema_version=2,
-            source_records=[{
-                "source": "catalog",
-                "source_id": "P1",
-                "authors": [{"person_id": "per_b", "name": "Ada", "position": 1}],
-            }],
-        )])
-        self.prepared.write_models("persons", [
-            Person(
-                id="per_a", schema_version=2, is_itmo=False, name_raw="Ada Lovelace",
-                orcid="0000-0001-2345-6789",
-                identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
-            ),
-            Person(
-                id="per_b", schema_version=2, is_itmo=False, name_raw="Ada Lovelace",
-                orcid="0000-0001-2345-6789",
-                authored=[{"publication_id": "pub_1", "position": 1}],
-                identifiers=[{"scheme": "catalog", "value": "author-b"}],
-            ),
-        ])
-        self.db.identity_keys.insert_one({
-            "_id": "person:catalog:author-b",
-            "entity": "person",
-            "scheme": "catalog",
-            "normalized_value": "author-b",
-            "entity_id": "per_b",
-        })
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_1",
+                    title="Paper",
+                    schema_version=2,
+                    source_records=[
+                        {
+                            "source": "catalog",
+                            "source_id": "P1",
+                            "authors": [{"person_id": "per_b", "name": "Ada", "position": 1}],
+                        }
+                    ],
+                )
+            ],
+        )
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="per_a",
+                    schema_version=2,
+                    is_itmo=False,
+                    name_raw="Ada Lovelace",
+                    orcid="0000-0001-2345-6789",
+                    identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
+                ),
+                Person(
+                    id="per_b",
+                    schema_version=2,
+                    is_itmo=False,
+                    name_raw="Ada Lovelace",
+                    orcid="0000-0001-2345-6789",
+                    authored=[{"publication_id": "pub_1", "position": 1}],
+                    identifiers=[{"scheme": "catalog", "value": "author-b"}],
+                ),
+            ],
+        )
+        self.db.identity_keys.insert_one(
+            {
+                "_id": "person:catalog:author-b",
+                "entity": "person",
+                "scheme": "catalog",
+                "normalized_value": "author-b",
+                "entity_id": "per_b",
+            }
+        )
 
         DedupStage(self.prepared, self.raw, self.config).run()
 
@@ -498,13 +733,18 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertEqual(self.db.persons.count_documents({}), 1)
 
     def test_schema_v2_display_orcid_without_identifier_is_not_reused(self):
-        self.prepared.write_models("persons", [Person(
-            id="per_weak",
-            schema_version=2,
-            is_itmo=False,
-            name_raw="Weak legacy match",
-            orcid="0000-0001-2345-6789",
-        )])
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="per_weak",
+                    schema_version=2,
+                    is_itmo=False,
+                    name_raw="Weak legacy match",
+                    orcid="0000-0001-2345-6789",
+                )
+            ],
+        )
         resolver = IdentityResolver(self.db)
 
         owner = resolver.person_id(
@@ -520,13 +760,18 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertNotEqual(owner, "per_weak")
 
     def test_raw_openalex_orcid_reuses_unmigrated_legacy_person(self):
-        self.prepared.write_models("persons", [Person(
-            id="A1",
-            openalex_id="A1",
-            is_itmo=False,
-            name_raw="Trusted legacy author",
-            orcid="0000-0001-2345-6789",
-        )])
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="A1",
+                    openalex_id="A1",
+                    is_itmo=False,
+                    name_raw="Trusted legacy author",
+                    orcid="0000-0001-2345-6789",
+                )
+            ],
+        )
         RawStore(self.db, "legacy").append(
             "openalex_authors",
             {
@@ -556,29 +801,40 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.normalize()
         self.assertEqual(self.db.persons.count_documents({}), 1)
         person = next(self.prepared.read_models("persons", Person))
-        self.assertIn("catalog:author-42", {
-            identifier.normalized_key for identifier in person.identifiers
-        })
+        self.assertIn("catalog:author-42", {identifier.normalized_key for identifier in person.identifiers})
 
     def test_conflicting_author_identifiers_are_quarantined_for_review(self):
-        self.prepared.write_models("persons", [
-            Person(
-                id="per_source", schema_version=2, is_itmo=False, name_raw="Ada Source",
-                identifiers=[{"scheme": "catalog", "value": "author-42"}],
-            ),
-            Person(
-                id="per_orcid", schema_version=2, is_itmo=False, name_raw="Ada ORCID",
-                identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
-                orcid="0000-0001-2345-6789",
-            ),
-        ])
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="per_source",
+                    schema_version=2,
+                    is_itmo=False,
+                    name_raw="Ada Source",
+                    identifiers=[{"scheme": "catalog", "value": "author-42"}],
+                ),
+                Person(
+                    id="per_orcid",
+                    schema_version=2,
+                    is_itmo=False,
+                    name_raw="Ada ORCID",
+                    identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
+                    orcid="0000-0001-2345-6789",
+                ),
+            ],
+        )
         self.append(
-            "catalog", "P1", title="Conflict",
-            authors=[{
-                "name": "Ada",
-                "source_author_id": "author-42",
-                "orcid": "0000-0001-2345-6789",
-            }],
+            "catalog",
+            "P1",
+            title="Conflict",
+            authors=[
+                {
+                    "name": "Ada",
+                    "source_author_id": "author-42",
+                    "orcid": "0000-0001-2345-6789",
+                }
+            ],
         )
 
         self.normalize()
@@ -596,18 +852,25 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.assertEqual(self.db.persons.count_documents({}), 3)
 
     def test_openalex_identity_conflict_does_not_copy_stable_id_to_occurrence(self):
-        self.prepared.write_models("persons", [
-            Person(
-                id="per_source", schema_version=2, is_itmo=False,
-                identifiers=[{"scheme": "openalex", "value": "A1"}],
-                openalex_id="A1",
-            ),
-            Person(
-                id="per_orcid", schema_version=2, is_itmo=False,
-                identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
-                orcid="0000-0001-2345-6789",
-            ),
-        ])
+        self.prepared.write_models(
+            "persons",
+            [
+                Person(
+                    id="per_source",
+                    schema_version=2,
+                    is_itmo=False,
+                    identifiers=[{"scheme": "openalex", "value": "A1"}],
+                    openalex_id="A1",
+                ),
+                Person(
+                    id="per_orcid",
+                    schema_version=2,
+                    is_itmo=False,
+                    identifiers=[{"scheme": "orcid", "value": "0000-0001-2345-6789"}],
+                    orcid="0000-0001-2345-6789",
+                ),
+            ],
+        )
         raw = RawStore(self.db, "openalex-conflict")
         prepared = PreparedStore(self.db, "openalex-conflict")
         raw.append(
@@ -615,11 +878,13 @@ class SourceNeutralIngestTest(unittest.TestCase):
             {
                 "source_id": "W1",
                 "title": "Conflict",
-                "authors": [{
-                    "name": "Ada",
-                    "source_author_id": "A1",
-                    "orcid": "0000-0001-2345-6789",
-                }],
+                "authors": [
+                    {
+                        "name": "Ada",
+                        "source_author_id": "A1",
+                        "orcid": "0000-0001-2345-6789",
+                    }
+                ],
             },
             {},
             provider="openalex",
@@ -633,9 +898,11 @@ class SourceNeutralIngestTest(unittest.TestCase):
             AdapterRegistry([FakeAdapter("openalex")]),
         ).run("openalex")
 
-        occurrence = self.db.persons.find_one({
-            "id": {"$nin": ["per_source", "per_orcid"]},
-        })
+        occurrence = self.db.persons.find_one(
+            {
+                "id": {"$nin": ["per_source", "per_orcid"]},
+            }
+        )
         self.assertIsNone(occurrence.get("openalex_id"))
         self.assertEqual(
             occurrence["identifiers"][0]["scheme"],
@@ -644,7 +911,9 @@ class SourceNeutralIngestTest(unittest.TestCase):
 
     def test_normalize_preserves_enriched_authorship_affiliation(self):
         self.append(
-            "catalog", "P1", title="Paper",
+            "catalog",
+            "P1",
+            title="Paper",
             authors=[{"name": "Ada", "source_author_id": "author-42"}],
         )
         self.normalize()
@@ -715,7 +984,9 @@ class SourceNeutralIngestTest(unittest.TestCase):
         self.normalize()
         original_id = next(self.prepared.read_models("persons", Person)).id
         self.append(
-            "catalog", "P1", title="One",
+            "catalog",
+            "P1",
+            title="One",
             authors=[{"name": "Ada", "orcid": "0000-0001-2345-6789"}],
         )
         self.normalize()
@@ -725,8 +996,12 @@ class SourceNeutralIngestTest(unittest.TestCase):
 
     def test_unknown_provider_fails_before_prepared_writes(self):
         self.raw.append(
-            "mystery_publications", {"source_id": "M1"}, {},
-            provider="mystery", record_key="mystery:M1", schema_version=2,
+            "mystery_publications",
+            {"source_id": "M1"},
+            {},
+            provider="mystery",
+            record_key="mystery:M1",
+            schema_version=2,
         )
         with self.assertRaisesRegex(ValueError, "unknown raw provider"):
             self.normalize("mystery")

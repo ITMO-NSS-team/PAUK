@@ -28,6 +28,34 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
 - `authors-detail.json`, `repos-detail.json`, `pubs-detail.json`: extended
   fields that the site loads lazily after the map.
 
+**Publication versions.** `EdgeBuilder` reads `pub_versions` from the snapshot
+and emits `version_edges` containing `{s: version_pid, t: pid, bucket?}` for
+`status == "same"`, with both publications present on the map. Acceptance may
+come from the version rules or manual review; the map does not require a
+human answer for a rule-confirmed pair. Pending, missing
+and unknown statuses are excluded even if an LLM approved the candidate. Old
+snapshots without this table yield an empty array. Review/LLM metadata never
+reaches this collection; `pub_edges` still means shared authors and `all_edges`
+still means authorship. The snapshot must be refreshed and GUI data rebuilt to
+pick up new review decisions.
+
+On the Publications tab, accepted version links bypass `minSharedAuthors` but
+respect node filters and the usual edge zoom threshold. `core/data.ts` combines
+publication edges by unordered pair: a version and a shared-author link draw
+one line without overwriting the real shared-author weight. The card shows
+IS_VERSION with its original direction and clickable endpoints, alongside
+shared authors when applicable; a version-only link has no numeric weight.
+The same pair index supports selection URLs, including reversed endpoints.
+Publication cards list both outgoing ("Version of") and incoming ("Related
+versions") links, with clickable publication titles and a localized, readable
+bucket label. The bucket is carried by the summary edge, so this information
+is available before detail files finish loading. Missing buckets in older
+site JSON get a neutral label; unknown future buckets do not expose raw rule
+IDs. The legacy `PubDetail.versions` deduplication ledger is not treated as
+confirmed version links. Public data explicitly whitelists `s`, `t` and
+`bucket` on these edges; review and LLM metadata stay private.
+Older site JSON without `version_edges` continues to work.
+
 Both folders contain all four files. `private/` keeps full names and personal
 fields. `public.py::to_public` rewrites the public variant: masked labels,
 sequential author keys, consistent remapped edges, whitelisted fields and
@@ -145,6 +173,21 @@ import only from itself and the layers below): `contracts` (JSON shapes,
 mirroring the generator) then `core` (the `Store` state, config, i18n, data
 loading) then `map` (graph population, department regions) then `features`
 (tabs, panel, filters, search, selection) then `app` (entry point).
+
+Initial navigation reads the URL after graph data and selection/reveal
+subscriptions are ready, before the first history replacement. Direct links
+and refresh therefore restore the same tab/selection as Back/Forward;
+detail files enrich the selected card later without changing navigation.
+Empty or unknown tabs retain the menu default. Publication-edge links use
+the combined version/shared-author pair index, including reversed endpoints.
+Tab lookup is an own-key Map: prototype-like slugs such as `constructor` or
+`__proto__` are unknown and open the menu. Filter controls keep their DOM across
+ordinary state notifications; incoming values update checked/value labels
+without discarding an unrelated pending slider edit. Rebuild/unmount cancels
+old debounces. Hidden-author reveal reacts to node-selection/navigation changes,
+not explicit filter toggles, so the first checkbox click can hide the selected
+author and the existing graph logic clears that selection. Edge reveal behavior
+is unchanged.
 
 There are three tabs (Authors, Publications, Repositories) plus a global
 search across all kinds. There is no database health tab on the site: the

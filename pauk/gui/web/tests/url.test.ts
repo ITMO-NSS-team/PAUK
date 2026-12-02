@@ -57,6 +57,18 @@ describe("parseUrlState", () => {
     expect(parseUrlState("?tab=9", data)).toEqual({ screen: "menu", tab: 1, selection: null }); // numeric tab ids are not recognized
   });
 
+  it.each(["constructor", "toString", "__proto__", "hasOwnProperty", "unknown"])(
+    "treats %s as an unknown tab even with a valid node or edge selection",
+    async (tab) => {
+      const data = await loadSampleGraphData();
+      for (const selection of ["", "&sel=node&key=A1", "&sel=edge&s=A1&t=A2"]) {
+        expect(parseUrlState(`?tab=${tab}${selection}`, data)).toEqual({
+          screen: "menu", tab: 1, selection: null,
+        });
+      }
+    },
+  );
+
   it("restores the node selection by a key that really exists in data", async () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
@@ -94,6 +106,28 @@ describe("parseUrlState", () => {
       screen: "app",
       tab: 1,
       selection: { kind: "edge", s: "A1", t: "A2", w: 2 },
+    });
+  });
+
+  it("restores version-only pairs in either order without changing the URL format", async () => {
+    const data = {
+      ...(await loadSampleGraphData()), pub_edges: [], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    for (const [s, t] of [["P1", "P2"], ["P2", "P1"]]) {
+      const parsed = parseUrlState(`?tab=pubs&sel=edge&s=${s}&t=${t}`, data);
+      expect(parsed).toEqual({ screen: "app", tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 0 } });
+      expect(parseUrlState(`?${serializeUrlState(parsed)}`, data)).toEqual(parsed);
+    }
+    expect(parseUrlState("?tab=pubs&sel=edge&s=P1&t=P2", { ...data, version_edges: [] }).selection).toBeNull();
+  });
+
+  it("restores overlapping publication links with the original shared-author weight", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      pub_edges: [{ s: "P1", t: "P2", w: 3 }], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    expect(parseUrlState("?tab=pubs&sel=edge&s=P2&t=P1", data).selection).toEqual({
+      kind: "edge", s: "P1", t: "P2", w: 3,
     });
   });
 

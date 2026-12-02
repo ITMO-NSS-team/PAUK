@@ -153,6 +153,11 @@ export interface UnweightedEdge {
   t: string;
 }
 
+export interface PublicationVersionEdge extends UnweightedEdge {
+  /** Rule bucket; absent in older GUI datasets. */
+  bucket?: string;
+}
+
 export interface GraphData {
   departments: Department[];
   repo_groups?: RepoGroup[];
@@ -165,5 +170,7 @@ export interface GraphData {
   repo_pub_edges: UnweightedEdge[];
   pubs: PubNode[];
   pub_edges: Edge[];
+  /** Confirmed IS_VERSION, directed from the version to its publication. */
+  version_edges?: PublicationVersionEdge[];
   all_edges: UnweightedEdge[];
 }

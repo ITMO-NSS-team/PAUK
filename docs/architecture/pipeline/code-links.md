@@ -33,6 +33,19 @@ recomputes those fields. A repeat `code_links` run removes its old processing
 status, because a verdict on the earlier contexts is invalid once the
 occurrence list is replaced.
 
+Extraction persistence is row-scoped: first mark the attempt retryable and
+invalidate dependent relevance, then save `RepoLink` evidence, then commit the
+publication's extraction outcome. Interruption at any boundary remains retryable,
+including a forced attempt on a previously completed row. Point lookups retain
+evidence recorded by another group; unselected rows never lose group membership.
+Independent positive links with no occurrences are preserved as manual evidence,
+even when automatic extraction later rediscovers their canonical URL.
+
+PDF cache lookup accepts legacy flat work IDs, hashed source keys and their
+stored filename pointers, including source metadata on UUID publications.
+Pointers are constrained to the configured PDF directory; arbitrary paths and
+escaping symlinks are rejected.
+
 ## The regex `GITHUB_URL`
 
 ```python
@@ -166,12 +179,16 @@ footnotes and scans without a text layer are not recovered.
 
 ## Fallback through PDF-Crawler-Service
 
-For ordinary extraction, direct `pdf_urls` are tried in source order:
-`best_oa_location.pdf_url`, then the non-empty `locations[].pdf_url`.
+The selected source record's own `pdf_urls` are tried before other records'
+URLs and aggregate candidates. Every fallback retains its actual source key,
+or its URL when ownership is unknown: a W2 download must never replace W1's
+cache or evidence. Native `10.48550/arXiv.<id>` DOIs also supply a direct
+`arxiv.org/pdf/<id>` candidate independently of the optional crawler.
+
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
-processed separately, even if a primary PDF was read. They are tried before
-falling back to the crawler and paced at one request every 15 seconds. If
-no PDF could be read, but the publication has a `doi` and
+processed separately, even when a primary PDF was read. They are tried before
+falling back to the crawler and paced at one request every 15 seconds. If no
+PDF could be read, a source record has a `doi`, and
 `PAUK_PDF_CRAWLER_URL` is set, the stage probes `GET {url}/health` once per
 stage run (not per publication, no retries); on success, for such publications
 it calls `GET {url}/download?url=<urlencoded doi>`. Service details and
@@ -179,24 +196,27 @@ configuration: [../deploy.md](../deploy.md).
 
 ## Download and cache
 
-`data/pdf/<sha256(source-record-key)>.pdf` (`PdfStore`, with a
-`{record_key, filename, fetched_at}` pointer plus optional `sha256` and
-`source_url` provenance in the `pdfs` collection; crawler and other unverified
-downloads do not prove an arXiv revision). Legacy `W….pdf` files remain
-readable without renaming. The write is atomic (temporary file plus `os.replace`)
-and happens only after the PDF parsed successfully, so HTML error pages never
-reach the cache. If an old cached file cannot be read, direct links and the
-crawler are tried, and a successful PDF replaces the corrupt file. A valid
+`PdfStore` accepts durable source/URL keys, using hashed filenames for them,
+while legacy `W….pdf` and URL-keyed `sources/<sha256(identity)>.pdf` caches
+remain readable in place. Mongo `pdfs` records `record_key`, `filename`,
+`fetched_at` and optional digest-bound `sha256`/`source_url` provenance;
+crawler and other unverified downloads do not prove an arXiv revision.
+See [../storage.md](../storage.md#pdfs-on-disk-mongo-holds-only-a-pointer-pdfpypdfstore).
+
+The write is atomic (temporary file plus `os.replace`) and happens only after
+the PDF parsed successfully, so HTML error pages never reach the cache. Only
+a successful download for the same identity replaces its corrupt file. A valid
 cache is not downloaded again. Normalized page texts are joined into
 `Publication.full_text` with `"\n\n"`.
 
-After the highest-ranked source record, the stage reads already-cached files
-from the other `source_keys`, `merged_ids` and `versions[].openalex_id`, once
-per key. If no cached record is usable, it tries the remaining source records'
-own PDF URLs/DOI in rank order. Every occurrence therefore names the record
-whose PDF supplied it. If all version caches are corrupt, the normal source
-records are still tried; the cache error remains explicit and earlier
-occurrences are not lost.
+After the primary PDF, the stage reads cached files from other source keys,
+`merged_ids`, `versions[].openalex_id`, known PDF URLs and previous evidence's
+`pdf_id` values, once per physical file. Cached URL identities therefore remain
+usable on retries and across groups. A usable version cache avoids downloading
+a missing primary PDF. If none is usable, remaining sources' own PDF URLs/DOIs
+remain candidates, with every occurrence attributed to its actual source.
+Errors from broken previously used files remain explicit and preserve their
+earlier evidence rather than relabelling a successful fallback as that file.
 
 Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or

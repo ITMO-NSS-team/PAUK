@@ -857,7 +857,8 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         http.return_value.get_bytes_with_url.assert_called_once_with(preprint_url)
         store = PdfStore(self.db, self.config.pdf_dir)
         self.assertTrue(store.exists("openalex:W2"))
-        self.assertFalse(store.exists("pub_123"))
+        self.assertEqual(store.cache_identity("pub_123"), store.cache_identity("openalex:W2"))
+        self.assertFalse((self.config.pdf_dir / store._filename("pub_123")).exists())
         self.assertEqual(self._links()["https://github.com/org/shared-v2"].occurrences[0].pdf_id, "openalex:W2")
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")

@@ -58,6 +58,24 @@ export type LocaleKey =
   | "field.edgeFrom"
   | "field.edgeTo"
   | "field.edgeWeight"
+  | "field.publicationVersion"
+  | "field.versionOf"
+  | "field.hasVersions"
+  | `version.bucket.${
+      | "normalizedTitle"
+      | "doiRevision"
+      | "preprint"
+      | "translation"
+      | "strongSimilarity"
+      | "similarity"
+      | "conferenceJournal"
+      | "erratum"
+      | "series"
+      | "supplement"
+      | "cover"
+      | "related"
+      | "unknown"
+      | "other"}`
   | "field.sharedPubs"
   | "field.sharedAuthors"
   | "field.topCoauthors"
@@ -179,6 +197,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "От",
     "field.edgeTo": "К",
     "field.edgeWeight": "Вес",
+    "field.publicationVersion": "Версия публикации (IS_VERSION)",
+    "field.versionOf": "Является версией",
+    "field.hasVersions": "Связанные версии",
+    "version.bucket.normalizedTitle": "Совпадающие названия с разным оформлением",
+    "version.bucket.doiRevision": "Редакции публикации со связанными DOI",
+    "version.bucket.preprint": "Препринт и опубликованная статья",
+    "version.bucket.translation": "Русская и английская версии",
+    "version.bucket.strongSimilarity": "Близкие названия и общие авторы",
+    "version.bucket.similarity": "Сходные публикации",
+    "version.bucket.conferenceJournal": "Доклад и журнальная статья",
+    "version.bucket.erratum": "Исправление к публикации",
+    "version.bucket.series": "Части серии публикаций",
+    "version.bucket.supplement": "Дополнительные материалы или рецензия",
+    "version.bucket.cover": "Обложка выпуска и статья",
+    "version.bucket.related": "Сопутствующие публикации",
+    "version.bucket.unknown": "Тип версии не указан",
+    "version.bucket.other": "Другая связь версий",
     "field.sharedPubs": "Общие публикации",
     "field.sharedAuthors": "Общие авторы",
     "field.topCoauthors": "Топ соавторов",
@@ -303,6 +338,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "From",
     "field.edgeTo": "To",
     "field.edgeWeight": "Weight",
+    "field.publicationVersion": "Publication version (IS_VERSION)",
+    "field.versionOf": "Version of",
+    "field.hasVersions": "Related versions",
+    "version.bucket.normalizedTitle": "Matching titles with different formatting",
+    "version.bucket.doiRevision": "Publication revisions with related DOIs",
+    "version.bucket.preprint": "Preprint and published article",
+    "version.bucket.translation": "Russian and English versions",
+    "version.bucket.strongSimilarity": "Similar titles and shared authors",
+    "version.bucket.similarity": "Similar publications",
+    "version.bucket.conferenceJournal": "Conference paper and journal article",
+    "version.bucket.erratum": "Correction to a publication",
+    "version.bucket.series": "Parts of a publication series",
+    "version.bucket.supplement": "Supplementary material or review",
+    "version.bucket.cover": "Issue cover and article",
+    "version.bucket.related": "Related publications",
+    "version.bucket.unknown": "Version type not specified",
+    "version.bucket.other": "Other version relationship",
     "field.sharedPubs": "Shared publications",
     "field.sharedAuthors": "Shared authors",
     "field.topCoauthors": "Top co-authors",
@@ -372,6 +424,28 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
 
 export function t(key: LocaleKey, lang: Lang): string {
   return LOCALES[lang][key];
+}
+
+const VERSION_BUCKET_KEYS = new Map<string, LocaleKey>([
+  ["MISSED_BY_NORM", "version.bucket.normalizedTitle"],
+  ["DOI_SIBLING", "version.bucket.doiRevision"],
+  ["PREPRINT_PUBLISHED", "version.bucket.preprint"],
+  ["RU_EN_TRANSLATION", "version.bucket.translation"],
+  ["STRONG_FUZZY", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_STRONG", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY_LLM_SAME", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_CONF_JOURNAL", "version.bucket.conferenceJournal"],
+  ["ERRATUM", "version.bucket.erratum"],
+  ["SERIES_NOT_VERSION", "version.bucket.series"],
+  ["SUPPLEMENT_OR_REVIEW", "version.bucket.supplement"],
+  ["COVER", "version.bucket.cover"],
+  ["MEDIUM_FUZZY_RELATED", "version.bucket.related"],
+]);
+
+/** Machine bucket IDs stay out of reader-facing cards, including unknown future buckets. */
+export function publicationVersionBucketLabel(bucket: string | undefined, lang: Lang): string {
+  return t(VERSION_BUCKET_KEYS.get(bucket ?? "") ?? (bucket ? "version.bucket.other" : "version.bucket.unknown"), lang);
 }
 
 export function kindLabel(kind: NodeKind | "dept", lang: Lang): string {

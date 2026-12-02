@@ -220,8 +220,20 @@ whether the title is the same or edited (a preprint whose title was polished
 for the journal, a translation into another language, a revision under its
 own DOI). The heuristic search that relates them is a separate graph-level
 command; see [version-candidates.md](version-candidates.md). Records the
-older title rule had folded are taken apart by
-`scripts/split_publication_versions.py`.
+older title rule had folded are taken apart by `pauk versions split`
+(`pauk/graph/version_split.py`), preview-only unless `--apply` is given.
+The old script delegates to the same command.
+
+Publication planning in both dedup layers validates the combined historical
+alias map before writes and keeps its terminal existing owner authoritative,
+even if a resurrected alias now ranks higher by date/type. Ambiguous survivors
+and cycles are errors. Eligible saved `publication_pair` SAME decisions also
+join records whose current titles differ; distinct-DOI and DIFFERENT guards
+apply to the whole proposed component, including transitive joins. Saved
+refusals still veto folds through aliases. Neither kind is reinterpreted as a
+`publication_version` answer. When the preferred record has no full text, a removed duplicate's
+text is retained rather than inheriting a completed extraction state with no
+text; its ID and PDF provenance remain in the ledger.
 
 ### Manual publication decisions
 

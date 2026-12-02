@@ -46,8 +46,8 @@ Repositories
     sharing one are the same repository. All URLs it was cited by survive in
     `cited_urls`.
 
-The stage is deterministic and local (no network), so it re-examines the whole
-group on every run instead of tracking per-row processing states. Merged-away
+The stage re-examines the whole group on every run instead of using per-row
+processing states to skip it; person resolution may call the LLM. Merged-away
 ids are recorded on the surviving row (merged_ids) so re-normalization keeps
 routing the old id to the canonical row and the graph loader can fold
 previously published duplicate nodes.
@@ -60,6 +60,7 @@ import logging
 import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
+from copy import deepcopy
 from datetime import UTC, date, datetime
 from itertools import combinations
 
@@ -70,6 +71,7 @@ from pauk.models import (
     LinkOccurrence,
     Person,
     Publication,
+    PublicationSourceRecord,
     PublicationVersion,
     RepoLink,
     Repository,
@@ -79,7 +81,7 @@ from pauk.models.identity import normalize_external_value
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
 from pauk.pipeline.github_matches import apply_matches, retract_matches
-from pauk.pipeline.membership import apply_membership, coalesce_authorships
+from pauk.pipeline.membership import apply_membership, coalesce_authorships, source_observed_at
 from pauk.pipeline.normalize import (
     NOT_A_PERSON_NAME,
     _abstract,
@@ -87,11 +89,10 @@ from pauk.pipeline.normalize import (
     _merge_person,
     _short_id,
 )
-from pauk.pipeline.publication_components import publication_merge_components
+from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.identity_refs import repoint_person_references
-from pauk.storage.person_identity import openalex_orcid_references, person_orcid_references
 from pauk.storage.person_merge_sources import preserve as preserve_person_sources
 from pauk.storage.review import DIFFERENT, SAME
 from pauk.urls import deduplicate_repo_urls, normalize_repo_url
@@ -174,6 +175,67 @@ def publication_buckets(rows: Iterable, doi_of: Callable, title_of: Callable) ->
             bucket = [row for row in bucket if not doi_of(row)]
         buckets.append(("title", bucket))
     return buckets
+
+
+def publication_merge_plan(
+    ids: Iterable[str],
+    pairs: Iterable[tuple[str, str]],
+    historical: list[tuple[str, str]],
+    rank: Callable,
+    answers: dict[frozenset[str], str] | None = None,
+    *,
+    doi_of: Callable[[str], str | None],
+    in_scope: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Plan identity folds without reversing durable aliases or a human refusal.
+
+    Historical components are validated before considering saved confirmations
+    and new evidence. Refusals and distinct DOIs constrain whole components, so
+    neither a manual confirmation nor a third record can bypass a conflict.
+    """
+    aliases = dict(flatten_merges(historical, label="Publication"))
+    known = set(ids)
+    edges = [(alias, owner) for alias, owner in aliases.items() if alias in known and owner in known]
+    components = {identifier: {identifier} for identifier in known}
+
+    def join(first: str, second: str, *, durable: bool = False) -> None:
+        combined = components[first] | components[second]
+        canonical_members = frozenset(aliases.get(member, member) for member in combined)
+        if not durable:
+            if len({doi_of(member) for member in combined} - {None}) > 1:
+                return
+            if any(
+                verdict == DIFFERENT and members <= canonical_members for members, verdict in (answers or {}).items()
+            ):
+                return
+        for member in combined:
+            components[member] = combined
+
+    for first, second in edges:
+        join(first, second, durable=True)
+    confirmations = sorted(
+        tuple(sorted(members))
+        for members, verdict in (answers or {}).items()
+        if verdict == SAME and len(members) == 2 and members <= known and (in_scope is None or members & in_scope)
+    )
+    for first, second in confirmations:
+        join(first, second)
+    for first, second in sorted(set(tuple(sorted(pair)) for pair in pairs)):
+        join(first, second)
+    merges = []
+    seen: set[str] = set()
+    for identifier in sorted(known):
+        members = components[identifier]
+        if identifier in seen or len(members) < 2:
+            continue
+        seen.update(members)
+        eligible = members - aliases.keys()
+        if not eligible:
+            raise ValueError("durable publication owner is outside the merge plan")
+        owner = min(eligible, key=lambda member: (member not in aliases.values(), rank(member)))
+        merges.extend((member, owner) for member in sorted(members - {owner}))
+    flatten_merges([*historical, *merges], label="Publication")
+    return merges
 
 
 def _variant_set(person: Person) -> set[str]:
@@ -989,6 +1051,7 @@ def _version_of(publication: Publication,
         openalex_url=publication.openalex_url,
         pdf_urls=publication.pdf_urls,
         abstract=publication.abstract,
+        abstract_provenance=publication.abstract_provenance,
         authors=list(authors),
     )
 
@@ -1001,14 +1064,47 @@ def _merge_versions(*sources: Iterable[PublicationVersion]) -> list[PublicationV
             existing = merged.setdefault(version.openalex_id, version)
             if existing is version:
                 continue
-            for field in ("title", "doi", "journal", "publication_date",
-                          "year", "openalex_url", "abstract"):
+            for field in ("title", "doi", "journal", "publication_date", "year", "openalex_url"):
                 if getattr(existing, field) is None:
                     setattr(existing, field, getattr(version, field))
+            if existing.abstract is None:
+                existing.abstract = version.abstract
+                existing.abstract_provenance = version.abstract_provenance
             if not existing.authors:
                 existing.authors = version.authors
             existing.pdf_urls = _union(existing.pdf_urls, version.pdf_urls)
     return list(merged.values())
+
+
+def _merge_publication_sources(base: Publication, extra: Publication) -> None:
+    """Keep identity keys and each source's freshness watermark through a fold."""
+    records: dict[str, PublicationSourceRecord] = {}
+    for record in [*base.source_records, *extra.source_records]:
+        record = deepcopy(record)
+        previous = records.get(record.key)
+        if previous is None:
+            records[record.key] = record
+            continue
+        before = source_observed_at(previous.metadata.get("observed_at"))
+        after = source_observed_at(record.metadata.get("observed_at"))
+        newer, older = (
+            (record, previous) if after is not None and (before is None or after > before) else (previous, record)
+        )
+        records[record.key] = PublicationSourceRecord.model_validate(
+            {
+                **older.model_dump(mode="python"),
+                **newer.model_dump(mode="python"),
+                "metadata": {**older.metadata, **newer.metadata},
+            }
+        )
+    base.source_records = list(records.values())
+    identifiers = {}
+    for identifier in [*base.identifiers, *extra.identifiers]:
+        identifiers.setdefault(identifier.normalized_key, deepcopy(identifier))
+    base.identifiers = list(identifiers.values())
+    base.sources = _union(base.sources, extra.sources)
+    base.source_keys = _union(base.source_keys, extra.source_keys)
+    base.schema_version = max(base.schema_version, extra.schema_version)
 
 
 _ARXIV_SOURCE_STATUS_RANK = {
@@ -1031,8 +1127,9 @@ def _arxiv_source_rank(source: ArxivSource) -> tuple[int, int, float]:
     return _ARXIV_SOURCE_STATUS_RANK[state.status], state.attempts, timestamp
 
 
-def _merge_publication(base: Publication, extra: Publication,
-                       extra_authors: Iterable[VersionAuthor] = ()) -> Publication:
+def _merge_publication(
+    base: Publication, extra: Publication, extra_authors: Iterable[VersionAuthor] = ()
+) -> Publication:
     """Fold one publication record into the record that survives.
 
     The surviving row keeps its own identity and bibliographic fields (it
@@ -1040,11 +1137,14 @@ def _merge_publication(base: Publication, extra: Publication,
     unions and scalar gaps are filled from the record being merged away, so
     an abstract or a PDF link present on only one record is never lost.
     """
+    _merge_publication_sources(base, extra)
     base.has_code = base.has_code or extra.has_code
-    code_urls = deduplicate_repo_urls([
-        *_stored_code_urls(base.code_url),
-        *_stored_code_urls(extra.code_url),
-    ])
+    code_urls = deduplicate_repo_urls(
+        [
+            *_stored_code_urls(base.code_url),
+            *_stored_code_urls(extra.code_url),
+        ]
+    )
     base.code_url = json.dumps(code_urls, ensure_ascii=False) if code_urls else None
     base.pdf_urls = _union(base.pdf_urls, extra.pdf_urls)
     arxiv_sources = {source.url: source for source in base.arxiv_sources}
@@ -1055,18 +1155,7 @@ def _merge_publication(base: Publication, extra: Publication,
     base.arxiv_sources = list(arxiv_sources.values())
     if base.full_text is None:
         base.full_text = extra.full_text
-    base.source_records = list({
-        record.key: record for record in [*base.source_records, *extra.source_records]
-    }.values())
-    base.sources = _union(base.sources, extra.sources)
-    base.source_keys = _union(base.source_keys, extra.source_keys)
-    base.identifiers = list({
-        identifier.normalized_key: identifier
-        for identifier in [*base.identifiers, *extra.identifiers]
-    }.values())
-    base.schema_version = max(base.schema_version, extra.schema_version)
-    base.versions = _merge_versions(base.versions, extra.versions,
-                                    [_version_of(extra, extra_authors)])
+    base.versions = _merge_versions(base.versions, extra.versions, [_version_of(extra, extra_authors)])
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
     base.department_ids = _union(base.department_ids, extra.department_ids)
     for link in extra.mentions_links:
@@ -1075,12 +1164,16 @@ def _merge_publication(base: Publication, extra: Publication,
     for grant in extra.funding:
         if grant not in base.funding:
             base.funding.append(grant)
-    for field in ("type", "doi", "journal", "publication_date", "year",
-                  "openalex_url", "abstract"):
+    if base.abstract is None:
+        base.abstract = extra.abstract
+        base.abstract_provenance = extra.abstract_provenance
+    for field in ("type", "doi", "journal", "publication_date", "year", "openalex_url"):
         if getattr(base, field) is None:
             setattr(base, field, getattr(extra, field))
     for stage, state in extra.processing.items():
         base.processing.setdefault(stage, state)
+    if base.schema_version >= 2:
+        base.versions = Publication.model_validate(base.model_dump(mode="python")).versions
     return base
 
 
@@ -1135,10 +1228,12 @@ class DedupStage(EnrichmentStage):
             "dedup_component_conflicts": component_conflicts,
         }
 
-
-    def _refresh_version_ledger(self, publications: list[Publication],
-                                version_authors: dict[str, list[VersionAuthor]],
-                                known_persons: dict[str, Person]) -> int:
+    def _refresh_version_ledger(
+        self,
+        publications: list[Publication],
+        version_authors: dict[str, list[VersionAuthor]],
+        known_persons: dict[str, Person],
+    ) -> int:
         """Rebuild the compatibility ledger from source records or legacy raw.
 
         V2 source records are authoritative and already contain resolved PAUK
@@ -1147,6 +1242,32 @@ class DedupStage(EnrichmentStage):
         """
         if not any(publication.versions for publication in publications):
             return 0
+
+        identities = [
+            (f"openalex:{identifier}", person.id)
+            for person in {person.id: person for person in known_persons.values()}.values()
+            for identifier in person_openalex_ids(person)
+        ]
+        identities.extend((f"openalex:{identifier}", person.id) for identifier, person in known_persons.items())
+        for publication in publications:
+            for record in publication.source_records:
+                if record.source != "openalex":
+                    continue
+                for author in record.authors:
+                    person = known_persons.get(author.person_id)
+                    if person is not None and author.source_author_id:
+                        identities.append((f"openalex:{author.source_author_id}", person.id))
+                    if person is not None:
+                        identities.extend(
+                            (identifier.normalized_key, person.id)
+                            for identifier in author.identifiers
+                            if identifier.scheme == "openalex"
+                        )
+        for identity in self.prepared.db.identity_keys.find({"entity_id": {"$in": list(known_persons)}}):
+            key = identity.get("_id", "")
+            if key.startswith("person:openalex:"):
+                identities.append((key.removeprefix("person:"), known_persons[identity["entity_id"]].id))
+        source_people = {key: known_persons[owner] for key, owner in flatten_merges(identities, label="Person")}
 
         raw_works: dict[str, dict] = {}
         for envelope in self.raw.read("openalex_works"):
@@ -1157,11 +1278,11 @@ class DedupStage(EnrichmentStage):
 
         refreshed = 0
         for publication in publications:
-            source_records = {
-                record.source_id: record
-                for record in publication.source_records
-                if record.source == "openalex"
-            } if publication.schema_version >= 2 else {}
+            source_records = (
+                {record.source_id: record for record in publication.source_records if record.source == "openalex"}
+                if publication.schema_version >= 2
+                else {}
+            )
             for version in publication.versions:
                 source_record = source_records.get(version.openalex_id)
                 if source_record is not None:
@@ -1178,6 +1299,7 @@ class DedupStage(EnrichmentStage):
                         refreshed += 1
                     if version.abstract is None and source_record.abstract is not None:
                         version.abstract = source_record.abstract
+                        version.abstract_provenance = source_record.abstract_provenance
                         refreshed += 1
                     continue
                 work = raw_works.get(version.openalex_id)
@@ -1193,13 +1315,13 @@ class DedupStage(EnrichmentStage):
                     if NOT_A_PERSON_NAME.search(author.get("display_name") or ""):
                         continue
                     person_id = _short_id(author.get("id")) or _fallback_person_id(author)
-                    person = known_persons.get(person_id) if person_id else None
+                    person = source_people.get(f"openalex:{person_id}") if person_id else None
                     if person is None:
                         continue
-                    authors.append(VersionAuthor(person_id=person.id, name=person.name_raw,
-                                                 position=position))
+                    authors.append(VersionAuthor(person_id=person.id, name=person.name_raw, position=position))
                 if version.abstract is None:
                     version.abstract = _abstract(work)
+                    version.abstract_provenance = None
                 if authors != version.authors:
                     version.authors = authors
                     refreshed += 1
@@ -1217,6 +1339,15 @@ class DedupStage(EnrichmentStage):
             return {}
         by_id = {publication.id: publication for publication in publications}
         in_scope = self._scope("publications", set(by_id))
+        historical = [(alias, row["id"])
+                      for row in self.prepared.db.publications.find({}, {"id": 1, "merged_ids": 1})
+                      for alias in row.get("merged_ids") or []]
+        aliases = dict(flatten_merges(historical, label="Publication"))
+        owners = {aliases[identifier] for identifier in by_id if identifier in aliases} - by_id.keys()
+        for owner in self.prepared.get_models("publications", sorted(owners), Publication):
+            publications.append(owner)
+            by_id[owner.id] = owner
+        answers = review.decisions(self.prepared.db, aliases, kinds=(review.PUBLICATION,))
 
         # The per-record author lists go into the version ledger before
         # merging repoints them all to the survivor.
@@ -1247,48 +1378,29 @@ class DedupStage(EnrichmentStage):
                 else None
             ),
         )
-        automatic_pairs = self._bucket_pairs([bucket for _, bucket in buckets], in_scope)
-        publication_aliases = {
-            merged_id: publication.id
-            for publication in publications
-            for merged_id in publication.merged_ids
-        }
-        publication_answers = review.decisions(
-            self.prepared.db,
-            publication_aliases,
-            kinds=(review.PUBLICATION,),
-        )
-        publication_groups, _accepted_manual, rejected_manual = publication_merge_components(
+        pairs = self._bucket_pairs([bucket for _, bucket in buckets], in_scope)
+        merges = publication_merge_plan(
             by_id,
-            automatic_pairs,
-            publication_answers,
-            scope=in_scope,
+            pairs,
+            historical,
+            lambda identifier: _publication_rank_key(
+                by_id[identifier].type,
+                (by_id[identifier].publication_date or date.min).toordinal(),
+                author_counts[identifier],
+                identifier,
+            ),
+            answers,
+            doi_of=lambda identifier: _norm_doi(by_id[identifier].doi),
+            in_scope=in_scope,
         )
-        for first, second in rejected_manual:
-            logger.warning(
-                "dedup: publication merge %s/%s contradicts a 'different' answer",
-                first,
-                second,
-            )
+        planned: dict[str, list[str]] = defaultdict(list)
+        for duplicate, canonical in merges:
+            planned[canonical].append(duplicate)
 
         id_map: dict[str, str] = {}
-        for members in publication_groups:
-            member_ids = set(members)
-            ranked = sorted(
-                (by_id[member] for member in members),
-                key=lambda publication: (
-                    0 if (member_ids - {publication.id}).intersection(
-                        publication.merged_ids
-                    ) else 1,
-                    *_publication_rank_key(
-                        publication.type,
-                        (publication.publication_date or date.min).toordinal(),
-                        author_counts[publication.id],
-                        publication.id,
-                    ),
-                ),
-            )
-            canonical, duplicates = ranked[0], ranked[1:]
+        for canonical_id, duplicate_ids in planned.items():
+            canonical = by_id[canonical_id]
+            duplicates = [by_id[identifier] for identifier in duplicate_ids]
             canonical.versions = _merge_versions(
                 canonical.versions,
                 [_version_of(canonical, version_authors.get(canonical.id, ()))])
@@ -1310,7 +1422,7 @@ class DedupStage(EnrichmentStage):
         self.prepared.write_models(
             "publications", [row for row in publications if row.id not in id_map])
         self._repoint_publication_references(id_map)
-        for members, verdict in publication_answers.items():
+        for members, verdict in answers.items():
             if verdict == review.SAME and len({id_map.get(member, member) for member in members}) == 1:
                 review.mark_applied(self.prepared.db, review.PUBLICATION, sorted(members))
         return id_map
@@ -1571,8 +1683,13 @@ class DedupStage(EnrichmentStage):
         OpenAlex author record was fetched it overrides the prepared value,
         including with None when OpenAlex knows no ORCID.
         """
-        raw_orcids = openalex_orcid_references(self.raw.db, group=self.raw.group)
-        return person_orcid_references(people, raw_orcids)
+        from pauk.graph.person_resolution import _normalize_orcid
+
+        raw_orcids = {
+            identifier: _normalize_orcid(orcid) or None
+            for identifier, orcid in raw_author_orcids(self.raw.read("openalex_authors")).items()
+        }
+        return {person.id: _normalize_orcid(trusted_person_orcid(person, raw_orcids)) or None for person in people}
 
     def _person_scope(self, people: list[Person]) -> set[str] | None:
         """Person ids the selection allows to participate in merging."""

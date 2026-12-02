@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import mongomock
 
@@ -115,6 +116,33 @@ class CodeLinksVersionsTest(unittest.TestCase):
             )
         [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
         self.assertEqual(link.occurrences[0].pdf_id, "archive:preprint")
+
+    def test_secondary_record_doi_remains_a_crawler_candidate_with_its_own_identity(self):
+        self.config = Settings(data_dir=self.config.data_dir, pdf_crawler_url="http://crawler/api")
+        self.prepared.write_models("publications", [Publication(
+            id="pub_1", title="paper", schema_version=2,
+            source_records=[
+                PublicationSourceRecord(source="catalog", source_id="article", doi="10.1/article"),
+                PublicationSourceRecord(source="archive", source_id="preprint", doi="10.1/preprint"),
+            ],
+        )])
+
+        def download(url, **kwargs):
+            if url.endswith("/health"):
+                return b"ok"
+            doi = parse_qs(urlsplit(url).query)["url"][0]
+            if doi == "10.1/article":
+                raise RuntimeError("primary PDF unavailable")
+            self.assertEqual(doi, "10.1/preprint")
+            return _make_pdf_bytes("https://github.com/org/preprint-code")
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.side_effect = download
+            CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(link.occurrences[0].pdf_id, "archive:preprint")
+        self.assertIsNone(self.db.pdfs.find_one({"_id": "catalog:article"}))
+        self.assertIsNotNone(self.db.pdfs.find_one({"_id": "archive:preprint"}))
 
     def test_partial_failure_preserves_failed_version_not_replaced_main_evidence(self):
         for missing in (False, True):

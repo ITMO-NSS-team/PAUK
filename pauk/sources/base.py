@@ -72,6 +72,7 @@ class HttpClient:
         self.session.headers.update(headers or {})
         self.rate_limits = PUBLIC_LIMITS | (rate_limits or {})
         self.rate_limiter = rate_limiter if rate_limiter is not None else RATE_LIMITER
+        self.on_wait: Callable[[], None] | None = None
         self._cancel = cancel
 
     def close(self) -> None:
@@ -154,6 +155,8 @@ class HttpClient:
         while True:
             if self._cancel is not None and self._cancel.is_set():
                 raise CancelledError
+            if self.on_wait is not None:
+                self.on_wait()
             current_url = prepared.url if prepared is not None else url
             try:
                 host = urlsplit(current_url).hostname or ""
@@ -168,7 +171,7 @@ class HttpClient:
                     limit = limit.stricter(PUBLIC_LIMITS[host])
             if prepared is None and limit is None:
                 return self.session.request(method, url, **kwargs)
-            with self.rate_limiter.slot(host, limit, cancel=self._cancel):
+            with self.rate_limiter.slot(host, limit, on_wait=self.on_wait, cancel=self._cancel):
                 if prepared is None:
                     response = self.session.request(method, url, **(kwargs | {"allow_redirects": False}))
                 else:
@@ -228,20 +231,35 @@ class HttpClient:
         except requests.RequestException:
             return redact_url(url)
 
-    @staticmethod
-    def _wait(delay: float, reason: str, method: str, safe_url: str, attempt: int, retries: int, *,
+    def _wait(self, delay: float, reason: str, method: str, safe_url: str, attempt: int, retries: int, *,
               cancel: threading.Event | None = None) -> None:
-        """Sleep before a retry, logging any wait of LONG_WAIT_SECONDS or more."""
+        """Report during retry waits, without delaying a requested stop."""
         if delay >= LONG_WAIT_SECONDS:
             resume_at = (datetime.now().astimezone() + timedelta(seconds=delay)).isoformat(timespec="seconds")
             logger.warning(
                 "waiting %.0fs until %s before retrying %s %s (%s, retry %d/%d)",
                 delay, resume_at, method, safe_url, reason, attempt + 1, retries,
             )
-        if cancel is None:
-            time.sleep(delay)
-        elif cancel.wait(delay):
-            raise CancelledError
+        cancel = cancel if cancel is not None else self._cancel
+        if self.on_wait is None:
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                raise CancelledError
+            return
+        deadline = time.monotonic() + delay
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+            self.on_wait()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            interval = min(1.0, remaining)
+            if cancel is None:
+                time.sleep(interval)
+            elif cancel.wait(interval):
+                raise CancelledError
 
     def _retry_reason(self, response: requests.Response) -> str:
         return f"HTTP {response.status_code}"

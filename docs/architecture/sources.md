@@ -31,6 +31,12 @@ which runs a local CLI, inherit from `base.py::HttpClient`.
   For example, the crawler health check in `code_links.py` runs with
   `retries=0`, so a dead service does not delay the whole run.
 
+Stages can bind `HttpClient.on_wait` through `EnrichmentStage.request_window`.
+Admission, host-rate/concurrency pauses and HTTP retry backoff then report at
+one-second seams, outside host locks. A cancellation/reporting exception is
+propagated rather than converted to a source failure, and acquired slots are
+released. In-flight socket I/O remains bounded by its configured timeout.
+
 ## Request limits
 
 `base.py::RATE_LIMITER` is one `rate_limit.py::HostRateLimiter` shared by

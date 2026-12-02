@@ -81,7 +81,10 @@ class PersonsParallelTest(unittest.TestCase):
                 identifiers = parse_qs(parsed.query)["filter"][0].split(":", 1)[1].split("|")
                 return 200, {}, {"results": [self.author(key) for key in reversed(identifiers) if key not in self.omitted]}
             return 200, {}, self.author(parsed.path.rsplit("/", 1)[-1])
-        return 200, {}, {"person": {"emails": {"email": [{"email": "researcher@example.org"}]}}}
+        return 200, {}, {
+            "person": {"emails": {"email": [{"email": "researcher@example.org"}]}},
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def people(self, count):
         self.prepared.write_models("persons", [
@@ -187,7 +190,7 @@ class PersonsParallelTest(unittest.TestCase):
         stage.run()
         stage.run()
         person = self.rows()["per_test"]
-        self.assertIsNone(person.openalex_id)
+        self.assertEqual(person.openalex_id, "A123")
         self.assertEqual(person.processing["openalex_author"].request_key, "A123")
         self.assertEqual(person.processing["openalex_author"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(person.name_raw, "Author A123")
