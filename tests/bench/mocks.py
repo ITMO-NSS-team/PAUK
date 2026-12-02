@@ -72,12 +72,21 @@ class MockOpenAlexClient:
             raise _http_404(f"https://api.openalex.org/authors/{normalized}")
         return payload
 
+    def get_authors(self, author_ids) -> dict:
+        return {identifier: self.get_author(identifier) for identifier in author_ids if self.authors_api.get(identifier)}
+
+    def close(self) -> None:
+        pass
+
 
 class MockGitHubClient:
     def __init__(self, universe: dict) -> None:
         self.repos = universe["github"]
         self.renamed = universe["renamed"]
         self.calls: list[tuple[str, str]] = []
+
+    def prefetch_repositories(self, pairs) -> None:
+        pass
 
     def get_repository(self, owner: str, name: str) -> dict:
         self.calls.append((owner, name))
@@ -104,6 +113,9 @@ class MockGitHubClient:
     def get_user(self, login: str) -> dict:
         return {}
 
+    def get_users(self, logins) -> dict:
+        return {login: {"login": login} for login in logins}
+
 
 class MockCrossrefClient:
     def __init__(self, universe: dict) -> None:
@@ -124,6 +136,12 @@ class MockOrcidClient:
         if orcid not in self.records:
             raise _http_404(f"https://pub.orcid.org/v3.0/{orcid}/record")
         return self.records[orcid]
+
+    def authorize(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class MockOpenRouterClient:
@@ -458,7 +476,7 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": person_id,
                 **{field: props.get(field) for field in (
-                    "openalex_id", "name_raw", "name_variants", "orcid", "email",
+                    "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
                     "github", "google_scholar", "merged_ids")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({

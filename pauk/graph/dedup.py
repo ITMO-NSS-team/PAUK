@@ -11,17 +11,19 @@ import logging
 from collections import defaultdict
 from datetime import date
 
+from pydantic import ValidationError
 from pymongo.database import Database
 
 from pauk.aliases import MergeAliasConflict
-from pauk.graph.person_resolution import DEFAULT_POLICY, MODEL_FEATURES, ResolverPolicy, _normalize_orcid
+from pauk.graph.person_resolution import DEFAULT_POLICY, MODEL_FEATURES, ResolverPolicy
 from pauk.graph.person_resolution_model import LogisticModel, load_logistic_model
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
-from pauk.models import Authorship, Person
+from pauk.models import Authorship, ExternalIdentifier, Person
 from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
+from pauk.pipeline.publication_components import publication_merge_components
 from pauk.pipeline.stages.author_names import RussianNamesCatalog, catalog_path
 from pauk.pipeline.stages.dedup import (
     PLACEHOLDER_TITLES,
@@ -37,6 +39,7 @@ from pauk.pipeline.stages.dedup import (
 from pauk.settings import Settings
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
+from pauk.storage.person_identity import openalex_orcid_references, person_orcid_references
 from pauk.urls import normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
@@ -157,14 +160,25 @@ def collect_raw_orcids(mongo_db: Database) -> dict[str, str | None]:
     The latest record for each author wins. Graph ORCIDs may originate from an
     ambiguous Crossref surname match and are not authoritative here.
     """
-    orcids: dict[str, str | None] = {}
-    cursor = mongo_db.raw.find({"source": "openalex_authors"}).sort("fetched_at", 1)
-    for envelope in cursor:
-        payload = envelope.get("payload") or {}
-        author_id = (payload.get("id") or "").rstrip("/").rsplit("/", 1)[-1]
-        if author_id:
-            orcids[author_id] = _normalize_orcid(payload.get("orcid")) or None
-    return orcids
+    return openalex_orcid_references(mongo_db)
+
+
+def _person_identifiers(value) -> list[ExternalIdentifier]:
+    """Decode the identifier ledger without discarding valid entries in an older node."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(value, list):
+        return []
+    identifiers = []
+    for item in value:
+        try:
+            identifiers.append(ExternalIdentifier.model_validate(item))
+        except ValidationError:
+            continue
+    return identifiers
 
 
 def dedup_graph_persons(
@@ -201,7 +215,8 @@ def dedup_graph_persons(
     people = [
         Person(
             id=row["id"],
-            openalex_id=row.get("openalex_id") or row["id"],
+            openalex_id=row.get("openalex_id"),
+            identifiers=_person_identifiers(row.get("identifiers")),
             is_itmo=bool(row.get("is_itmo")),
             name_raw=row.get("name_raw"),
             name_variants=list(row.get("name_variants") or []),
@@ -223,7 +238,7 @@ def dedup_graph_persons(
         )
         for row in client.fetch_persons_for_dedup()
     ]
-    trusted_orcid = {person.id: raw_orcids.get(person.id, person.orcid) for person in people}
+    trusted_orcid = person_orcid_references(people, raw_orcids)
     planner = plan_person_merges_resolved if models is not None else plan_person_merges
     options = (
         {"models": models, "policy": policy, "decisions": decisions, "logreg_model": logreg_model}
@@ -270,34 +285,85 @@ def dedup_graph_persons(
     return removed, report
 
 
-def dedup_graph_publications(client) -> tuple[int, list[dict]]:
+def dedup_graph_publications(
+    client,
+    decisions: dict[frozenset[str], str] | None = None,
+) -> tuple[int, list[dict]]:
     """Fold duplicate Publication nodes across all published groups.
 
-    Same evidence and representative ranking as the per-group stage:
-    records sharing a DOI or non-placeholder title are one work; an article
-    wins over other types, which win over a preprint, then date and author
-    count break ties.
+    Schema-v2 records merge automatically only on DOI. Equal title plus a
+    shared author is held for review; the historical title rule remains for
+    schema-v1 nodes. An existing merged-id owner stays canonical, otherwise
+    an article wins over other types, then a preprint, date and author count.
     """
     rows = client.fetch_publications_for_dedup()
     by_id = {row["id"]: row for row in rows}
     buckets = publication_buckets(
         rows,
         lambda row: _norm_doi(row.get("doi")),
-        lambda row: title if (title := _norm(row.get("title"))) not in PLACEHOLDER_TITLES else None,
+        lambda row: title
+        if (row.get("schema_version") or 1) < 2
+        and (title := _norm(row.get("title"))) not in PLACEHOLDER_TITLES
+        else None,
     )
-    pairs, pair_rules = _bucket_pairs((rule, [row["id"] for row in bucket]) for rule, bucket in buckets)
+    automatic_pairs, pair_rules = _bucket_pairs(
+        (rule, [row["id"] for row in bucket])
+        for rule, bucket in buckets
+    )
+    decisions = decisions or {}
+    publication_groups, accepted_manual, rejected_manual = publication_merge_components(
+        by_id,
+        automatic_pairs,
+        decisions,
+    )
+    for first, second in rejected_manual:
+        logger.warning(
+            "graph dedup: publication merge %s/%s contradicts a 'different' answer",
+            first,
+            second,
+        )
+    for first, second in accepted_manual:
+        pair_rules[frozenset((first, second))] = "manual"
 
     merges: list[tuple[str, str]] = []
     canonical_updates: list[tuple[str, dict]] = []
     report: list[dict] = []
-    for members in _grouped(pairs):
+    modern_by_title: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        title = _norm(row.get("title"))
+        if (row.get("schema_version") or 1) >= 2 and not row.get("doi") \
+                and title not in PLACEHOLDER_TITLES:
+            modern_by_title[title].append(row)
+    for same_title in modern_by_title.values():
+        for index, first in enumerate(same_title):
+            first_authors = {author.get("person_id") for author in first.get("authors") or []}
+            for second in same_title[index + 1:]:
+                shared = sorted(first_authors & {
+                    author.get("person_id") for author in second.get("authors") or []
+                } - {None})
+                if shared:
+                    report.append({
+                        "status": "held",
+                        "entity": "publication",
+                        "record_a": first["id"],
+                        "name_a": first.get("title"),
+                        "record_b": second["id"],
+                        "name_b": second.get("title"),
+                        "shared_authors": shared,
+                        "held_because": "same title and author without DOI",
+                    })
+    for members in publication_groups:
+        member_ids = set(members)
         ranked = sorted(
             (by_id[member] for member in members),
-            key=lambda row: _publication_rank_key(
-                row.get("type"),
-                _ordinal(row.get("publication_date")),
-                row.get("author_count") or 0,
-                row["id"],
+            key=lambda row: (
+                0 if (member_ids - {row["id"]}).intersection(row.get("merged_ids") or []) else 1,
+                *_publication_rank_key(
+                    row.get("type"),
+                    _ordinal(row.get("publication_date")),
+                    row.get("author_count") or 0,
+                    row["id"],
+                ),
             ),
         )
         canonical, duplicates = ranked[0], ranked[1:]
@@ -417,7 +483,12 @@ def dedup_graph_repositories(client) -> tuple[int, list[dict]]:
     return removed, report
 
 
-def run_graph_dedup(config: Settings, mongo_db: Database) -> dict[str, int]:
+def run_graph_dedup(
+    config: Settings,
+    mongo_db: Database,
+    *,
+    resolution_cache_only: bool = False,
+) -> dict[str, int]:
     """Deduplicate persons, publications and repositories across every published group.
 
     Entry point for `pauk dedup graph`. Writes one combined review journal
@@ -431,10 +502,19 @@ def run_graph_dedup(config: Settings, mongo_db: Database) -> dict[str, int]:
         Busy: Something else is already writing the graph.
     """
     with held(mongo_db, GRAPH):
-        return _dedup_locked(config, mongo_db)
+        return _dedup_locked(
+            config,
+            mongo_db,
+            resolution_cache_only=resolution_cache_only,
+        )
 
 
-def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
+def _dedup_locked(
+    config: Settings,
+    mongo_db: Database,
+    *,
+    resolution_cache_only: bool = False,
+) -> dict[str, int]:
     client = audited_client(config, mongo_db)
     try:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -445,7 +525,16 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
             )
         folded = client.fetch_merged_id_map("Person")
         answers = review.decisions(mongo_db, folded)
-        models = ResolutionModels(config, mongo_db, "__graph__") if config.person_resolution_enabled else None
+        models = (
+            ResolutionModels(
+                config,
+                mongo_db,
+                "__graph__",
+                cache_only=resolution_cache_only,
+            )
+            if config.person_resolution_enabled
+            else None
+        )
         logreg_model = (
             load_logistic_model(config.person_resolution_logreg_model_path, MODEL_FEATURES)
             if config.person_resolution_enabled
@@ -467,7 +556,16 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
                 ),
                 logreg_model=logreg_model,
             )
-            publications_removed, publication_report = dedup_graph_publications(client)
+            publication_aliases = client.fetch_merged_id_map("Publication")
+            publication_answers = review.decisions(
+                mongo_db,
+                publication_aliases,
+                kinds=(review.PUBLICATION,),
+            )
+            publications_removed, publication_report = dedup_graph_publications(
+                client,
+                decisions=publication_answers,
+            )
             repositories_removed, repository_report = dedup_graph_repositories(client)
 
         report = [
@@ -478,9 +576,20 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
         component_conflicts = sum(
             row.get("route") == "component_conflict" for row in report
         )
-        # Only the person rows: publications and repositories are folded on
-        # a DOI or a url and never hold anything back, so there is nothing
-        # to ask about and no pair of people to key a question on.
+        for row in publication_report:
+            if row.get("status") == "held":
+                review.record_publication_pair(
+                    mongo_db, row["record_a"], row["record_b"],
+                    title=row.get("name_a") or row.get("name_b") or "",
+                    shared_authors=row.get("shared_authors") or [],
+                    source=review.GRAPH,
+                )
+        publication_aliases = client.fetch_merged_id_map("Publication")
+        for members, verdict in publication_answers.items():
+            if verdict == review.SAME and len({
+                publication_aliases.get(member, member) for member in members
+            }) == 1:
+                review.mark_applied(mongo_db, review.PUBLICATION, sorted(members))
         current_aliases = client.fetch_merged_id_map("Person")
         review.record_held(mongo_db, person_report, source=review.GRAPH, aliases=current_aliases)
         review.record_disputed(mongo_db, person_report, aliases=current_aliases)
