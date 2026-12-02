@@ -1,40 +1,23 @@
 from __future__ import annotations
 
 import html
-import logging
 import re
-from collections import OrderedDict
 from copy import deepcopy
-from datetime import date
 from hashlib import sha1
-from typing import TypeVar
 from xml.etree import ElementTree
 
-from pauk.abstracts import semantic_abstract_provenance
-from pauk.aliases import flatten_merges
-from pauk.models import Authorship, Funding, Person, Publication
+from pauk.models import Funding, Person
 from pauk.models.person import MembershipOwnerSources
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.membership import (
-    ITMO_ROR_ID,
     apply_membership,
-    authorship_institution_rors,
-    authorship_snapshot_is_current,
     coalesce_authorships,
-    extend_owner_sources,
-    iter_work_membership,
+    membership_source_owners,
     merge_owner_sources,
-    reconcile_authorship_snapshot,
-    refresh_authorship_membership,
-    source_observed_at,
 )
 from pauk.storage import PreparedStore, RawStore
 
-logger = logging.getLogger(__name__)
-
-# Constrained (not bound) so a call passing Publication resolves _seed's
-# return type to list[Publication], not list[Publication | Person].
-_PreparedModel = TypeVar("_PreparedModel", Publication, Person)
+ITMO_ROR_ID = "04txgxn49"
 
 # An author slot sometimes holds a venue, a collaborator group or a contact
 # address. OpenAlex mints author entities for all of them; persons they are not.
@@ -253,12 +236,11 @@ def _merge_person(base: Person, extra: Person) -> Person:
     extra = deepcopy(extra)
     for person in (base, extra):
         inventoried = {row.source_person_id for row in person.membership_owner_sources}
-        for owner in {person.id, *person.merged_ids} - inventoried:
+        for owner in membership_source_owners(person) - inventoried:
             person.membership_owner_sources.append(MembershipOwnerSources(source_person_id=owner))
     tracked = base.github_match is not None or extra.github_match is not None
     matches = []
     if tracked:
-        # Merge independent sources first, or one row's match could erase the other's facts later.
         matches = retract_matches(base)
         for match in retract_matches(extra):
             if match not in matches:
@@ -267,7 +249,10 @@ def _merge_person(base: Person, extra: Person) -> Person:
     base.schema_version = max(base.schema_version, extra.schema_version)
     if base.id != extra.id:
         base.merged_ids = list(dict.fromkeys([*base.merged_ids, extra.id, *extra.merged_ids]))
-    base.membership_owner_sources = merge_owner_sources(base.membership_owner_sources, extra.membership_owner_sources)
+    base.membership_owner_sources = merge_owner_sources(
+        base.membership_owner_sources,
+        extra.membership_owner_sources,
+    )
     for field in Person.model_fields:
         if field in {
             "id",
@@ -299,560 +284,20 @@ def _merge_person(base: Person, extra: Person) -> Person:
             base,
             matches,
             cleared_fields=extra.github_match.cleared_fields if extra.github_match else (),
-            cleared_contributions=extra.github_match.cleared_contributions if extra.github_match else (),
+            cleared_contributions=(extra.github_match.cleared_contributions if extra.github_match else ()),
             withdrawn_logins=extra.github_match.withdrawn_logins if extra.github_match else (),
         )
     return base
 
 
 class OpenAlexNormalizer:
+    """Compatibility facade for the source-neutral normalization pipeline."""
+
     def __init__(self, raw: RawStore, prepared: PreparedStore) -> None:
         self.raw = raw
         self.prepared = prepared
 
-    def _seed(
-        self, entity: str, model: type[_PreparedModel], ids: set[str], keys: set[str] | None = None
-    ) -> list[_PreparedModel]:
-        """Load global exact identities, including every reachable merge survivor.
-
-        Old source-neutral fields and identity_keys remain authoritative; a new
-        group must not recreate their W/A aliases as independent documents.
-        """
-        known = {row.id: row for row in self.prepared.read_models(entity, model)}
-        keys = {*(keys or ()), *(f"openalex:{identifier}" for identifier in ids)}
-        singular = "publication" if entity == "publications" else "person"
-        identities = list(
-            self.prepared.db.identity_keys.find(
-                {
-                    "_id": {"$in": [f"{singular}:{key}" for key in keys]},
-                }
-            )
-        )
-        ids = {*ids, *(row["entity_id"] for row in identities if row.get("entity_id"))}
-        clauses = [{"identifiers.normalized_key": {"$in": sorted(keys)}}]
-        if entity == "publications":
-            clauses.extend(
-                [
-                    {"source_keys": {"$in": sorted(keys)}},
-                    {"source_records.key": {"$in": sorted(keys)}},
-                    {"openalex_url": {"$in": [f"https://openalex.org/{identifier}" for identifier in ids]}},
-                ]
-            )
-        else:
-            clauses.append({"openalex_id": {"$in": sorted(ids)}})
-        for row in self.prepared.db[entity].find({"$or": clauses}, {"_id": False, "groups": False, "_version": False}):
-            known.setdefault(row["id"], model.model_validate(row))
-        pending = {*ids, *known}
-        checked: set[str] = set()
-        while pending - checked:
-            batch = pending - checked
-            checked.update(batch)
-            for row in self.prepared.get_models(entity, batch, model, include_merged=True):
-                known.setdefault(row.id, row)
-                pending.update([row.id, *row.merged_ids])
-        return list(known.values())
-
-    def _identity_aliases(self, entity: str, rows, keys: set[str]) -> dict[str, str]:
-        """Validate merge chains and exact source keys before writing any rows."""
-        rows = list(rows)
-        aliases = dict(flatten_merges([(alias, row.id) for row in rows for alias in row.merged_ids], label=entity))
-        pairs = list(aliases.items())
-        for row in rows:
-            canonical = aliases.get(row.id, row.id)
-            pairs.append((f"openalex:{row.id}", canonical))
-            for alias in row.merged_ids:
-                pairs.append((f"openalex:{alias}", canonical))
-            for identifier in row.identifiers:
-                key = identifier.get("normalized_key")
-                if not key and identifier.get("scheme") and identifier.get("value"):
-                    key = f"{identifier['scheme']}:{identifier['value']}"
-                if key:
-                    pairs.append((key, canonical))
-            if isinstance(row, Person):
-                if row.openalex_id:
-                    pairs.append((f"openalex:{row.openalex_id}", canonical))
-            else:
-                pairs.extend((key, canonical) for key in row.source_keys)
-                pairs.extend((record["key"], canonical) for record in row.source_records if record.get("key"))
-                if work_id := _short_id(row.openalex_url):
-                    pairs.append((f"openalex:{work_id}", canonical))
-        owners = {row.id for row in rows} | set(aliases)
-        for identity in self.prepared.db.identity_keys.find(
-            {
-                "$or": [
-                    {"entity_id": {"$in": sorted(owners)}},
-                    {"_id": {"$in": [f"{entity}:{key}" for key in keys]}},
-                ]
-            }
-        ):
-            prefix = f"{entity}:"
-            if str(identity.get("_id", "")).startswith(prefix):
-                key = identity["_id"][len(prefix) :]
-                pairs.append((key, aliases.get(identity["entity_id"], identity["entity_id"])))
-        return dict(flatten_merges(pairs, label=entity))
-
     def run(self) -> dict[str, int]:
-        # Materialized once: both the id pre-scan below and the main loop
-        # walk this same batch, and self.raw.read() is a one-shot cursor.
-        envelopes = list(self.raw.read("openalex_works"))
-        work_ids = {work_id for e in envelopes if (work_id := _short_id(e["payload"].get("id")))}
-        person_ids = {
-            person_id
-            for e in envelopes
-            for authorship in (e["payload"].get("authorships") or [])
-            if (person_id := _authorship_person_id(authorship.get("author") or {}))
-        }
-        person_keys = {
-            key
-            for envelope in envelopes
-            for position, authorship in enumerate(envelope["payload"].get("authorships") or [], start=1)
-            for key in (
-                f"occurrence:openalex:{_short_id(envelope['payload'].get('id'))}:{position}",
-                f"orcid:{_short_id((authorship.get('author') or {}).get('orcid'))}",
-            )
-        }
-        publication_keys = {key for envelope in envelopes if (key := _doi_key(envelope["payload"].get("doi")))}
-        publications: OrderedDict[str, Publication] = OrderedDict(
-            (row.id, row) for row in self._seed("publications", Publication, work_ids, publication_keys)
-        )
-        # A complete update must reach omitted authors, including legacy rows
-        # without institution provenance and rows owned only by other groups.
-        if work_ids or publications:
-            person_ids.update(
-                row["id"]
-                for row in self.prepared.db.persons.find(
-                    {
-                        "$or": [
-                            {"authored.publication_id": {"$in": sorted(work_ids | set(publications))}},
-                            {"authored.institution_source_id": {"$in": sorted(work_ids)}},
-                            {"membership_work_sources.institution_source_id": {"$in": sorted(work_ids)}},
-                        ]
-                    },
-                    {"id": 1},
-                )
-                if row.get("id")
-            )
-        persons: OrderedDict[str, Person] = OrderedDict()
-        for row in self._seed("persons", Person, person_ids, person_keys):
-            # Re-normalization applies the current non-person rule to rows an
-            # earlier, narrower filter let through.
-            if NOT_A_PERSON_NAME.search(row.name_raw or ""):
-                logger.info("normalize: dropping an author row that is not a person: %s", row.name_raw)
-                continue
-            canonical = _canonical_person_id(row)
-            row.id = canonical
-            existing = persons.get(canonical)
-            persons[canonical] = _merge_person(existing, row) if existing else row
-        # Authors previously folded by the dedup stage keep routing to their
-        # canonical person on re-normalization instead of resurfacing as a
-        # fresh duplicate row.
-        merged_alias = self._identity_aliases(
-            "person",
-            persons.values(),
-            person_keys | {f"openalex:{identifier}" for identifier in person_ids},
-        )
-        # Source-key and merged-id aliases route into the same durable node.
-        publication_alias = self._identity_aliases(
-            "publication",
-            publications.values(),
-            publication_keys | {f"openalex:{identifier}" for identifier in work_ids},
-        )
-        # Historical alias documents may still belong to another group. Reading
-        # them validates routing; it must not give this group a fresh claim.
-        persons = OrderedDict(
-            (identifier, row) for identifier, row in persons.items() if identifier not in merged_alias
-        )
-        publications = OrderedDict(
-            (identifier, row) for identifier, row in publications.items() if identifier not in publication_alias
-        )
-        source_people: dict[str, set[str]] = {}
-        publication_people: dict[str, set[str]] = {}
-        for person in persons.values():
-            for row in person.authored:
-                publication_people.setdefault(row.publication_id, set()).add(person.id)
-            for authored in iter_work_membership(person):
-                if authored.institution_source_id:
-                    source_people.setdefault(authored.institution_source_id, set()).add(person.id)
-        for envelope in envelopes:
-            work = envelope["payload"]
-            work_id = _short_id(work.get("id"))
-            if not work_id:
-                continue
-            record_key = f"openalex:{work_id}"
-            owners = {
-                publication_alias[key] for key in (record_key, _doi_key(work.get("doi"))) if key in publication_alias
-            }
-            if len(owners) > 1:
-                raise ValueError(f"Conflicting exact publication identities for {record_key}: {sorted(owners)}")
-            publication_id = next(iter(owners), publication_alias.get(work_id, work_id))
-            observed_at = source_observed_at(envelope.get("fetched_at"))
-            existing_publication = publications.get(publication_id)
-            previous_record = (
-                next(
-                    (record for record in existing_publication.source_records if record.get("key") == record_key), None
-                )
-                if existing_publication
-                else None
-            )
-            previous_observation = (
-                source_observed_at((previous_record.get("metadata") or {}).get("observed_at"))
-                if previous_record
-                else None
-            )
-            primary_record = (
-                publication_id == work_id
-                or existing_publication is None
-                or _short_id(existing_publication.openalex_url) == work_id
-                or publication_id.startswith("pub_")
-                and not existing_publication.openalex_url
-            )
-            if previous_observation is not None and (observed_at is None or observed_at <= previous_observation):
-                if observed_at == previous_observation:
-                    # Replay the same observation through the current parser, not stale bibliography.
-                    abstract = _abstract(work)
-                    provenance = semantic_abstract_provenance(abstract)
-                    previous_record.update(abstract=abstract, abstract_provenance=provenance)
-                    if primary_record:
-                        existing_publication.abstract = abstract
-                        existing_publication.abstract_provenance = provenance
-                continue
-            raw_authorships = work.get("authorships")
-            slots = {
-                (owner, position): authorship_institution_rors(authorship)
-                for position, authorship in enumerate(raw_authorships or [], start=1)
-                if isinstance(authorship, dict) and (owner := _authorship_person_id(authorship.get("author") or {}))
-            }
-            author_count = work.get("authors_count")
-            complete = (
-                isinstance(raw_authorships, list)
-                and not work.get("is_authors_truncated")
-                and len(slots) == len(raw_authorships)
-                and (author_count is None or isinstance(author_count, int) and author_count <= len(raw_authorships))
-            )
-            current_owners = {
-                owner
-                for owner, _ in slots
-                if (
-                    existing_person := persons.get(
-                        merged_alias.get(f"openalex:{owner}", merged_alias.get(owner, owner))
-                    )
-                )
-                is None
-                or authorship_snapshot_is_current(existing_person, owner, work_id, observed_at)
-            }
-            affected_people = source_people.get(work_id, set()) | publication_people.get(publication_id, set())
-            for person_id in affected_people:
-                person = persons[person_id]
-                coalesce_authorships(person)
-                affected_rows = [
-                    row
-                    for row in person.authored
-                    if row.publication_id == publication_id and row.institution_source_id in {None, work_id}
-                ]
-                accepted_owners = {
-                    row.institution_source_person_id or person.openalex_id or person.id
-                    for row in affected_rows
-                    if authorship_snapshot_is_current(
-                        person,
-                        row.institution_source_person_id or person.openalex_id or person.id,
-                        work_id,
-                        observed_at,
-                    )
-                }
-                if person.id in source_people.get(work_id, ()):
-                    reconcile_authorship_snapshot(person, work_id, slots, observed_at, complete=complete)
-                if complete:
-                    person.authored = [
-                        row
-                        for row in person.authored
-                        if row not in affected_rows
-                        or (row.institution_source_person_id or person.openalex_id or person.id) not in accepted_owners
-                        or (row.institution_source_person_id or person.openalex_id or person.id, row.position) in slots
-                    ]
-            pub_date = work.get("publication_date")
-            source = (work.get("primary_location") or {}).get("source") or {}
-            normalized_publication = Publication(
-                id=publication_id,
-                title=_clean_markup(work.get("title")) or "Untitled",
-                type=work.get("type"),
-                fields=_fields(work),
-                doi=work.get("doi"),
-                openalex_url=work.get("id"),
-                publication_date=date.fromisoformat(pub_date) if pub_date else None,
-                year=int(pub_date[:4]) if pub_date else None,
-                journal=source.get("display_name"),
-                venue_type=source.get("type"),
-                pdf_urls=list(
-                    dict.fromkeys(
-                        url
-                        for location in [work.get("best_oa_location"), *(work.get("locations") or [])]
-                        if (url := (location or {}).get("pdf_url"))
-                    )
-                ),
-                abstract=_abstract(work),
-                funding=_funding(work),
-            )
-            normalized_publication.abstract_provenance = semantic_abstract_provenance(normalized_publication.abstract)
-            publication = deepcopy(existing_publication) if existing_publication else normalized_publication
-            if primary_record:
-                for field in (
-                    "title",
-                    "type",
-                    "fields",
-                    "doi",
-                    "openalex_url",
-                    "publication_date",
-                    "year",
-                    "journal",
-                    "venue_type",
-                    "abstract",
-                    "abstract_provenance",
-                    "funding",
-                ):
-                    setattr(publication, field, getattr(normalized_publication, field))
-            publication.pdf_urls = list(
-                dict.fromkeys(
-                    [
-                        *normalized_publication.pdf_urls,
-                        *publication.pdf_urls,
-                    ]
-                )
-            )
-            publication.processing.pop("pdf", None)
-            publications[publication_id] = publication
-            source_authors = []
-            external_kept = 0
-            for position, authorship in enumerate(work.get("authorships") or [], start=1):
-                author = authorship.get("author") or {}
-                name = author.get("display_name") or ""
-                if NOT_A_PERSON_NAME.search(name):
-                    logger.info("normalize: %s lists a non-person in an author slot, skipping: %s", work_id, name)
-                    continue
-                openalex_id = _short_id(author.get("id"))
-                person_id = openalex_id or _fallback_person_id(author)
-                if not person_id:
-                    continue
-                source_person_id = person_id
-                keys = [f"openalex:{person_id}", f"occurrence:{record_key}:{position}"]
-                if orcid := _short_id(author.get("orcid")):
-                    keys.append(f"orcid:{orcid}")
-                owners = {merged_alias[key] for key in keys if key in merged_alias}
-                if len(owners) > 1:
-                    raise ValueError(
-                        f"Conflicting exact author identities for {record_key}:{position}: {sorted(owners)}"
-                    )
-                person_id = next(iter(owners), merged_alias.get(person_id, person_id))
-                institution_rors = authorship_institution_rors(authorship)
-                is_itmo = ITMO_ROR_ID in (institution_rors or [])
-                if not is_itmo:
-                    # Positions keep counting, so the kept authorships stay at
-                    # the positions the work listed them under.
-                    external_kept += 1
-                    if external_kept > EXTERNAL_AUTHORS_LIMIT:
-                        continue
-                person = persons.setdefault(
-                    person_id,
-                    Person(
-                        id=person_id,
-                        openalex_id=openalex_id,
-                        is_itmo=False,
-                        name_raw=author.get("display_name"),
-                        membership_owner_sources=[
-                            MembershipOwnerSources(
-                                source_person_id=source_person_id,
-                                work_ids=[],
-                                orcid_ids=[],
-                                observed_at=observed_at,
-                            )
-                        ],
-                    ),
-                )
-                if person.schema_version >= 2 or person.id.startswith("per_"):
-                    identifiers = []
-                    if openalex_id:
-                        identifiers.append(
-                            {
-                                "scheme": "openalex",
-                                "value": openalex_id,
-                                "normalized_key": f"openalex:{openalex_id}",
-                                "url": author.get("id"),
-                            }
-                        )
-                    if orcid := _short_id(author.get("orcid")):
-                        identifiers.append(
-                            {
-                                "scheme": "orcid",
-                                "value": orcid,
-                                "normalized_key": f"orcid:{orcid}",
-                                "url": author.get("orcid"),
-                            }
-                        )
-                    if not identifiers:
-                        value = f"{record_key}:{position}"
-                        identifiers.append(
-                            {"scheme": "occurrence", "value": value, "normalized_key": f"occurrence:{value}"}
-                        )
-                    known_keys = {item.get("normalized_key") for item in person.identifiers}
-                    for identifier in identifiers:
-                        key = identifier["normalized_key"]
-                        if key not in known_keys:
-                            person.identifiers.append(identifier)
-                            known_keys.add(key)
-                        merged_alias[key] = person_id
-                source_people.setdefault(work_id, set()).add(person_id)
-                publication_people.setdefault(publication_id, set()).add(person_id)
-                source_authors.append(
-                    {
-                        "person_id": person_id,
-                        "source_author_id": source_person_id,
-                        "name": author.get("display_name"),
-                        "position": position,
-                        "affiliation": "; ".join(authorship.get("raw_affiliation_strings") or []) or None,
-                        "institution_rors": institution_rors,
-                        "observed_at": observed_at.isoformat() if observed_at else None,
-                        "is_corresponding": bool(authorship.get("is_corresponding")),
-                    }
-                )
-                if source_person_id not in current_owners:
-                    continue
-                person.orcid = person.orcid or _short_id(author.get("orcid"))
-                extend_owner_sources(
-                    person,
-                    source_person_id,
-                    work_id=work_id,
-                    orcid_id=_short_id(author.get("orcid")),
-                    observed_at=observed_at,
-                )
-                variants = author.get("display_name_alternatives") or []
-                person.name_variants = list(dict.fromkeys([*person.name_variants, *variants]))
-                authorship_record = Authorship(
-                    publication_id=publication_id,
-                    position=position,
-                    affiliation="; ".join(authorship.get("raw_affiliation_strings") or []) or None,
-                    is_corresponding=bool(authorship.get("is_corresponding")),
-                    institution_source_person_id=source_person_id,
-                    institution_source_id=work_id,
-                )
-                # Matched on (publication, position) rather than on equality:
-                # one author legitimately appears twice on one work, but the
-                # same slot must not come back as a second record just because
-                # the persons stage filled in an affiliation the work omits.
-                existing_authorship = next(
-                    (
-                        row
-                        for row in person.authored
-                        if row.publication_id == publication_id and row.position == position
-                    ),
-                    None,
-                )
-                if existing_authorship is None:
-                    person.authored.append(authorship_record)
-                    refresh_authorship_membership(
-                        person,
-                        authorship_record,
-                        authorship,
-                        source_person_id,
-                        work_id,
-                        observed_at,
-                        snapshot_accepted=True,
-                    )
-                    continue
-                refresh_authorship_membership(
-                    person,
-                    existing_authorship,
-                    authorship,
-                    source_person_id,
-                    work_id,
-                    observed_at,
-                    snapshot_accepted=True,
-                )
-                existing_authorship.is_corresponding = (
-                    existing_authorship.is_corresponding or authorship_record.is_corresponding
-                )
-                if authorship_record.affiliation:
-                    # What the work states always wins over a filled-in value.
-                    existing_authorship.affiliation = authorship_record.affiliation
-                    existing_authorship.affiliation_source = None
-            record = deepcopy(previous_record) if previous_record else {}
-            source_fields = normalized_publication.model_dump(mode="json")
-            record.update(
-                {
-                    field: source_fields[field]
-                    for field in (
-                        "title",
-                        "type",
-                        "fields",
-                        "doi",
-                        "publication_date",
-                        "year",
-                        "journal",
-                        "venue_type",
-                        "abstract",
-                        "abstract_provenance",
-                        "pdf_urls",
-                    )
-                }
-            )
-            old_authors = record.get("authors") or []
-            by_slot = {(author.get("person_id"), author.get("position")): author for author in old_authors}
-            for author in source_authors:
-                key = (author["person_id"], author["position"])
-                by_slot[key] = {**by_slot.get(key, {}), **author}
-            record.update(
-                {
-                    "key": record_key,
-                    "source": "openalex",
-                    "source_id": work_id,
-                    "source_url": work.get("id"),
-                    "authors": [by_slot[(author["person_id"], author["position"])] for author in source_authors]
-                    if complete
-                    else list(by_slot.values()),
-                    "metadata": {
-                        **(record.get("metadata") or {}),
-                        "observed_at": observed_at.isoformat() if observed_at else None,
-                        "authorship_snapshot_complete": complete,
-                        "funding": [item.model_dump(mode="json") for item in normalized_publication.funding],
-                    },
-                }
-            )
-            publication.source_records = [
-                item for item in publication.source_records if item.get("key") != record_key
-            ] + [record]
-            publication.source_keys = list(dict.fromkeys([*publication.source_keys, record_key]))
-            publication.sources = list(dict.fromkeys([*publication.sources, "openalex"]))
-            publication_alias[record_key] = publication_id
-        for person in persons.values():
-            coalesce_authorships(person)
-        # A withdrawn display slot is not a withdrawn authorship when another
-        # retained source still supports the same person and publication.
-        active_authorships = {
-            (person.id, row.publication_id) for person in persons.values() for row in person.authored
-        }
-        for publication in publications.values():
-            for record in publication.source_records:
-                for author in record.get("authors") or []:
-                    person_id = merged_alias.get(author.get("person_id"), author.get("person_id"))
-                    person = persons.get(person_id)
-                    if person is None or (person.id, publication.id) in active_authorships:
-                        continue
-                    active_authorships.add((person.id, publication.id))
-                    openalex_source = record.get("source") == "openalex"
-                    person.authored.append(
-                        Authorship(
-                            publication_id=publication.id,
-                            position=author.get("position"),
-                            affiliation=author.get("affiliation"),
-                            is_corresponding=bool(author.get("is_corresponding")),
-                            institution_rors=author.get("institution_rors") if openalex_source else None,
-                            institution_source_person_id=author.get("source_author_id") if openalex_source else None,
-                            institution_source_id=record.get("source_id") if openalex_source else None,
-                            institution_observed_at=source_observed_at(author.get("observed_at"))
-                            if openalex_source
-                            else None,
-                        )
-                    )
-        for person in persons.values():
-            apply_membership(person)
-        self.prepared.write_models("publications", publications.values())
-        self.prepared.write_models("persons", persons.values())
-        return {"publications": len(publications), "persons": len(persons)}
+        from pauk.ingest.normalizer import PublicationNormalizer
+
+        return PublicationNormalizer(self.raw, self.prepared).run("openalex")

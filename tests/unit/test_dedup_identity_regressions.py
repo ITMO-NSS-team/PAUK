@@ -8,7 +8,15 @@ import mongomock
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.aliases import MergeAliasConflict
 from pauk.graph.dedup import collect_raw_orcids, dedup_graph_persons, dedup_graph_publications
-from pauk.models import Authorship, Person, Publication, PublicationVersion, VersionAuthor
+from pauk.models import (
+    Authorship,
+    ExternalIdentifier,
+    Person,
+    Publication,
+    PublicationSourceRecord,
+    PublicationVersion,
+    VersionAuthor,
+)
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.person_identity import openalex_author_id, person_openalex_id
 from pauk.pipeline.stages.dedup import DedupStage, _merge_publication, publication_merge_plan
@@ -148,6 +156,8 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
             {"id": "per_1", "identifiers": [{"normalized_key": "openalex:A1"}]},
             {"id": "A1"},
             {"id": "per_1", "openalex_id": "invalid", "identifiers": [{"scheme": "openalex", "value": "A1"}]},
+            {"id": "per_1", "openalex_id": "A1", "identifiers": [{"scheme": "openalex", "value": "A2"}]},
+            {"id": "A2", "openalex_id": "A1"},
         )
         for identity in cases:
             with self.subTest(identity=identity):
@@ -170,7 +180,12 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
                     patch("pauk.pipeline.stages.persons.OrcidClient"),
                     patch("pauk.pipeline.stages.persons.CrossrefClient"),
                 ):
-                    openalex.return_value.get_author.return_value = {"display_name": "An Author"}
+                    openalex.return_value.get_author.return_value = {
+                        "id": "https://openalex.org/A1",
+                        "display_name": "An Author",
+                        "affiliations": [],
+                        "last_known_institutions": [],
+                    }
                     stage = PersonsStage(self.prepared, self.raw, self.config)
                     stage.run()
                     stage.run()
@@ -184,10 +199,11 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
         cases = (
             {"id": "per_1"},
             {"id": "per_1", "openalex_id": "https://example.org/A1"},
-            {"id": "per_1", "openalex_id": "A1", "identifiers": [{"scheme": "openalex", "value": "A2"}]},
-            {"id": "A2", "openalex_id": "A1"},
+            {
+                "id": "per_1",
+                "identifiers": [{"scheme": "openalex", "value": identifier} for identifier in ("A1", "A2")],
+            },
             {"id": "per_1", "merged_ids": ["A1", "A2"]},
-            {"id": "per_1", "identifiers": [{"scheme": "orcid", "normalized_key": "openalex:A1"}]},
         )
         for identity in cases:
             with self.subTest(identity=identity):
@@ -203,6 +219,18 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
     def test_identity_validation_and_duplicate_representations(self):
         self.assertIsNone(openalex_author_id("https://example.org/A1"))
         self.assertIsNone(openalex_author_id("W1"))
+        with self.assertRaises(ValueError):
+            Person(
+                id="per_1",
+                is_itmo=False,
+                identifiers=[
+                    {
+                        "scheme": "orcid",
+                        "value": ORCID,
+                        "normalized_key": "openalex:A1",
+                    }
+                ],
+            )
         self.assertEqual(openalex_author_id(" https://openalex.org/a1/ "), "A1")
         person = Person(
             id="per_1",
@@ -242,15 +270,16 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
                 if identity_source == "field":
                     person.openalex_id = "A1"
                 elif identity_source == "identifiers":
-                    person.identifiers = [{"scheme": "openalex", "value": "A1"}]
+                    person.identifiers = [ExternalIdentifier(scheme="openalex", value="A1")]
                 elif identity_source == "source_record":
                     publication.source_records = [
-                        {
-                            "key": "openalex:W1",
-                            "authors": [
+                        PublicationSourceRecord(
+                            source="openalex",
+                            source_id="W1",
+                            authors=[
                                 {"person_id": "per_1", "source_author_id": "A1", "position": 1},
                             ],
-                        }
+                        )
                     ]
                 else:
                     self.db.identity_keys.insert_one({"_id": "person:openalex:A1", "entity_id": "per_1"})
@@ -308,6 +337,75 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
             self.stage().run()
         publication = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(publication.versions[0].authors[0].person_id, "per_1")
+
+    def test_v2_resolved_source_authors_are_authoritative_over_legacy_raw(self):
+        abstract = "Authoritative source abstract"
+        marker = semantic_abstract_provenance(abstract)
+        publication = Publication(
+            id="pub_1",
+            title="Paper",
+            schema_version=2,
+            source_records=[
+                {
+                    "source": "openalex",
+                    "source_id": "W1",
+                    "abstract": abstract,
+                    "abstract_provenance": marker,
+                    "authors": [
+                        {"person_id": "per_1", "source_author_id": "A1", "position": 1},
+                        {"person_id": "per_source_only", "source_author_id": "A3", "position": 2},
+                    ],
+                }
+            ],
+        )
+        self.prepared.write_models("publications", [publication])
+        self.prepared.write_models(
+            "persons",
+            [Person(id="per_1", openalex_id="A1", is_itmo=False), Person(id="per_2", openalex_id="A2", is_itmo=False)],
+        )
+        self.raw.append(
+            "openalex_works",
+            {
+                "id": "https://openalex.org/W1",
+                "authorships": [
+                    {"author": {"id": "https://openalex.org/A2"}},
+                ],
+            },
+            {},
+        )
+        self.stage().run()
+        restored = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual([author.person_id for author in restored.versions[0].authors], ["per_1", "per_source_only"])
+        self.assertEqual(restored.versions[0].abstract_provenance, marker)
+
+    def test_v2_merge_dual_writes_source_ids_and_their_own_abstract_provenance(self):
+        publications = []
+        for index in (1, 2):
+            abstract = f"Semantic source abstract {index}"
+            publications.append(
+                Publication(
+                    id=f"pub_{index}",
+                    title="Paper",
+                    schema_version=2,
+                    doi="10.1/shared",
+                    source_records=[
+                        {
+                            "source": "openalex",
+                            "source_id": f"W{index}",
+                            "doi": "10.1/shared",
+                            "abstract": abstract,
+                            "abstract_provenance": semantic_abstract_provenance(abstract),
+                            "authors": [{"person_id": f"per_{index}", "position": 1}],
+                        }
+                    ],
+                )
+            )
+        self.prepared.write_models("publications", publications)
+        self.stage().run()
+        merged = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual({version.openalex_id for version in merged.versions}, {"W1", "W2"})
+        for version in merged.versions:
+            self.assertEqual(version.abstract_provenance, semantic_abstract_provenance(version.abstract))
 
 
 class PublicationConfirmationTest(IdentityRegressionTest):

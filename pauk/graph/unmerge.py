@@ -14,9 +14,10 @@ from collections.abc import Iterable
 from copy import deepcopy
 
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from pauk.aliases import flatten_merges
-from pauk.models import Person
+from pauk.models import ExternalIdentifier, Person
 from pauk.pipeline.membership import apply_membership
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage.person_merge_sources import snapshots
@@ -24,7 +25,7 @@ from pauk.storage.prepared import MAX_MODEL_UPDATE_ATTEMPTS, REVISIONS, Prepared
 
 from .client import _merge_duplicate_properties, chunked
 from .extract import extract_node, extract_relationships, person_spec
-from .mutations import RESERVED_FIELDS, MutationError, NotFound, create_node, normalize_fields
+from .mutations import RESERVED_FIELDS, MutationError, NotFound, normalize_fields, restore_node, snapshot_fields
 from .overrides import apply_overrides, claimed_relationships, tombstoned_ids, tombstoned_relationships
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,17 @@ def _folded_side(client, members: list[str]) -> tuple[str, str, dict]:
     live = {node_id: client.fetch_node_properties("Person", node_id) for node_id in set(members)}
     present = sorted(node_id for node_id, props in live.items() if props is not None)
     if len(present) == 2:
-        raise MutationError("both records are in the graph; nothing was folded")
+        partial = [
+            canonical_id
+            for canonical_id in present
+            if next(node_id for node_id in present if node_id != canonical_id)
+            in (live[canonical_id].get("merged_ids") or [])
+        ]
+        if len(partial) != 1:
+            raise MutationError("both records are in the graph; nothing was folded")
+        canonical_id = partial[0]
+        duplicate_id = next(node_id for node_id in present if node_id != canonical_id)
+        return duplicate_id, canonical_id, live[canonical_id]
     if not present:
         raise NotFound(f"neither {' nor '.join(sorted(set(members)))} is a node any more")
     canonical_id = present[0]
@@ -144,10 +155,13 @@ def _give_back(client, db: Database, node_id: str, props: dict, edges: Edges) ->
 
     Returns the number of edges restored; missing targets are skipped as in publishing.
     """
-    restored = {name: value for name, value in props.items() if name not in RESERVED_FIELDS}
+    restored = snapshot_fields("Person", props)
     if client.fetch_node_properties("Person", node_id) is None:
-        create_node(client, "Person", node_id, restored, from_snapshot=True)
+        restore_node(client, "Person", node_id, restored)
     else:
+        # A prior split may have stopped after recreating the node but before
+        # removing the survivor's copied edges. Reapplying its source state is
+        # safe and lets the same split finish.
         client.upsert_nodes_batch("Person", [(node_id, restored)])
     dropped = tombstoned_relationships(db)
     given_back = 0
@@ -222,9 +236,12 @@ def _edge_checkpoint(edges: Edges) -> list[dict]:
 
 
 def _identifier_keys(row: dict) -> set[str]:
-    keys = {identifier.get("normalized_key") or f"{identifier['scheme']}:{identifier['value']}"
-            for identifier in row.get("identifiers") or []
-            if identifier.get("normalized_key") or identifier.get("scheme") and identifier.get("value")}
+    keys = set()
+    for identifier in row.get("identifiers") or []:
+        try:
+            keys.add(ExternalIdentifier.model_validate(identifier).normalized_key)
+        except (TypeError, ValueError):
+            continue
     for scheme, value in (("openalex", row.get("openalex_id")), ("orcid", row.get("orcid"))):
         if value:
             keys.add(f"{scheme}:{str(value).rstrip('/').rsplit('/', 1)[-1]}")
@@ -240,21 +257,41 @@ def _plan_reference_restore(db: Database, duplicate_row: dict, remaining: list[d
     identities = []
     for key in sorted(exclusive):
         before = db.identity_keys.find_one({"_id": f"person:{key}"})
-        if before is None:
-            continue
-        if before.get("entity_id") not in {canonical, duplicate}:
-            raise NothingToRebuild(f"identity key {key} is now owned by another person; reconciliation is required")
-        identities.append({"before": before, "after": {**before, "entity_id": duplicate}})
+        if before is not None and before.get("entity_id") not in {canonical, duplicate}:
+            raise NothingToRebuild(
+                f"identity key {key} is now owned by {before.get('entity_id')}; reconciliation is required"
+            )
+        scheme, value = key.split(":", 1)
+        after = {
+            **(before or {"_id": f"person:{key}", "entity": "person", "scheme": scheme, "normalized_value": value}),
+            "entity_id": duplicate,
+        }
+        identities.append({"before": before, "after": after})
 
     publications = list(db.publications.find({}))
-    aliases = dict(flatten_merges([(alias, row["id"]) for row in publications
-                                  for alias in row.get("merged_ids") or []], label="Publication"))
+    aliases = dict(
+        flatten_merges(
+            [(alias, row["id"]) for row in publications for alias in row.get("merged_ids") or []], label="Publication"
+        )
+    )
 
     def claims(row):
-        return {(aliases.get(item["publication_id"], item["publication_id"]), item.get("position") or 0)
-                for item in row.get("authored") or []}
+        return {
+            (aliases.get(item["publication_id"], item["publication_id"]), item.get("position") or 0)
+            for item in row.get("authored") or []
+        }
 
-    exclusive_claims = claims(duplicate_row) - {claim for row in remaining for claim in claims(row)}
+    duplicate_claims = claims(duplicate_row)
+    exclusive_claims = duplicate_claims - {claim for row in remaining for claim in claims(row)}
+
+    def names(row):
+        return {
+            " ".join(str(name).casefold().split())
+            for name in [row.get("name_raw"), *(row.get("name_variants") or [])]
+            if name
+        }
+
+    exclusive_names = names(duplicate_row) - {name for row in remaining for name in names(row)}
     updates = []
     for publication in publications:
         for field in ("source_records", "versions"):
@@ -271,7 +308,11 @@ def _plan_reference_restore(db: Database, duplicate_row: dict, remaining: list[d
                     if source_id := author.get("source_author_id"):
                         keys.add(f"{source}:{str(source_id).rstrip('/').rsplit('/', 1)[-1]}")
                     occurrence = (aliases.get(publication["id"], publication["id"]), author.get("position") or 0)
-                    if keys & exclusive or not keys and occurrence in exclusive_claims:
+                    name_match = (
+                        occurrence in duplicate_claims
+                        and " ".join(str(author.get("name") or "").casefold().split()) in exclusive_names
+                    )
+                    if keys & exclusive or not keys and (occurrence in exclusive_claims or name_match):
                         author["person_id"] = duplicate
             if after != before:
                 updates.append({"id": publication["_id"], "field": field, "before": before, "after": after})
@@ -280,13 +321,14 @@ def _plan_reference_restore(db: Database, duplicate_row: dict, remaining: list[d
 
 def _check_reference_restore(db: Database, references: dict) -> None:
     for change in references["identities"]:
-        current = db.identity_keys.find_one({"_id": change["before"]["_id"]})
+        current = db.identity_keys.find_one({"_id": change["after"]["_id"]})
         if current != change["before"] and current != change["after"]:
             raise NothingToRebuild("person identity ownership changed since its split checkpoint")
     for change in references["publications"]:
         current = db.publications.find_one({"_id": change["id"]})
-        if current is None or (current.get(change["field"]) != change["before"]
-                               and current.get(change["field"]) != change["after"]):
+        if current is None or (
+            current.get(change["field"]) != change["before"] and current.get(change["field"]) != change["after"]
+        ):
             raise NothingToRebuild("publication author sources changed since the person split checkpoint")
 
 
@@ -329,6 +371,13 @@ def _restore_publication_references(db: Database, changes: list[dict]) -> None:
 def _apply_reference_restore(db: Database, references: dict) -> None:
     for change in references["identities"]:
         before, after = change["before"], change["after"]
+        if before is None:
+            try:
+                db.identity_keys.insert_one(after)
+            except DuplicateKeyError:
+                if db.identity_keys.find_one({"_id": after["_id"]}) != after:
+                    raise NothingToRebuild("person identity ownership changed during its split") from None
+            continue
         result = db.identity_keys.update_one(
             {"_id": before["_id"], "entity_id": {"$in": [before["entity_id"], after["entity_id"]]}},
             {"$set": {"entity_id": after["entity_id"]}},

@@ -26,6 +26,9 @@ Five shapes of question:
   linked with IS_VERSION (`pauk.graph.version_candidates`), answered "same"
   (one work) or "different". Nothing is folded either way: the answer only
   confirms the link or removes it.
+- a **publication pair** with an equal title and a shared resolved author but
+  no DOI. A "same" answer is consumed by the next prepared or graph dedup
+  pass; "different" keeps both records.
 
 Storage sits beside the prepared rows rather than in `pauk/graph/`: these are
 written long before anything is published, and `pauk/pipeline/` imports
@@ -59,7 +62,7 @@ GITHUB = "github_person"
 STAFF = "staff_record"
 #: Two publications linked as versions of one work.
 PUB_VERSION = "publication_version"
-#: Historical duplicate-identity decisions, never publication-version relations.
+#: Publication duplicate-identity decisions, separate from publication-version relations.
 PUBLICATION = "publication_pair"
 ALIAS = "person_alias_conflict"
 KINDS = (PAIR, GROUP, GITHUB, STAFF, PUB_VERSION, PUBLICATION, ALIAS)
@@ -77,6 +80,27 @@ VERSION_WITHDRAWAL_FIELDS = ("withdrawn_at", "withdrawn_by", "withdrawn_answer")
 #: Which pass asked. The same pair can come from both, and it is one question.
 STAGE = "stage"
 GRAPH = "graph"
+
+
+def record_publication_pair(db: Database, first: str, second: str, *,
+                            title: str, shared_authors: list[str],
+                            source: str = STAGE) -> None:
+    """Queue a probable publication duplicate without merging it."""
+    members = sorted({first, second})
+    moment = _now()
+    db[COLLECTION].update_one(
+        {"_id": question_id(PUBLICATION, members)},
+        {"$set": {
+            "evidence": {
+                "held_because": "same title and author without DOI",
+                "title": title,
+                "shared_authors": shared_authors,
+            },
+            "seen_at": moment,
+            "source": source,
+        }, "$setOnInsert": {"kind": PUBLICATION, "members": members}},
+        upsert=True,
+    )
 
 
 class ReviewError(Exception):
@@ -819,7 +843,7 @@ def record_undo(db: Database, kind: str, members: list[str],
 
 
 def mark_applied(db: Database, kind: str, members: list[str]) -> bool:
-    """Record that a "same" answer reached the graph.
+    """Record that a "same" answer reached prepared data or the graph.
 
     Separate from the answer because the two happen at different times. A
     pair answered before its group is published has nothing to merge yet,
@@ -1134,7 +1158,13 @@ def _person_answers(db: Database, aliases: dict[str, str],
         if len(members) < 2:
             # Both sides are the same person by now: the question is moot.
             continue
-        found[members] = row["verdict"], row
+        verdict = row["verdict"]
+        # Distinct historical questions can collapse onto one pair after a
+        # third record is merged. A direct "different" answer must keep
+        # vetoing that pair instead of depending on Mongo iteration order.
+        previous = found.get(members)
+        if previous is None or verdict == DIFFERENT or previous[0] != DIFFERENT:
+            found[members] = verdict, row
     return found
 
 

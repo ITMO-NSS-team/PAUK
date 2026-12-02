@@ -11,6 +11,7 @@ import logging
 from collections import defaultdict
 from datetime import date
 
+from pydantic import ValidationError
 from pymongo.database import Database
 
 from pauk.aliases import MergeAliasConflict, flatten_merges
@@ -18,7 +19,7 @@ from pauk.graph.person_resolution import DEFAULT_POLICY, MODEL_FEATURES, Resolve
 from pauk.graph.person_resolution_model import LogisticModel, load_logistic_model
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
-from pauk.models import Authorship, Person
+from pauk.models import Authorship, ExternalIdentifier, Person
 from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
 from pauk.pipeline.person_resolution import ResolutionModels
@@ -84,6 +85,7 @@ def _node_version(row: dict) -> dict:
         "openalex_url": row.get("openalex_url"),
         "pdf_urls": row.get("pdf_urls"),
         "abstract": row.get("abstract"),
+        "abstract_provenance": row.get("abstract_provenance"),
         "authors": authors or None,
     }
     return {key: value for key, value in entry.items() if value is not None}
@@ -106,10 +108,14 @@ def _merged_versions_json(canonical: dict, duplicates: list[dict]) -> str:
             for key, value in entry.items():
                 # An empty author list counts as missing: entries written
                 # before author lists were versioned carry one.
+                if key == "abstract_provenance":
+                    continue
                 if key == "pdf_urls":
                     existing[key] = _union(existing.get(key) or [], value or [])
                 elif existing.get(key) in (None, [], ""):
                     existing[key] = value
+                    if key == "abstract":
+                        existing["abstract_provenance"] = entry.get("abstract_provenance")
 
     for row in (canonical, *duplicates):
         try:
@@ -163,6 +169,24 @@ def collect_raw_orcids(mongo_db: Database) -> dict[str, str | None]:
     return {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_author_orcids(cursor).items()}
 
 
+def _person_identifiers(value) -> list[ExternalIdentifier]:
+    """Decode the identifier ledger without discarding valid entries in an older node."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(value, list):
+        return []
+    identifiers = []
+    for item in value:
+        try:
+            identifiers.append(ExternalIdentifier.model_validate(item))
+        except ValidationError:
+            continue
+    return identifiers
+
+
 def dedup_graph_persons(
     client,
     raw_orcids: dict[str, str | None],
@@ -201,7 +225,7 @@ def dedup_graph_persons(
         Person(
             id=row["id"],
             openalex_id=row.get("openalex_id"),
-            identifiers=list(row.get("identifiers") or []),
+            identifiers=_person_identifiers(row.get("identifiers")),
             is_itmo=bool(row.get("is_itmo")),
             name_raw=row.get("name_raw"),
             name_variants=list(row.get("name_variants") or []),
@@ -233,7 +257,8 @@ def dedup_graph_persons(
             for reference in (source.id, *source.merged_ids):
                 for person in by_reference.get(reference, []):
                     person.identifiers.extend(
-                        {"scheme": "openalex", "value": identifier} for identifier in person_openalex_ids(source)
+                        ExternalIdentifier(scheme="openalex", value=identifier)
+                        for identifier in person_openalex_ids(source)
                     )
     raw_orcids = {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_orcids.items()}
     trusted_orcid = {
@@ -290,26 +315,40 @@ def dedup_graph_persons(
     return removed, report
 
 
-def dedup_graph_publications(client, mongo_db: Database | None = None) -> tuple[int, list[dict]]:
+def dedup_graph_publications(
+    client,
+    mongo_db: Database | None = None,
+    *,
+    decisions: dict[frozenset[str], str] | None = None,
+) -> tuple[int, list[dict]]:
     """Fold duplicate Publication nodes across all published groups.
 
-    Shared DOI or compatible DOI-less title evidence follows the per-group
-    rules, including saved duplicate refusals. Distinct DOI versions stay
-    separate. Durable alias owners outrank reintroduced aliases; otherwise
-    article status, date and author count determine the representative.
+    V2 automatic folds require a shared DOI; legacy title evidence and saved
+    confirmations also respect whole-component DOI/refusal guards. Durable
+    alias ownership takes precedence over bibliographic ranking.
     """
     rows = client.fetch_publications_for_dedup()
     by_id = {row["id"]: row for row in rows}
     buckets = publication_buckets(
         rows,
         lambda row: _norm_doi(row.get("doi")),
-        lambda row: title if (title := _norm(row.get("title"))) not in PLACEHOLDER_TITLES else None,
+        lambda row: (
+            title
+            if (row.get("schema_version") or 1) < 2 and (title := _norm(row.get("title"))) not in PLACEHOLDER_TITLES
+            else None
+        ),
     )
     pairs, pair_rules = _bucket_pairs((rule, [row["id"] for row in bucket]) for rule, bucket in buckets)
     historical = [(alias, row["id"]) for row in rows for alias in row.get("merged_ids") or []]
     aliases = dict(flatten_merges(historical, label="Publication"))
-    answers = (review.decisions(mongo_db, aliases, kinds=(review.PUBLICATION,))
-               if mongo_db is not None else {})
+    answers = (
+        decisions
+        if decisions is not None
+        else (review.decisions(mongo_db, aliases, kinds=(review.PUBLICATION,)) if mongo_db is not None else {})
+    )
+    answers = {
+        frozenset(aliases.get(member, member) for member in members): verdict for members, verdict in answers.items()
+    }
     pair_rules.update(
         {
             members: "manual"
@@ -337,6 +376,34 @@ def dedup_graph_publications(client, mongo_db: Database | None = None) -> tuple[
     merges: list[tuple[str, str]] = []
     canonical_updates: list[tuple[str, dict]] = []
     report: list[dict] = []
+    planned_owner = dict(plan)
+    modern_by_title: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        title = _norm(row.get("title"))
+        if (row.get("schema_version") or 1) >= 2 and not row.get("doi") and title not in PLACEHOLDER_TITLES:
+            modern_by_title[title].append(row)
+    for same_title in modern_by_title.values():
+        for index, first in enumerate(same_title):
+            first_authors = {author.get("person_id") for author in first.get("authors") or []}
+            for second in same_title[index + 1 :]:
+                if planned_owner.get(first["id"], first["id"]) == planned_owner.get(second["id"], second["id"]):
+                    continue
+                shared = sorted(
+                    first_authors & {author.get("person_id") for author in second.get("authors") or []} - {None}
+                )
+                if shared:
+                    report.append(
+                        {
+                            "status": "held",
+                            "entity": "publication",
+                            "record_a": first["id"],
+                            "name_a": first.get("title"),
+                            "record_b": second["id"],
+                            "name_b": second.get("title"),
+                            "shared_authors": shared,
+                            "held_because": "same title and author without DOI",
+                        }
+                    )
     for canonical_id, duplicate_ids in planned.items():
         canonical = by_id[canonical_id]
         duplicates = [by_id[identifier] for identifier in duplicate_ids]
@@ -456,7 +523,12 @@ def dedup_graph_repositories(client) -> tuple[int, list[dict]]:
     return removed, report
 
 
-def run_graph_dedup(config: Settings, mongo_db: Database) -> dict[str, int]:
+def run_graph_dedup(
+    config: Settings,
+    mongo_db: Database,
+    *,
+    resolution_cache_only: bool = False,
+) -> dict[str, int]:
     """Deduplicate persons, publications and repositories across every published group.
 
     Entry point for `pauk dedup graph`. Writes one combined review journal
@@ -470,10 +542,19 @@ def run_graph_dedup(config: Settings, mongo_db: Database) -> dict[str, int]:
         Busy: Something else is already writing the graph.
     """
     with held(mongo_db, GRAPH):
-        return _dedup_locked(config, mongo_db)
+        return _dedup_locked(
+            config,
+            mongo_db,
+            resolution_cache_only=resolution_cache_only,
+        )
 
 
-def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
+def _dedup_locked(
+    config: Settings,
+    mongo_db: Database,
+    *,
+    resolution_cache_only: bool = False,
+) -> dict[str, int]:
     client = audited_client(config, mongo_db)
     try:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -484,7 +565,16 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
             )
         folded = client.fetch_merged_id_map("Person")
         answers = review.decisions(mongo_db, folded)
-        models = ResolutionModels(config, mongo_db, "__graph__") if config.person_resolution_enabled else None
+        models = (
+            ResolutionModels(
+                config,
+                mongo_db,
+                "__graph__",
+                cache_only=resolution_cache_only,
+            )
+            if config.person_resolution_enabled
+            else None
+        )
         logreg_model = (
             load_logistic_model(config.person_resolution_logreg_model_path, MODEL_FEATURES)
             if config.person_resolution_enabled
@@ -507,7 +597,16 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
                 logreg_model=logreg_model,
                 mongo_db=mongo_db,
             )
-            publications_removed, publication_report = dedup_graph_publications(client, mongo_db)
+            publication_aliases = client.fetch_merged_id_map("Publication")
+            publication_answers = review.decisions(
+                mongo_db,
+                publication_aliases,
+                kinds=(review.PUBLICATION,),
+            )
+            publications_removed, publication_report = dedup_graph_publications(
+                client,
+                decisions=publication_answers,
+            )
             repositories_removed, repository_report = dedup_graph_repositories(client)
 
         report = [
@@ -518,9 +617,20 @@ def _dedup_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
         component_conflicts = sum(
             row.get("route") == "component_conflict" for row in report
         )
-        # Only the person rows: publications and repositories are folded on
-        # a DOI or a url and never hold anything back, so there is nothing
-        # to ask about and no pair of people to key a question on.
+        for row in publication_report:
+            if row.get("status") == "held":
+                review.record_publication_pair(
+                    mongo_db, row["record_a"], row["record_b"],
+                    title=row.get("name_a") or row.get("name_b") or "",
+                    shared_authors=row.get("shared_authors") or [],
+                    source=review.GRAPH,
+                )
+        publication_aliases = client.fetch_merged_id_map("Publication")
+        for members, verdict in publication_answers.items():
+            if verdict == review.SAME and len({
+                publication_aliases.get(member, member) for member in members
+            }) == 1:
+                review.mark_applied(mongo_db, review.PUBLICATION, sorted(members))
         current_aliases = client.fetch_merged_id_map("Person")
         review.record_held(mongo_db, person_report, source=review.GRAPH, aliases=current_aliases)
         review.record_disputed(mongo_db, person_report, aliases=current_aliases)

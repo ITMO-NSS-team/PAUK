@@ -3,22 +3,44 @@
 **What this covers:** how a person is enriched from the author's own records,
 and the separate Crossref pass over publications in the same stage.
 
-**Files involved:** `pauk/pipeline/stages/persons.py`.
+**Files involved:** `pauk/pipeline/stages/persons.py`, `pauk/sources/openalex.py`,
+`pauk/sources/orcid.py`.
 
 Enriches `Person` from the author's own records: the OpenAlex author API and
 ORCID. The same stage also contains a separate Crossref pass, unrelated in
 code: a backfill of coauthors' ORCIDs by the publication's DOI.
 
-## Main pass: one author at a time
+## Author requests
+
+After Crossref, OpenAlex runs before ORCID so it can supply missing ORCID IDs.
+Requests use a sliding window of `PAUK_PERSONS_CONCURRENCY` workers (default
+`8`), each with its own session and a shared host limiter. The main thread
+applies and saves responses.
+
+OpenAlex batches up to 100 IDs and resolves merged IDs. Missing or ambiguous
+records and batches rejected with HTTP 400 get individual lookups. Duplicate
+IDs share one response and one raw entry per source.
+If an individual lookup returns a different author ID, the list endpoint
+confirms the merge before the profile is applied.
+
+The lookup uses a verified `openalex_id` as the deliberate primary, including
+when older merged identities remain in the ledger. Without a valid primary,
+it recovers a single normalized OpenAlex entry from `identifiers`, then a
+legacy author ID if no ledger identity is present. Several distinct ledger
+IDs without a primary mark only that author's OpenAlex step as failed.
+`person_identity.py` validates recovery and persists the recovered key in
+`openalex_id`; foreign URL suffixes never become requests. A recovered key
+reopens old `NOT_APPLICABLE` source states.
+
+Profiles are parsed before they enter raw storage. An invalid response leaves
+the source in `FAILED` for retry. Missing ORCID employment lists also remain
+retryable rather than being accepted as complete observations. A validated
+empty employment list can clear earlier employment evidence.
 
 For each `Person` that needs attention (`needs_attempt`):
 
-1. With a unique validated OpenAlex author identity, `GET /authors/{id}`:
-   `person_identity.py` recovers it from `openalex_id`, the identifier ledger or
-   a bare legacy `A…` person ID. Foreign URLs and ambiguous identities do not
-   become requests; a recovered request key also retries old `NOT_APPLICABLE`
-   states. The response updates `name_raw`, collects name
-   variants (`name_variants`), the ORCID (if not yet known) and the author's
+1. The OpenAlex author response updates `name_raw`, collects name
+   variants (`name_variants`), a valid ORCID (if not yet known) and the author's
    affiliations from their own record (`affiliations` plus
    `last_known_institutions`; the latter has no years and is a fallback for a
    year with no explicit entry).
@@ -57,6 +79,8 @@ For each `Person` that needs attention (`needs_attempt`):
 ORCID employment completeness is independent of profile/display enrichment.
 Only a validated `activities-summary.employments.affiliation-group` list can
 replace prior employment evidence; an explicit empty list is authoritative.
+The raw response's observation timestamp is forwarded to membership refresh:
+older or equal-time observations cannot replace a newer accepted source slot.
 Missing blocks, malformed groups and partial summaries do not revoke the last
 accepted observation. Name-only affiliations without a resolved ROR may enrich
 display, but cannot certify complete negative membership coverage. The offline
@@ -81,6 +105,10 @@ responses to be fetched again. The state has a `request_key` (OpenAlex id, ORCID
 or DOI): a completed request for an old identifier does not block a request
 once the identifier has been refined.
 
+Cancellation interrupts queued requests and retry waits. In-flight requests
+can take until their socket timeout. Cancelled requests stay eligible for the
+next run. ORCID authorization is checked before starting record requests.
+
 ## Crossref pass: per publication, not per author
 
 A separate loop whose resumability key is not `Person.processing["persons"]`
@@ -96,8 +124,9 @@ nothing to look up in Crossref without a DOI.
 
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for
-the author, dedup takes the ORCID from there, overriding (including resetting
-to `None`) whatever this Crossref backfill may have set. Both dedup layers
-resolve external author identities before consulting raw responses, including
-requested-author redirects. Conflicting nonempty authoritative ORCIDs fail
-closed instead of silently falling back to a permissive unknown identity.
+the author, dedup uses its ORCID, including an explicit absence. Both dedup
+layers resolve external author identities before consulting raw responses,
+including requested-author redirects. When OpenAlex merges an author, both
+IDs refer to the latest profile of the survivor. Conflicting nonempty
+authoritative ORCIDs fail closed instead of silently falling back to a
+permissive unknown identity.

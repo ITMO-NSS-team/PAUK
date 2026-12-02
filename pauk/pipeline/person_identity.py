@@ -18,19 +18,18 @@ def person_openalex_ids(person: Person) -> set[str]:
     """All explicit source identities, without treating merged internal IDs as sources."""
     values = [person.openalex_id, person.id]
     for identifier in person.identifiers:
-        key = identifier.get("normalized_key")
-        scheme = identifier.get("scheme")
+        key = identifier.normalized_key
+        scheme = identifier.scheme
         if scheme == "openalex":
-            values.extend((identifier.get("value"), identifier.get("url")))
+            values.extend((identifier.value, identifier.url))
         if isinstance(key, str) and key.startswith("openalex:") and scheme in (None, "openalex"):
             values.append(key.removeprefix("openalex:"))
     return {identifier for value in values if (identifier := openalex_author_id(value))}
 
 
 def person_openalex_id(person: Person) -> str | None:
-    """Resolve a request only when the stored source identities agree uniquely."""
-    identifiers = person_openalex_ids(person)
-    return next(iter(identifiers)) if len(identifiers) == 1 else None
+    """Use a verified primary or unique ledger ID; ambiguous requests fail closed."""
+    return person.openalex_author_id()
 
 
 def raw_author_orcids(envelopes: Iterable[dict]) -> dict[str, str | None]:

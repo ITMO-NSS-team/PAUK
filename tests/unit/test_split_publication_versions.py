@@ -182,7 +182,7 @@ class ApplyTest(unittest.TestCase):
                 )
             self.assertEqual((result["split_completed"], result["split_failed"]), (1, 0))
             self.report = json.loads(self.report_path.read_text())
-            self.assertEqual(http.return_value.get_bytes.call_count, 3)
+            self.assertEqual(http.return_value.get_bytes.call_count, 2)
         self.assertEqual(self.report["progress"]["W2"]["status"], "done")
         self.assertEqual(cache.read("W2"), pdfs["https://example.org/W2.pdf"])
 
@@ -204,7 +204,7 @@ class ApplyTest(unittest.TestCase):
         self.assertIn(("Publication", "IS_VERSION", "Publication", "W1", "W3"), self.graph.edges)
         self.assertNotIn(("Publication", "IS_VERSION", "Publication", "W2", "W3"), self.graph.edges)
         article_mention = self.graph.edges["Publication", "MENTIONS_LINK", "Repository", "W2", self.article]
-        self.assertEqual(article_mention["pdf_id"], ["W2"])
+        self.assertEqual(article_mention["pdf_id"], ["openalex:W2"])
         self.assertEqual(self.graph.fetch_canonical_id("Publication", "W9"), "W2")
         self.assertIsNone(self.graph.fetch_canonical_id("Publication", "W1"))
 

@@ -459,7 +459,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         publication_id = "pub_existing"
         self.prepared.write_models("publications", [Publication(
             id=publication_id, title="Source-backed publication", schema_version=2,
-            source_keys=[source_key], source_records=[{"key": source_key}],
+            source_keys=[source_key], source_records=[{"key": source_key, "source": "openalex", "source_id": source_key.split(":", 1)[1]}],
             merged_ids=["W1"], versions=[{"openalex_id": "W1"}], full_text="Old full text",
             processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
         )])
@@ -496,7 +496,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
     def test_distinct_source_cache_is_parsed_once_and_missing_source_stays_failed(self):
         self.prepared.write_models("publications", [Publication(
             id="pub_existing", title="Two source PDFs", schema_version=2,
-            source_records=[{"key": "openalex:W1"}, {"key": "openalex:W2"}],
+            source_records=[{"source": "openalex", "source_id": "W1"}, {"source": "openalex", "source_id": "W2"}],
             merged_ids=["W1", "W2"],
         )])
         store = PdfStore(self.db, self.config.pdf_dir)
@@ -539,11 +539,11 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                             doi="10.1234/journal",
                             source_records=[
                                 {
-                                    "key": first_key,
+                                    "key": first_key, "source": "openalex", "source_id": first_key.split(":", 1)[1],
                                     "pdf_urls": [] if native_doi else [first_url],
                                     "doi": "10.48550/arXiv.2401.12345" if native_doi else None,
                                 },
-                                {"key": second_key, "pdf_urls": [second_url], "doi": "10.1234/journal"},
+                                {"key": second_key, "source": "openalex", "source_id": second_key.split(":", 1)[1], "pdf_urls": [second_url], "doi": "10.1234/journal"},
                             ],
                         )
                     ],
@@ -551,7 +551,9 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 store = PdfStore(self.db, self.config.pdf_dir)
                 store.save(first_key, b"broken primary PDF")
                 current = _make_pdf_bytes("Recovered W1 code https://github.com/org/current")
-                with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=current) as download:
+                request = "get_bytes_with_url" if native_doi else "get_bytes"
+                response = (current, "https://arxiv.org/pdf/2401.12345") if native_doi else current
+                with patch(f"pauk.pipeline.stages.code_links.HttpClient.{request}", return_value=response) as download:
                     CodeLinksStage(self.prepared, self.raw, self.config).run()
                 download.assert_called_once_with("https://arxiv.org/pdf/2401.12345" if native_doi else first_url)
                 self.assertEqual(store.read(first_key), current)
@@ -574,8 +576,8 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                     pdf_urls=[second_url, first_url],
                     doi="10.1234/same",
                     source_records=[
-                        {"key": first_key, "pdf_urls": [first_url], "doi": "10.1234/same"},
-                        {"key": second_key, "pdf_urls": [second_url], "doi": "10.1234/same"},
+                        {"key": first_key, "source": "openalex", "source_id": first_key.split(":", 1)[1], "pdf_urls": [first_url], "doi": "10.1234/same"},
+                        {"key": second_key, "source": "openalex", "source_id": second_key.split(":", 1)[1], "pdf_urls": [second_url], "doi": "10.1234/same"},
                     ],
                     full_text="Previous W1 text",
                     processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
@@ -660,7 +662,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                     id="pub_existing",
                     title="Source with incomplete metadata",
                     schema_version=2,
-                    source_records=[{"key": source_key}],
+                    source_records=[{"key": source_key, "source": "openalex", "source_id": source_key.split(":", 1)[1]}],
                     pdf_urls=[url],
                 )
             ],
@@ -763,7 +765,8 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                     "publications", [Publication(id=publication_id, title="arXiv paper", doi=doi)]
                 )
                 pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
-                with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=pdf) as download:
+                with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
+                           return_value=(pdf, "https://arxiv.org/pdf/2401.12345")) as download:
                     CodeLinksStage(self.prepared, self.raw, self.config).run()
                 download.assert_called_once_with("https://arxiv.org/pdf/2401.12345")
                 publication = next(self.prepared.read_models("publications", Publication))
@@ -787,11 +790,11 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         )
         pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
         with patch(
-            "pauk.pipeline.stages.code_links.HttpClient.get_bytes",
+            "pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
             side_effect=[
                 RuntimeError("arXiv unavailable"),
-                b"<html>not a PDF</html>",
-                pdf,
+                (b"<html>not a PDF</html>", "https://arxiv.org/pdf/2401.12345"),
+                (pdf, "https://arxiv.org/pdf/2401.12345"),
             ],
         ) as download:
             for attempt in (1, 2, 3):

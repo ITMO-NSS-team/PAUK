@@ -3,8 +3,9 @@ from copy import deepcopy
 
 import mongomock
 
-from pauk.models import Person, Publication
+from pauk.models import ExternalIdentifier, Person, Publication, PublicationSourceRecord
 from pauk.pipeline.normalize import OpenAlexNormalizer, _abstract
+from pauk.pipeline.person_identity import person_openalex_id
 from pauk.storage import PreparedStore, RawStore
 
 
@@ -94,8 +95,14 @@ class NormalizationCompatibilityTest(unittest.TestCase):
         self.assertEqual((publication.title, publication.full_text), ("Updated", "Downloaded text"))
         self.assertEqual(person.authored[0].publication_id, publication.id)
         self.assertEqual(person.email, "kept@example.invalid")
-        self.assertEqual(self.db.publications.find_one()["identifiers"], [identifier])
-        self.assertEqual(self.db.persons.find_one()["identifiers"], [author_identifier])
+        self.assertEqual(
+            [(item.scheme, item.value, item.normalized_key) for item in publication.identifiers],
+            [("openalex", "W1", "openalex:W1")],
+        )
+        self.assertEqual(
+            [(item.scheme, item.value, item.normalized_key) for item in person.identifiers],
+            [("openalex", "A1", "openalex:A1")],
+        )
         self.assertEqual(
             self.db.publications.find_one()["source_records"][0]["metadata"]["unrelated"],
             record["metadata"]["unrelated"],
@@ -160,6 +167,7 @@ class NormalizationCompatibilityTest(unittest.TestCase):
                 "_id": "pub_existing",
                 "id": "pub_existing",
                 "title": "Primary title",
+                "type": "article",
                 "openalex_url": "https://openalex.org/W1",
                 "doi": "https://doi.org/10.1/paper",
                 "groups": ["old"],
@@ -169,6 +177,7 @@ class NormalizationCompatibilityTest(unittest.TestCase):
         work = self.work("Secondary title")
         work.update(
             id="https://openalex.org/W2",
+            type="preprint",
             doi="https://doi.org/10.1/paper",
             best_oa_location={"pdf_url": "https://example.invalid/W2.pdf"},
         )
@@ -177,8 +186,9 @@ class NormalizationCompatibilityTest(unittest.TestCase):
         self.assertEqual(publication.title, "Primary title")
         self.assertEqual(publication.openalex_url, "https://openalex.org/W1")
         self.assertEqual(publication.pdf_urls, ["https://example.invalid/W2.pdf"])
-        self.assertEqual(publication.source_records[0]["source_id"], "W2")
-        self.assertEqual(publication.source_records[0]["pdf_urls"], publication.pdf_urls)
+        secondary = next(record for record in publication.source_records if record.source_id == "W2")
+        self.assertEqual(secondary.pdf_urls, publication.pdf_urls)
+        self.assertEqual({record.source_id for record in publication.source_records}, {"W1", "W2"})
 
     def test_main_occurrence_identity_keeps_unidentified_uuid_author(self):
         key = "occurrence:openalex:W1:1"
@@ -242,12 +252,16 @@ class NormalizationCompatibilityTest(unittest.TestCase):
             "sources": ["openalex"],
         }
         row = Publication.model_validate({"id": "pub_existing", "title": "Paper", **fields})
-        for key, value in fields.items():
-            self.assertEqual(row.model_dump()[key], value)
+        self.assertIsInstance(row.identifiers[0], ExternalIdentifier)
+        self.assertIsInstance(row.source_records[0], PublicationSourceRecord)
+        self.assertEqual(row.source_records[0].key, "openalex:W1")
+        self.assertEqual(row.source_records[0].metadata, fields["source_records"][0]["metadata"])
+        self.assertEqual((row.sources, row.source_keys), (fields["sources"], fields["source_keys"]))
+        self.assertEqual(Publication.model_validate(row.model_dump()), row)
         person = Person.model_validate(
             {"id": "per_existing", "is_itmo": False, "schema_version": 2, "identifiers": fields["identifiers"]}
         )
-        self.assertEqual(person.model_dump()["identifiers"], fields["identifiers"])
+        self.assertEqual(person.identifiers[0].normalized_key, "openalex:W1")
         self.assertEqual(person.model_dump()["schema_version"], 2)
 
     def test_replaying_older_group_does_not_replace_newer_publication_metadata(self):
@@ -476,6 +490,88 @@ class NormalizationCompatibilityTest(unittest.TestCase):
                     _abstract({"abstract_inverted_index": {second: [0]}}),
                 )
 
+    def test_unknown_typed_source_and_identity_metadata_survives_refresh(self):
+        self.normalize("old", self.work(), "2025-01-01T00:00:00+00:00")
+        self.db.publications.update_one(
+            {"id": "W1"},
+            {
+                "$set": {
+                    "identifiers.0.provenance": {"custom": [None, "owned"]},
+                    "source_records.0.custom_source": {"token": "kept"},
+                    "source_records.0.authors.0.custom_author": "kept",
+                }
+            },
+        )
+        self.db.persons.update_one(
+            {"id": "A1"},
+            {
+                "$set": {
+                    "identifiers.0.provenance": {"custom": "person"},
+                }
+            },
+        )
+        prepared = self.normalize("new", self.work("Corrected"), "2025-02-01T00:00:00+00:00")
+        publication = next(prepared.read_models("publications", Publication))
+        person = next(prepared.read_models("persons", Person))
+        self.assertEqual(publication.identifiers[0].model_extra["provenance"], {"custom": [None, "owned"]})
+        self.assertEqual(publication.source_records[0].model_extra["custom_source"], {"token": "kept"})
+        self.assertEqual(publication.source_records[0].authors[0].model_extra["custom_author"], "kept")
+        self.assertEqual(person.identifiers[0].model_extra["provenance"], {"custom": "person"})
+
+    def test_conflicting_global_merge_aliases_fail_before_new_identity_claims(self):
+        PreparedStore(self.db, "old").write_models(
+            "persons",
+            [
+                Person(id="A2", is_itmo=False, merged_ids=["A1"]),
+                Person(id="A3", is_itmo=False, merged_ids=["A1"]),
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "Conflicting merge targets"):
+            self.normalize("new", self.work(), "2025-02-01T00:00:00+00:00")
+        self.assertEqual(self.db.identity_keys.count_documents({}), 0)
+        self.assertEqual(self.db.publications.count_documents({}), 0)
+
+    def test_stale_identity_key_owners_route_through_global_merge_chains(self):
+        old = PreparedStore(self.db, "old")
+        old.write_models("publications", [Publication(id="pub_final", title="Survivor", merged_ids=["pub_old"])])
+        old.write_models("persons", [Person(id="per_final", is_itmo=False, merged_ids=["per_old"])])
+        for entity, source, owner in (("publication", "W1", "pub_old"), ("person", "A1", "per_old")):
+            self.db.identity_keys.insert_one(
+                {"_id": f"{entity}:openalex:{source}", "entity": entity, "entity_id": owner}
+            )
+        prepared = self.normalize("new", self.work(), "2025-02-01T00:00:00+00:00")
+        self.assertEqual([row.id for row in prepared.read_models("publications", Publication)], ["pub_final"])
+        self.assertEqual([row.id for row in prepared.read_models("persons", Person)], ["per_final"])
+
+    def test_foreign_author_identifier_cannot_become_a_request_id(self):
+        person = Person(
+            id="per_1",
+            is_itmo=False,
+            identifiers=[
+                {
+                    "scheme": "openalex",
+                    "value": "https://example.invalid/A1",
+                }
+            ],
+        )
+        with self.assertRaises(ValueError):
+            person_openalex_id(person)
+
+    def test_ambiguous_author_identifier_ledger_requires_explicit_primary(self):
+        person = Person(
+            id="per_1",
+            is_itmo=False,
+            identifiers=[
+                {"scheme": "openalex", "value": "A1"},
+                {"scheme": "openalex", "value": "A2"},
+            ],
+        )
+        with self.assertRaises(ValueError):
+            person_openalex_id(person)
+        person.openalex_id = "https://openalex.org/A2"
+        self.assertEqual(person_openalex_id(person), "A2")
+        self.assertEqual(person.openalex_author_id(), "A2")
+
     def test_uuid_person_is_not_renamed_when_its_own_group_is_replayed(self):
         prepared = PreparedStore(self.db, "own")
         prepared.write_rows(
@@ -493,4 +589,7 @@ class NormalizationCompatibilityTest(unittest.TestCase):
         before = deepcopy(self.db.persons.find_one({"id": "per_existing"}))
         OpenAlexNormalizer(RawStore(self.db, "own"), prepared).run()
         self.assertEqual([row.id for row in prepared.read_models("persons", Person)], ["per_existing"])
-        self.assertEqual(self.db.persons.find_one()["identifiers"], before["identifiers"])
+        self.assertEqual(
+            Person.model_validate(self.db.persons.find_one()).identifiers,
+            Person.model_validate(before).identifiers,
+        )

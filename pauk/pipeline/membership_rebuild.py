@@ -1,6 +1,7 @@
 """Read-only reconstruction of membership inventories from global stored sources."""
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pauk.pipeline.membership import (
     apply_membership,
     authorship_institution_rors,
     iter_work_membership,
+    membership_source_owners,
     membership_sources_complete,
     refresh_authorship_summary,
     refresh_orcid_membership,
@@ -46,7 +48,8 @@ class MembershipSourceIndex:
 
 
 def build_membership_source_index(
-    raw_rows: Iterable[dict], publication_rows: Iterable[dict],
+    raw_rows: Iterable[dict],
+    publication_rows: Iterable[dict],
 ) -> MembershipSourceIndex:
     """Index a global snapshot once for reassessing any number of people."""
     works: dict[str, list[dict]] = defaultdict(list)
@@ -60,7 +63,10 @@ def build_membership_source_index(
         if not isinstance(payload, dict):
             continue
         source = envelope.get("source")
-        if source == "openalex_works" and (work := _short_id(payload.get("id"))):
+        is_openalex_work = source == "openalex_works" or (
+            envelope.get("provider") == "openalex" and envelope.get("record_type", "publication") == "publication"
+        )
+        if is_openalex_work and (work := _short_id(payload.get("id"))):
             works[work].append(envelope)
             for row in payload.get("authorships") or []:
                 if not isinstance(row, dict):
@@ -84,21 +90,43 @@ def build_membership_source_index(
     aliases = {}
     publication_sources: dict[str, set[str]] = defaultdict(set)
     for publication in publication_rows:
-        for source_id in [publication.get("id"), *(publication.get("merged_ids") or [])]:
-            if source_id:
-                aliases[source_id] = publication["id"]
-                publication_sources[publication["id"]].add(source_id)
+        source_ids = {
+            key
+            for value in [
+                publication.get("id"),
+                publication.get("openalex_url"),
+                *(publication.get("merged_ids") or []),
+            ]
+            if (key := _short_id(value)) and re.fullmatch(r"W[0-9]+", key)
+        }
+        for record in publication.get("source_records") or []:
+            if record.get("source") == "openalex" and record.get("source_id"):
+                source_ids.add(record["source_id"])
+            elif str(record.get("key") or "").startswith("openalex:"):
+                source_ids.add(record["key"].removeprefix("openalex:"))
+        source_ids.update(
+            version["openalex_id"] for version in publication.get("versions") or [] if version.get("openalex_id")
+        )
+        for source_id in source_ids:
+            aliases[source_id] = publication["id"]
+        publication_sources[publication["id"]].update(source_ids)
     return MembershipSourceIndex(
         works={key: _latest(rows) for key, rows in works.items()},
         orcids={key: _latest(rows) for key, rows in orcids.items()},
-        profile_orcids=dict(profile_orcids), profile_owners=profile_owners,
-        work_owners=dict(work_owners), work_orcids=dict(work_orcids),
-        aliases=aliases, publication_sources=dict(publication_sources),
+        profile_orcids=dict(profile_orcids),
+        profile_owners=profile_owners,
+        work_owners=dict(work_owners),
+        work_orcids=dict(work_orcids),
+        aliases=aliases,
+        publication_sources=dict(publication_sources),
     )
 
 
 def rebuild_from_global_sources(
-    db: Database, person: Person, *, raw_rows: Iterable[dict] | None = None,
+    db: Database,
+    person: Person,
+    *,
+    raw_rows: Iterable[dict] | None = None,
     source_index: MembershipSourceIndex | None = None,
 ) -> Person:
     """Return a reassessed copy; never mutate Mongo or infer ownership from a merged name.
@@ -108,7 +136,7 @@ def rebuild_from_global_sources(
     Missing or ambiguous history leaves the previous classification unresolved.
     """
     result = person.model_copy(deep=True)
-    owners = {person.id, *person.merged_ids}
+    owners = membership_source_owners(person)
     originals: dict[str, list[dict]] = defaultdict(list)
     for row in db.persons.find({"id": {"$in": sorted(owners)}}):
         if not row.get("merged_ids"):
@@ -129,11 +157,27 @@ def rebuild_from_global_sources(
         archive_versions[key] = content
         originals[owner].append(row)
     if source_index is None:
-        envelopes = raw_rows if raw_rows is not None else db.raw.find({
-            "source": {"$in": ["openalex_works", "openalex_authors", "orcid"]},
-        })
+        envelopes = (
+            raw_rows
+            if raw_rows is not None
+            else db.raw.find(
+                {
+                    "source": {"$in": ["openalex_works", "openalex_authors", "orcid"]},
+                }
+            )
+        )
         source_index = build_membership_source_index(
-            envelopes, db.publications.find({}, {"id": 1, "merged_ids": 1}),
+            envelopes,
+            db.publications.find(
+                {},
+                {
+                    "id": 1,
+                    "merged_ids": 1,
+                    "openalex_url": 1,
+                    "source_records": 1,
+                    "versions": 1,
+                },
+            ),
         )
     works, orcids = source_index.works, source_index.orcids
     aliases = source_index.aliases
@@ -142,34 +186,49 @@ def rebuild_from_global_sources(
     for owner in sorted(owners):
         original = originals[owner]
         inventory = inventories.get(owner)
-        inventoried = (inventory is not None and inventory.policy == POLICY_VERSION
-                       and inventory.work_ids is not None and inventory.orcid_ids is not None)
+        inventoried = (
+            inventory is not None
+            and inventory.policy == POLICY_VERSION
+            and inventory.work_ids is not None
+            and inventory.orcid_ids is not None
+        )
         known = bool(original) or inventoried
-        expected_works = set(source_index.work_owners.get(owner, set())) | set(inventory.work_ids or [] if inventory else [])
-        expected_orcids = set(source_index.profile_orcids.get(owner, set())) | set(source_index.work_orcids.get(owner, set()))
+        expected_works = set(source_index.work_owners.get(owner, set())) | set(
+            inventory.work_ids or [] if inventory else []
+        )
+        expected_orcids = set(source_index.profile_orcids.get(owner, set())) | set(
+            source_index.work_orcids.get(owner, set())
+        )
         if inventory:
             expected_orcids.update(inventory.orcid_ids or [])
         current_sources = {
-            "membership_work_sources": [row.model_dump() for row in iter_work_membership(person)
-                                        if row.institution_source_person_id == owner],
-            "membership_evidence": [row.model_dump() for row in person.membership_evidence
-                                    if row.source_person_id == owner],
-            "membership_orcid_sources": [row.model_dump() for row in person.membership_orcid_sources
-                                         if row.source_person_id == owner],
+            "membership_work_sources": [
+                row.model_dump() for row in iter_work_membership(person) if row.institution_source_person_id == owner
+            ],
+            "membership_evidence": [
+                row.model_dump() for row in person.membership_evidence if row.source_person_id == owner
+            ],
+            "membership_orcid_sources": [
+                row.model_dump() for row in person.membership_orcid_sources if row.source_person_id == owner
+            ],
             "affiliations": [row.model_dump() for row in person.affiliations if row.source_person_id == owner],
         }
         for original_row in [*original, current_sources]:
             if source_id := _short_id(original_row.get("orcid")):
                 expected_orcids.add(source_id)
-            for authored in [*(original_row.get("authored") or []),
-                             *(original_row.get("membership_work_sources") or [])]:
+            for authored in [
+                *(original_row.get("authored") or []),
+                *(original_row.get("membership_work_sources") or []),
+            ]:
                 work = authored.get("institution_source_id") or authored.get("publication_id")
                 if work:
-                    expected_works.add(work)
-                    expected_works.update(source_index.publication_sources.get(work, set()))
-            for claim in [*(original_row.get("affiliations") or []),
-                          *(original_row.get("membership_evidence") or []),
-                          *({"source": "orcid", **row} for row in original_row.get("membership_orcid_sources") or [])]:
+                    source_works = source_index.publication_sources.get(work)
+                    expected_works.update(source_works if source_works is not None else {work})
+            for claim in [
+                *(original_row.get("affiliations") or []),
+                *(original_row.get("membership_evidence") or []),
+                *({"source": "orcid", **row} for row in original_row.get("membership_orcid_sources") or []),
+            ]:
                 source = claim.get("source")
                 if source not in {"orcid", "openalex_work"}:
                     continue
@@ -186,13 +245,21 @@ def rebuild_from_global_sources(
                 else:
                     expected_works.add(source_id)
         # An empty legacy card is not proof that no source ever established its flag.
-        known = known and (inventoried or owner in source_index.profile_owners or bool(expected_works & works.keys())
-                           or bool(expected_orcids & orcids.keys()))
+        known = known and (
+            inventoried
+            or owner in source_index.profile_owners
+            or bool(expected_works & works.keys())
+            or bool(expected_orcids & orcids.keys())
+        )
         known = known and owner not in ambiguous_owners
-        manifests.append(MembershipOwnerSources(
-            source_person_id=owner, work_ids=sorted(expected_works) if known else None,
-            orcid_ids=sorted(expected_orcids) if known else None, observed_at=datetime.now(UTC),
-        ))
+        manifests.append(
+            MembershipOwnerSources(
+                source_person_id=owner,
+                work_ids=sorted(expected_works) if known else None,
+                orcid_ids=sorted(expected_orcids) if known else None,
+                observed_at=datetime.now(UTC),
+            )
+        )
     result.membership_owner_sources = manifests
     candidate = result.model_copy(deep=True)
     candidate.membership_work_sources = []
@@ -201,15 +268,24 @@ def rebuild_from_global_sources(
     candidate.affiliations = [row for row in candidate.affiliations if row.source != "orcid"]
     complete = all(row.work_ids is not None and row.orcid_ids is not None for row in manifests)
     for claim in [*person.membership_evidence, *(row for row in person.affiliations if row.source == "orcid")]:
-        matching = [inventory for inventory in manifests
-                    if claim.source_person_id in {None, inventory.source_person_id}
-                    and claim.source_id in ((inventory.orcid_ids if claim.source == "orcid" else inventory.work_ids) or [])]
+        matching = [
+            inventory
+            for inventory in manifests
+            if claim.source_person_id in {None, inventory.source_person_id}
+            and claim.source_id in ((inventory.orcid_ids if claim.source == "orcid" else inventory.work_ids) or [])
+        ]
         if not matching:
             # Untagged facts are removable only if an independent original retained the same fact.
             original_match = any(
-                (claim.source == "orcid" and item.get("source") == "orcid"
-                 and item.get("name") == getattr(claim, "name", None) and item.get("ror") == claim.ror)
-                for rows in originals.values() for original in rows for item in original.get("affiliations") or []
+                (
+                    claim.source == "orcid"
+                    and item.get("source") == "orcid"
+                    and item.get("name") == getattr(claim, "name", None)
+                    and item.get("ror") == claim.ror
+                )
+                for rows in originals.values()
+                for original in rows
+                for item in original.get("affiliations") or []
             )
             if not original_match:
                 complete = False
@@ -223,75 +299,111 @@ def rebuild_from_global_sources(
             payload = envelope["payload"]
             authored = payload.get("authorships")
             count = payload.get("authors_count")
-            if (not isinstance(authored, list) or payload.get("is_authors_truncated")
-                    or count is not None and (not isinstance(count, int) or count > len(authored))):
+            if (
+                not isinstance(authored, list)
+                or payload.get("is_authors_truncated")
+                or count is not None
+                and (not isinstance(count, int) or count > len(authored))
+            ):
                 complete = False
                 continue
-            if any(not isinstance(row, dict) or not _authorship_person_id(row.get("author") or {}) for row in authored):
+            if any(
+                not isinstance(row, dict) or not _authorship_person_id(row.get("author") or {}) for row in authored
+            ):
                 complete = False
                 continue
             observed_at = source_observed_at(envelope["fetched_at"])
-            rows = [(position, row) for position, row in enumerate(authored, 1)
-                    if _authorship_person_id(row.get("author") or {}) == owner]
+            rows = [
+                (position, row)
+                for position, row in enumerate(authored, 1)
+                if _authorship_person_id(row.get("author") or {}) == owner
+            ]
             # A complete work response may remove an earlier author; retain a tombstone.
             if not rows:
-                positions = {row.position for row in iter_work_membership(person)
-                             if row.institution_source_person_id == owner and row.institution_source_id == work}
+                positions = {
+                    row.position
+                    for row in iter_work_membership(person)
+                    if row.institution_source_person_id == owner and row.institution_source_id == work
+                }
                 rows = [(position, {"institutions": []}) for position in positions or {None}]
             for position, row in rows:
-                candidate.membership_work_sources.append(MembershipWorkSource(
-                    publication_id=aliases.get(work, work), position=position,
-                    institution_rors=authorship_institution_rors(row),
-                    institution_source_person_id=owner, institution_source_id=work,
-                    institution_observed_at=observed_at,
-                ))
-            previous = [row for row in iter_work_membership(person)
-                        if row.institution_source_person_id == owner and row.institution_source_id == work]
+                candidate.membership_work_sources.append(
+                    MembershipWorkSource(
+                        publication_id=aliases.get(work, work),
+                        position=position,
+                        institution_rors=authorship_institution_rors(row),
+                        institution_source_person_id=owner,
+                        institution_source_id=work,
+                        institution_observed_at=observed_at,
+                    )
+                )
+            previous = [
+                row
+                for row in iter_work_membership(person)
+                if row.institution_source_person_id == owner and row.institution_source_id == work
+            ]
             # Keep historical author slots, but retract institution facts from slots
             # that the complete replacement response no longer assigns to this owner.
             current_positions = {position for position, _ in rows}
             for position in {row.position for row in previous} - current_positions:
-                candidate.membership_work_sources.append(MembershipWorkSource(
-                    publication_id=aliases.get(work, work), position=position,
-                    institution_rors=[], institution_source_person_id=owner,
-                    institution_source_id=work, institution_observed_at=observed_at,
-                ))
-            if any((stamp := source_observed_at(row.institution_observed_at)) is not None and stamp > observed_at
-                   for row in previous):
+                candidate.membership_work_sources.append(
+                    MembershipWorkSource(
+                        publication_id=aliases.get(work, work),
+                        position=position,
+                        institution_rors=[],
+                        institution_source_person_id=owner,
+                        institution_source_id=work,
+                        institution_observed_at=observed_at,
+                    )
+                )
+            if any(
+                (stamp := source_observed_at(row.institution_observed_at)) is not None and stamp > observed_at
+                for row in previous
+            ):
                 complete = False
-            new_values = {(row.position, tuple(row.institution_rors or []))
-                          for row in candidate.membership_work_sources
-                          if row.institution_source_person_id == owner and row.institution_source_id == work}
-            if any(source_observed_at(row.institution_observed_at) == observed_at
-                   and (row.position, tuple(row.institution_rors or [])) not in new_values for row in previous):
+            new_values = {
+                (row.position, tuple(row.institution_rors or []))
+                for row in candidate.membership_work_sources
+                if row.institution_source_person_id == owner and row.institution_source_id == work
+            }
+            if any(
+                source_observed_at(row.institution_observed_at) == observed_at
+                and (row.position, tuple(row.institution_rors or [])) not in new_values
+                for row in previous
+            ):
                 complete = False
         for source_id in inventory.orcid_ids or []:
             envelope = orcids.get(source_id)
-            employments = (((envelope or {}).get("payload") or {}).get("activities-summary") or {}).get("employments")
-            if not isinstance(employments, dict) or not isinstance(employments.get("affiliation-group"), list):
-                complete = False
-                continue
             try:
-                affiliations = _orcid_affiliations(envelope["payload"])
+                affiliations = _orcid_affiliations(envelope["payload"]) if envelope else None
             except (ValueError, TypeError, AttributeError):
+                affiliations = None
+            if affiliations is None:
                 complete = False
                 continue
             if any(affiliation.ror is None for affiliation in affiliations):
                 complete = False
                 continue
             observed_at = source_observed_at(envelope["fetched_at"])
-            previous = [row for row in person.membership_orcid_sources
-                        if (row.source_person_id, row.source_id) == (owner, source_id)]
-            if any((stamp := source_observed_at(row.observed_at)) is not None and stamp > observed_at for row in previous):
+            previous = [
+                row
+                for row in person.membership_orcid_sources
+                if (row.source_person_id, row.source_id) == (owner, source_id)
+            ]
+            if any(
+                (stamp := source_observed_at(row.observed_at)) is not None and stamp > observed_at for row in previous
+            ):
                 complete = False
             if any(source_observed_at(row.observed_at) == observed_at for row in previous):
-                old_affiliations = sorted((row.name, row.ror or "", tuple(row.years)) for row in person.affiliations
-                                          if row.source == "orcid" and (row.source_person_id, row.source_id) == (owner, source_id))
+                old_affiliations = sorted(
+                    (row.name, row.ror or "", tuple(row.years))
+                    for row in person.affiliations
+                    if row.source == "orcid" and (row.source_person_id, row.source_id) == (owner, source_id)
+                )
                 new_affiliations = sorted((row.name, row.ror or "", tuple(row.years)) for row in affiliations)
                 if old_affiliations != new_affiliations:
                     complete = False
-            refresh_orcid_membership(candidate, affiliations, owner, source_id,
-                                     observed_at=observed_at)
+            refresh_orcid_membership(candidate, affiliations, owner, source_id, observed_at=observed_at)
     if complete and membership_sources_complete(candidate):
         refresh_authorship_summary(candidate)
         result = candidate

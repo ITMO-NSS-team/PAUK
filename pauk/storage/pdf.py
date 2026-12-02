@@ -11,10 +11,10 @@ from .atomic import atomic_write_bytes
 
 
 class PdfStore:
-    """PDF bytes on disk, accepting publication ids and durable source keys.
+    """PDF bytes keyed by durable source identities, with bounded legacy readers.
 
-    Old flat W-id files and source-key hashes/pointers remain readable without
-    moving bytes. Arbitrary source keys are hashed rather than used as paths.
+    Mongo stores filename pointers and optional digest-bound source provenance.
+    Flat work-id files and URL-keyed source caches remain readable in place.
     """
 
     LEGACY_ID = re.compile(r"^[WA][A-Za-z0-9._-]*$")
@@ -29,37 +29,32 @@ class PdfStore:
             return f"{record_key}.pdf"
         return f"{sha256(record_key.encode('utf-8')).hexdigest()}.pdf"
 
-    def _path(self, publication_id: str) -> Path:
-        keys = [publication_id]
-        if self.LEGACY_ID.fullmatch(publication_id):
-            keys.append(f"openalex:{publication_id}")
-        elif publication_id.startswith("openalex:"):
-            legacy = publication_id.split(":", 1)[1]
-            if self.LEGACY_ID.fullmatch(legacy):
-                keys.append(legacy)
-        if publication_id.startswith("pub_"):
-            publication = (
-                self.publications.find_one(
-                    {"id": publication_id},
-                    {
-                        "openalex_url": 1,
-                        "source_keys": 1,
-                        "source_records.key": 1,
-                    },
-                )
-                or {}
-            )
+    def _keys(self, record_key: str) -> list[str]:
+        keys = [record_key]
+        if self.LEGACY_ID.fullmatch(record_key):
+            keys.append(f"openalex:{record_key}")
+        if record_key.startswith("pub_"):
+            publication = self.publications.find_one(
+                {"id": record_key}, {"openalex_url": 1, "source_keys": 1, "source_records.key": 1},
+            ) or {}
             if openalex_url := publication.get("openalex_url"):
                 keys.append(f"openalex:{openalex_url.rstrip('/').rsplit('/', 1)[-1]}")
             keys.extend(publication.get("source_keys") or [])
             keys.extend(record["key"] for record in publication.get("source_records") or [] if record.get("key"))
         keys.extend(
-            key.split(":", 1)[1]
-            for key in list(keys)
+            key.split(":", 1)[1] for key in list(keys)
             if key.startswith("openalex:") and self.LEGACY_ID.fullmatch(key.split(":", 1)[1])
         )
+        return list(dict.fromkeys(keys))
+
+    def _bounded(self, path: Path) -> Path:
+        if not path.resolve().is_relative_to(self.pdf_dir.resolve()):
+            raise ValueError("PDF cache path escapes its directory")
+        return path
+
+    def _path(self, record_key: str) -> Path:
         candidates = []
-        for key in dict.fromkeys(keys):
+        for key in self._keys(record_key):
             pointer = self.pointers.find_one({"_id": key}, {"filename": 1})
             filename = (pointer or {}).get("filename")
             if isinstance(filename, str) and Path(filename).name == filename and "\\" not in filename:
@@ -71,44 +66,71 @@ class PdfStore:
                 candidates.append(self.pdf_dir / f"{key}.pdf")
         safe = [path for path in candidates if path.resolve().is_relative_to(self.pdf_dir.resolve())]
         existing = next((path for path in safe if path.is_file()), None)
-        if existing is not None:
-            return existing
-        fallback = self.pdf_dir / self._filename(publication_id)
-        if not fallback.resolve().is_relative_to(self.pdf_dir.resolve()):
-            raise ValueError("PDF cache path escapes its directory")
-        return fallback
+        return existing if existing is not None else self._bounded(self.pdf_dir / self._filename(record_key))
 
-    def cache_identity(self, publication_id: str) -> str:
-        """Stable identity of the file currently reached through either key."""
-        return str(self._path(publication_id).resolve())
+    def _source_path(self, source_url: str) -> Path:
+        """Keep URL-keyed PDFs outside the source-record key namespace."""
+        return self._bounded(self.pdf_dir / "sources" / f"{sha256(source_url.encode()).hexdigest()}.pdf")
 
-    def exists(self, publication_id: str) -> bool:
+    def read_source(self, source_url: str) -> bytes:
+        """Read a source cache, accepting the transition-era root URL hash too."""
+        path = self._source_path(source_url)
+        return path.read_bytes() if path.is_file() else self.read(source_url)
+
+    def save_source(self, source_url: str, data: bytes) -> None:
+        """Cache validated PDF bytes without creating a record pointer."""
+        atomic_write_bytes(self._source_path(source_url), data)
+
+    def exists(self, record_key: str) -> bool:
         try:
-            return self._path(publication_id).is_file()
+            return self._path(record_key).is_file()
         except ValueError:
             return False
 
-    def read(self, publication_id: str) -> bytes:
-        """Bytes for an id already known to exist (see `exists`)."""
-        return self._path(publication_id).read_bytes()
+    def cache_identity(self, record_key: str) -> str:
+        """Stable identity of the file currently reached through either key."""
+        return str(self._path(record_key).resolve())
 
-    def save(self, publication_id: str, data: bytes) -> None:
-        """Write the PDF atomically, then record the pointer.
+    def read(self, record_key: str) -> bytes:
+        """Bytes for a key already known to exist (see `exists`)."""
+        return self._path(record_key).read_bytes()
 
-        The order matters: if the process dies between the two steps, the next
-        run sees a file without a pointer and re-saves it, instead of a pointer
-        promising a file that was never written.
-        """
-        filename = self._filename(publication_id)
-        atomic_write_bytes(self.pdf_dir / filename, data)
+    def _pointer(self, record_key: str) -> dict:
+        """Find provenance for the actual resolved file, not just an alias's name."""
+        actual = self._path(record_key).resolve()
+        for key in self._keys(record_key):
+            pointer = self.pointers.find_one({"_id": key})
+            if pointer is None:
+                continue
+            filename = pointer.get("filename") or self._filename(key)
+            if not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename:
+                continue
+            path = self.pdf_dir / filename
+            if path.resolve() == actual:
+                return pointer
+        return {}
+
+    def read_with_source(self, record_key: str) -> tuple[bytes, str | None]:
+        """Return recorded source provenance only when its byte digest agrees."""
+        metadata = self._pointer(record_key)
+        data = self.read(record_key)
+        source = metadata.get("source_url")
+        if isinstance(source, str) and metadata.get("sha256") == sha256(data).hexdigest():
+            return data, source
+        return data, None
+
+    def save(self, record_key: str, data: bytes, *, source_url: str | None = None) -> None:
+        """Write bytes atomically before recording the pointer and provenance digest."""
+        filename = self._filename(record_key)
+        atomic_write_bytes(self._bounded(self.pdf_dir / filename), data)
         self.pointers.update_one(
-            {"_id": publication_id},
-            {
-                "$set": {
-                    "record_key": publication_id,
-                    "filename": filename,
-                    "fetched_at": datetime.now(UTC).isoformat(),
-                }
-            },
+            {"_id": record_key},
+            {"$set": {
+                "record_key": record_key,
+                "filename": filename,
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "source_url": source_url,
+                "sha256": sha256(data).hexdigest(),
+            }},
             upsert=True,
         )

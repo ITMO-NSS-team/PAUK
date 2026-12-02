@@ -115,25 +115,35 @@ class PublicationIdentityPreservationTest(unittest.TestCase):
     def test_publication_fold_preserves_source_identity_and_newest_watermark(self):
         for base_is_newer in (False, True):
             with self.subTest(base_is_newer=base_is_newer):
-                older = {"key": "openalex:W2", "title": "Old", "legacy": "retained",
-                         "metadata": {"observed_at": "2026-01-01T00:00:00+00:00", "extra": "retained"}}
-                newer = {"key": "openalex:W2", "title": "Corrected",
-                         "metadata": {"observed_at": "2026-02-01T00:00:00+00:00"}}
+                older = {
+                    "key": "openalex:W2",
+                    "title": "Old",
+                    "legacy": "retained",
+                    "metadata": {"observed_at": "2026-01-01T00:00:00+00:00", "extra": "retained"},
+                }
+                newer = {
+                    "key": "openalex:W2",
+                    "title": "Corrected",
+                    "metadata": {"observed_at": "2026-02-01T00:00:00+00:00"},
+                }
                 base = Publication(id="W1", title="Work", source_records=[newer if base_is_newer else older])
                 extra = Publication(
-                    id="W2", title="Work", schema_version=2,
+                    id="W2",
+                    title="Work",
+                    schema_version=2,
                     source_records=[older if base_is_newer else newer],
-                    sources=["openalex"], source_keys=["openalex:W2"],
+                    sources=["openalex"],
+                    source_keys=["openalex:W2"],
                     identifiers=[{"scheme": "openalex", "value": "W2", "normalized_key": "openalex:W2"}],
                 )
                 before = extra.model_dump()
                 _merge_publication(base, extra)
                 self.assertEqual(extra.model_dump(), before)
                 [record] = base.source_records
-                self.assertEqual(record["title"], "Corrected")
-                self.assertEqual(record["metadata"]["observed_at"], "2026-02-01T00:00:00+00:00")
-                self.assertEqual(record["metadata"]["extra"], "retained")
-                self.assertEqual(record["legacy"], "retained")
+                self.assertEqual(record.title, "Corrected")
+                self.assertEqual(record.metadata["observed_at"], "2026-02-01T00:00:00+00:00")
+                self.assertEqual(record.metadata["extra"], "retained")
+                self.assertEqual(record.model_dump()["legacy"], "retained")
                 self.assertEqual(base.source_keys, ["openalex:W2"])
                 self.assertEqual(base.sources, ["openalex"])
                 self.assertEqual(base.identifiers, extra.identifiers)

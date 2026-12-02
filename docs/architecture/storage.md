@@ -6,7 +6,19 @@ stored in MongoDB. `data/static/` stays file-based: it is a versioned
 reference catalog, not intermediate pipeline data.
 
 **Files:** `pauk/storage/raw.py`, `prepared.py`, `mongo.py`, `review.py`,
-`atomic.py`, `naming.py`, `static.py`, `llm_log.py`, `pdf.py`, `person_merge_sources.py`.
+`atomic.py`, `naming.py`, `static.py`, `llm_log.py`, `pdf.py`, `person_identity.py`,
+`person_merge_sources.py`, `identity_refs.py`.
+
+`identity_keys` is global rather than group-scoped. Its `_id` is
+`<entity>:<scheme>:<normalized-value>` and `entity_id` is the immutable
+canonical owner. Exact source ids, DOI and ORCID resolve through it before a
+prepared row is built.
+
+Legacy `Person.orcid` is not automatically an identity key: the persons stage
+may have inferred it from a Crossref surname match. Migration and legacy
+compatibility lookup trust an ORCID only when the latest raw OpenAlex author
+record confirms it (or when a source-neutral `identifiers` entry already owns
+its provenance).
 
 PDF bytes live on disk (`Settings.pdf_dir`); Mongo holds only a pointer (the
 `pdfs` collection). `pauk/pipeline/stages/code_links.py` reads and writes
@@ -18,8 +30,10 @@ steps) is in [`../diagrams/mongodb-storage.md`](../diagrams/mongodb-storage.md).
 ## Entities are global, not per group
 
 There is one Mongo document per entity. Its `_id` is the entity's stable id
-(OpenAlex work id, a deterministic person id, and so on), and a `groups:
-[...]` field lists the names of the groups that touched it. If two
+(an opaque PAUK id; legacy OpenAlex ids are preserved for existing rows), and
+a `groups: [...]` field lists the names of the groups that touched it. New
+publications and people use `pub_<uuid4>` and `per_<uuid4>` respectively;
+external ids belong in `identifiers` and `source_records`. If two
 overlapping selections hit the same publication, it is enriched once: the
 enrichment stage of a new group sees the document already enriched by the
 previous group (same `processing` status, `pdf_urls`, and so on).
@@ -42,8 +56,9 @@ is the job of the dedup stages (`enrich dedup`, `pauk dedup graph`).
 
 ## `raw.py::RawStore`
 
-Append-only, collection `raw`, document `{source, group, fetched_at, request,
-payload}`. `append(source, payload, request)` is an `insert_one` with no
+Append-only, collection `raw`. V2 documents add `provider`, `record_type`,
+`record_key` and `schema_version` to `{source, group, fetched_at, request,
+payload}`. `append(...)` is an `insert_one` with no
 upsert, so fetch history is never overwritten. `read(source)` is
 `find({"source": source, "group": self.group})` sorted by `fetched_at`.
 
@@ -145,7 +160,9 @@ preservation idempotent; `(person_id, saved_at)` supports newest-first lookup.
 These snapshots are separate from `revisions` and are not removed by revision
 trimming. Unmerge prefers independent live rows, falling back to compatible
 pre-merge snapshots for deleted or aggregated rows. It also restores prepared
-rows and their groups so a later publish does not silently reapply the fold.
+rows and their groups, returns exclusive identity keys to their original
+owners, and repairs source-record/version author ownership so a later normalize
+or publish does not silently reapply the fold.
 If the live aggregate contains later content changes not explained by its source
 snapshots, undo refuses before mutation rather than overwriting that enrichment.
 Missing historical originals cannot be reconstructed without a surviving copy.
@@ -268,12 +285,13 @@ repair and validated closure are separate from this queue.
 ## PDFs: on disk, Mongo holds only a pointer (`pdf.py::PdfStore`)
 
 `pauk/pipeline/stages/code_links.py` reads and writes PDFs through
-`PdfStore(db, pdf_dir)` (`Settings.pdf_dir`, default `data/pdf/`). Legacy work
-IDs retain `<id>.pdf`; arbitrary source keys and URL identities use
-`<sha256(identity)>.pdf`, without per-group folders. Mongo `pdfs` holds a
-pointer per identity with `record_key`, `filename` and `fetched_at`, never PDF
-bytes. Lookup also resolves UUID-publication source metadata and legacy
-`sources/<sha256(identity)>.pdf` caches, including files without pointers.
+`PdfStore(db, pdf_dir)` (`Settings.pdf_dir`, default `data/pdf/`) uses durable
+source identities, not per-group folders. Source keys and URL identities use
+`<sha256(identity)>.pdf`; legacy `W….pdf` files remain readable without renaming.
+Mongo `pdfs` holds a pointer per identity with `record_key`, `filename` and
+`fetched_at`, never PDF bytes. Lookup reads those pointers, resolves publication
+source metadata and also accepts legacy `sources/<sha256(identity)>.pdf`
+caches, including files without pointers.
 
 Existence still requires a real file, not merely a Mongo pointer. Filename
 pointers must be basenames, and resolved paths, including symlinks, must stay
