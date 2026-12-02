@@ -45,6 +45,9 @@ which a process started before `usermod -aG docker` does not have.
 
 ## Manual data additions
 
+- `index_videos.py <directory>` rebuilds the static publication video index from
+  the MP4 filenames. See [Publication videos](deploy.md#publication-videos).
+
 `reassess_membership.py` prepares a reviewable membership correction plan and
 can explicitly apply it to MongoDB. It accepts either a complete local JSONL
 snapshot (`--snapshot-dir`, containing `persons`, `publications`,

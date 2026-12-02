@@ -76,6 +76,8 @@ export const DATA_CONFIG = {
   pubDetailsUrl: `${BASE}pubs-detail.json`,
   reportsUrl: `${BASE}reports`,
   reportsIndexUrl: `${BASE}reports/index.json`,
+  videosUrl: `${BASE}videos`,
+  videosIndexUrl: `${BASE}videos/index.json`,
   implementationRatesUrl: `${BASE}implementation-rates.json`,
 } as const;
 

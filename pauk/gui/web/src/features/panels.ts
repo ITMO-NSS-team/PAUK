@@ -197,6 +197,18 @@ export function mountPanel(
     })
     .catch((error: unknown) => console.warn("reports/index.json:", error));
 
+  const videoKeys = new Set<string>();
+  fetch(DATA_CONFIG.videosIndexUrl, { cache: "no-cache" })
+    .then((response) => (response.ok ? response.json() : []))
+    .then((index: unknown) => {
+      if (!Array.isArray(index)) return;
+      for (const key of index) {
+        if (typeof key === "string") videoKeys.add(key);
+      }
+      if (videoKeys.size > 0) store.notify();
+    })
+    .catch((error: unknown) => console.warn("videos/index.json:", error));
+
   const implementationRates = new Map<
     string,
     { implemented: number; total: number; pct: number }
@@ -797,6 +809,17 @@ export function mountPanel(
           ]);
         else if (detail?.openalex_url)
           rows.push([t("field.openalexUrl", lang), [openalexUrlLink(detail.openalex_url)]]);
+        if (videoKeys.has(node.key))
+          rows.push([
+            t("field.video", lang),
+            [
+              {
+                kind: "link",
+                href: `${DATA_CONFIG.videosUrl}/${encodeURIComponent(node.key)}.mp4`,
+                text: t("action.watchVideo", lang),
+              },
+            ],
+          ]);
         if (detail?.type) rows.push([t("field.pubType", lang), detail.type]);
         if (detail && detail.fields.length > 0)
           rows.push([t("field.pubFields", lang), detail.fields.join(", ")]);

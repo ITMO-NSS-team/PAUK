@@ -47,6 +47,8 @@ export type LocaleKey =
   | `group.why.${"org" | "field"}`
   | `via.${"pub" | "person" | "coauthor" | "owner"}`
   | "field.report"
+  | "field.video"
+  | "action.watchVideo"
   | "field.openalexId"
   | "field.googleScholar"
   | "field.email"
@@ -181,6 +183,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.coauthor": "соавтора статей",
     "via.owner": "общего владельца",
     "field.report": "Отчет",
+    "field.video": "Видео",
+    "action.watchVideo": "Смотреть видео",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",
@@ -317,6 +321,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.coauthor": "a co-author of their papers",
     "via.owner": "a shared owner",
     "field.report": "Report",
+    "field.video": "Video",
+    "action.watchVideo": "Watch video",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",

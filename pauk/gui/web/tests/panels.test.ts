@@ -812,6 +812,41 @@ describe("mountPanel", () => {
     });
   });
 
+  describe("publication videos", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("links an indexed video before pub details load and hides it on other cards", async () => {
+      const data = await loadSampleGraphData();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) =>
+          url === "/videos/index.json"
+            ? new Response(JSON.stringify(["P1", "R1"]))
+            : new Response(null, { status: 404 }),
+        ),
+      );
+      const store = new Store<AppState>(
+        initialState({ selection: { kind: "node", key: "P1" } }),
+      );
+      const unmount = mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+      const video = () => panel.querySelector<HTMLAnchorElement>("a[href$='.mp4']");
+      await vi.waitFor(() => expect(video()?.textContent).toBe("Смотреть видео"));
+      expect(video()?.getAttribute("href")).toBe("/videos/P1.mp4");
+      expect(video()?.target).toBe("_blank");
+
+      store.set({ lang: "en" });
+      expect(video()?.textContent).toBe("Watch video");
+
+      store.set({ selection: { kind: "node", key: "P2" } });
+      expect(video()).toBeNull();
+      store.set({ selection: { kind: "node", key: "R1" } });
+      expect(video()).toBeNull();
+      unmount();
+    });
+  });
+
   it('a long abstract shows the first N words and "Показать еще"; a click expands it fully, another click collapses it again', async () => {
     const data = await loadSampleGraphData();
     const [detail] = await loadSamplePubDetails();
