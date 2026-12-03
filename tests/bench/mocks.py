@@ -573,14 +573,6 @@ class RecordingNeo4jClient:
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
                 if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
 
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id") -> int:
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
-
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""
         return {
