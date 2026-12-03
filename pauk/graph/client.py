@@ -3,9 +3,12 @@ import logging
 from typing import LiteralString, cast
 
 from neo4j import GraphDatabase
+from neo4j.exceptions import ConstraintError
 
 from pauk.aliases import flatten_merges
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
+
+from .validation import CsvNodeError, usable_repository_name, validate_repository_name
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +216,24 @@ def _union_values(current: list, extra: list) -> list:
     return merged
 
 
+_AUTHORSHIP_EVIDENCE_FIELDS = (
+    "is_corresponding", "institution_rors", "institution_source_person_id", "institution_source_id",
+)
+
+
+def _merge_authorship_properties(previous: dict, incoming: dict) -> dict:
+    """Combine duplicate observations in row order, including their provenance."""
+    merged = {**previous, **incoming}
+    for key in ("institution_source_person_id", "institution_source_id"):
+        merged[key] = previous.get(key) if previous.get(key) == incoming.get(key) else None
+    if previous.get("institution_rors") is not None or incoming.get("institution_rors") is not None:
+        merged["institution_rors"] = _union_values(previous.get("institution_rors") or [],
+                                                  incoming.get("institution_rors") or [])
+    if previous.get("is_corresponding") is not None or incoming.get("is_corresponding") is not None:
+        merged["is_corresponding"] = bool(previous.get("is_corresponding") or incoming.get("is_corresponding"))
+    return merged
+
+
 def _union_json_property(field: str, current: list, extra: list) -> list:
     """Merge JSON ledgers, keying identity/provenance entries by identity."""
     key_field = {"identifiers": "normalized_key", "source_records": "key"}.get(field)
@@ -247,7 +268,10 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
         if label == "Person" and key in MEMBERSHIP_FIELDS:
             continue
         canonical_value = canonical.get(key)
-        if key in bool_fields:
+        if label == "Repository" and key == "name":
+            if not usable_repository_name(canonical_value) and usable_repository_name(duplicate_value):
+                updates[key] = duplicate_value
+        elif key in bool_fields:
             if canonical_value is not None or duplicate_value is not None:
                 merged = bool(canonical_value) or bool(duplicate_value)
                 if merged != canonical_value:
@@ -363,13 +387,15 @@ class Neo4jClient:
         """Close the underlying driver connection."""
         self.driver.close()
 
-    def upsert_nodes_batch(self, labels: str | list[str], nodes: list[tuple[str, dict]]):
+    def upsert_nodes_batch(self, labels: str | list[str], nodes: list[tuple[str, dict]],
+                           *, csv_ordered: bool = False):
         """Create or update a batch of nodes in one query.
 
         Args:
             labels: A single label ("Publication") or a list of labels to
                 combine (["Repository", "Deprecated"]).
             nodes: List of (node_id, properties) tuples.
+            csv_ordered: Apply CSV rows in order and roll back ambiguous matches.
         """
         if not nodes:
             return
@@ -377,22 +403,89 @@ class Neo4jClient:
         label_str = ":".join(labels) if isinstance(labels, list) else labels
 
         batch = []
-        for node_id, properties in nodes:
+        for idx, (node_id, properties) in enumerate(nodes):
             props_clean = {k: v for k, v in properties.items() if k not in ("id", "created_at", "updated_at")}
             batch.append({"node_id": node_id, "properties": props_clean})
+            if csv_ordered:
+                batch[-1].update(idx=idx, check_name=not usable_repository_name(props_clean.get("name")))
 
-        query = cast(
-            LiteralString,
-            f"""
-            UNWIND $batch AS row
+        merge = f"""
             MERGE (n:{label_str} {{id: row.node_id}})
             ON CREATE SET n += row.properties, n.created_at = datetime(), n.updated_at = datetime()
             ON MATCH SET  n += row.properties, n.updated_at = datetime()
-            """,
-        )
+        """
+        if csv_ordered:
+            # Capture each row's resulting name before another row can update the same node.
+            query = cast(LiteralString, f"""
+                UNWIND $batch AS row
+                WITH row ORDER BY row.idx
+                CALL {{
+                    WITH row
+                    {merge}
+                    RETURN CASE WHEN row.check_name AND n:Repository THEN {{name: n.name}} END AS repository
+                }}
+                RETURN count(*) AS matched, collect(DISTINCT repository) AS repositories
+            """)
+        else:
+            query = cast(LiteralString, f"UNWIND $batch AS row {merge}")
+
+        def write(tx):
+            result = tx.run(query, batch=batch)
+            if csv_ordered:
+                outcome = result.single(strict=True)
+                if outcome["matched"] != len(batch):
+                    raise CsvNodeError("CSV labels and id match more than one node")
+                for repository in outcome["repositories"]:
+                    validate_repository_name(repository["name"])
 
         with self.driver.session() as session:
-            session.execute_write(lambda tx: tx.run(query, batch=batch))
+            session.execute_write(write)
+
+    def upsert_csv_node(self, labels: str, node_id: str, properties: dict) -> None:
+        """Guard repository names, including matches through secondary labels.
+
+        An omitted name is checked under a write lock on the exact MERGE
+        labels, so a concurrent delete cannot turn an update into a creation.
+        Explicit invalid names reject the entire row before writing anything.
+        """
+        repository_requested = "Repository" in labels.split(":")
+        if repository_requested and "name" in properties:
+            validate_repository_name(properties["name"])
+            try:
+                self.upsert_nodes_batch(labels, [(node_id, properties)], csv_ordered=True)
+            except ConstraintError as exc:
+                raise CsvNodeError("CSV node violates a uniqueness constraint") from exc
+            return
+
+        clean = {key: value for key, value in properties.items()
+                 if key not in ("id", "created_at", "updated_at")}
+        match = (f"MATCH (n:{labels} {{id: $node_id}})" if repository_requested else
+                 f"MERGE (n:{labels} {{id: $node_id}}) ON CREATE SET n.created_at = datetime()")
+        lock = cast(LiteralString, f"""
+            {match}
+            SET n.__pauk_edit_lock = true
+            REMOVE n.__pauk_edit_lock
+            RETURN n.name AS name, labels(n) AS labels, elementId(n) AS element_id
+        """)
+        write = cast(LiteralString, """
+            MATCH (n) WHERE elementId(n) = $element_id
+            SET n += $properties, n.updated_at = datetime()
+        """)
+
+        def update(tx):
+            matches = tx.run(lock, node_id=node_id).fetch(2)
+            if len(matches) > 1:
+                raise CsvNodeError("CSV labels and id match more than one node")
+            existing = matches[0] if matches else None
+            if repository_requested or (existing is not None and "Repository" in existing.get("labels", [])):
+                validate_repository_name(properties.get("name", existing["name"] if existing else None))
+            tx.run(write, element_id=existing["element_id"], properties=clean).consume()
+
+        try:
+            with self.driver.session() as session:
+                session.execute_write(update)
+        except ConstraintError as exc:
+            raise CsvNodeError("CSV node violates a uniqueness constraint") from exc
 
     def update_node_properties(self, label: str, node_id: str, properties: dict,
                                expected_updated_at: object | None = None) -> tuple[dict | None, dict | None]:
@@ -999,13 +1092,15 @@ class Neo4jClient:
         rel_type: str,
         relationships: list[tuple[str, str, dict]],
         tgt_match_prop: str = "id",
+        *,
+        _tx=None,
     ) -> int:
         """Create or update a batch of relationships in one query.
 
         Missing target nodes are not auto-created: if `MATCH` can't find the
         target, that relationship silently doesn't materialize. This method
         makes that observable by counting the batch rows whose source and
-        target both matched (`RETURN count(r)`). Neo4j's
+        target both matched, including when parallel edges already exist. Neo4j's
         `relationships_created` counter is NOT usable for this: it stays 0
         when MERGE finds an already-existing relationship (re-runs, duplicate
         rows in one batch), which is not an error.
@@ -1034,21 +1129,7 @@ class Neo4jClient:
             key = (src_id, tgt_id)
             if rel_type == "AUTHORED" and key in authored_rows:
                 row = authored_rows[key]
-                previous = row["rel_properties"].get("is_corresponding")
-                incoming = rel_props_clean.get("is_corresponding")
-                old_rors = row["rel_properties"].get("institution_rors")
-                new_rors = rel_props_clean.get("institution_rors")
-                provenance = {
-                    name: row["rel_properties"].get(name)
-                    if row["rel_properties"].get(name) == rel_props_clean.get(name) else None
-                    for name in ("institution_source_person_id", "institution_source_id")
-                }
-                row["rel_properties"].update(rel_props_clean)
-                if old_rors is not None or new_rors is not None:
-                    row["rel_properties"]["institution_rors"] = _union_values(old_rors or [], new_rors or [])
-                row["rel_properties"].update(provenance)
-                if previous is not None or incoming is not None:
-                    row["rel_properties"]["is_corresponding"] = bool(previous or incoming)
+                row["rel_properties"] = _merge_authorship_properties(row["rel_properties"], rel_props_clean)
                 row["input_count"] += 1
                 continue
             row = {"src_id": src_id, "tgt_id": tgt_id, "rel_properties": rel_props_clean, "input_count": 1}
@@ -1101,23 +1182,29 @@ class Neo4jClient:
             UNWIND $batch AS row
             MATCH (src:{src_label} {{id: row.src_id}})
             MATCH (tgt:{tgt_label} {{{tgt_match_prop}: row.tgt_id}})
-            MERGE (src)-[r:{rel_type}]->(tgt)
-            ON CREATE SET r.created_at = datetime()
-            WITH r, row{corresponding_snapshot}
-            SET r += row.rel_properties, r.updated_at = datetime()
-            {corresponding_merge}
+            CALL {{
+                WITH src, tgt, row
+                MERGE (src)-[r:{rel_type}]->(tgt)
+                ON CREATE SET r.created_at = datetime()
+                WITH r, row{corresponding_snapshot}
+                SET r += row.rel_properties, r.updated_at = datetime()
+                {corresponding_merge}
+            }}
             RETURN sum(row.input_count) AS matched
             """,
         )
 
-        with self.driver.session() as session:
-            parameters = {"batch": batch}
-            if rel_type == "AUTHORED":
-                parameters.update({
-                    "membership_policy": POLICY_VERSION,
-                    "itmo_ror_pattern": rf"(?i)(?:https?://ror\.org/)?{ITMO_ROR_ID}/?",
-                })
-            matched = session.execute_write(lambda tx: tx.run(query, **parameters).single()["matched"])
+        parameters = {"batch": batch}
+        if rel_type == "AUTHORED":
+            parameters.update({
+                "membership_policy": POLICY_VERSION,
+                "itmo_ror_pattern": rf"(?i)(?:https?://ror\.org/)?{ITMO_ROR_ID}/?",
+            })
+        if _tx is None:
+            with self.driver.session() as session:
+                matched = session.execute_write(lambda tx: tx.run(query, **parameters).single()["matched"])
+        else:
+            matched = _tx.run(query, **parameters).single()["matched"]
 
         if matched < len(relationships):
             logger.warning(
@@ -1130,6 +1217,69 @@ class Neo4jClient:
                 len(relationships) - matched,
             )
         return matched
+
+    def upsert_csv_relationships_batch(
+        self, src_label: str, tgt_label: str, rel_type: str,
+        relationships: list[tuple[str, str, dict]],
+        *, authorship_evidence: dict[tuple[str, str], dict] | None = None,
+    ) -> list[str]:
+        """Write unambiguous CSV edges and return a status for each input row.
+
+        Endpoint checks and writes share a transaction. The existing edge merge
+        logic retains duplicate AUTHORED rows' positive corresponding flag.
+        """
+        if not relationships:
+            return []
+        check_query = cast(LiteralString, f"""
+            UNWIND range(0, size($batch) - 1) AS idx
+            WITH idx, $batch[idx] AS row
+            OPTIONAL MATCH (src:{src_label} {{id: row.src_id}})
+            WITH idx, row, count(src) AS source_count, min(elementId(src)) AS source_key
+            OPTIONAL MATCH (tgt:{tgt_label} {{id: row.tgt_id}})
+            RETURN idx, source_count, source_key, count(tgt) AS target_count, min(elementId(tgt)) AS target_key
+        """)
+        indexed = [{"src_id": src, "tgt_id": tgt} for src, tgt, _ in relationships]
+
+        def apply(tx):
+            counts = tx.run(check_query, batch=indexed).data()
+            if len(counts) != len(relationships):
+                raise RuntimeError("CSV relationship endpoint check returned an incomplete result")
+            statuses = ["missing"] * len(relationships)
+            endpoints = {}
+            for row in counts:
+                index = row["idx"]
+                source_count, target_count = row["source_count"], row["target_count"]
+                if source_count > 1 or target_count > 1:
+                    statuses[index] = "ambiguous"
+                elif source_count == 1 and target_count == 1:
+                    statuses[index] = "loaded"
+                    if authorship_evidence is not None:
+                        endpoints[index] = row["source_key"], row["target_key"]
+            valid = []
+            updates = {}
+            for index, (source, target, props) in enumerate(relationships):
+                if statuses[index] != "loaded":
+                    continue
+                if authorship_evidence is not None:
+                    key = endpoints[index]
+                    prior = updates.get(key, authorship_evidence.get(key))
+                    if prior is not None:
+                        props = _merge_authorship_properties(prior, props)
+                    updates[key] = {field: props[field] for field in _AUTHORSHIP_EVIDENCE_FIELDS if field in props}
+                valid.append((source, target, props))
+            if valid:
+                written = self.upsert_relationships_batch(
+                    src_label, tgt_label, rel_type, valid, _tx=tx,
+                )
+                if written != len(valid):
+                    raise RuntimeError("CSV relationship endpoints changed during import")
+            return statuses, updates
+
+        with self.driver.session() as session:
+            statuses, updates = session.execute_write(apply)
+        if authorship_evidence is not None:
+            authorship_evidence.update(updates)
+        return statuses
 
     def set_relationship_properties_batch(
         self, src_label: str, tgt_label: str, rel_type: str,

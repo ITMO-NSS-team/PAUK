@@ -1,8 +1,9 @@
 import type Sigma from "sigma";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
-import { indexDetailsByKey } from "../src/core/data";
+import { indexDetailsByKey, loadGraphData } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
+import { buildSearchIndex, searchHits } from "../src/features/search/index";
 import { mountTabs } from "../src/features/tabs";
 import { authorsTab } from "../src/features/tabs/authors";
 import { pubsTab } from "../src/features/tabs/pubs";
@@ -189,6 +190,30 @@ describe("authorsTab", () => {
 });
 
 describe("reposTab", () => {
+  it("uses the same label in search and the list when loading a legacy cache", async () => {
+    const sample = await loadSampleGraphData();
+    const labels = [true, null, 7, "   ", undefined, "Valid name"];
+    const repos = labels.map((label, index) => ({ ...sample.repos[0], key: `legacy-${index}`, label }));
+    const response = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ ...sample, repos }),
+    );
+    try {
+      const data = await loadGraphData("/graph-data.json");
+      const index = buildSearchIndex(data, "ru", NO_PUB_DETAILS, NO_REPO_DETAILS);
+      const expected = [...repos.slice(0, -1).map((repo) => repo.key), "Valid name"];
+      expect(searchHits(index, "legacy-").map((hit) => hit.label)).toEqual(expected.slice(0, -1));
+      expect(searchHits(index, "valid name").map((hit) => hit.key)).toEqual(["legacy-5"]);
+
+      const container = document.createElement("div");
+      reposTab.mount(container, new Store<AppState>(initialState()), fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+      expect(listItems(container).map((el) => el.textContent)).toEqual(
+        expected.map((label) => `${label}★ ${sample.repos[0]?.stars}`),
+      );
+    } finally {
+      response.mockRestore();
+    }
+  });
+
   it("sorts repositories by stars in descending order", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());
