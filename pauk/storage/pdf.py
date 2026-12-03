@@ -6,8 +6,10 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from .atomic import atomic_write_bytes
 
@@ -49,6 +51,10 @@ class PdfStore:
         digest = sha256(record_key.encode("utf-8")).hexdigest()
         return f"{digest}.pdf"
 
+    @staticmethod
+    def _version_prefix(record_key: str) -> str:
+        return sha256(record_key.encode()).hexdigest() + "-"
+
     def _source_path(self, source_url: str) -> Path:
         """Keep URL-keyed PDFs outside the source-record key namespace."""
         return self.pdf_dir / "sources" / f"{sha256(source_url.encode()).hexdigest()}.pdf"
@@ -62,29 +68,31 @@ class PdfStore:
         atomic_write_bytes(self._source_path(source_url), data)
 
     def _location(self, record_key: str) -> tuple[Path, str, dict]:
-        pointer = self.pointers.find_one({"_id": record_key}, {"filename": 1, "inputs_key": 1, "fetched_at": 1}) or {}
+        pointer = self.pointers.find_one({"_id": record_key}) or {}
         filename = pointer.get("filename") or self._filename(record_key)
         if not isinstance(filename, str) or Path(filename).name != filename:
             filename = self._filename(record_key)
         path = self.pdf_dir / filename
-        inputs_key = pointer.get("inputs_key")
-        if inputs_key is None and record_key.startswith("openalex:"):
+        if pointer.get("inputs_key") is None and record_key.startswith("openalex:"):
             legacy = record_key.split(":", 1)[1]
-            if self.LEGACY_ID.fullmatch(legacy):
-                # Migration can point directly at the legacy file.
-                if filename == self._filename(legacy):
-                    _, _, legacy_pointer = self._location(legacy)
-                    return path, legacy, legacy_pointer
-                if not path.exists():
-                    return self._location(legacy)
+            if self.LEGACY_ID.fullmatch(legacy) and (
+                filename == self._filename(legacy)
+                or filename.startswith(self._version_prefix(legacy))
+                or not path.exists()
+            ):
+                return self._location(legacy)
         return path, record_key, pointer
 
+    def cache_path(self, record_key: str) -> Path:
+        """Return the path for the current cache pointer."""
+        return self._location(record_key)[0]
+
     def exists(self, record_key: str) -> bool:
-        return self._location(record_key)[0].exists()
+        return self.cache_path(record_key).exists()
 
     def cache_identity(self, record_key: str) -> str:
         """Stable identity of the file a record key currently resolves to."""
-        return str(self._location(record_key)[0].resolve())
+        return str(self.cache_path(record_key).resolve())
 
     def sources_changed(self, record_key: str, inputs_key: str, *, legacy_changed: LegacyPdfChanged | None = None) -> bool:
         """Check the provenance of previously recorded evidence without rereading the file."""
@@ -113,9 +121,15 @@ class PdfStore:
         path, resolved_key, pointer = self._location(record_key)
         if self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed):
             raise PdfSourcesChanged("PDF source inputs changed")
-        data = path.read_bytes()
-        # A writer publishes the binding before replacing the file.
-        metadata = self.pointers.find_one({"_id": resolved_key}) or {}
+        versioned = pointer.get("inputs_key") is not None and "_write_id" in pointer
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            if versioned:
+                raise PdfCacheMismatch("PDF cache file is missing") from None
+            raise
+        # A versioned filename and its digest are fixed together.
+        metadata = pointer if versioned else (self.pointers.find_one({"_id": resolved_key}) or {})
         saved_inputs = metadata.get("inputs_key")
         source = metadata.get("source_url")
         if self._sources_changed(resolved_key, metadata, inputs_key, legacy_changed):
@@ -129,23 +143,34 @@ class PdfStore:
 
     def save(
         self, record_key: str, data: bytes, *, source_url: str | None = None, inputs_key: str | None = None,
+        confirm: Callable[[], None] | None = None,
     ) -> None:
-        """Bind stage downloads before publishing bytes at the shared path."""
+        """Bind validated stage downloads to a content-specific path."""
+        digest = sha256(data).hexdigest()
         filename = self._filename(record_key)
+        if inputs_key is not None:
+            filename = f"{self._version_prefix(record_key)}{digest}.pdf"
         path = self.pdf_dir / filename
+        update = {"$set": {
+            "record_key": record_key,
+            "filename": filename,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "inputs_key": inputs_key,
+            "source_url": source_url,
+            "sha256": digest,
+            "_write_id": uuid4().hex,
+        }}
+        query = {"_id": record_key}
         if inputs_key is None:
             atomic_write_bytes(path, data)
-        self.pointers.update_one(
-            {"_id": record_key},
-            {"$set": {
-                "record_key": record_key,
-                "filename": filename,
-                "fetched_at": datetime.now(UTC).isoformat(),
-                "inputs_key": inputs_key,
-                "source_url": source_url,
-                "sha256": sha256(data).hexdigest(),
-            }},
-            upsert=True,
-        )
-        if inputs_key is not None:
-            atomic_write_bytes(path, data)
+            self.pointers.update_one(query, update, upsert=True)
+            return
+
+        before = self.pointers.find_one(query, {"_write_id": True})
+        if confirm is not None:
+            confirm()
+        query["_write_id"] = (before or {}).get("_write_id", {"$exists": False})
+        result = self.pointers.update_one(query, update, upsert=before is None)
+        if not (result.matched_count or result.upserted_id is not None):
+            raise PyMongoError("PDF cache pointer changed during save")
+        atomic_write_bytes(path, data)

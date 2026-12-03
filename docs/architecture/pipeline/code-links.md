@@ -185,12 +185,15 @@ PDF was read. Recovering one source leaves the others eligible for retry.
 Downloads use a sliding window: each finished task frees a slot for
 the next one. Publications are grouped by their primary host from metadata.
 The stage checks each publication's cache before queuing network work.
-Host pauses and concurrency limits apply only to network requests.
+It can check another window of publications while the network workers are
+busy. Host pauses and concurrency limits apply only to network requests.
 Each source URL is queued under its own host; a failed source
 releases that host before an alternative URL or the crawler is queued.
 Sources waiting in the host queue do not occupy network workers.
 Retry delays and host admission waits release the worker. A redirect to another
 host releases the source slot and queues the next request with the same deadline.
+Queued redirects are ordered by deadline. Expired attempts use the usual retry
+policy without taking a network slot.
 Each download thread has its own session. Downloads and cache writes share
 a worker pool; PDF extraction runs on the coordinating thread.
 `PDF_HOST_RPS` in `pauk/settings.py` sets request rates for specific publishers.
@@ -220,22 +223,21 @@ change, the stage discards the outdated result. Before replacing links, it
 makes the relevant stages retryable. If inputs changed during the link write,
 it reverts its own write. A subsequent edit can prevent that rollback and
 stop the stage with a write conflict.
-On cancellation, the stage finishes queued cache writes and saves each parsed
-PDF's evidence. Publications with unfinished primary sources stay retryable.
+On cancellation, including Ctrl+C during a MongoDB write, the stage finishes
+queued cache writes and saves the ready results. Publications with unfinished
+primary sources stay retryable.
 A later run reuses saved PDFs and continues pending sources and crawler fallback.
 Cancellation interrupts proxy CONNECT, response reads and retry/host waits.
 TCP and TLS setup use socket timeouts. OS DNS lookup has no hard deadline.
 Sessions close after workers finish.
 
-`data/pdf/<sha256(source-record-key)>.pdf` (`PdfStore`, with a
-`{record_key, filename, fetched_at}` pointer plus optional `inputs_key`, `sha256` and
-`source_url` provenance in the `pdfs` collection; crawler and other unverified
-downloads do not prove an arXiv revision). Legacy `W….pdf` files remain
-readable without renaming. The write is atomic (temporary file plus `os.replace`)
-and happens only after the PDF parsed successfully. New downloads record a
-fingerprint of the record's PDF URLs and DOI before replacing the file. A
-changed fingerprint or a mismatched file digest triggers a fresh download
-when the record has a source. For older entries without a fingerprint, the
+`PdfStore` reserves a MongoDB pointer after parsing. The filename includes
+the record-key hash and the PDF digest, so concurrent writes of different
+bytes use separate files. The pointer records the PDF URLs and DOI fingerprint
+and is updated conditionally. Legacy `W….pdf` files remain readable.
+A changed fingerprint, missing file or mismatched digest triggers a fresh
+download when the record has a source. Only downloads with verified arXiv
+provenance can be reused for a specific arXiv revision. For older entries without a fingerprint, the
 stage uses the publication revision at the cache's fetch date to detect changes
 in primary PDF URLs or DOI. If history is unavailable, the old cache stays usable.
 After retiring a primary PDF, the stage rereads cached preprints before

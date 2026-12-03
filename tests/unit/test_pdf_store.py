@@ -109,6 +109,18 @@ class PdfStoreTest(unittest.TestCase):
                 with self.assertRaises(PdfCacheMismatch):
                     store.read("openalex:W1", inputs_key=pdf_inputs_key([], None))
 
+    def test_legacy_alias_follows_the_latest_versioned_pointer(self):
+        store = PdfStore(self.db, self.pdf_dir)
+        old_key = pdf_inputs_key(["https://example.org/old.pdf"], None)
+        new_key = pdf_inputs_key(["https://example.org/new.pdf"], None)
+        store.save("W1", b"old bytes", inputs_key=old_key)
+        self.db.pdfs.insert_one({"_id": "openalex:W1", "filename": Path(store.cache_identity("W1")).name})
+        store.save("W1", b"new bytes", inputs_key=new_key)
+
+        self.assertEqual(store.read("openalex:W1", inputs_key=new_key), b"new bytes")
+        with self.assertRaises(PdfCacheMismatch):
+            store.read("openalex:W1", inputs_key=old_key)
+
     def test_interrupted_cache_write_does_not_assign_old_bytes_to_new_inputs(self):
         store = PdfStore(self.db, self.pdf_dir)
         store.save("W1", b"old pdf")
@@ -116,7 +128,7 @@ class PdfStoreTest(unittest.TestCase):
         with (patch("pauk.storage.pdf.atomic_write_bytes", side_effect=OSError("disk unavailable")),
               self.assertRaisesRegex(OSError, "disk unavailable")):
             store.save("W1", b"new pdf", inputs_key=key)
-        with self.assertRaisesRegex(PdfCacheMismatch, "bytes differ"):
+        with self.assertRaisesRegex(PdfCacheMismatch, "file is missing"):
             store.read("W1", inputs_key=key)
         store.save("W1", b"new pdf", inputs_key=key)
         self.assertEqual(store.read("W1", inputs_key=key), b"new pdf")

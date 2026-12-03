@@ -11,6 +11,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
+from heapq import heappush
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingTCPServer
@@ -32,6 +33,7 @@ from pauk.sources.base import DownloadState, HttpClient, HttpRequestError
 from pauk.sources.pdf import PdfDownloader
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit, RequestDeferred
 from pauk.storage import PdfStore, PreparedStore, RawStore
+from pauk.storage.atomic import atomic_write_bytes
 from pauk.storage.pdf import pdf_inputs_key
 from tests.unit.test_rate_limit import _Clock
 
@@ -527,6 +529,183 @@ class PdfStageTest(LocalPdfTest):
 
         self.assertEqual(probe_results, [True])
         self.assertEqual(self.server.counts, {"/api/health": 1, "/api/download": 1})
+
+    @staticmethod
+    def stub_downloads(stage, reader):
+        perform = stage._perform_pdf_io
+
+        def dispatch(task):
+            if isinstance(task, _PdfRequest):
+                return reader(task.url)
+            return perform(task)
+
+        return patch.object(stage, "_perform_pdf_io", side_effect=dispatch)
+
+    def test_late_write_from_another_group_keeps_the_current_pdf(self):
+        old_url = "https://first.test/old.pdf"
+        new_url = "https://first.test/new.pdf"
+        old_pdf, new_pdf = _pdf("old"), _pdf("new")
+        old = Publication(id="W1", title="Paper", pdf_urls=[old_url])
+        self.prepared.upsert_models("publications", [old])
+        other = PreparedStore(self.db, "other")
+        other.upsert_models("publications", [old])
+        before_file, resume_old = threading.Event(), threading.Event()
+
+        def file_write(path, data):
+            if data == old_pdf:
+                before_file.set()
+                if not resume_old.wait(timeout=5):
+                    raise AssertionError("new group did not finish")
+            return write(path, data)
+
+        write = atomic_write_bytes
+        first = CodeLinksStage(self.prepared, self.raw, self.config)
+        second = CodeLinksStage(other, RawStore(self.db, other.group), self.config)
+        with (self.stub_downloads(first, lambda _: old_pdf),
+              self.stub_downloads(second, lambda _: new_pdf),
+              patch("pauk.storage.pdf.atomic_write_bytes", side_effect=file_write),
+              ThreadPoolExecutor(1) as pool):
+            future = pool.submit(first.run)
+            try:
+                self.assertTrue(before_file.wait(timeout=3))
+                other.modify_model("publications", "W1", Publication,
+                                   lambda pub: setattr(pub, "pdf_urls", [new_url]))
+                self.assertEqual(second.run()["publications"], 1)
+                cache = PdfStore(self.db, self.config.pdf_dir)
+                self.assertEqual(cache.read("W1", inputs_key=pdf_inputs_key([new_url], None)), new_pdf)
+            finally:
+                resume_old.set()
+            self.assertEqual(future.result(timeout=3)["publications"], 0)
+
+        [pub] = other.read_models("publications", Publication)
+        [links] = other.read_models("repo_links", RepoLink)
+        self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual([link.url for link in links.links], ["https://github.com/org/new"])
+        self.assertEqual(cache.read("W1", inputs_key=pdf_inputs_key([new_url], None)), new_pdf)
+        self.assertEqual(second.run()["publications"], 0)
+
+    def test_ctrl_c_during_mongo_write_keeps_another_publications_parsed_result(self):
+        first = PublicationSourceRecord(source="openalex", source_id="W2", type="article",
+                                        pdf_urls=["https://first.test/cached.pdf"])
+        second = PublicationSourceRecord(source="openalex", source_id="W3", type="preprint",
+                                         pdf_urls=["https://second.test/held.pdf"])
+        ready = Publication(id="W1", title="Abstract ready")
+        in_flight = Publication(id="W2", title="Partial",
+                                schema_version=2, source_records=[first, second])
+        self.prepared.upsert_models("publications", [in_flight, ready])
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        first_pdf = _pdf("already-parsed")
+        cache.save(first.key, first_pdf)
+        cache.save(second.key, b"broken")
+        started, release = threading.Event(), threading.Event()
+        stage = CodeLinksStage(self.prepared, self.raw, self.config)
+
+        def get_pdf(url):
+            self.assertEqual(url, second.pdf_urls[0])
+            started.set()
+            release.wait(timeout=3)
+            return _pdf("later")
+
+        modify_model = self.prepared.modify_model
+        interrupted = False
+
+        def cancel(entity, identifier, model, change, **options):
+            nonlocal interrupted
+            if entity == "repo_links" and identifier == "W1" and not interrupted:
+                self.assertTrue(started.wait(timeout=2))
+                interrupted = True
+                release.set()
+                raise KeyboardInterrupt
+            return modify_model(entity, identifier, model, change, **options)
+
+        with (self.stub_downloads(stage, get_pdf),
+              patch.object(self.prepared, "modify_model", side_effect=cancel),
+              patch("pauk.pipeline.stages.code_links._extract_pdf", wraps=_extract_pdf) as parsed,
+              self.assertRaises(KeyboardInterrupt)):
+            stage.run()
+            parsed.assert_any_call(first_pdf)
+        self.assertTrue(cache.exists(first.key))
+        [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/already-parsed"])
+        [pub] = self.prepared.get_models("publications", ["W2"], Publication)
+        self.assertNotIn("code_links", pub.processing)
+
+    def test_expired_redirects_are_processed_in_deadline_order(self):
+        target = "https://target.test/busy.pdf"
+        first, second = "https://first.test/redirect", "https://second.test/redirect"
+        self.prepared.upsert_models("publications", [
+            Publication(id="W1", title="Busy destination", pdf_urls=[target]),
+            Publication(id="W2", title="First redirect", pdf_urls=[first]),
+            Publication(id="W3", title="Second redirect", pdf_urls=[second]),
+        ])
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 3, "pdf_host_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config)
+        perform = stage._perform_pdf_io
+        first_queued, finish_both = threading.Event(), threading.Event()
+        clock = _Clock()
+        dispatched = []
+
+        def push(queue, entry):
+            heappush(queue, entry)
+            ready_at, _, _, task = entry
+            if ready_at == clock.now:
+                if task.url == first:
+                    first_queued.set()
+                elif task.url == second:
+                    clock.now += 3
+
+        def dispatch(task):
+            if not isinstance(task, _PdfRequest):
+                return perform(task)
+            if task.url == target:
+                self.assertTrue(finish_both.wait(timeout=3))
+                return _pdf("busy-target")
+            if task.state.prepared is None:
+                if task.url == second:
+                    self.assertTrue(first_queued.wait(timeout=2))
+                task.state.deadline = clock.now + (1 if task.url == first else 2)
+                task.state.prepared = requests.Request("GET", "https://target.test/redirected.pdf").prepare()
+                raise RequestDeferred(clock.now)
+            self.assertGreaterEqual(clock.now, task.state.deadline)
+            dispatched.append(task.url)
+            if len(dispatched) == 2:
+                finish_both.set()
+            raise HttpRequestError("GET", task.url, cause_type="download deadline exceeded")
+
+        with (patch.object(stage, "_perform_pdf_io", side_effect=dispatch),
+              patch("pauk.pipeline.stages.code_links.monotonic", clock),
+              patch("pauk.pipeline.stages.code_links.heappush", side_effect=push)):
+            self.assertEqual(stage.run()["publications"], 3)
+        self.assertEqual(dispatched, [first, second])
+
+    def test_full_network_window_allows_a_cached_publication_to_complete(self):
+        records = [
+            Publication(id="W1", title="First network", pdf_urls=["https://first.test/slow.pdf"]),
+            Publication(id="W2", title="Second network", pdf_urls=["https://second.test/slow.pdf"]),
+            Publication(id="W3", title="Cached"),
+        ]
+        self.prepared.upsert_models("publications", records)
+        PdfStore(self.db, self.config.pdf_dir).save("W3", _pdf("cached"))
+        saved, observations = threading.Event(), []
+
+        def hold(url):
+            was_saved = saved.wait(timeout=2)
+            observations.append((url, was_saved))
+            return _pdf("downloaded")
+
+        def progress(_label, _done, _total):
+            if next(self.prepared.get_models("repo_links", ["W3"], RepoLink), None):
+                saved.set()
+
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2}))
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with self.stub_downloads(stage, hold):
+            self.assertEqual(stage.run()["publications"], 3)
+        self.assertTrue(saved.is_set())
+        self.assertEqual(len(observations), 2)
+        self.assertTrue(all(value for _, value in observations), observations)
+
 
     def test_waiting_for_admission_does_not_spend_the_attempt_deadline(self):
         records = [Publication(id=f"W{i}", title="paper", pdf_urls=[self.url + "/pdf"]) for i in range(8)]
@@ -1179,7 +1358,7 @@ class PdfStageTest(LocalPdfTest):
         store.save("W1", _pdf("old-primary"))
         store.save_source(arxiv_url, _pdf("preprint"))
         CodeLinksStage(self.prepared, self.raw, self.config).run()
-        (self.config.pdf_dir / "W1.pdf").unlink()
+        Path(store.cache_identity("W1")).unlink()
 
         stage = CodeLinksStage(self.prepared, self.raw, self.config, force=True)
         perform = stage._perform_pdf_io
@@ -1475,7 +1654,7 @@ class PdfStageTest(LocalPdfTest):
             id="W1", title="paper", pdf_urls=[self.url + "/html", self.url + "/chunked-gzip"])])
         stage = CodeLinksStage(self.prepared, self.raw, config=self.config)
         stage.run()
-        self.assertEqual((self.config.pdf_dir / "W1.pdf").read_bytes(), self.server.pdf)
+        self.assertEqual(PdfStore(self.db, self.config.pdf_dir).read("W1"), self.server.pdf)
         calls = dict(self.server.counts)
         CodeLinksStage(self.prepared, self.raw, config=self.config, force=True).run()
         self.assertEqual(dict(self.server.counts), calls)
@@ -1492,7 +1671,7 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(self.server.counts["/api/download"], 2)
         for publication in self.prepared.read_models("publications", Publication):
             self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
-            self.assertEqual((config.pdf_dir / f"{publication.id}.pdf").read_bytes(), self.server.pdf)
+            self.assertEqual(PdfStore(self.db, config.pdf_dir).read(publication.id), self.server.pdf)
 
     def test_cached_versions_are_isolated_between_parallel_publications(self):
         self.config.pdf_dir.mkdir(parents=True)

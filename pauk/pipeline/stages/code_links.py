@@ -5,7 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Collection, Generator, Iterable, Iterator
+from collections.abc import Callable, Collection, Generator, Iterable
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
@@ -679,6 +679,7 @@ class _PdfSave:
     data: bytes
     source_url: str | None = None
     inputs_key: str | None = None
+    target_publication_id: str | None = None
 
     @property
     def host(self) -> str:
@@ -939,15 +940,23 @@ class CodeLinksStage(EnrichmentStage):
         )
         self.crawler_available: bool | None = None
         self.http = PdfDownloader(self.config, client_factory=HttpClient)
-        with closing(self.http), closing(self._fetch_all(candidates, previous_links)) as results:
-            return self._apply_results(results, links_by_publication)
+        changed = 0
+
+        def persist(pub: Publication, fetched: _PdfResult) -> None:
+            nonlocal changed
+            try:
+                links_by_publication[pub.id] = self._save_result(pub, fetched)
+            except (_PdfInputsChanged, PreparedRowMissing, PreparedWriteRejected):
+                logger.info("code_links: inputs changed for %s", pub.id)
+            else:
+                changed += 1
+
+        with closing(self.http):
+            self._fetch_all(candidates, previous_links, persist)
+        return {"publications": changed, "repo_links": len(links_by_publication)}
 
     def _perform_pdf_io(self, task: _PdfTask) -> _PdfResponse:
         if isinstance(task, _PdfSave):
-            current = next(self.prepared.get_models(
-                "publications", [task.publication.id], Publication, in_group=True,
-            ), None)
-            self._check_inputs(task.publication, current)
             self._save_pdf(task)
             return None
         if _canonical_arxiv_pdf(task.url):
@@ -955,13 +964,26 @@ class CodeLinksStage(EnrichmentStage):
         return self.http.get_bytes(task.url, state=task.state, **task.options)
 
     def _save_pdf(self, task: _PdfSave) -> None:
+        def confirm_inputs() -> None:
+            current = next(self.prepared.get_models(
+                "publications", [task.publication.id], Publication, in_group=True,
+            ), None)
+            self._check_inputs(task.publication, current)
+            if task.target_publication_id is not None:
+                target = next(self.prepared.get_models(
+                    "publications", [task.target_publication_id], Publication,
+                ), None)
+                if target is None or _pdf_input_keys(target).get(task.record_key) != task.inputs_key:
+                    raise _PdfInputsChanged
+
         for attempt in range(PDF_CACHE_WRITE_ATTEMPTS):
             try:
                 if task.inputs_key is None:
+                    confirm_inputs()
                     self.pdf_store.save_source(task.record_key, task.data)
                 else:
-                    self.pdf_store.save(task.record_key, task.data,
-                                        source_url=task.source_url, inputs_key=task.inputs_key)
+                    self.pdf_store.save(task.record_key, task.data, source_url=task.source_url,
+                                        inputs_key=task.inputs_key, confirm=confirm_inputs)
                 return
             except (OSError, PyMongoError) as error:
                 if attempt + 1 == PDF_CACHE_WRITE_ATTEMPTS:
@@ -978,12 +1000,13 @@ class CodeLinksStage(EnrichmentStage):
             groups.setdefault(_pdf_host(source), deque()).append(publication)
         return groups
 
-    def _fetch_all(self, candidates: list[Publication],
-                   previous_links: dict[str, RepoLink]) -> Iterator[tuple[Publication, _PdfResult]]:
-        """Queue individual source URLs and parse completed PDFs on the caller thread."""
-        pool = ThreadPoolExecutor(max_workers=self.config.code_links_concurrency, thread_name_prefix="pauk-pdf")
+    def _fetch_all(self, candidates: list[Publication], previous_links: dict[str, RepoLink],
+                   persist: Callable[[Publication, _PdfResult], None]) -> None:
+        """Queue individual sources and checkpoint their results on the caller thread."""
+        workers = self.config.code_links_concurrency
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pauk-pdf")
         pending: dict[Future[_PdfResponse], tuple[_PdfWorkflow, _PdfTask, str]] = {}
-        remaining: dict[str, deque[tuple[_PdfWorkflow, _PdfTask]]] = {}
+        remaining: dict[str, list[tuple[float, int, _PdfWorkflow, _PdfTask]]] = {}
         deferred: list[tuple[float, int, _PdfWorkflow, _PdfTask]] = []
         sequence = count()
         workflows: dict[_PdfWorkflow, set[str]] = {}
@@ -1010,6 +1033,12 @@ class CodeLinksStage(EnrichmentStage):
                     stopped = error
             return stopped is None
 
+        def enqueue(workflow: _PdfWorkflow, task: _PdfTask) -> None:
+            deadline = task.state.deadline if isinstance(task, _PdfRequest) else None
+            heappush(remaining.setdefault(task.host, []), (
+                deadline if deadline is not None else float("inf"), next(sequence), workflow, task,
+            ))
+
         def advance(publication: Publication, workflow: _PdfWorkflow, *, data: _PdfResponse = None,
                     error: Exception | None = None) -> None:
             try:
@@ -1034,7 +1063,7 @@ class CodeLinksStage(EnrichmentStage):
                     crawler_waiters.append((publication, workflow))
                     if len(crawler_waiters) > 1:
                         return
-                remaining.setdefault(task.host, deque()).append((workflow, task))
+                enqueue(workflow, task)
 
         def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
                         data: _PdfResponse = None, error: Exception | None = None) -> None:
@@ -1048,40 +1077,57 @@ class CodeLinksStage(EnrichmentStage):
             else:
                 advance(task.publication, workflow, data=data, error=error)
 
-        def fill_window():
+        def handle_attempt(workflow: _PdfWorkflow, task: _PdfTask, result: Callable[[], _PdfResponse]) -> None:
+            try:
+                data = result()
+            except RequestDeferred as retry:
+                if retry.host is not None:
+                    host_ready_at[retry.host] = max(retry.ready_at, host_ready_at.get(retry.host, 0))
+                heappush(deferred, (retry.ready_at, next(sequence), workflow, task))
+            except Exception as error:
+                finish_task(workflow, task, error=error)
+            else:
+                finish_task(workflow, task, data=data)
+
+        def can_check_cache() -> bool:
+            # One extra window can check the cache while all network workers are busy.
+            return bool(publications or released_arxiv) and (
+                len(pending) < workers or len(workflows) < 2 * workers
+            )
+
+        def fill_window() -> None:
             checked = 0
-            while len(pending) < self.config.code_links_concurrency and heartbeat():
+            while heartbeat():
                 now = monotonic()
                 while deferred and deferred[0][0] <= now:
                     _, _, workflow, task = heappop(deferred)
-                    queue = remaining.setdefault(task.host, deque())
-                    if isinstance(task, _PdfRequest) and task.state.deadline is not None:
-                        queue.appendleft((workflow, task))
-                    else:
-                        queue.append((workflow, task))
+                    enqueue(workflow, task)
                 submitted = False
-                # Slow downloads must not strand already parsed PDFs waiting for a cache write.
+                # Cache writes come first when a worker frees up.
                 for host in sorted(remaining, key=bool):
-                    workflow, task = remaining[host][0]
-                    deadline = task.state.deadline if isinstance(task, _PdfRequest) else None
-                    expired = deadline is not None and deadline <= now
-                    if host and not expired and (
-                        reserved[host] >= self.config.pdf_host_concurrency or host_ready_at.get(host, 0) > now
+                    deadline, _, workflow, task = remaining[host][0]
+                    expired = deadline <= now
+                    if not expired and (
+                        len(pending) >= workers or (host and (
+                            reserved[host] >= self.config.pdf_host_concurrency or host_ready_at.get(host, 0) > now
+                        ))
                     ):
                         continue
-                    remaining[host].popleft()
+                    heappop(remaining[host])
                     if not remaining[host]:
                         del remaining[host]
-                    pending[pool.submit(self._perform_pdf_io, task)] = (workflow, task, host)
-                    reserved[host] += 1
+                    if expired:
+                        # The HTTP client rejects an expired admission before opening a socket and applies its retry policy.
+                        handle_attempt(workflow, task, lambda task=task: self._perform_pdf_io(task))
+                    else:
+                        pending[pool.submit(self._perform_pdf_io, task)] = (workflow, task, host)
+                        reserved[host] += 1
                     submitted = True
-                    if len(pending) >= self.config.code_links_concurrency:
-                        break
-                if len(pending) >= self.config.code_links_concurrency or completed:
+                if completed:
                     return
                 if submitted:
                     continue
-                if checked == self.config.code_links_concurrency:
+                if checked == workers or not can_check_cache():
                     return
                 # The source host is only a scheduling hint until the cache has been checked.
                 if released_arxiv:
@@ -1113,15 +1159,16 @@ class CodeLinksStage(EnrichmentStage):
                     while (pending or remaining or deferred or completed or publications or released_arxiv) and heartbeat():
                         fill_window()
                         while completed and stopped is None:
-                            yield completed.popleft()
+                            persist(*completed[0])
+                            completed.popleft()
                             done_count += 1
                             bar.update()
                             fill_window()
                         if stopped is not None:
                             break
-                        can_check_cache = (publications or released_arxiv) and len(pending) < self.config.code_links_concurrency
+                        checking_cache = can_check_cache()
                         if not pending:
-                            if not can_check_cache:
+                            if not checking_cache:
                                 now = monotonic()
                                 wakeups = [host_ready_at[host] for host in remaining if host_ready_at.get(host, 0) > now]
                                 if deferred:
@@ -1129,21 +1176,12 @@ class CodeLinksStage(EnrichmentStage):
                                 if wakeups:
                                     sleep(min(PDF_POLL_SECONDS, max(0., min(wakeups) - now)))
                             continue
-                        ready, _ = wait(pending, timeout=0 if can_check_cache else PDF_POLL_SECONDS,
+                        ready, _ = wait(pending, timeout=0 if checking_cache else PDF_POLL_SECONDS,
                                         return_when=FIRST_COMPLETED)
                         for future in ready:
                             workflow, task, host = pending.pop(future)
                             reserved[host] -= 1
-                            try:
-                                data = future.result()
-                            except RequestDeferred as retry:
-                                if retry.host is not None:
-                                    host_ready_at[retry.host] = max(retry.ready_at, host_ready_at.get(retry.host, 0))
-                                heappush(deferred, (retry.ready_at, next(sequence), workflow, task))
-                            except Exception as error:
-                                finish_task(workflow, task, error=error)
-                            else:
-                                finish_task(workflow, task, data=data)
+                            handle_attempt(workflow, task, future.result)
                     heartbeat()
                 except KeyboardInterrupt as error:
                     stopped = error
@@ -1160,7 +1198,7 @@ class CodeLinksStage(EnrichmentStage):
                         else:
                             future.cancel()
                     while queued := remaining.pop("", None):
-                        for workflow, task in queued:
+                        for _, _, workflow, task in sorted(queued):
                             if not isinstance(task, _PdfSave):
                                 continue
                             try:
@@ -1169,10 +1207,10 @@ class CodeLinksStage(EnrichmentStage):
                                 continue
                             advance(task.publication, workflow)
                     while completed:
-                        yield completed.popleft()
+                        persist(*completed.popleft())
                     for publication, result in partial.values():
                         if result.parsed_ids:
-                            yield publication, result
+                            persist(publication, result)
                     raise stopped
         finally:
             self.http.cancel()
@@ -1213,18 +1251,6 @@ class CodeLinksStage(EnrichmentStage):
                 retired.add(identifier.value)
             retired.add(identifier.normalized_key)
         return (missing & retired) - retained
-
-    def _apply_results(self, results: Iterator[tuple[Publication, _PdfResult]],
-                       links_by_publication: dict[str, RepoLink]) -> dict[str, int]:
-        changed = 0
-        for pub, fetched in results:
-            try:
-                links_by_publication[pub.id] = self._save_result(pub, fetched)
-            except (_PdfInputsChanged, PreparedRowMissing, PreparedWriteRejected):
-                logger.info("code_links: inputs changed for %s", pub.id)
-                continue
-            changed += 1
-        return {"publications": changed, "repo_links": len(links_by_publication)}
 
     def _check_inputs(self, before: Publication, current: Publication | None) -> None:
         fields = ("title", "type", "abstract", "doi", "pdf_urls", "source_records",
@@ -1419,7 +1445,8 @@ class CodeLinksStage(EnrichmentStage):
             data, provenance = yield from self._request_arxiv_pdf(pub, url, {})
             pages, evidence = _extract_pdf(data)
             if target and not self.pdf_store.exists(target.cache_key):
-                yield _PdfSave(pub, target.cache_key, data, source_url=provenance, inputs_key=target.inputs_key)
+                yield _PdfSave(pub, target.cache_key, data, source_url=provenance,
+                               inputs_key=target.inputs_key, target_publication_id=target.publication_id)
                 pdf_id = target.cache_key
             else:
                 yield _PdfSave(pub, url, data)

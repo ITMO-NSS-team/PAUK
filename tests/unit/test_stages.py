@@ -39,7 +39,7 @@ from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import SubscriptionLimitError
-from pauk.storage import PreparedStore, RawStore
+from pauk.storage import PdfStore, PreparedStore, RawStore
 
 
 def _make_pdf_bytes(pages_text: list[str]) -> bytes:
@@ -85,7 +85,7 @@ class StagesTest(unittest.TestCase):
             "https://example.org/paper.pdf", retries=config.pdf_retries,
             timeout=(config.pdf_connect_timeout, config.pdf_read_timeout),
             deadline=config.pdf_download_deadline, max_wait=config.pdf_max_retry_wait, state=ANY)
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
@@ -841,11 +841,11 @@ class StagesTest(unittest.TestCase):
                     [pub] = list(prepared.read_models("publications", Publication))
                     if isinstance(responses[-1], Exception):
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)
-                        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+                        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
                         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
                     else:
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
-                        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+                        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_extracts_from_pdf_and_caches_the_download(self, http_client):
@@ -870,7 +870,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.occurrences[0].page_number, 2)
         assert link.occurrences[0].context is not None
         self.assertIn("github.com/org/repo", link.occurrences[0].context)
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), pdf_bytes)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), pdf_bytes)
         self.assertIsNotNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # Cached on disk: a forced re-run must not download again.
@@ -958,7 +958,7 @@ class StagesTest(unittest.TestCase):
         self.assertIn("403", state.error)
         links = [link for row in prepared.read_models("repo_links", RepoLink) for link in row.links]
         self.assertEqual([link.url for link in links], ["https://github.com/org/repo"])
-        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # FAILED is retried on the next run even without --force (base.needs_attempt).
@@ -986,7 +986,7 @@ class StagesTest(unittest.TestCase):
             status=ProcessingStatus.COMPLETED,
         )
         prepared.write_models("publications", publications)
-        (config.pdf_dir / "W1.pdf").unlink()
+        Path(PdfStore(self.db, config.pdf_dir).cache_identity("W1")).unlink()
         self.db.pdfs.delete_one({"_id": "W1"})
         http_client.return_value.get_bytes.side_effect = RuntimeError("temporary PDF failure")
 
