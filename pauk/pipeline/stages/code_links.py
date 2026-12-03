@@ -616,12 +616,14 @@ class _PdfInputsChanged(Exception):
 @dataclass
 class _PdfResult:
     primary: dict[str, tuple[list[str], PdfEvidence] | None] = field(default_factory=dict)
+    primary_errors: dict[str, str] = field(default_factory=dict)
+    legacy_primary_aliases: dict[str, str] = field(default_factory=dict)
+    download_errors: list[str] = field(default_factory=list)
     error: str | None = None
     parsed_ids: set[str] = field(default_factory=set)
     run_main: bool = True
     main_finalized: bool = False
     cache_write_failed: bool = False
-    missing_primary_evidence: bool = False
     superseded_ids: set[str] = field(default_factory=set)
     supplemental_text: list[list[str]] = field(default_factory=list)
     supplemental_evidence: dict[str, list[LinkOccurrence]] = field(default_factory=dict)
@@ -631,6 +633,20 @@ class _PdfResult:
         _tag_pdf_occurrences(occurrences, key)
         self.primary[key] = pages, occurrences
         self.parsed_ids.add(key)
+        self.clear_primary_error(key)
+
+    def clear_primary_error(self, key: str) -> None:
+        self.primary_errors.pop(key, None)
+        if legacy_id := self.legacy_primary_aliases.get(key):
+            self.primary_errors.pop(legacy_id, None)
+            self.superseded_ids.add(legacy_id)
+
+    @property
+    def has_primary(self) -> bool:
+        return any(document is not None for document in self.primary.values())
+
+    def missing_evidence_for(self, key: str, missing: set[str]) -> bool:
+        return key in missing or self.legacy_primary_aliases.get(key) in missing
 
     def primary_content(self) -> tuple[list[str], PdfEvidence]:
         pages, occurrences = [], []
@@ -1422,7 +1438,7 @@ class CodeLinksStage(EnrichmentStage):
             result.main_finalized = True
             return result
 
-        has_primary = bool(result.parsed_ids)
+        has_primary = result.has_primary
         result.main_finalized = not run_main or has_primary
         refresh_arxiv_text = run_main and not has_primary and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
@@ -1450,39 +1466,56 @@ class CodeLinksStage(EnrichmentStage):
                 for url, occurrences in evidence.items():
                     result.supplemental_evidence.setdefault(url, []).extend(occurrences)
 
-        if run_main and not has_primary:
+        if run_main:
             statuses = {result.arxiv_states.get(source.url, source.state).status for source in pub.arxiv_sources}
             has_text = any("\n\n".join(pages).strip() for pages in result.supplemental_text)
             has_text |= not refresh_arxiv_text and bool((pub.full_text or "").strip())
-            if ProcessingStatus.COMPLETED in statuses or (
+            arxiv_readable = ProcessingStatus.COMPLETED in statuses or (
                 ProcessingStatus.COMPLETED_EMPTY in statuses and has_text
-            ):
-                if not result.missing_primary_evidence:
-                    result.error = None
-            else:
-                yield from self._try_arxiv_crawler_fallback(pub, result)
+            )
+            yield from self._try_arxiv_crawler_fallback(pub, previous, result, arxiv_readable=arxiv_readable)
         result.main_finalized = True
         return result
 
     def _try_arxiv_crawler_fallback(
-        self, pub: Publication, result: _PdfResult,
+        self, pub: Publication, previous: RepoLink | None, result: _PdfResult, *, arxiv_readable: bool,
     ) -> Generator[_PdfTask, _PdfResponse, None]:
+        missing = self._update_primary_error(pub, previous, result, arxiv_readable=arxiv_readable)
         targets = [record for record in pub.source_records if record.doi]
         for record in targets or [None]:
             key = record.key if record else pub.id
+            required = key in result.primary_errors or result.missing_evidence_for(key, missing)
+            if result.primary.get(key) is not None or (not required and (result.has_primary or arxiv_readable)):
+                continue
             doi = record.doi if record else pub.doi
             sources = yield from self._crawler_sources(pub, doi)
             try:
                 pages, occurrences, error = yield from self._download_primary_pdf(pub, record, sources)
             except _PdfCacheWriteError as exc:
-                result.error = "; ".join(filter(None, (result.error, str(exc))))
+                result.primary_errors[key] = str(exc)
+                self._update_primary_error(pub, previous, result, arxiv_readable=arxiv_readable)
                 return
             if pages:
                 result.add_primary(key, pages, occurrences)
-                result.error = None
-                return
-            if error:
-                result.error = "; ".join(filter(None, (result.error, error)))
+            elif error and required:
+                result.primary_errors[key] = "; ".join(filter(None, (result.primary_errors.get(key), error)))
+            elif error:
+                result.download_errors.append(error)
+            missing = self._update_primary_error(pub, previous, result, arxiv_readable=arxiv_readable)
+
+    def _update_primary_error(
+        self, pub: Publication, previous: RepoLink | None, result: _PdfResult, *, arxiv_readable: bool = False,
+    ) -> set[str]:
+        missing = self._missing_pdf_ids(previous, result.parsed_ids, result.superseded_ids)
+        if pub.arxiv_sources:
+            missing.intersection_update(result.primary.keys() | set(result.legacy_primary_aliases.values()))
+        messages = list(result.primary_errors.values())
+        if missing:
+            messages.append(f"PDF evidence unavailable: {', '.join(sorted(missing))}")
+        if not (result.has_primary or arxiv_readable):
+            messages.extend(result.download_errors)
+        result.error = "; ".join(messages) or None
+        return missing
 
     def _primary_pdf_workflow(
         self, pub: Publication, previous: RepoLink | None, result: _PdfResult,
@@ -1514,7 +1547,7 @@ class CodeLinksStage(EnrichmentStage):
         seen_files = set()
         stale = set()
         superseded = result.superseded_ids
-        errors: dict[str, str] = {}
+        errors = result.primary_errors
         for key in version_ids:
             identity = self.pdf_store.cache_identity(key)
             if identity in seen_files:
@@ -1535,7 +1568,6 @@ class CodeLinksStage(EnrichmentStage):
             except Exception as exc:
                 errors[key] = f"{key}: {redact_text(exc)}"
 
-        download_errors = []
         missing = self._missing_pdf_ids(previous, result.parsed_ids)
         superseded.update(self._retired_pdf_ids(pub, inputs.keys() | version_ids.keys(), missing))
         # A previous occurrence may use a legacy key even after migration left two files.
@@ -1545,9 +1577,21 @@ class CodeLinksStage(EnrichmentStage):
                           ))
         missing.difference_update(superseded)
         records = [record for record in pub.source_records if record.pdf_urls or record.doi]
+        # A current source record can recover its missing legacy file. Keep
+        # evidence from a separate legacy file while that file still exists.
+        for record in records:
+            legacy_id = record.source_id
+            if record.source != "openalex" or legacy_id not in missing:
+                continue
+            if (not self.pdf_store.exists(legacy_id)
+                    or self.pdf_store.cache_identity(record.key) == self.pdf_store.cache_identity(legacy_id)):
+                result.legacy_primary_aliases[record.key] = legacy_id
+                if record.key in result.parsed_ids:
+                    result.clear_primary_error(record.key)
         for record in records or [None]:
             key = record.key if record else pub.id
-            if result.parsed_ids and key not in errors and key not in missing and key not in stale:
+            required = key in errors or result.missing_evidence_for(key, missing)
+            if key in result.parsed_ids or (result.has_primary and not required and key not in stale):
                 continue
             try:
                 pages, occurrences, error = yield from self._download_record(pub, record)
@@ -1557,25 +1601,15 @@ class CodeLinksStage(EnrichmentStage):
                 break
             if pages:
                 result.add_primary(key, pages, occurrences)
-                errors.pop(key, None)
-                if key != primary_id and primary_id not in missing:
+                if key != primary_id and not result.missing_evidence_for(primary_id, missing):
                     errors.pop(primary_id, None)
             elif error:
-                if key in errors or key in missing or key in stale:
+                if required or key in stale:
                     errors[key] = "; ".join(filter(None, (errors.get(key), error)))
                 else:
-                    download_errors.append(error)
+                    result.download_errors.append(error)
 
-        messages = list(errors.values())
-        missing = self._missing_pdf_ids(previous, result.parsed_ids, superseded)
-        if pub.arxiv_sources:
-            missing.intersection_update(version_ids)
-        result.missing_primary_evidence = bool(missing)
-        if missing:
-            messages.append(f"PDF evidence unavailable: {', '.join(sorted(missing))}")
-        if not result.parsed_ids:
-            messages.extend(download_errors)
-        result.error = "; ".join(messages) or None
+        self._update_primary_error(pub, previous, result)
 
     def _download_record(
         self, pub: Publication, record: PublicationSourceRecord | None,

@@ -1204,6 +1204,72 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertEqual({link.url.rsplit("/", 1)[-1] for link in row.links}, {"restored-primary", "preprint"})
 
+    def test_partial_crawler_recovery_leaves_the_other_primary_pdf_retryable(self):
+        arxiv_url = "https://arxiv.org/pdf/2601.00001"
+        article = PublicationSourceRecord(source="openalex", source_id="W1", type="article",
+                                          doi="10.1/first", pdf_urls=[self.url + "/first"])
+        version = PublicationSourceRecord(source="openalex", source_id="W2", type="preprint",
+                                          doi="10.1/second", pdf_urls=[self.url + "/second"])
+        publication = build_publication("W1", [article, version])
+        publication.arxiv_sources = [ArxivSource(url=arxiv_url)]
+        self.prepared.upsert_models("publications", [publication])
+        config = Settings(**(self.config.__dict__ | {"pdf_crawler_url": self.url + "/api"}))
+        store = PdfStore(self.db, config.pdf_dir)
+        store.save(article.key, _pdf("old-first"))
+        store.save(version.key, _pdf("old-second"))
+        with pymupdf.open() as document:
+            document.new_page()
+            store.save_source(arxiv_url, document.tobytes())
+        CodeLinksStage(self.prepared, self.raw, config).run()
+        for key in (article.key, version.key):
+            Path(store.cache_identity(key)).unlink()
+        self.prepared.modify_model("publications", publication.id, Publication,
+                                   lambda row: setattr(row, "full_text", None))
+
+        calls = []
+
+        def reprocess(*, second_available, force=False):
+            stage = CodeLinksStage(self.prepared, self.raw, config, force=force)
+            perform = stage._perform_pdf_io
+
+            def download(task):
+                if isinstance(task, _PdfRequest):
+                    request = urlsplit(task.url)
+                    if request.path in {"/first", "/second"}:
+                        calls.append(request.path)
+                        raise HttpRequestError("GET", task.url, status_code=403 if request.path == "/first" else 503)
+                    if request.path == "/api/download":
+                        doi, = parse_qs(request.query)["url"]
+                        calls.append(doi)
+                        if doi == article.doi:
+                            return _pdf("new-first")
+                        if second_available:
+                            return _pdf("new-second")
+                        raise HttpRequestError("GET", task.url, status_code=503)
+                return perform(task)
+
+            with patch.object(stage, "_perform_pdf_io", side_effect=download):
+                return stage.run()
+
+        def links():
+            row, = self.prepared.read_models("repo_links", RepoLink)
+            return {occ.pdf_id: link.url.rsplit("/", 1)[-1] for link in row.links for occ in link.occurrences}
+
+        reprocess(second_available=False, force=True)
+        saved, = self.prepared.read_models("publications", Publication)
+        state = saved.processing["code_links"]
+        self.assertEqual(state.status, ProcessingStatus.FAILED)
+        self.assertIn(version.key, state.error or "")
+        self.assertNotIn(article.key, state.error or "")
+        self.assertEqual(links(), {article.key: "new-first", version.key: "old-second"})
+
+        calls.clear()
+        self.assertEqual(reprocess(second_available=True)["publications"], 1)
+        self.assertEqual(calls, ["/second", version.doi])
+        saved, = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(links(), {article.key: "new-first", version.key: "new-second"})
+
     def test_retired_primary_text_is_rebuilt_from_a_readable_cached_preprint(self):
         arxiv_url = "https://arxiv.org/pdf/2601.00001"
         doi = "10.1/test"

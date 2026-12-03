@@ -177,6 +177,8 @@ reused. If a publication needs the crawler, has a DOI and
 publications needing the crawler share that check. On success they queue
 `GET {url}/download?url=<urlencoded doi>`. Cached PDFs and direct downloads
 can proceed while the check is pending. See [../deploy.md](../deploy.md).
+The crawler can recover an unavailable primary source even when another
+PDF was read. Recovering one source leaves the others eligible for retry.
 
 ## Download and cache
 
@@ -265,7 +267,8 @@ combined into one `CodeLink` with all occurrences.
 
 During the compatibility release, `openalex:W…` and legacy `W….pdf` may resolve
 to the same file. Reading that file once replaces earlier link evidence under
-either key. Separate files keep separate evidence.
+either key. A current source record can also replace evidence from its
+missing legacy file. Separate files keep separate evidence.
 
 ## Statuses
 

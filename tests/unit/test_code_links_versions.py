@@ -367,6 +367,32 @@ class CodeLinksVersionsTest(unittest.TestCase):
                 publication = next(self.prepared.read_models("publications", Publication))
                 self.assertEqual(publication.processing["code_links"].status, "failed" if broken_legacy else "completed")
 
+    def test_missing_legacy_pdf_is_recovered_via_its_current_source_record(self):
+        article = PublicationSourceRecord(source="openalex", source_id="W1", type="article")
+        version = PublicationSourceRecord(source="openalex", source_id="W2", type="preprint",
+                                          pdf_urls=["https://example.org/preprint.pdf"])
+        pub = build_publication("pub_1", [article, version])
+        self.prepared.upsert_models("publications", [pub])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[CodeLink(
+            url="https://github.com/org/old-legacy", occurrences=[LinkOccurrence(pdf_id="W2", page_number=1)],
+        )])])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(article.key, _make_pdf_bytes("Article https://github.com/org/article"))
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.return_value = _make_pdf_bytes("New https://github.com/org/new")
+            stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
+            self.assertEqual(stage.run()["publications"], 1)
+            http.return_value.get_bytes.assert_called_once()
+            self.assertEqual(http.return_value.get_bytes.call_args.args, (version.pdf_urls[0],))
+        [saved] = self.prepared.read_models("publications", Publication)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(saved.processing["code_links"].status, "completed")
+        self.assertEqual({link.url: [occ.pdf_id for occ in link.occurrences] for link in row.links}, {
+            "https://github.com/org/article": [article.key],
+            "https://github.com/org/new": [version.key],
+        })
+
     def test_identical_context_in_two_versions_keeps_both_provenances(self):
         self.prepared.write_models("publications", [Publication(id="W1", title="paper", merged_ids=["W2"])])
         data = _make_pdf_bytes("https://github.com/org/repo")
