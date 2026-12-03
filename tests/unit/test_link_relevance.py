@@ -11,6 +11,7 @@ import mongomock
 from pymongo.errors import PyMongoError
 
 from pauk.graph import load
+from pauk.graph.dedup import dedup_graph_repositories
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
 from pauk.ingest.aggregate import build_publication
@@ -27,9 +28,11 @@ from pauk.models import (
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.code_links import CodeLinksStage
+from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
+from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import OpenRouterClient, SubscriptionLimitError, llm_client
 from pauk.storage import PreparedStore, RawStore
 from tests.bench.mocks import RecordingNeo4jClient
@@ -908,6 +911,76 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "old"), graph.edges)
         self.assertNotIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "new"), graph.edges)
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", source_id, "W1"), graph.edges)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_a_reused_historical_address_is_discovered_before_claims_are_written(self, github):
+        self.add("W1", ["old"], completed=True)
+        current_id, moved_id = "github_org_old", "github_org_new"
+        moved = Repository(id=moved_id, name="new", url=URL + "new", github_id=1,
+                           cited_urls=[URL + "old"], merged_ids=[current_id],
+                           processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+        moved.add_curated_publication("W2")
+        self.prepared.upsert_models("repositories", [moved])
+
+        def fetch(owner, name):
+            return {"html_url": URL + name, "name": name, "owner": {"login": owner},
+                    "id": 2 if name == "old" else 1}
+
+        github.return_value.get_repository.side_effect = fetch
+        github.return_value.has_readme.return_value = True
+        config = Settings()
+        raw = RawStore(self.db, self.prepared.group)
+        selection = PreparedSelection("repositories", frozenset({moved_id}))
+        RepositoriesStage(self.prepared, raw, config, selection=selection, force=True).run()
+        [still_moved] = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(still_moved.publication_ids, ["W2"])
+
+        github.return_value.get_repository.reset_mock()
+        RepositoriesStage(self.prepared, raw, config, force=True).run()
+        self.assertIn(("org", "old"), [call.args for call in github.return_value.get_repository.call_args_list])
+        self.assertEqual(DedupStage(self.prepared, raw, config)._dedup_repositories(), {})
+        repositories = {repo.id: repo for repo in self.prepared.read_models("repositories", Repository)}
+        self.assertEqual(repositories[current_id].github_id, 2)
+        self.assertEqual(repositories[current_id].automatic_publication_ids, ["W1"])
+        self.assertEqual(repositories[moved_id].github_id, 1)
+        self.assertEqual(repositories[moved_id].publication_ids, ["W2"])
+
+        graph = RecordingNeo4jClient()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(config, self.db, self.prepared.group)
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "old"), graph.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", current_id, "W1"), graph.edges)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", moved_id, "W1"), graph.edges)
+        self.assertEqual(dedup_graph_repositories(graph), (0, []))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_unavailable_historical_address_is_retried_without_claiming_the_previous_owner(self, github):
+        self.add("W1", ["old"], completed=True)
+        moved_id = "github_org_new"
+        moved = Repository(id=moved_id, name="new", url=URL + "new", github_id=1,
+                           cited_urls=[URL + "old"],
+                           processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+        self.prepared.upsert_models("repositories", [moved])
+        github.return_value.get_repository.side_effect = HttpRequestError("GET", URL + "old", status_code=503)
+        github.return_value.has_readme.return_value = True
+        raw = RawStore(self.db, self.prepared.group)
+        stage = RepositoriesStage(self.prepared, raw)
+        stage.run()
+        [repo] = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(repo.publication_ids, [])
+        self.assertEqual(self.row().links[0].availability, "failed")
+
+        github.return_value.get_repository.side_effect = None
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "new", "name": "new", "owner": {"login": "org"}, "id": 1,
+        }
+        stage.run()
+        [repo] = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(repo.automatic_publication_ids, ["W1"])
+        self.assertEqual(self.row().links[0].availability, "available")
+        stage.run()
+        self.assertEqual([call.args for call in github.return_value.get_repository.call_args_list],
+                         [("org", "old"), ("org", "old")])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_publish_waits_to_remove_mentions_until_reassessment_finishes(self, github):

@@ -30,9 +30,11 @@ from pauk.models import (
 )
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.relations import Contribution
+from pauk.models.repository import relevance_title_key
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.stages.author_names import RussianNamesCatalog
 from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _paired_persons
+from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.bench.mocks import RecordingNeo4jClient
@@ -615,6 +617,9 @@ class PublicationDedupTest(unittest.TestCase):
         newer.code_url = (
             '["https://github.com/org/repo", "https://github.com/org/other"]'
         )
+        for row in (older, newer):
+            row.processing["link_relevance"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+        title_key = relevance_title_key(older.title)
 
         _, publications = self.run_stage(
             [older, newer],
@@ -625,7 +630,7 @@ class PublicationDedupTest(unittest.TestCase):
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Preprint context", page_number=2)],
                     llm_confidence=0.7,
-                    llm_title_key="preprint-title",
+                    llm_title_key=title_key,
                 )]),
                 RepoLink(publication_id="W2", links=[CodeLink(
                     url="https://github.com/org/repo",
@@ -633,14 +638,16 @@ class PublicationDedupTest(unittest.TestCase):
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Journal context", page_number=5)],
                     llm_confidence=0.9,
-                    llm_title_key="journal-title",
+                    llm_title_key=title_key,
                 )]),
             ],
         )
 
         (links,) = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual(len(links.links), 1)
-        self.assertEqual(links.links[0].llm_title_key, "journal-title")
+        self.assertEqual(links.links[0].classification_status, ClassificationStatus.PENDING)
+        self.assertIsNone(links.links[0].llm_title_key)
+        self.assertEqual(publications["W2"].processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertEqual(
             [occurrence.context for occurrence in links.links[0].occurrences],
             ["Preprint context", "Journal context"],
@@ -649,6 +656,40 @@ class PublicationDedupTest(unittest.TestCase):
             "https://github.com/org/repo",
             "https://github.com/org/other",
         ])
+        with patch("pauk.pipeline.stages.link_relevance.llm_client") as llm:
+            llm.return_value.model = "test-model"
+            llm.return_value.last_usage = llm.return_value.last_response = None
+            llm.return_value.chat_json.return_value = {"is_authors_artifact": True, "confidence": 0.9}
+            config = Settings(data_dir=self.config.data_dir, openrouter_api_key="test-key",
+                              link_relevance_provider="openrouter")
+            stage = LinkRelevanceStage(self.prepared, self.raw, config)
+            self.assertEqual(stage.run(), {"publications": 1})
+            llm.return_value.chat_json.assert_called_once()
+            prompt = llm.return_value.chat_json.call_args.args[0]
+            self.assertIn("Preprint context", prompt)
+            self.assertIn("Journal context", prompt)
+            self.assertEqual(stage.run(), {"publications": 0})
+
+    def test_merge_keeps_the_verdict_that_covers_all_occurrences(self):
+        context = LinkOccurrence(context="Shared context")
+        additional = LinkOccurrence(context="Only in the journal")
+        url = "https://github.com/org/repo"
+        works = [publication(key, "One work", doi="10.1/x") for key in ("W1", "W2")]
+        self.run_stage(works, repo_links=[
+            RepoLink(publication_id="W1", links=[CodeLink(
+                url=url, is_relevant=True, classification_status=ClassificationStatus.CLASSIFIED,
+                occurrences=[context], llm_confidence=0.99,
+            )]),
+            RepoLink(publication_id="W2", links=[CodeLink(
+                url=url, is_relevant=True, classification_status=ClassificationStatus.CLASSIFIED,
+                occurrences=[context, additional], llm_confidence=0.8,
+            )]),
+        ])
+        [links] = self.prepared.read_models("repo_links", RepoLink)
+        [merged] = links.links
+        self.assertEqual(merged.occurrences, [context, additional])
+        self.assertEqual(merged.classification_status, ClassificationStatus.CLASSIFIED)
+        self.assertEqual(merged.llm_confidence, 0.8)
 
     def test_conflicting_version_verdicts_are_retried_without_losing_last_claim(self):
         older = publication("W1", "One work", doi="10.1/x", day="2026-01-01")

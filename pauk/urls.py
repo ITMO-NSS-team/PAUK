@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
 from urllib.parse import urlparse, urlunparse
 
 
@@ -39,6 +39,21 @@ def github_repo_id(url: str | None) -> str | None:
     if url and (parts := github_owner_name(normalize_repo_url(url))):
         return f"github_{parts[0]}_{parts[1]}"
     return None
+
+
+def repository_merge_groups(
+    candidates: Iterable[Iterable[str]], github_ids: Mapping[str, int | None],
+) -> Iterator[list[str]]:
+    """Keep distinct GitHub IDs separate, even through a row with an unknown ID."""
+    for members in candidates:
+        by_github_id: dict[int | None, list[str]] = defaultdict(list)
+        for member in members:
+            by_github_id[github_ids[member]].append(member)
+        known = [group for github_id, group in by_github_id.items() if github_id is not None]
+        if len(known) < 2:
+            yield [member for group in by_github_id.values() for member in group]
+        else:
+            yield from (group for group in known if len(group) > 1)
 
 
 class RepositoryLookup:

@@ -26,6 +26,11 @@ the metadata and claim changes to the current MongoDB row, preserving updates
 made while GitHub was responding. Repeated citations share a metadata lookup,
 including under `--force`.
 
+New citations to a historical address and forced refreshes check that address
+on GitHub. If it now belongs to a different repository, the returned GitHub ID
+and current URL are used for that citation. If the check fails, the stage keeps
+existing claims and retries the address on a later run.
+
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage
 checks the REST README endpoint. Runs without a token use REST throughout.
