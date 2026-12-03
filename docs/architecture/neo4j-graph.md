@@ -42,13 +42,15 @@ reporting the file, physical line, ID and reason. A repository update may omit
 `name` only if the exact matched node already has a valid name; this check and
 the update share a write transaction. Explicit invalid names reject the whole
 row, including updates addressed through a repository's secondary label.
-Ambiguous label/ID matches are rejected. Consecutive CSV nodes with identical
-labels and an explicit nonblank string name are written in input order in a
-batch. If a constraint or ambiguous match rolls back that batch, its rows are
-retried individually for diagnostics. Partial updates check the matched node
-in the write transaction. Relationship batches check both endpoints for
-each input row in the same transaction as their writes; missing or ambiguous
-endpoints are reported on that row.
+Ambiguous label/ID matches are rejected. Consecutive nodes with identical
+labels are written in input order in a batch, including publications with
+only a title. Each row is checked against the actual node labels and the
+repository name after applying that row. A rejected batch is rolled back
+and replayed row by row to report the offending lines.
+Relationship batches check both endpoints in the transaction that writes them.
+Within one CSV file, repeated AUTHORED rows for the same two nodes combine
+the corresponding-author flag and institutional evidence across batches and
+different endpoint labels. A later file can correct the flag.
 Correct rows and subsequent files continue; the final report counts loaded
 and skipped node/relationship rows, including edges with missing endpoints.
 Uniqueness conflicts reject only the affected node row; database failures

@@ -11,7 +11,7 @@ from pathlib import Path
 from neo4j.exceptions import ConstraintError
 
 from .client import CHUNK_SIZE, Neo4jClient
-from .validation import CsvNodeError, usable_repository_name
+from .validation import CsvNodeError
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +79,7 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
                         report: CsvImportReport | None = None) -> CsvImportReport:
     """Skip malformed rows; preserve omitted properties on valid partial updates.
 
-    Rows with usable names can be written together. Other updates check
-    the actual labels to protect repositories matched by a secondary label.
+    Ordered batches check the resulting name of each actual repository.
     Database failures propagate: an unavailable graph is not a malformed row.
     """
     if batch_size < 1:
@@ -129,11 +128,7 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
             if labels != batch_labels or len(batch) == batch_size:
                 flush()
                 batch_labels = labels
-            if usable_repository_name(properties.get("name")):
-                batch.append((line, node_id, properties))
-            else:
-                flush()
-                write_one(labels, line, node_id, properties)
+            batch.append((line, node_id, properties))
         flush()
     return report
 
@@ -146,6 +141,7 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
     report = report if report is not None else CsvImportReport()
     batches_by_rel = defaultdict(list)
     last_key_by_type = {}
+    authorship_evidence = {}
 
     def flush(key):
         batch = batches_by_rel[key]
@@ -153,7 +149,9 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
             return
         src_label, tgt_label, rel_type = key
         statuses = client.upsert_csv_relationships_batch(
-            src_label, tgt_label, rel_type, [item for _, item in batch])
+            src_label, tgt_label, rel_type, [item for _, item in batch],
+            authorship_evidence=authorship_evidence if rel_type == "AUTHORED" else None,
+        )
         if len(statuses) != len(batch):
             raise RuntimeError("CSV relationship result has the wrong row count")
         for (line, (src_id, tgt_id, _)), status in zip(batch, statuses, strict=True):

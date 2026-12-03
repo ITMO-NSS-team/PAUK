@@ -33,6 +33,8 @@ export async function loadGraphData(url: string): Promise<GraphData> {
 
   const data = (await response.json()) as GraphData;
   if (import.meta.env.DEV) assertGraphData(data);
+  // Older caches can contain non-string repository labels.
+  for (const repo of data.repos) repo.label = nodeLabel(repo, "ru");
   return data;
 }
 

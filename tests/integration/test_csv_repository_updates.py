@@ -6,9 +6,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pauk.graph.client import Neo4jClient
-from pauk.graph.csv_loader import load_csv_dir
+from pauk.graph.csv_loader import load_csv_dir, load_relationships_from_csv
 from pauk.graph.schema import create_constraints
 
 try:
@@ -39,6 +40,44 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
     def setUp(self):
         with self.client.driver.session() as session:
             session.run("MATCH (n) DETACH DELETE n").consume()
+
+    def test_publications_without_names_use_one_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "works_nodes.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["id", "labels", "properties"])
+                writer.writerows((f"W{i}", "Publication", '{"title":"Paper"}') for i in range(250))
+            with patch.object(self.client, "upsert_nodes_batch", wraps=self.client.upsert_nodes_batch) as batch:
+                report = load_csv_dir(self.client, path.parent)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (250, 0))
+        batch.assert_called_once()
+        with self.client.driver.session() as session:
+            count = session.run("MATCH (:Publication {title: 'Paper'}) RETURN count(*) AS n").single()["n"]
+        self.assertEqual(count, 250)
+
+    def test_invalid_partial_row_cannot_borrow_a_later_name_from_the_same_batch(self):
+        self.client.upsert_nodes_batch("Repository:Reviewed", [("old", {"description": "Original"})])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reviewed_nodes.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["id", "labels", "properties"])
+                writer.writerows([
+                    ("old", "Reviewed", '{"summary":"Reject before repair"}'),
+                    ("old", "Reviewed", '{"name":"Fixed"}'),
+                    ("old", "Reviewed", '{"description":"Updated"}'),
+                    ("other", "Reviewed", '{"name":false}'),
+                    ("old", "Reviewed", '{"name":null,"marker":"Reject explicit clear"}'),
+                ])
+            report = load_csv_dir(self.client, path.parent)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (3, 2))
+        self.assertEqual([(issue["line"], issue["id"]) for issue in report.issues], [(2, "old"), (6, "old")])
+        stored = self.client.fetch_node_properties("Repository", "old")
+        self.assertEqual((stored["name"], stored["description"]), ("Fixed", "Updated"))
+        self.assertNotIn("summary", stored)
+        self.assertNotIn("marker", stored)
+        self.assertIs(self.client.fetch_node_properties("Reviewed", "other")["name"], False)
 
     def test_partial_update_preserves_name_other_fields_and_relationships(self):
         self.client.upsert_nodes_batch("Repository:Reviewed", [("R1", {
@@ -217,6 +256,56 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         self.assertEqual((report.issues[0]["line"], report.issues[0]["id"]), (2, "R1"))
         self.assertEqual(self.client.fetch_node_properties("Repository", "R1")["name"], "Before")
         self.assertEqual(self.client.fetch_node_properties("Repository", "R2")["name"], "Valid")
+
+    def test_authorship_aggregation_survives_label_and_batch_boundaries(self):
+        self.client.upsert_nodes_batch("Person:Reviewed:Shared", [("P1", {})])
+        self.client.upsert_nodes_batch("External:Shared", [("P1", {})])
+        self.client.upsert_nodes_batch("Person:External", [("P2", {})])
+        self.client.upsert_nodes_batch("Publication:Paper", [("W1", {})])
+        fields = ["start_id", "end_id", "src_label", "tgt_label", "type", "properties"]
+
+        def row(source, labels, target_labels, **properties):
+            return source, "W1", labels, target_labels, "AUTHORED", json.dumps(properties)
+
+        def read_edges():
+            with self.client.driver.session() as session:
+                return session.run("""
+                    MATCH (p)-[r:AUTHORED]->(:Publication)
+                    RETURN p:Reviewed AS reviewed, p.id, r.is_corresponding, r.position,
+                           r.institution_rors, r.institution_source_person_id
+                    ORDER BY reviewed, p.id
+                """).values()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "authors.csv"
+            for batch_size in (1, 2, 2000):
+                with self.subTest(batch_size=batch_size):
+                    with path.open("w", encoding="utf-8", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(fields)
+                        writer.writerows([
+                            row("P1", "Person:Reviewed", "Publication", is_corresponding=True,
+                                position=1, institution_rors=["r1"], institution_source_person_id="one"),
+                            row("P2", "Person:External", "Publication", is_corresponding=False),
+                            row("P1", "External", "Paper", is_corresponding=False),
+                            row("P1", "Shared", "Paper", is_corresponding=True, institution_rors=["untrusted"]),
+                            row("P1", "Reviewed", "Paper", is_corresponding=False,
+                                position=3, institution_rors=["r2"], institution_source_person_id="two"),
+                        ])
+                    report = load_relationships_from_csv(self.client, str(path), batch_size)
+                    self.assertEqual((report.relationships_loaded, report.relationships_skipped), (4, 1))
+                    self.assertEqual(report.issues[0]["reason"], "ambiguous endpoints")
+                    self.assertEqual(read_edges(), [
+                        [False, "P1", False, None, None, None], [False, "P2", False, None, None, None],
+                        [True, "P1", True, 3, ["r1", "r2"], None],
+                    ])
+                    with path.open("w", encoding="utf-8", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(fields)
+                        writer.writerow(row("P1", "Reviewed", "Paper", is_corresponding=False,
+                                            position=4, institution_rors=["corrected"]))
+                    load_relationships_from_csv(self.client, str(path), batch_size)
+                    self.assertEqual(read_edges()[-1], [True, "P1", False, 4, ["corrected"], None])
 
     def test_interleaved_authored_rows_combine_and_later_file_can_correct(self):
         self.client.upsert_nodes_batch("Person:Reviewed", [("P1", {})])

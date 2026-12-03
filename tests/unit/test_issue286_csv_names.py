@@ -26,15 +26,23 @@ class MemoryGraph:
                     (wanted, node_id))
 
     def upsert_nodes_batch(self, labels, rows, *, csv_ordered=False):
-        for node_id, props in rows:
-            stored = self.nodes.setdefault(self.key(labels, node_id), {"id": node_id})
-            for name, value in props.items():
-                if name in ("id", "created_at", "updated_at"):
-                    continue
-                if value is None:
-                    stored.pop(name, None)
-                else:
-                    stored[name] = deepcopy(value)
+        before = deepcopy(self.nodes) if csv_ordered else None
+        try:
+            for node_id, props in rows:
+                key = self.key(labels, node_id)
+                stored = self.nodes.setdefault(key, {"id": node_id})
+                if csv_ordered and "Repository" in key[0]:
+                    validate_repository_name(props.get("name", stored.get("name")))
+                for name, value in props.items():
+                    if name in ("id", "created_at", "updated_at"):
+                        continue
+                    if value is None:
+                        stored.pop(name, None)
+                    else:
+                        stored[name] = deepcopy(value)
+        except CsvNodeError:
+            self.nodes = before
+            raise
 
     def upsert_csv_node(self, labels, node_id, props):
         key = self.key(labels, node_id)
@@ -60,7 +68,7 @@ class MemoryGraph:
             self.edges.setdefault(key, {}).update(props)
         return count
 
-    def upsert_csv_relationships_batch(self, src_label, tgt_label, rel_type, rows):
+    def upsert_csv_relationships_batch(self, src_label, tgt_label, rel_type, rows, *, authorship_evidence=None):
         statuses = []
         accepted = []
         for source, target, props in rows:
@@ -318,7 +326,7 @@ class CsvRepositoryNamesTest(unittest.TestCase):
         with patch.object(self.client, "upsert_nodes_batch", wraps=self.client.upsert_nodes_batch) as writes:
             report = load_nodes_from_csv(self.client, str(path), batch_size=2)
         self.assertEqual((report.nodes_loaded, report.nodes_skipped), (6, 0))
-        self.assertEqual([len(call.args[1]) for call in writes.call_args_list], [2, 1, 1, 2])
+        self.assertEqual([len(call.args[1]) for call in writes.call_args_list], [2, 2, 2])
         self.assertEqual(self.client.node("R1"), {"id": "R1", "name": "Last", "description": "Later"})
 
     def test_batch_conflict_replays_in_order_but_connection_errors_propagate(self):
