@@ -290,14 +290,14 @@ async def cancel(request: Request, user: Admin, db: Db, _: CsrfChecked):
     """Ask a run to stop.
 
     A queued job is cancelled outright; a running one is only asked, and the
-    worker checks between steps. A publish has no inner steps and runs to the end.
+    worker checks at safe points. A handler can finish before another check.
     """
     form = await request.form()
     job_id = str(form.get("job_id", "")).strip()
     if not store.request_cancel(db, job_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND,
                             "задача уже закончилась или её нет")
-    logger.info("%s cancelled job %s", user.actor, job_id)
+    logger.info("%s requested cancellation for job %s", user.actor, job_id)
     return RedirectResponse("/jobs", status_code=status.HTTP_303_SEE_OTHER)
 
 

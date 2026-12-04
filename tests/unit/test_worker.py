@@ -662,7 +662,7 @@ class CancelBetweenStepsTest(unittest.TestCase):
         self.assertEqual(seen, ["один"])
         self.assertEqual(settled.state, JobState.CANCELLED)
 
-    def test_cancel_after_last_report_wins_before_successful_finalization(self):
+    def test_success_after_last_report_keeps_result_despite_cancel(self):
         accepted = []
 
         def step(config, db, payload, stop, report):
@@ -673,9 +673,9 @@ class CancelBetweenStepsTest(unittest.TestCase):
         with patch.object(store, "progress", wraps=store.progress) as progress:
             settled = self.run_with(step)
         self.assertEqual(accepted, [True])
-        self.assertEqual(settled.state, JobState.CANCELLED)
-        self.assertTrue(settled.cancel_requested)
-        self.assertFalse(settled.result)
+        self.assertEqual(settled.state, JobState.DONE)
+        self.assertFalse(settled.cancel_requested)
+        self.assertEqual(settled.result, {"rows": 2})
         self.assertEqual(settled.progress["done"], 2)
         progress.assert_called_once()
 
@@ -702,17 +702,58 @@ class CancelBetweenStepsTest(unittest.TestCase):
                 with patch.object(Collection, "update_one", interleave):
                     job = self.run_with(lambda *_: {"rows": 2})
                 self.assertEqual(accepted, [cancel_first])
-                self.assertEqual(job.state, JobState.CANCELLED if cancel_first else JobState.DONE)
-                self.assertEqual(job.cancel_requested, cancel_first)
-                self.assertEqual(bool(job.result), not cancel_first)
+                self.assertEqual(job.state, JobState.DONE)
+                self.assertFalse(job.cancel_requested)
+                self.assertEqual(job.result, {"rows": 2})
+
+    def test_map_done_keeps_result_after_cancel_during_rebuild(self):
+        created = store.enqueue(self.db, JobKind.MAP, {"seed": 42})
+
+        def rebuild(config, db, seed):
+            self.assertTrue(store.request_cancel(db, created.id))
+            return {"map_authors": 17}
+
+        with patch("pauk.gui.rebuild.rebuild_map", side_effect=rebuild) as write:
+            self.assertTrue(self.worker.run_once())
+        write.assert_called_once()
+        settled = store.read(self.db, created.id)
+        self.assertEqual(settled.state, JobState.DONE)
+        self.assertEqual(settled.result, {"map_authors": 17})
+        self.assertFalse(settled.cancel_requested)
+
+    def test_collect_stops_at_next_callback_even_if_progress_is_unchanged(self):
+        created = store.enqueue(self.db, JobKind.COLLECT, {"group": "sample", "work_id": "W1"})
+        seen = []
+
+        def collect(selector, on_stage, source):
+            on_stage("repositories", 1, 2)
+            seen.append("first")
+            self.assertTrue(store.request_cancel(self.db, created.id))
+            on_stage("repositories", 1, 2)
+            seen.append("second")
+            return {"repositories": 2}
+
+        with (patch("pauk.sources.llm.check_providers"),
+              patch("pauk.pipeline.runner.PipelineRunner.run", side_effect=collect),
+              patch.object(store, "progress", wraps=store.progress) as progress):
+            self.assertTrue(self.worker.run_once())
+        settled = store.read(self.db, created.id)
+        self.assertEqual(seen, ["first"])
+        self.assertEqual(settled.state, JobState.CANCELLED)
+        self.assertTrue(settled.cancel_requested)
+        self.assertFalse(settled.result)
+        progress.assert_called_once()
 
     def test_cancel_after_successful_finalization_is_too_late(self):
-        settled = self.run_with(lambda *_: {"rows": 2})
+        created = store.enqueue(self.db, JobKind.MAP, {"seed": 42})
+        with patch("pauk.gui.rebuild.rebuild_map", return_value={"map_authors": 17}):
+            self.assertTrue(self.worker.run_once())
+        settled = store.read(self.db, created.id)
         self.assertFalse(store.request_cancel(self.db, settled.id))
         settled = store.read(self.db, settled.id)
         self.assertEqual(settled.state, JobState.DONE)
         self.assertFalse(settled.cancel_requested)
-        self.assertEqual(settled.result, {"rows": 2})
+        self.assertEqual(settled.result, {"map_authors": 17})
 
     def test_a_failure_is_retained_when_a_late_cancel_was_accepted(self):
         accepted = []

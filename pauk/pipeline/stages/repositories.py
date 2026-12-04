@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
@@ -10,7 +11,12 @@ from pauk.sources.github import GitHubClient
 
 from .base import EnrichmentStage
 
+logger = logging.getLogger(__name__)
 GITHUB_HOSTS = {"github.com", "www.github.com"}
+
+class RepositoryIdentityConflict(ValueError):
+    """A fetched repository cannot safely use an existing key."""
+
 
 def _payload_date(value: str | None) -> date | None:
     """GitHub timestamps are ISO-8601 with a `Z` and a time, which we don't keep."""
@@ -48,15 +54,20 @@ def _url_repo_id(url: str | None) -> str | None:
 def _fold_into(winner: Repository, loser: Repository) -> None:
     """Fold one row of a repository into another row of the same repository.
 
-    Keep citation provenance and processing history with the surviving row.
-    Fetched metadata comes from the winner.
+    Fetched metadata comes from the winner and accumulated links survive.
     """
+    if winner.github_id is not None and loser.github_id is not None and winner.github_id != loser.github_id:
+        raise RepositoryIdentityConflict(f"Conflicting GitHub IDs for {winner.id} and {loser.id}")
+    if winner.github_id is None:
+        winner.github_id = loser.github_id
     winner.publication_ids = list(dict.fromkeys([
         *winner.publication_ids, *loser.publication_ids,
     ]))
     winner.cited_urls = list(dict.fromkeys([
         *winner.cited_urls, *loser.cited_urls,
     ]))
+    winner.contributors = list(dict.fromkeys([*winner.contributors, *loser.contributors]))
+    winner.department_ids = list(dict.fromkeys([*winner.department_ids, *loser.department_ids]))
     for stage, state in loser.processing.items():
         kept = winner.processing.setdefault(stage, state)
         kept.attempts = max(kept.attempts, state.attempts)
@@ -89,23 +100,36 @@ class RepositoriesStage(EnrichmentStage):
     def _enrich_repository(self, client: GitHubClient, repo: Repository, owner: str,
                            name: str, source_url: str, profiles: dict[str, GitHubProfile],
                            state: ProcessingState | None,
-                           fetched_orgs: set[str]) -> tuple[str, str | None]:
+                           pending_orgs: set[str]) -> tuple[str, str | None]:
         """One repository's metadata, README status and owner profile stub.
 
         The people behind it are collected by repo_people.py.
 
         `source_url` is the URL the repository was reached by (the cited one
         when a publication led here). It is what the raw store records and the
-        fallback when the payload carries no html_url. `fetched_orgs` is the
-        run's set of organizations already looked up, keeping the owner-profile
-        call to one per organization.
+        fallback when the payload carries no html_url. Checking a retired URL
+        for a completed row counts as a metadata lookup but does not refresh it.
         """
         fetched = False
+        current_url_id = _url_repo_id(repo.url)
+        verification_only = not self.needs_attempt(state)
+        historical_key = verification_only or (
+            current_url_id is not None and current_url_id != _url_repo_id(source_url)
+        )
         try:
             payload = client.get_repository(owner, name)
             github_id = payload.get("id")
             if repo.github_id is not None and github_id is not None and repo.github_id != github_id:
-                raise ValueError(f"GitHub URL now identifies repository {github_id}, expected {repo.github_id}")
+                raise RepositoryIdentityConflict(f"Repository {source_url} has a different GitHub ID")
+            if historical_key and (
+                github_id is None or (
+                    repo.github_id is None and _url_repo_id(payload.get("html_url")) != current_url_id
+                )
+            ):
+                raise RepositoryIdentityConflict(f"Could not verify the repository for {source_url}")
+            if verification_only:
+                self._queue_unfilled_organization(repo, profiles, pending_orgs)
+                return "available", None
             fetched = True
             self.raw.append("github", payload, {"repository": source_url})
             repo.url = payload.get("html_url") or source_url
@@ -144,23 +168,8 @@ class RepositoriesStage(EnrichmentStage):
                 # serves explicit nulls, which .get(key, "") passes on.
                 known.html_url = owner_data.get("html_url") or known.html_url
                 known.type = (owner_data.get("type") or "").lower() or known.type
-                # The people stage skips organizations, so the stub above would be
-                # all their profile gets, leaving social_graph nothing to
-                # recognise an ITMO lab by. One call per organization fills it.
-                if known.type == "organization" and profile_id not in fetched_orgs:
-                    fetched_orgs.add(profile_id)
-                    try:
-                        org = client.get_user(repo.owner_login)
-                    except Exception:
-                        org = {}
-                    self.raw.append("github_user", org, {"login": repo.owner_login})
-                    known.profile_fetched = known.profile_fetched or bool(org)
-                    # Organizations carry `description`; users carry `bio`.
-                    known.name = org.get("name") or known.name
-                    known.description = (org.get("description") or org.get("bio")
-                                         or known.description)
-                    known.location = org.get("location") or known.location
-                    known.company = org.get("company") or known.company
+                if known.type == "organization":
+                    pending_orgs.add(profile_id)
             repo.processing[self.name] = ProcessingState(
                 status=ProcessingStatus.COMPLETED,
                 attempts=(state.attempts if state else 0) + 1,
@@ -168,7 +177,11 @@ class RepositoriesStage(EnrichmentStage):
                 result_count=1,
             )
             return "available", None
+        except RepositoryIdentityConflict:
+            raise
         except Exception as exc:
+            if historical_key and not fetched:
+                raise RepositoryIdentityConflict(f"Could not check the retired key {source_url}") from exc
             repo.processing[self.name] = ProcessingState(
                 status=ProcessingStatus.FAILED,
                 attempts=(state.attempts if state else 0) + 1,
@@ -181,45 +194,112 @@ class RepositoriesStage(EnrichmentStage):
             status = "not_found" if isinstance(exc, HttpRequestError) and exc.status_code == 404 else "failed"
             return status, redact_text(exc)
 
-    def _fold_known_repositories(self, repositories: dict[str, Repository]) -> None:
-        """Group saved rows by GitHub ID, or by current URL without conflicting IDs."""
-        by_github_id: dict[int, list[Repository]] = defaultdict(list)
-        for repo in repositories.values():
-            if repo.github_id is not None and self.in_scope("repositories", repo.id):
-                by_github_id[repo.github_id].append(repo)
-        for group in by_github_id.values():
-            if len(group) > 1:
-                self._fold_duplicates(group, repositories)
+    @staticmethod
+    def _queue_unfilled_organization(repo: Repository, profiles: dict[str, GitHubProfile],
+                                     pending_orgs: set[str]) -> None:
+        if repo.owner_login:
+            profile_id = f"github_{repo.owner_login.lower()}"
+            profile = profiles.get(profile_id)
+            if profile and (profile.type or "").casefold() == "organization" and not profile.profile_fetched:
+                pending_orgs.add(profile_id)
 
-        by_url: dict[str, list[Repository]] = defaultdict(list)
+    def _refresh_organizations(self, client: GitHubClient, profiles: dict[str, GitHubProfile],
+                               pending_orgs: set[str]) -> None:
+        pending = {profiles[key].login.lower(): profiles[key] for key in sorted(pending_orgs)}
+        if not pending:
+            return
+        for login, org in client.get_users(pending).items():
+            profile = pending[login]
+            if isinstance(org, HttpRequestError):
+                logger.warning("repositories: could not fetch GitHub organization %s: %s", login, org)
+                continue
+            self.raw.append("github_user", org, {"login": profile.login})
+            profile.name = org.get("name") or profile.name
+            profile.description = org.get("description") or org.get("bio") or profile.description
+            profile.location = org.get("location") or profile.location
+            profile.company = org.get("company") or profile.company
+            profile.profile_fetched = True
+
+    def _needs_repository_attempt(self, url_id: str, repo: Repository | None) -> bool:
+        return (repo is None or _url_repo_id(repo.url) != url_id
+                or self.needs_attempt(repo.processing.get(self.name)))
+
+    def _completed_retired_keys(self, repositories: dict[str, Repository]) -> dict[str, Repository]:
+        """Find candidates to verify after re-keying; a retired key alone proves nothing."""
+        active = repositories.keys() | {_url_repo_id(repo.url) for repo in repositories.values()}
+        claims: dict[str, list[Repository]] = defaultdict(list)
+        for repo in repositories.values():
+            for key in set(repo.merged_ids) - active:
+                claims[key].append(repo)
+        retired = {}
+        for key, candidates in claims.items():
+            if len(candidates) != 1:
+                continue
+            repo, = candidates
+            if (repo.github_id is not None and self.in_scope("repositories", repo.id)
+                    and not self.needs_attempt(repo.processing.get(self.name))):
+                retired[key] = repo
+        return retired
+
+    def _pending_repository_urls(
+        self, rows: list[RepoLink], repositories: dict[str, Repository],
+        unlinked: dict[str, list[Repository]], retired: dict[str, Repository],
+    ) -> dict[str, str]:
+        """Plan metadata attempts once, before requests can change stored URLs."""
+        identities_by_url: dict[str, set[int]] = defaultdict(set)
+        for repo in repositories.values():
+            if repo.github_id is not None and (url_id := _url_repo_id(repo.url)):
+                identities_by_url[url_id].add(repo.github_id)
+        pending: dict[str, str] = {}
+        covered: set[str] = set()
+        for row in rows:
+            if not self._row_in_scope(row):
+                continue
+            for link in row.links:
+                url_id = _url_repo_id(link.url)
+                if url_id is None or url_id in covered or not self.in_scope("repositories", url_id):
+                    continue
+                if len(identities_by_url[url_id]) > 1:
+                    raise RepositoryIdentityConflict(f"URL {link.url} has multiple GitHub IDs")
+                repo = repositories.get(url_id) or retired.get(url_id)
+                if self._needs_repository_attempt(url_id, repo):
+                    pending[url_id] = link.url.rstrip("/")
+                    covered.add(url_id)
+                    if repo is not None and (stored_url_id := _url_repo_id(repo.url)):
+                        covered.add(stored_url_id)
+        for url_id, group in sorted(unlinked.items()):
+            if len(identities_by_url[url_id]) > 1:
+                raise RepositoryIdentityConflict(f"URL {group[0].url} has multiple GitHub IDs")
+            if url_id not in covered:
+                pending[url_id] = group[0].url
+        return pending
+
+    def _unlinked_repositories(
+        self, repositories: dict[str, Repository],
+    ) -> dict[str, list[Repository]]:
+        """Rows still needing an attempt, grouped by the id their own URL gives.
+
+        A curated import writes the Repository row with no link behind it, so a
+        work list built only from repo_links cannot reach it.
+
+        Keyed by the URL-derived id, not `repo.id`, because those differ once a
+        row has been re-keyed to its canonical identity; without a shared key a
+        forced run would fetch such a row twice.
+
+        A key can hold more than one row (a curated import brings its own id and
+        the link pass derives another for the same owner/name). They are grouped
+        rather than overwritten: `run()` fetches the group once and folds the
+        rest in. Overwriting would starve the same row on every run.
+        """
+        found: dict[str, list[Repository]] = defaultdict(list)
         for repo in repositories.values():
             url_id = _url_repo_id(repo.url)
-            if url_id is not None and self.in_scope("repositories", repo.id):
-                by_url[url_id].append(repo)
-        for group in by_url.values():
-            ids = {repo.github_id for repo in group if repo.github_id is not None}
-            if len(group) > 1 and len(ids) <= 1:
-                self._fold_duplicates(group, repositories)
-
-    @staticmethod
-    def _known_aliases(repositories: dict[str, Repository]) -> dict[str, Repository]:
-        """Prefer current URLs to historical claims and leave ties unresolved."""
-        claims: dict[str, list[tuple[int, Repository]]] = defaultdict(list)
-        for repo in repositories.values():
-            if url_id := _url_repo_id(repo.url):
-                claims[url_id].append((0, repo))
-            for key in {repo.id, _canonical_repo_id(repo)}:
-                claims[key].append((1, repo))
-            for key in {*repo.merged_ids, *(_url_repo_id(url) for url in repo.cited_urls)} - {None}:
-                claims[key].append((2, repo))
-
-        aliases = {}
-        for key, candidates in claims.items():
-            strongest = min(priority for priority, _ in candidates)
-            matches = {repo.id: repo for priority, repo in candidates if priority == strongest}
-            if len(matches) == 1:
-                aliases[key] = next(iter(matches.values()))
-        return aliases
+            if url_id is None or not self.in_scope("repositories", repo.id):
+                continue
+            if not self.needs_attempt(repo.processing.get(self.name)):
+                continue
+            found[url_id].append(repo)
+        return dict(found)
 
     def _fold_duplicates(self, rows: list[Repository],
                          repositories: dict[str, Repository]) -> Repository:
@@ -231,21 +311,17 @@ class RepositoriesStage(EnrichmentStage):
         id, so the winner is independent of read order. Losers leave their id
         in `merged_ids` so the graph loader can resolve links pointing at them.
         """
-        def rank(repo: Repository) -> tuple[bool, bool, bool, int, str]:
-            state = repo.processing.get(self.name)
-            return (repo.github_id is None,
-                    not (state and state.status == ProcessingStatus.COMPLETED),
-                    state is None,
-                    -state.attempts if state else 0,
+        def rank(repo: Repository) -> tuple[int, int, str]:
+            return (0 if repo.github_id else 1,
+                    0 if self.name in repo.processing else 1,
                     repo.id)
 
         winner, *losers = sorted(rows, key=rank)
         for loser in losers:
             _fold_into(winner, loser)
-            aliases = [*winner.merged_ids, loser.id, *loser.merged_ids]
-            if url_id := _url_repo_id(loser.url):
-                aliases.append(url_id)
-            winner.merged_ids = list(dict.fromkeys(key for key in aliases if key != winner.id))
+            winner.merged_ids = list(dict.fromkeys([
+                *winner.merged_ids, loser.id, *loser.merged_ids,
+            ]))
             repositories.pop(loser.id, None)
         return winner
 
@@ -256,98 +332,163 @@ class RepositoriesStage(EnrichmentStage):
         }
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
         client = GitHubClient(self.config.request_timeout, self.config.github_token)
-        self._fold_known_repositories(repositories)
-        aliases = self._known_aliases(repositories)
-        link_targets: dict[str, str] = {}
-        attempts: dict[str, tuple[Repository, str]] = {}
         availability: dict[str, tuple[str, str | None]] = {}
+        # Taken before the first fetch, because a fetch can rewrite `repo.url`
+        # to the canonical one GitHub redirects to. Recomputing this after the
+        # link pass would key the same row under its new URL, miss it in
+        # `attempted_repo_ids` and fetch it a second time.
+        unlinked = self._unlinked_repositories(repositories)
+        pending_orgs: set[str] = set()
+        if self.selection is None or self.selection.entity == "repositories":
+            for repo in repositories.values():
+                if self.in_scope("repositories", repo.id):
+                    self._queue_unfilled_organization(repo, profiles, pending_orgs)
+        selected_repository_ids = (
+            self.selection.ids
+            if self.selection is not None and self.selection.entity == "repositories"
+            else None
+        )
+
+        repository_ids_by_citation: dict[str, set[str]] = {}
+        for repo in repositories.values():
+            if selected_repository_ids is not None and repo.id not in selected_repository_ids:
+                continue
+            repository_ids_by_citation.setdefault(repo.id, set()).add(repo.id)
+            for citation in [repo.url, *repo.cited_urls]:
+                citation_id = _url_repo_id(citation)
+                if citation_id is not None:
+                    repository_ids_by_citation.setdefault(citation_id, set()).add(repo.id)
+
+        # Refresh only claims backed by a matching discovered link. A
+        # publication_id can also come from an imported or curated repository
+        # row, so removing it from every repository mentioned by that paper
+        # would silently erase independent provenance.
         for row in rows:
             if not self._row_in_scope(row):
                 continue
-            refreshed: set[str] = set()
             for link in row.links:
-                url = link.url.rstrip("/")
-                parsed = _github_owner_name(url)
-                if parsed is None:
+                repo_id = _url_repo_id(link.url)
+                if repo_id is None:
                     continue
-                owner, name = parsed
-                url_id = f"github_{owner.lower()}_{name.lower()}"
-                repo = aliases.get(url_id) or repositories.get(url_id)
-                repo_id = repo.id if repo else url_id
-                if not self.in_scope("repositories", repo_id):
+                if selected_repository_ids is not None and repo_id not in selected_repository_ids:
                     continue
-                if repo is None:
-                    repo = Repository(id=repo_id, url=url, name=name)
-                    repositories[repo_id] = repo
-                link_targets[url_id] = repo_id
-                # Refresh only this publication's claim, leaving curated claims with no link intact.
-                if repo_id not in refreshed:
-                    if row.publication_id in repo.publication_ids:
-                        repo.publication_ids.remove(row.publication_id)
-                    refreshed.add(repo_id)
-                if (link.is_relevant is True and not link.url_ambiguous
-                        and row.publication_id not in repo.publication_ids):
-                    repo.publication_ids.append(row.publication_id)
-                if url not in repo.cited_urls:
-                    repo.cited_urls.append(url)
-                state = repo.processing.get(self.name)
-                if self.needs_attempt(state):
-                    source_url = repo.url if _github_owner_name(repo.url) else url
-                    attempts.setdefault(repo_id, (repo, source_url))
-                elif state.status == ProcessingStatus.COMPLETED:
-                    availability[repo_id] = ("available", None)
+                for existing_id in repository_ids_by_citation.get(repo_id, ()):
+                    repo = repositories[existing_id]
+                    repo.publication_ids = [
+                        publication_id
+                        for publication_id in repo.publication_ids
+                        if publication_id != row.publication_id
+                    ]
+        retired = self._completed_retired_keys(repositories)
+        pending = self._pending_repository_urls(rows, repositories, unlinked, retired)
+        total = len(pending)
+        client.prefetch_repositories([pair for url in pending.values() if (pair := _github_owner_name(url))])
+        with self.progress_bar(total=total, unit="repository") as progress:
+            for row in rows:
+                if not self._row_in_scope(row):
+                    continue
+                for link in row.links:
+                    url = link.url.rstrip("/")
+                    parsed = _github_owner_name(url)
+                    if parsed is None:
+                        continue
+                    owner, name = parsed
+                    repo_id = f"github_{owner.lower()}_{name.lower()}"
+                    if not self.in_scope("repositories", repo_id):
+                        continue
+                    implements = link.is_relevant is True and not link.url_ambiguous
+                    repo = repositories.get(repo_id) or retired.get(repo_id)
+                    if repo is not None:
+                        if implements and row.publication_id not in repo.publication_ids:
+                            repo.publication_ids.append(row.publication_id)
+                        if url not in repo.cited_urls:
+                            repo.cited_urls.append(url)
+                        state = repo.processing.get(self.name)
+                        if not self._needs_repository_attempt(repo_id, repo):
+                            self._queue_unfilled_organization(repo, profiles, pending_orgs)
+                            if state.status == ProcessingStatus.COMPLETED:
+                                availability[repo_id] = ("available", None)
+                            continue
+                    else:
+                        repo = Repository(
+                            id=repo_id,
+                            url=url,
+                            name=name,
+                            publication_ids=[row.publication_id] if implements else [],
+                            cited_urls=[url],
+                        )
+                        repositories[repo_id] = repo
+                        state = None
+                    if pending.pop(repo_id, None) is None:
+                        continue
+                    availability[repo_id] = self._enrich_repository(
+                        client, repo, owner, name, url, profiles, state, pending_orgs,
+                    )
+                    progress.update()
 
-        # Curated and imported rows may have no links. Snapshot the work before
-        # fetching: fresh redirects can merge results, but never change its count.
-        for repo in sorted(repositories.values(), key=lambda item: item.id):
-            if (self.in_scope("repositories", repo.id) and _github_owner_name(repo.url)
-                    and self.needs_attempt(repo.processing.get(self.name))):
-                attempts.setdefault(repo.id, (repo, repo.url))
-
-        fetched_orgs: set[str] = set()
-        with self.progress_bar(total=len(attempts), unit="repository") as progress:
-            for repo_id, (repo, source_url) in attempts.items():
+            # Second pass: rows the links never reach. The loop above discovers
+            # repositories; this keeps already-known ones enriched, including
+            # curated rows that arrived without a link.
+            for url_id, group in sorted(unlinked.items()):
+                repo = self._fold_duplicates(group, repositories)
+                source_url = pending.pop(url_id, None)
+                if source_url is None:
+                    continue
                 owner, name = _github_owner_name(source_url)
-                availability[repo_id] = self._enrich_repository(
-                    client, repo, owner, name, source_url, profiles, repo.processing.get(self.name), fetched_orgs,
-                )
+                self._enrich_repository(client, repo, owner, name, source_url,
+                                        profiles, repo.processing.get(self.name),
+                                        pending_orgs)
                 progress.update()
-
+        self._refresh_organizations(client, profiles, pending_orgs)
         updated_rows = []
         for row in rows:
             if not self._row_in_scope(row):
                 continue
             updated = False
             for link in row.links:
-                result = availability.get(link_targets.get(_url_repo_id(link.url)))
+                result = availability.get(_url_repo_id(link.url))
                 if result is not None:
                     link.availability, link.availability_error = result
                     updated = True
             if updated:
                 updated_rows.append(row)
-        self.prepared.upsert_models("repo_links", updated_rows)
-        self.prepared.write_models("repositories", self._canonical_rows(repositories))
-        self.prepared.write_models("github_profiles", profiles.values())
-        return {"repositories": len(attempts), "github_profiles": len(profiles)}
-
-    def _canonical_rows(self, repositories: dict[str, Repository]) -> list[Repository]:
-        """Keep old IDs for graph edges when a fetched repository is re-keyed."""
-        groups: dict[str, list[Repository]] = defaultdict(list)
+        # Re-key fetched rows to their canonical identity: a renamed repo (the
+        # API redirects the old URL) or a case-variant citation must collapse
+        # into one row, otherwise two rows share one canonical URL.
+        reserved: dict[str, set[int]] = defaultdict(set)
         for repo in repositories.values():
-            groups[_canonical_repo_id(repo)].append(repo)
-
-        canonical = []
-        for key, group in groups.items():
-            ids = {repo.github_id for repo in group if repo.github_id is not None}
-            occupying = repositories.get(key)
-            if len(ids) > 1 or (occupying is not None and occupying not in group):
-                # A name is not sufficient evidence to overwrite a different GitHub ID.
-                canonical.extend(group)
-                continue
-            repo = self._fold_duplicates(group, repositories)
-            repo.merged_ids = [
-                alias for alias in dict.fromkeys([*repo.merged_ids, repo.id]) if alias != key
+            if repo.github_id is not None:
+                for alias in repo.merged_ids:
+                    reserved[alias].add(repo.github_id)
+        canonical: dict[str, Repository] = {}
+        for repo in repositories.values():
+            canonical_id = _canonical_repo_id(repo)
+            if repo.github_id is not None and reserved[canonical_id] - {repo.github_id}:
+                raise RepositoryIdentityConflict(f"Repository key {canonical_id} belongs to a different GitHub ID")
+            winner = canonical.get(canonical_id)
+            if winner is None:
+                # Re-keying is a merge like any other: the id the row was
+                # stored under is what already-published edges point at, so it
+                # becomes an alias rather than being overwritten and lost.
+                winner, aliases = repo, [*repo.merged_ids, repo.id]
+                repo.id = canonical_id
+                canonical[canonical_id] = repo
+            else:
+                # The loser leaves behind its own id and every id it had
+                # already absorbed (same bookkeeping as _fold_duplicates).
+                _fold_into(winner, repo)
+                aliases = [*winner.merged_ids, repo.id, *repo.merged_ids]
+            # A row folded away earlier can have been keyed by the very id the
+            # winner now holds; nothing should list itself as merged away,
+            # least of all the graph loader's alias table.
+            winner.merged_ids = [
+                alias for alias in dict.fromkeys(aliases) if alias != canonical_id
             ]
-            repo.id = key
-            canonical.append(repo)
-        return canonical
+        repositories = canonical
+
+        for repo in repositories.values():
+            repo.publication_ids = list(dict.fromkeys(repo.publication_ids))
+        self.prepared.write_models("repositories", repositories.values())
+        self.prepared.upsert_models("repo_links", updated_rows)
+        self.prepared.write_models("github_profiles", profiles.values())
+        return {"repositories": total, "github_profiles": len(profiles)}

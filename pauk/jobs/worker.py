@@ -24,7 +24,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from pauk.jobs import locks, store
-from pauk.jobs.models import Job, JobKind, JobState, parse_payload
+from pauk.jobs.models import Job, JobKind, parse_payload
 from pauk.logging import set_run
 from pauk.settings import Settings
 
@@ -356,7 +356,7 @@ class Worker:
             return True
         finally:
             set_run(None)
-        if store._finish_running(self.db, job.id, result) == JobState.DONE:
+        if store._finish_running(self.db, job.id, result):
             logger.info("job %s done: %s", job.id,
                         ", ".join(f"{k}={v}" for k, v in sorted(result.items())) or "nothing to do")
         return True

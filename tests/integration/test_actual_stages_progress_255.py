@@ -8,10 +8,12 @@ from unittest.mock import Mock, patch
 import mongomock
 
 from pauk.jobs.worker import Cancelled
-from pauk.models import CodeLink, RepoLink
+from pauk.models import CodeLink, GitHubProfile, RepoLink, Repository
+from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
+from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore, RawStore
 
 
@@ -46,6 +48,81 @@ class ActualStagesProgressTest(unittest.TestCase):
         self.run_real_stage(RepositoriesStage, lambda *args: received.append(args))
         label = RepositoriesStage.progress_label
         self.assertEqual(received, [(label, 1, 2), (label, 2, 2), (label, 2, 2)])
+
+    def test_one_plan_drives_graphql_prefetch_progress_and_organization_batch(self):
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W2", links=[CodeLink(url="https://github.com/org/one")]),
+        ])
+        config = Settings(data_dir=Path(self.tmp.name), github_token="test-token")
+        progress = []
+        stage = RepositoriesStage(self.prepared, self.raw, config, on_progress=lambda *args: progress.append(args))
+        responses = []
+
+        def repository(name, github_id):
+            return {
+                "fullDatabaseId": github_id, "url": f"https://github.com/org/{name}", "name": name,
+                "stargazerCount": 0, "forkCount": 0, "isArchived": False, "isFork": False,
+                "repositoryTopics": {"nodes": []}, "readme0": {"id": "blob"},
+                "owner": {"__typename": "Organization", "login": "org", "url": "https://github.com/org"},
+            }
+
+        def respond(method, url, *, json, **kwargs):
+            self.assertEqual((method, url), ("POST", GitHubClient.GRAPHQL_URL))
+            query = json["query"]
+            responses.append(query)
+            if "repositoryOwner(" in query:
+                return {"data": {"item0": {
+                    "__typename": "Organization", "login": "org", "url": "https://github.com/org",
+                    "name": "Test organization",
+                }}}
+            return {"data": {"item0": repository("one", 1), "item1": repository("two", 2)}}
+
+        with patch.object(GitHubClient, "request_json", side_effect=respond):
+            result = stage.run()
+
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(progress[-1][1:], (2, 2))
+        repo_query, org_query = responses
+        self.assertEqual(repo_query.count("repository(owner:"), 2)
+        self.assertIn('name: "one"', repo_query)
+        self.assertIn('name: "two"', repo_query)
+        self.assertEqual(org_query.count("repositoryOwner("), 1)
+        profile, = self.prepared.read_models("github_profiles", GitHubProfile)
+        self.assertTrue(profile.profile_fetched)
+        self.assertEqual(profile.name, "Test organization")
+
+    def test_alias_verification_uses_prefetched_metadata_without_readme_lookup(self):
+        current_url = "https://github.com/new/repo"
+        state = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=4)
+        self.prepared.write_models("repositories", [
+            Repository(id="github_new_repo", name="repo", url=current_url, owner_login="new", github_id=7,
+                       merged_ids=["github_old_repo"], description="Saved description", has_readme=True,
+                       processing={"repositories": state}),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/old/repo", is_relevant=True)]),
+        ])
+        progress = Mock()
+        config = Settings(data_dir=Path(self.tmp.name), github_token="test-token")
+        payload = {"data": {"item0": {
+            "fullDatabaseId": 7, "url": current_url, "name": "repo",
+            "stargazerCount": 0, "forkCount": 0, "isArchived": False, "isFork": False,
+            "repositoryTopics": {"nodes": []},
+            "owner": {"__typename": "User", "login": "new", "url": "https://github.com/new"},
+        }}}
+        with patch.object(GitHubClient, "request_json", return_value=payload) as request:
+            result = RepositoriesStage(self.prepared, self.raw, config, on_progress=progress).run()
+
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args, ("POST", GitHubClient.GRAPHQL_URL))
+        self.assertIn('repository(owner: "old", name: "repo")', request.call_args.kwargs["json"]["query"])
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(progress.call_args.args[1:], (1, 1))
+        saved, = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(saved.description, "Saved description")
+        self.assertTrue(saved.has_readme)
+        self.assertEqual(saved.processing["repositories"], state)
+        self.assertEqual(saved.publication_ids, ["W1"])
 
     def test_dedup_reports_each_actual_step(self):
         received = []

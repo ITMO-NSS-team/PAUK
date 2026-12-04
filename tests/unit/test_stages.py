@@ -35,8 +35,9 @@ from pauk.pipeline.stages.link_relevance import (
     _format_contexts,
 )
 from pauk.pipeline.stages.repo_people import RepoPeopleStage, _is_person
-from pauk.pipeline.stages.repositories import RepositoriesStage
+from pauk.pipeline.stages.repositories import RepositoriesStage, RepositoryIdentityConflict
 from pauk.settings import Settings
+from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import SubscriptionLimitError
 from pauk.storage import PdfStore, PreparedStore, RawStore
 
@@ -1027,7 +1028,9 @@ class HarvestAccountsTest(unittest.TestCase):
         github_client.return_value.has_readme.return_value = True
         github_client.return_value.contributors.return_value = list(contributors)
         github_client.return_value.commits.return_value = list(commits)
-        github_client.return_value.get_user.side_effect = lambda login: (users or {}).get(login, {})
+        github_client.return_value.get_users.side_effect = lambda logins: {
+            login: (users or {}).get(login, {"login": login}) for login in logins
+        }
         db = mongomock.MongoClient()["pauk_test"]
         prepared = PreparedStore(db, "sample")
         raw = RawStore(db, "sample")
@@ -1111,7 +1114,7 @@ class HarvestAccountsTest(unittest.TestCase):
             client.return_value.contributors.return_value = []
             client.return_value.commits.side_effect = lambda owner, name, pages: [
                 self.commit("alice", f"alice@{name}.org", "Alice Ivanova")]
-            client.return_value.get_user.return_value = {"name": "Alice Ivanova"}
+            client.return_value.get_users.return_value = {"alice": {"name": "Alice Ivanova"}}
             RepositoriesStage(prepared, raw).run()
             RepoPeopleStage(prepared, raw).run()
         profile = {p.login: p for p in prepared.read_models("github_profiles", GitHubProfile)}["alice"]
@@ -1173,7 +1176,7 @@ class AccountTypeSpellingTest(unittest.TestCase):
         client = Mock()
         client.contributors.return_value = []
         client.commits.return_value = []
-        client.get_user.return_value = {"login": "alice", "type": "User"}
+        client.get_users.return_value = {"alice": {"login": "alice", "type": "User"}}
         # The type is read off the stored profile rather than passed in.
         profiles = {"github_alice": GitHubProfile(id="github_alice", login="alice",
                                                   type="user")}
@@ -1196,7 +1199,9 @@ class OrganizationOwnerProfileTest(unittest.TestCase):
         github_client.return_value.has_readme.return_value = True
         github_client.return_value.contributors.return_value = []
         github_client.return_value.commits.return_value = []
-        github_client.return_value.get_user.return_value = user_payload or {}
+        github_client.return_value.get_users.side_effect = lambda logins: {
+            login: user_payload or {} for login in logins
+        }
         db = mongomock.MongoClient()["pauk_test"]
         prepared = PreparedStore(db, "sample")
         prepared.write_models("repo_links", [
@@ -1224,15 +1229,57 @@ class OrganizationOwnerProfileTest(unittest.TestCase):
     def test_the_organization_is_fetched_once_however_many_repositories(self, github_client):
         client, _ = self.run_stage(github_client, "Organization", repos=3,
                                    user_payload={"name": "Some Lab"})
-        self.assertEqual(client.get_user.call_count, 1)
+        client.get_users.assert_called_once()
+        self.assertEqual(list(client.get_users.call_args.args[0]), ["some-lab"])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_organization_batch_retries_only_the_unfilled_owner(self, github_client):
+        db = mongomock.MongoClient()["pauk_test"]
+        prepared, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
+        owners = ["first-lab", "second-lab", "first-lab"]
+        prepared.write_models("repo_links", [
+            RepoLink(publication_id=f"W{i}", links=[CodeLink(url=f"https://github.com/{owner}/tool{i}")])
+            for i, owner in enumerate(owners)
+        ])
+        client = github_client.return_value
+        client.get_repository.side_effect = [
+            {"html_url": f"https://github.com/{owner}/tool{i}", "name": f"tool{i}", "id": i + 1,
+             "owner": {"login": owner, "type": "Organization"}}
+            for i, owner in enumerate(owners)
+        ]
+        client.has_readme.return_value = True
+        failure = HttpRequestError("POST", "https://api.github.com/graphql", status_code=502)
+        requested = []
+
+        def profiles(logins):
+            requested.append(list(logins))
+            return ({"first-lab": {"name": "First Lab"}, "second-lab": failure}
+                    if len(requested) == 1 else {"second-lab": {"name": "Second Lab"}})
+
+        client.get_users.side_effect = profiles
+        stage = RepositoriesStage(prepared, raw)
+        with self.assertLogs("pauk.pipeline.stages.repositories", level="WARNING"):
+            stage.run()
+        before = {row.login: row for row in prepared.read_models("github_profiles", GitHubProfile)}
+        self.assertTrue(before["first-lab"].profile_fetched)
+        self.assertFalse(before["second-lab"].profile_fetched)
+
+        stage.run()
+
+        self.assertEqual(requested, [["first-lab", "second-lab"], ["second-lab"]])
+        self.assertEqual(client.get_repository.call_count, 3)
+        after = {row.login: row for row in prepared.read_models("github_profiles", GitHubProfile)}
+        self.assertTrue(after["second-lab"].profile_fetched)
+        self.assertEqual(after["second-lab"].name, "Second Lab")
+        self.assertEqual(len(list(raw.read("github_user"))), 2)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_a_personal_owner_is_left_to_the_harvest(self, github_client):
         # Only organizations are fetched here. A user owning the repository is
         # a contributor candidate, and RepoPeopleStage fetches them with
-        # everyone else - this stage does not call get_user for them at all.
+        # everyone else.
         client, _ = self.run_stage(github_client, "User")
-        self.assertEqual([call.args for call in client.get_user.call_args_list], [])
+        client.get_users.assert_not_called()
 
 
 class OwnerProfileIsFetchedTest(unittest.TestCase):
@@ -1268,9 +1315,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.contributors.return_value = [
                 {"login": "alice", "type": "User"}]
             client.return_value.commits.return_value = []
-            client.return_value.get_user.return_value = self.USER
+            client.return_value.get_users.return_value = {"alice": self.USER}
             RepoPeopleStage(self.prepared, self.raw).run()
-            calls = client.return_value.get_user.call_count
+            calls = client.return_value.get_users.call_count
         return calls, {p.login: p
                        for p in self.prepared.read_models("github_profiles", GitHubProfile)}
 
@@ -1310,7 +1357,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.commits.return_value = [
                 {"author": {"login": "alice"},
                  "commit": {"author": {"name": "Alice", "email": "alice@example.org"}}}]
-            client.return_value.get_user.side_effect = RuntimeError("502")
+            client.return_value.get_users.return_value = {
+                "alice": HttpRequestError("POST", "https://api.github.com/graphql", status_code=502),
+            }
             RepoPeopleStage(self.prepared, self.raw).run()
         profiles = {p.login: p
                     for p in self.prepared.read_models("github_profiles", GitHubProfile)}
@@ -1323,9 +1372,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.contributors.return_value = [
                 {"login": "alice", "type": "User"}]
             client.return_value.commits.return_value = []
-            client.return_value.get_user.return_value = self.USER
+            client.return_value.get_users.return_value = {"alice": self.USER}
             RepoPeopleStage(self.prepared, self.raw).run()
-            client.return_value.get_user.assert_called_once_with("alice")
+            self.assertEqual(list(client.return_value.get_users.call_args.args[0]), ["alice"])
         profiles = {p.login: p
                     for p in self.prepared.read_models("github_profiles", GitHubProfile)}
         self.assertTrue(profiles["alice"].profile_fetched)
@@ -1702,114 +1751,158 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
             self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
         ).run()
 
-        github_client.return_value.get_repository.assert_called_once_with("aimclub", "FEDOT")
+        github_client.return_value.get_repository.assert_called_once_with("nccr-itmo", "FEDOT")
+        self.assertEqual(list(github_client.return_value.prefetch_repositories.call_args.args[0]), [("nccr-itmo", "FEDOT")])
         self.assertEqual(result["repositories"], 1)
         self.assertEqual(reports[-1][1:], (1, 1))
 
+    def _completed_renamed_repository(self, *, rekeyed=False):
+        old_url = "https://github.com/old/FEDOT"
+        repository = Repository(
+            id="github_new_fedot" if rekeyed else "github_old_fedot",
+            name="FEDOT", url="https://github.com/new/FEDOT", owner_login="new", github_id=7,
+            description="Saved description", language="Python", has_readme=True,
+            publication_ids=["W1"], contributors=["P1"], department_ids=["D1"],
+            merged_ids=["github_old_fedot"] if rekeyed else [],
+            processing={"repositories": ProcessingState(
+                status=ProcessingStatus.COMPLETED, attempts=4, result_count=1,
+            )},
+        )
+        link = RepoLink(publication_id="W2", links=[CodeLink(url=old_url, is_relevant=True)])
+        self.prepared.write_models("repositories", [repository])
+        self.prepared.write_models("repo_links", [link])
+        return repository, link
+
+    def _assert_saved_metadata(self, original):
+        saved = next(self.prepared.read_models("repositories", Repository))
+        self.assertEqual(saved.description, original.description)
+        self.assertEqual(saved.language, original.language)
+        self.assertTrue(saved.has_readme)
+        self.assertEqual(saved.contributors, original.contributors)
+        self.assertEqual(saved.department_ids, original.department_ids)
+        self.assertEqual(saved.processing, original.processing)
+        self.assertEqual(set(saved.publication_ids), {"W1", "W2"})
+
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_saved_repository_aliases_share_the_attempt_and_provenance(self, github_client):
-        self._client(github_client)
-        old_url = "https://github.com/nccr-itmo/FEDOT"
-        current_url = "https://github.com/aimclub/FEDOT"
-        old_id, canonical_id = "github_nccr-itmo_fedot", "github_aimclub_fedot"
-        github_client.return_value.get_repository.return_value = {
-            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
-            "owner": {"login": "aimclub"},
+    def test_completed_alias_verification_preserves_metadata_despite_readme_outage(self, github_client):
+        original, _ = self._completed_renamed_repository()
+        api = github_client.return_value
+        api.get_repository.return_value = {
+            "id": 7, "name": "FEDOT", "html_url": original.url,
+            "owner": {"login": "new", "type": "User"},
         }
-        for stored_id, aliases, citations in (
-            (old_id, ["curated"], ["https://example.test/fedot"]),
-            (canonical_id, [old_id, "curated"], []),
-            (canonical_id, ["curated"], [old_url]),
-        ):
-            for links in ((old_url, current_url), (current_url, old_url)):
-                for force, completed in ((True, True), (False, True), (False, False)):
-                    with self.subTest(stored_id=stored_id, aliases=aliases, links=links,
-                                      force=force, completed=completed):
-                        db = mongomock.MongoClient()["pauk_test"]
-                        prepared, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
-                        status = ProcessingStatus.COMPLETED if completed else ProcessingStatus.FAILED
-                        prepared.write_models("repositories", [
-                            Repository(id=stored_id, url=current_url, name="FEDOT",
-                                       owner_login="aimclub", github_id=7, cited_urls=citations,
-                                       publication_ids=["curated-work"], merged_ids=aliases,
-                                       processing={"repositories": ProcessingState(
-                                           status=status, attempts=4,
-                                       )}),
-                        ])
-                        prepared.write_models("repo_links", [
-                            RepoLink(publication_id=f"W{index}",
-                                     links=[CodeLink(url=url, is_relevant=True)])
-                            for index, url in enumerate(links, start=1)
-                        ])
-                        github_client.return_value.get_repository.reset_mock()
-                        reports = Mock()
-                        result = RepositoriesStage(prepared, raw, force=force, on_progress=reports).run()
+        api.has_readme.side_effect = HttpRequestError("GET", original.url + "/readme", status_code=503)
+        progress = Mock()
 
-                        attempts = int(force or not completed)
-                        self.assertEqual(github_client.return_value.get_repository.call_count, attempts)
-                        self.assertEqual(result["repositories"], attempts)
-                        self.assertEqual(reports.call_args.args[1:], (attempts, attempts))
-                        repo, = prepared.read_models("repositories", Repository)
-                        self.assertEqual(repo.id, canonical_id)
-                        self.assertEqual(repo.github_id, 7)
-                        self.assertEqual(set(repo.cited_urls), {old_url, current_url, *citations})
-                        self.assertEqual(set(repo.publication_ids), {"W1", "W2", "curated-work"})
-                        self.assertTrue(set(aliases) <= set(repo.merged_ids))
-                        self.assertEqual(repo.processing["repositories"].attempts, 4 + attempts)
-                        for row in prepared.read_models("repo_links", RepoLink):
-                            self.assertEqual(row.links[0].availability, "available")
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
 
-    @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_saved_github_id_links_rows_with_different_urls(self, github_client):
-        self._client(github_client)
-        old_url = "https://github.com/old/curated"
-        current_url = self.PAYLOAD["html_url"]
-        self.prepared.write_models("repositories", [
-            Repository(id="github_old_curated", url=old_url, name="curated",
-                       github_id=7, publication_ids=["W1"]),
-            Repository(id="github_org_curated", url=current_url, name="curated",
-                       github_id=7, publication_ids=["W2"],
-                       processing={"repositories": ProcessingState(
-                           status=ProcessingStatus.COMPLETED, attempts=8,
-                       )}),
-        ])
-        reports = []
-        result = RepositoriesStage(
-            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
-        ).run()
-
-        github_client.return_value.get_repository.assert_called_once_with("org", "curated")
+        self._assert_saved_metadata(original)
+        api.get_repository.assert_called_once_with("old", "FEDOT")
+        api.has_readme.assert_not_called()
+        api.contributors.assert_not_called()
+        api.get_users.assert_not_called()
         self.assertEqual(result["repositories"], 1)
-        self.assertEqual(reports[-1][1:], (1, 1))
-        repo, = self._row().values()
-        self.assertEqual(repo.processing["repositories"].attempts, 9)
-        self.assertEqual(set(repo.publication_ids), {"W1", "W2"})
-        self.assertIn("github_old_curated", repo.merged_ids)
+        self.assertEqual(progress.call_args.args[1:], (1, 1))
+        saved_link, = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(saved_link.links[0].availability, "available")
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_reused_url_does_not_merge_distinct_saved_github_ids(self, github_client):
+    def test_completed_alias_is_only_verified_again_after_rekeying(self, github_client):
+        original, _ = self._completed_renamed_repository()
+        api = github_client.return_value
+        api.get_repository.return_value = {
+            "id": 7, "name": "FEDOT", "html_url": original.url,
+            "owner": {"login": "new", "type": "User"},
+        }
+
+        for expected_calls in (1, 2):
+            with self.subTest(run=expected_calls):
+                progress = Mock()
+                result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+                self.assertEqual(api.get_repository.call_count, expected_calls)
+                api.has_readme.assert_not_called()
+                self.assertEqual(list(api.prefetch_repositories.call_args.args[0]), [("old", "FEDOT")])
+                self._assert_saved_metadata(original)
+                saved, = self.prepared.read_models("repositories", Repository)
+                self.assertEqual(saved.id, "github_new_fedot")
+                self.assertIn("github_old_fedot", saved.merged_ids)
+                self.assertEqual(result["repositories"], 1)
+                self.assertEqual(progress.call_args.args[1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_failed_alias_verification_does_not_change_saved_data_or_links(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        api = github_client.return_value
+        for error in (HttpRequestError("GET", link.links[0].url, status_code=404),
+                      HttpRequestError("GET", link.links[0].url, status_code=503), TimeoutError()):
+            with self.subTest(error=str(error)):
+                api.get_repository.reset_mock()
+                api.get_repository.side_effect = error
+
+                with self.assertRaises(RepositoryIdentityConflict):
+                    RepositoriesStage(self.prepared, self.raw).run()
+
+                api.get_repository.assert_called_once_with("old", "FEDOT")
+                api.has_readme.assert_not_called()
+                self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
+                self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_reused_alias_stops_before_rewriting_publication_links(self, github_client):
+        github_client.return_value.get_repository.return_value = {
+            "id": 8, "name": "FEDOT", "html_url": "https://github.com/old/FEDOT",
+            "owner": {"login": "old", "type": "User"},
+        }
+        github_client.return_value.has_readme.return_value = True
+        old = Repository(id="github_new_fedot", name="FEDOT", owner_login="new", github_id=7,
+                         url="https://github.com/new/FEDOT", merged_ids=["github_old_fedot"],
+                         publication_ids=["W1"], contributors=["P1"], department_ids=["D1"],
+                         processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+        link = RepoLink(publication_id="W2", links=[CodeLink(url="https://github.com/old/FEDOT",
+                                                            is_relevant=True)])
+        self.prepared.write_models("repositories", [old])
+        self.prepared.write_models("repo_links", [link])
+
+        with self.assertRaisesRegex(RepositoryIdentityConflict, "different GitHub ID"):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [old])
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_current_url_collisions_do_not_fold_different_github_ids(self, github_client):
         self._client(github_client)
         url = self.PAYLOAD["html_url"]
-        self.prepared.write_models("repositories", [
-            Repository(id="old_import", url=url, name="curated", github_id=8,
-                       publication_ids=["old-work"]),
-            Repository(id="github_org_curated", url=url, name="curated", github_id=7,
-                       publication_ids=["current-work"]),
-        ])
-        reports = []
-        result = RepositoriesStage(
-            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
-        ).run()
+        rows = [
+            Repository(id="import-7", name="curated", url=url, github_id=7, publication_ids=["W1"]),
+            Repository(id="import-8", name="curated", url=url, github_id=8, publication_ids=["W2"]),
+        ]
+        self.prepared.write_models("repositories", rows)
 
-        self.assertEqual(github_client.return_value.get_repository.call_count, 2)
-        self.assertEqual(result["repositories"], 2)
-        self.assertEqual(reports[-1][1:], (2, 2))
-        rows = self._row()
-        old, current = rows["old_import"], rows["github_org_curated"]
-        self.assertEqual((old.github_id, current.github_id), (8, 7))
-        self.assertEqual(old.publication_ids, ["old-work"])
-        self.assertEqual(current.publication_ids, ["current-work"])
-        self.assertEqual(old.processing["repositories"].status, ProcessingStatus.FAILED)
+        with self.assertRaises(RepositoryIdentityConflict):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        github_client.return_value.get_repository.assert_not_called()
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), rows)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_ambiguous_completed_records_cannot_claim_a_new_link(self, github_client):
+        url = "https://github.com/org/curated"
+        complete = {"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)}
+        rows = [
+            Repository(id="github_org_curated", name="curated", url=url, github_id=7, processing=complete),
+            Repository(id="import-8", name="curated", url=url, github_id=8, processing=complete),
+        ]
+        link = RepoLink(publication_id="W2", links=[CodeLink(url=url, is_relevant=True)])
+        self.prepared.write_models("repositories", rows)
+        self.prepared.write_models("repo_links", [link])
+
+        with self.assertRaisesRegex(RepositoryIdentityConflict, "multiple GitHub IDs"):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        github_client.return_value.get_repository.assert_not_called()
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), rows)
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_unknown_redirect_counts_both_actual_requests(self, github_client):
@@ -1935,6 +2028,7 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         selection = PreparedSelection(entity="repositories", ids={"github_org_curated"})
         RepositoriesStage(self.prepared, self.raw, selection=selection).run()
         self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+        self.assertEqual(list(github_client.return_value.prefetch_repositories.call_args.args[0]), [("org", "curated")])
 
 
 class RepoPeopleStageTest(unittest.TestCase):
@@ -1959,6 +2053,9 @@ class RepoPeopleStageTest(unittest.TestCase):
         client.return_value.contributors.return_value = [{"login": "bob", "type": "User"}]
         client.return_value.commits.return_value = []
         client.return_value.get_user.side_effect = lambda login: (users or {}).get(login, {})
+        client.return_value.get_users.side_effect = lambda logins: {
+            login: (users or {}).get(login, {"login": login}) for login in logins
+        }
         return client
 
     def _profiles(self):
@@ -2013,12 +2110,13 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(people_client, users=users)
         RepositoriesStage(self.prepared, self.raw).run()
         RepoPeopleStage(self.prepared, self.raw).run()
-        self.assertEqual(people_client.return_value.get_user.call_count, 2)
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
+        self.assertEqual(list(people_client.return_value.get_users.call_args.args[0]), ["alice", "bob"])
         self.assertEqual(self._profiles()["bob"].name, "Bob")
 
         RepoPeopleStage(self.prepared, self.raw, force=True).run()
         # Forced: the profiles are re-read, but only because they were asked for.
-        self.assertEqual(people_client.return_value.get_user.call_count, 4)
+        self.assertEqual(people_client.return_value.get_users.call_count, 2)
 
     @patch("pauk.pipeline.stages.repo_people.GitHubClient")
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
@@ -2039,9 +2137,13 @@ class RepoPeopleStageTest(unittest.TestCase):
         RepoPeopleStage(self.prepared, self.raw).run()
         # bob is credited on both repositories; his profile is fetched once.
         self.assertEqual(people_client.return_value.contributors.call_count, 2)
-        self.assertEqual(people_client.return_value.get_user.call_count, 1)
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
         self.assertEqual(sorted(self._profiles()["bob"].repos),
                          ["https://github.com/org/first", "https://github.com/org/second"])
+        people_client.return_value.get_users.reset_mock()
+        RepoPeopleStage(self.prepared, self.raw, force=True).run()
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
+        self.assertEqual(people_client.return_value.contributors.call_count, 4)
 
     @patch("pauk.pipeline.stages.repo_people.GitHubClient")
     @patch("pauk.pipeline.stages.repositories.GitHubClient")

@@ -9,7 +9,7 @@ from pymongo.errors import ConnectionFailure
 
 from pauk.admin.app import build
 from pauk.admin.auth import SESSIONS, create_user
-from pauk.jobs import store
+from pauk.jobs import store, worker
 from pauk.jobs.models import JobKind
 from pauk.settings import Settings
 
@@ -73,6 +73,22 @@ class JobsFragmentTest(unittest.TestCase):
             self.assertIn("repositories 1/2", body)
             self.assertIn('action="/jobs/cancel"', body)
             self.assertIn(job.id, body)
+
+    def test_late_cancelled_map_shows_completed_result_in_history(self):
+        job = store.enqueue(self.db, JobKind.MAP, {"seed": 42})
+
+        def rebuild(config, db, seed):
+            self.assertTrue(store.request_cancel(db, job.id))
+            return {"map_authors": 17}
+
+        with patch("pauk.gui.rebuild.rebuild_map", side_effect=rebuild):
+            self.assertTrue(worker.Worker(Settings(), self.db, name="test-worker").run_once())
+        response = self.client.get("/jobs/fragment", params={"state": "done"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(job.id, response.text)
+        self.assertIn("map_authors", response.text)
+        self.assertIn("17", response.text)
+        self.assertNotIn("просили остановить", response.text)
 
     def test_worker_indicator_in_fragment_follows_heartbeat_with_job_running(self):
         job = store.enqueue(self.db, JobKind.COLLECT, {"group": "sample", "work_id": "W1"})
