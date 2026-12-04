@@ -41,6 +41,11 @@ SDK shutdown, not after individual stateless MCP requests.
 
 ## Public tools
 
+The CoScientist pilot starts with a paper or a repository and asks which code
+belongs to the authors and what evidence supports that link. The lookup tools
+follow those two paths. Publication year is returned to help identify the
+paper. Listing a whole year of publications is outside the pilot's scope.
+
 All inputs are flat parameters; the tools publish structured output schemas.
 Every root response identifies `source_system="PAUK"` and
 `retrieval_mode="cached_prepared_graph"`. These are output-only fields: the
@@ -103,7 +108,12 @@ repository APIs. They do not imply a current snapshot/access-check timestamp.
   - Active uniqueness (`pending` and `applying`) is enforced by a partial
     unique index on `{"active": true}` (compatible with MongoDB 4.4+); index
     initialization failures refuse queuing (`BACKEND`) rather than dropping the
-    uniqueness guarantee.
+    uniqueness guarantee. Each new row reserves a global slot and a
+    per-publication slot in the same insert. Unique partial indexes hold both
+    slots through `applying` and release them on approval or rejection. Active
+    rows created before slot allocation count toward both limits. Restart all
+    submission workers with the same limits when upgrading: a worker running
+    the older code can still insert a row without reserving slots.
   - Duplicate active claims return `status="already_queued"`, identical
     previously reviewed submissions return `status="already_reviewed"`, and queue
     saturation returns `QUEUE_FULL`.

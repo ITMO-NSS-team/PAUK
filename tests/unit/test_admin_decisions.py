@@ -1,5 +1,6 @@
 import unittest
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
@@ -7,7 +8,9 @@ from fastapi.testclient import TestClient
 from pauk.admin import decisions, deps, feed
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.graph.audit import AuditedNeo4jClient, MongoAuditSink
 from pauk.graph.jsonl_loader import load_prepared_rows
+from pauk.graph.load import load_jsonl_group
 from pauk.graph.overrides import (
     active_overrides,
     apply_overrides,
@@ -17,6 +20,7 @@ from pauk.graph.overrides import (
     tombstoned_relationships,
 )
 from pauk.settings import Settings
+from pauk.storage import PreparedStore
 from tests.unit.test_admin_nodes import FakePanelGraph
 
 
@@ -651,3 +655,79 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
             self.graph.nodes[("Publication", "W1")]["pdf_urls"],
             ["https://example.org/pipeline1.pdf", "https://example.org/pipeline2.pdf"],
         )
+
+    def test_undo_preserves_approved_url_later_discovered_by_publish(self) -> None:
+        self.db["graph_overrides"].delete_many({})
+        already = "https://example.org/already.pdf"
+        pipeline_new = "https://example.org/found-after-approval.pdf"
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [already]
+
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            actor="user:roman",
+            note="предложение sug_already",
+            auto_value={"pdf_urls": []},
+            append_fields={"pdf_urls": [already]},
+        )
+        self.publish_pdfs([already, pipeline_new])
+
+        resp = self.client.post(
+            "/overrides/undo",
+            data={
+                "csrf": self.csrf,
+                "kind": "node",
+                "op": "set",
+                "label": "Publication",
+                "target_id": "W1",
+            },
+        )
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [already, pipeline_new])
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_undo_strips_manual_url_but_preserves_newly_discovered_pipeline_url(self) -> None:
+        self.db["graph_overrides"].delete_many({})
+        old_url = "https://example.org/old.pdf"
+        manual_url = "https://arxiv.org/pdf/2501.99999.pdf"
+        discovered_url = "https://example.org/later.pdf"
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [old_url, manual_url]
+
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            actor="user:roman",
+            note="предложение sug_new",
+            auto_value={"pdf_urls": [old_url]},
+            append_fields={"pdf_urls": [manual_url]},
+        )
+        self.publish_pdfs([discovered_url])
+        replay = self.db[feed.COLLECTION].find_one({"source": "publish:test", "entity_id": "W1"})
+        self.assertEqual(replay["diff"]["pdf_urls"], [[discovered_url], [discovered_url, manual_url]])
+        self.assertEqual(
+            self.graph.nodes[("Publication", "W1")]["pdf_urls"],
+            [discovered_url, manual_url],
+        )
+
+        resp = self.client.post(
+            "/overrides/undo",
+            data={
+                "csrf": self.csrf,
+                "kind": "node",
+                "op": "set",
+                "label": "Publication",
+                "target_id": "W1",
+            },
+        )
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [discovered_url])
+
+    def publish_pdfs(self, pdf_urls: list[str]) -> None:
+        PreparedStore(self.db, "test").write_rows("publications", [{"id": "W1", "pdf_urls": pdf_urls}])
+        audited = AuditedNeo4jClient(self.graph, MongoAuditSink(self.db), diff_threshold=1)
+        with patch("pauk.graph.load.audited_client", return_value=audited), patch("pauk.graph.load.create_constraints"):
+            load_jsonl_group(Settings(), self.db, "test")

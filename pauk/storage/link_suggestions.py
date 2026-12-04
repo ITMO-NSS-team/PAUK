@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from pymongo import ReturnDocument
+from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
@@ -110,6 +111,32 @@ def ensure_indexes(db: Database) -> None:
         partialFilterExpression={"active": True},
     )
 
+    for field, keys in (
+        ("queue_slot", [("queue_slot", 1)]),
+        ("publication_slot", [("publication_id", 1), ("publication_slot", 1)]),
+    ):
+        collection.create_index(
+            keys,
+            unique=True,
+            partialFilterExpression={"active": True, field: {"$exists": True}},
+        )
+
+
+def _available_slot(
+    collection: Collection, field: str, limit: int, publication_id: str | None = None,
+) -> int:
+    """Choose a candidate slot, counting active documents from before slot allocation."""
+    query: dict[str, Any] = {"status": {"$in": [PENDING, APPLYING]}}
+    if publication_id is not None:
+        query["publication_id"] = publication_id
+    rows = list(collection.find(query, {field: 1, "_id": 0}).limit(max(limit, 1)))
+    if len(rows) >= limit:
+        if publication_id is not None:
+            raise SuggestionQueueFull("too many pending suggestions for this publication")
+        raise SuggestionQueueFull("pending link suggestions queue is full")
+    occupied = {row.get(field) for row in rows}
+    return next(slot for slot in range(len(rows) + 1) if slot not in occupied)
+
 
 def _bump_active(collection, key: str, moment: datetime) -> dict[str, Any] | None:
     return collection.find_one_and_update(
@@ -117,6 +144,30 @@ def _bump_active(collection, key: str, moment: datetime) -> dict[str, Any] | Non
         {"$inc": {"submission_count": 1}, "$set": {"last_submitted_at": moment, "active": True}},
         return_document=ReturnDocument.AFTER,
     )
+
+
+def _previous_submission(
+    collection: Collection, key: str, digest: str, moment: datetime,
+) -> dict[str, Any] | None:
+    existing = _bump_active(collection, key, moment)
+    if existing is not None:
+        return {
+            "suggestion_id": existing["_id"],
+            "status": "already_queued",
+            "document": existing,
+        }
+
+    reviewed = collection.find_one(
+        {"content_hash": digest, "status": {"$in": [APPROVED, REJECTED]}},
+        sort=[("reviewed_at", -1)],
+    )
+    if reviewed is not None:
+        return {
+            "suggestion_id": reviewed["_id"],
+            "status": "already_reviewed",
+            "document": reviewed,
+        }
+    return None
 
 
 def submit(
@@ -147,35 +198,6 @@ def submit(
     moment = _now()
     collection = db[COLLECTION]
 
-    existing = _bump_active(collection, key, moment)
-    if existing is not None:
-        return {
-            "suggestion_id": existing["_id"],
-            "status": "already_queued",
-            "document": existing,
-        }
-
-    reviewed = collection.find_one(
-        {"content_hash": digest, "status": {"$in": [APPROVED, REJECTED]}},
-        sort=[("reviewed_at", -1)],
-    )
-    if reviewed is not None:
-        return {
-            "suggestion_id": reviewed["_id"],
-            "status": "already_reviewed",
-            "document": reviewed,
-        }
-
-    if collection.count_documents({"status": {"$in": [PENDING, APPLYING]}}) >= max_pending:
-        raise SuggestionQueueFull("pending link suggestions queue is full")
-    if (
-        collection.count_documents(
-            {"publication_id": publication_id, "status": {"$in": [PENDING, APPLYING]}}
-        )
-        >= max_per_publication
-    ):
-        raise SuggestionQueueFull("too many pending suggestions for this publication")
-
     doc = {
         "_id": f"sug_{uuid4().hex[:24]}",
         "dedup_key": key,
@@ -194,17 +216,29 @@ def submit(
         "last_submitted_at": moment,
         "submission_count": 1,
     }
-    try:
-        collection.insert_one(doc)
-    except DuplicateKeyError:
-        existing = _bump_active(collection, key, moment)
-        if existing is not None:
-            return {
-                "suggestion_id": existing["_id"],
-                "status": "already_queued",
-                "document": existing,
-            }
-        raise
+    while True:
+        previous = _previous_submission(collection, key, digest, moment)
+        if previous is not None:
+            return previous
+        try:
+            doc["queue_slot"] = _available_slot(collection, "queue_slot", max_pending)
+            doc["publication_slot"] = _available_slot(
+                collection, "publication_slot", max_per_publication, publication_id
+            )
+            collection.insert_one(doc)
+            break
+        except DuplicateKeyError as error:
+            keys = set((error.details or {}).get("keyPattern", {}))
+            if keys and keys not in ({"dedup_key"}, {"queue_slot"}, {"publication_id", "publication_slot"}):
+                raise
+            if not keys and collection.find_one({"_id": doc["_id"]}):
+                raise
+        except SuggestionQueueFull:
+            # The last slot may have gone to the same claim since our initial lookup.
+            previous = _previous_submission(collection, key, digest, moment)
+            if previous is not None:
+                return previous
+            raise
     logger.info("link_suggestions: queued %s (%s for %s)", doc["_id"], proposed_relation, publication_id)
     return {
         "suggestion_id": doc["_id"],

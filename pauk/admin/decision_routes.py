@@ -92,7 +92,7 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
                 snapshot = decisions.deleted_fields(db, label, node_id)
             elif op == SET:
                 back = decisions.source_of_truth(db, label, node_id)
-                appended = decisions.appended_fields(db, label, node_id)
+                appended = decisions.manual_appends(db, label, node_id)
             # Only the decision the page showed: it may be another one by now.
             dropped = deactivate_override(db, label, node_id, only_op=op or None)
     except KeyError:
@@ -112,9 +112,9 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
                     for name in remaining_keys:
                         existing_list = current.get(name)
                         if isinstance(existing_list, list):
-                            added_items = appended[name]
                             restore_fields[name] = [
-                                item for item in existing_list if item not in added_items
+                                item for item in existing_list
+                                if item not in appended[name]
                             ]
             # The same for a field: nothing else would put it back.
             if restore_fields:

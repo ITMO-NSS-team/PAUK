@@ -534,10 +534,12 @@ without modifying Neo4j. Editors review each submission against live graph state
   `append_fields.pdf_urls` decision in `graph_overrides` (merged on publish and
   consumed by the `code_links` stage).
 
-Rejecting a suggestion works only from `pending` (marking it rejected in Mongo
-without writing to Neo4j or `graph_overrides`). Stuck `applying` rows cannot be
-rejected directly and are reconciled against live graph state via
-`/suggestions/<id>/recover`. Both viewers and editors can browse the queue
+Only pending suggestions can be rejected. For a stuck `applying` row, use
+**Проверить и восстановить**. The panel compares the graph with the active
+override and its originating suggestion IDs. A confirmed application finishes
+as `approved`. When the check establishes that this suggestion made no change,
+it returns to `pending`. Partial writes and older decisions with ambiguous
+provenance stay in `applying` for manual reconciliation. Both viewers and editors can browse the queue
 (`pending`, `approved`, `rejected`); only `editor` or `admin` accounts can
 approve, recover, or reject.
 

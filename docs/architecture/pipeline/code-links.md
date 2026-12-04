@@ -176,7 +176,7 @@ configuration: [../deploy.md](../deploy.md).
 
 ## Download and cache
 
-`data/pdf/<publication_id>.pdf` (`PdfStore`, with a `{fetched_at}` pointer in
+`data/pdf/<publication_id>.pdf` (`PdfStore`, with fetch time and redacted source URL in
 the `pdfs` collection). The write is atomic (temporary file plus `os.replace`)
 and happens only after the PDF parsed successfully, so HTML error pages never
 reach the cache. If an old cached file cannot be read, direct links and the
@@ -197,6 +197,20 @@ disappearance of a previously used version PDF preserves its old occurrences
 and sets `failed`; evidence from a successfully reread PDF is replaced rather
 than mixed with stale evidence. URL spellings differing only by HTTP/HTTPS,
 case or cosmetic suffixes are combined into one `CodeLink` with all occurrences.
+
+Editor-approved additional PDF URLs are extracted independently of the primary PDF
+and merged versions. Their cache and occurrence IDs use `approved-<SHA256 of URL>`.
+If a parsed native cache already records that exact URL, its occurrences are reused.
+The stage records the active IDs in its processing request key. Adding or removing
+an approval triggers extraction on the next run, including for completed publications.
+Withdrawal removes evidence and text unique to that file and invalidates the
+publication's previous relevance verdict. For older primary caches without
+provenance, a cache potentially downloaded after a recorded PDF decision is
+excluded until it can be rebuilt from a current source.
+
+The approved-URL downloader connects directly to a validated public DNS address
+and repeats validation for every redirect. HTTPS retains the original host for TLS
+verification. The download accepts at most five redirects and 100 MiB.
 
 ## Statuses
 

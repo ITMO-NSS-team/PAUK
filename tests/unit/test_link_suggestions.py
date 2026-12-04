@@ -1,8 +1,11 @@
 """Unit tests for Mongo link suggestion queue (`pauk.storage.link_suggestions`)."""
 
 import unittest
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier, local
 from unittest.mock import patch
+from uuid import UUID
 
 import mongomock
 from pymongo.errors import DuplicateKeyError, OperationFailure
@@ -128,20 +131,22 @@ class LinkSuggestionsStoreTest(unittest.TestCase):
             )
 
     def test_claim_lease_release_approval_and_ordering(self) -> None:
-        s1 = link_suggestions.submit(
-            self.db,
-            publication_id="W1",
-            proposed_relation=link_suggestions.IMPLEMENTS,
-            repository_id="r1",
-            rationale="First submission in queue.",
-        )
-        s2 = link_suggestions.submit(
-            self.db,
-            publication_id="W2",
-            proposed_relation=link_suggestions.IMPLEMENTS,
-            repository_id="r2",
-            rationale="Second submission in queue.",
-        )
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch.object(link_suggestions, "_now", side_effect=[moment, moment + timedelta(seconds=1)]):
+            s1 = link_suggestions.submit(
+                self.db,
+                publication_id="W1",
+                proposed_relation=link_suggestions.IMPLEMENTS,
+                repository_id="r1",
+                rationale="First submission in queue.",
+            )
+            s2 = link_suggestions.submit(
+                self.db,
+                publication_id="W2",
+                proposed_relation=link_suggestions.IMPLEMENTS,
+                repository_id="r2",
+                rationale="Second submission in queue.",
+            )
         listed = link_suggestions.list_suggestions(self.db, status=link_suggestions.PENDING)
         self.assertEqual([row["_id"] for row in listed], [s1["suggestion_id"], s2["suggestion_id"]])
 
@@ -203,6 +208,76 @@ class LinkSuggestionsStoreTest(unittest.TestCase):
         self.assertFalse(rejected_after_recover["active"])
         self.assertNotIn("apply_token", rejected_after_recover)
 
+    def test_legacy_applying_row_counts_toward_both_limits(self) -> None:
+        collection = self.db[link_suggestions.COLLECTION]
+        collection.insert_one({"_id": "legacy", "publication_id": "W1", "status": link_suggestions.APPLYING})
+        link_suggestions.ensure_indexes(self.db)
+        for pub, global_limit, pub_limit in [("W2", 1, 2), ("W1", 2, 1)]:
+            with self.subTest(pub=pub), self.assertRaises(link_suggestions.SuggestionQueueFull):
+                link_suggestions.submit(
+                    self.db, publication_id=pub, proposed_relation=link_suggestions.MENTIONS,
+                    repository_id="repo", rationale="Found in paper",
+                    max_pending=global_limit, max_per_publication=pub_limit,
+                )
+
+    def test_tied_submission_times_order_by_id(self) -> None:
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+        ids = [UUID(int=2 << 32), UUID(int=1 << 32)]
+        with (
+            patch.object(link_suggestions, "_now", return_value=moment),
+            patch.object(link_suggestions, "uuid4", side_effect=ids),
+        ):
+            first, second = [
+                link_suggestions.submit(
+                    self.db, publication_id=pub, proposed_relation=link_suggestions.MENTIONS,
+                    repository_id="repo", rationale="Found in paper",
+                )["suggestion_id"]
+                for pub in ("W1", "W2")
+            ]
+        rows = link_suggestions.list_suggestions(self.db)
+        self.assertEqual([row["_id"] for row in rows], [second, first])
+
+    def test_concurrent_distinct_claims_cannot_exceed_either_limit(self) -> None:
+        for global_limit, pub_limit, pubs in [(1, 10, ("W1", "W2")), (10, 1, ("W1", "W1"))]:
+            with self.subTest(global_limit=global_limit, pub_limit=pub_limit):
+                self._assert_concurrent_limit(global_limit, pub_limit, pubs)
+
+    def _assert_concurrent_limit(self, global_limit: int, pub_limit: int, pubs: tuple[str, str]) -> None:
+        db = self.db.client[f"race_{global_limit}"]
+        link_suggestions.ensure_indexes(db)
+        first_insert = Barrier(2)
+        thread = local()
+        collection = db[link_suggestions.COLLECTION]
+        insert = collection.insert_one
+
+        def synchronized_insert(doc: dict):
+            if pub_limit == 1:
+                # Model workers that saw different free global slots. Only the
+                # per-publication unique index can reject this collision.
+                doc["queue_slot"] = int(doc["repository_id"].removeprefix("repo"))
+            if not getattr(thread, "attempted", False):
+                thread.attempted = True
+                first_insert.wait(timeout=5)
+            return insert(doc)
+
+        def submit(index):
+            try:
+                return link_suggestions.submit(
+                    db, publication_id=pubs[index], proposed_relation=link_suggestions.MENTIONS,
+                    repository_id=f"repo{index}", rationale="Found in paper",
+                    max_pending=global_limit, max_per_publication=pub_limit,
+                )["status"]
+            except link_suggestions.SuggestionQueueFull:
+                return "full"
+
+        with patch.object(collection, "insert_one", side_effect=synchronized_insert), ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(submit, (0, 1)), ["queued", "full"])
+        self.assertEqual(link_suggestions.count(db), 1)
+        winner = collection.find_one()
+        link_suggestions.reject(db, winner["_id"], actor="editor")
+        loser = 1 if winner["repository_id"] == "repo0" else 0
+        self.assertEqual(submit(loser), "queued")
+
     def test_ensure_indexes_uses_active_boolean_filter_and_fails_loudly(self) -> None:
         link_suggestions.ensure_indexes(self.db)
         indexes = self.db[link_suggestions.COLLECTION].index_information()
@@ -215,6 +290,24 @@ class LinkSuggestionsStoreTest(unittest.TestCase):
             self.assertRaises(OperationFailure),
         ):
             link_suggestions.ensure_indexes(self.db)
+
+    def test_concurrent_winner_reviewed_before_insert_retry(self) -> None:
+        collection = self.db[link_suggestions.COLLECTION]
+        insert = collection.insert_one
+
+        def reviewed_during_collision(doc: dict) -> None:
+            insert({**doc, "_id": "concurrent-winner"})
+            link_suggestions.reject(self.db, "concurrent-winner", actor="editor")
+            raise DuplicateKeyError("deduplication race")
+
+        with patch.object(collection, "insert_one", side_effect=reviewed_during_collision):
+            result = link_suggestions.submit(
+                self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+                repository_id="repo", rationale="Found in paper",
+            )
+        self.assertEqual(result["status"], "already_reviewed")
+        self.assertEqual(result["suggestion_id"], "concurrent-winner")
+        self.assertEqual(link_suggestions.count(self.db), 0)
 
     def test_submit_handles_concurrent_duplicate_key_error(self) -> None:
         s = link_suggestions.submit(

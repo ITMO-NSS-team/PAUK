@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
-from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps
@@ -577,7 +577,7 @@ class AdminSuggestionsTest(unittest.TestCase):
         page_html = self.client.get("/suggestions").text
         self.assertIn("обработка зависла (?)", page_html)
         self.assertNotIn("(None)", page_html)
-        self.assertIn("Вернуть в ожидание", page_html)
+        self.assertNotIn("Вернуть в ожидание", page_html)
 
     def test_implements_driver_error_probing_and_compensation(self) -> None:
         from pauk.admin import suggestion_routes
@@ -803,6 +803,7 @@ class AdminSuggestionsTest(unittest.TestCase):
         rec_page = self.client.get("/suggestions").text
         self.assertIn(f"/suggestions/{s_rec_ok}/recover", rec_page)
         self.assertIn("Проверить и восстановить", rec_page)
+        self.assertNotIn("Вернуть в ожидание", rec_page)
         rec_ok_resp = self.client.post(f"/suggestions/{s_rec_ok}/recover", data={"csrf": csrf})
         self.assertEqual(rec_ok_resp.status_code, 303)
         self.assertIn("done=recovered_approved", rec_ok_resp.headers["location"])
@@ -834,17 +835,58 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertIn("done=rejected", self.client.post(f"/suggestions/{s_rec_none}/reject", data={"csrf": csrf}).headers["location"])
         self.assertEqual(link_suggestions.get(self.db, s_rec_none)["status"], link_suggestions.REJECTED)
 
+        s_rec_ok_btn2 = link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_url="https://github.com/err/complete-approval-force-reset",
+            rationale="Secondary reset button must still inspect graph before returning to pending.",
+        )["suggestion_id"]
+        with patch("pauk.admin.suggestion_routes.link_suggestions.complete_approval", side_effect=AutoReconnect("down")):
+            self.assertEqual(
+                self.client.post(f"/suggestions/{s_rec_ok_btn2}/approve", data={"csrf": csrf}).status_code,
+                503,
+            )
+        rec_force_resp = self.client.post(
+            f"/suggestions/{s_rec_ok_btn2}/recover",
+            data={"csrf": csrf, "force_reset": "1"},
+        )
+        self.assertEqual(rec_force_resp.status_code, 303)
+        self.assertIn("done=recovered_approved", rec_force_resp.headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, s_rec_ok_btn2)["status"], link_suggestions.APPROVED)
+        self.assertFalse(link_suggestions.get(self.db, s_rec_ok_btn2)["active"])
+        self.assertIn("problem=", self.client.post(f"/suggestions/{s_rec_ok_btn2}/reject", data={"csrf": csrf}).headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, s_rec_ok_btn2)["status"], link_suggestions.APPROVED)
+
         s_partial = link_suggestions.submit(
             self.db,
             publication_id="W1",
             proposed_relation=link_suggestions.IMPLEMENTS,
-            repository_url="https://github.com/err/force-reset",
-            rationale="Partial diagnosis permits explicit force reset.",
+            repository_url="https://github.com/err/partial-blocks-reset",
+            rationale="Partial state stays applying on both recover buttons until reconciled.",
         )["suggestion_id"]
+        self.graph.add(
+            "Repository",
+            "github_err_partial-blocks-reset",
+            url="https://github.com/err/partial-blocks-reset",
+            name="partial-blocks-reset",
+        )
+        self.graph.relationships[("Repository", "IMPLEMENTS", "Publication", "github_err_partial-blocks-reset", "W1")] = {}
         partial_claim = link_suggestions.claim_for_apply(self.db, s_partial, "user:roman")
         link_suggestions.mark_needs_recovery(
             self.db, s_partial, partial_claim["apply_token"], reason="Verified partial edge manually"
         )
+        for data in ({"csrf": csrf}, {"csrf": csrf, "force_reset": "1"}):
+            partial_resp = self.client.post(f"/suggestions/{s_partial}/recover", data=data)
+            self.assertEqual(partial_resp.status_code, 303)
+            self.assertIn("problem=", partial_resp.headers["location"])
+            self.assertEqual(link_suggestions.get(self.db, s_partial)["status"], link_suggestions.APPLYING)
+            self.assertTrue(link_suggestions.get(self.db, s_partial)["needs_recovery"])
+        self.assertIn("problem=", self.client.post(f"/suggestions/{s_partial}/reject", data={"csrf": csrf}).headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, s_partial)["status"], link_suggestions.APPLYING)
+
+        self.graph.relationships.pop(("Repository", "IMPLEMENTS", "Publication", "github_err_partial-blocks-reset", "W1"))
+        self.graph.nodes.pop(("Repository", "github_err_partial-blocks-reset"))
         self.assertIn(
             "done=recovered_pending",
             self.client.post(
@@ -853,6 +895,35 @@ class AdminSuggestionsTest(unittest.TestCase):
             ).headers["location"],
         )
         self.assertEqual(link_suggestions.get(self.db, s_partial)["status"], link_suggestions.PENDING)
+
+    def test_undo_full_text_preserves_preexisting_pdf_urls(self) -> None:
+        csrf = self.sign_in()
+        s_dup = link_suggestions.submit(
+            self.db,
+            publication_id="W2",
+            proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url="https://example.org/already.pdf",
+            rationale="URL was already in Publication.pdf_urls before approval.",
+        )["suggestion_id"]
+        self.assertIn(
+            "done=approved",
+            self.client.post(f"/suggestions/{s_dup}/approve", data={"csrf": csrf}).headers["location"],
+        )
+        undo_resp = self.client.post(
+            "/overrides/undo",
+            data={
+                "csrf": csrf,
+                "kind": "node",
+                "op": "set",
+                "label": "Publication",
+                "target_id": "W2",
+            },
+        )
+        self.assertEqual(undo_resp.status_code, 303)
+        self.assertEqual(
+            self.graph.nodes[("Publication", "W2")]["pdf_urls"],
+            ["https://example.org/already.pdf"],
+        )
 
     def test_recover_auth_csrf_errors_and_relation_types(self) -> None:
         from pauk.graph.overrides import record_override
@@ -915,6 +986,97 @@ class AdminSuggestionsTest(unittest.TestCase):
             self.client.post(f"/suggestions/{s_ft_rec}/recover", data={"csrf": csrf}).headers["location"],
         )
         self.assertEqual(link_suggestions.get(self.db, s_ft_rec)["status"], link_suggestions.PENDING)
+
+    def test_recovery_does_not_claim_shared_effect_from_another_suggestion(self) -> None:
+        from datetime import timedelta
+
+        csrf = self.sign_in("roman")
+        first = link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_id="r-existing",
+            rationale="First claim uses the known repository id.",
+        )["suggestion_id"]
+        self.assertIn(
+            "done=approved",
+            self.client.post(f"/suggestions/{first}/approve", data={"csrf": csrf}).headers["location"],
+        )
+
+        second = link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_url="https://github.com/org/existing",
+            rationale="Second claim resolves to the same repository by URL.",
+        )["suggestion_id"]
+        claim = link_suggestions.claim_for_apply(self.db, second, "user:crashed")
+        self.db[link_suggestions.COLLECTION].update_one(
+            {"_id": second},
+            {
+                "$set": {
+                    "applying_at": claim["applying_at"]
+                    - timedelta(seconds=link_suggestions.APPLYING_LEASE_SECONDS + 10)
+                }
+            },
+        )
+        recovered = self.client.post(f"/suggestions/{second}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_pending", recovered.headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, second)["status"], link_suggestions.PENDING)
+
+    def test_full_text_recovery_keeps_graph_only_new_url_ambiguous(self) -> None:
+        from datetime import timedelta
+
+        csrf = self.sign_in("roman")
+        first_url = "https://example.org/first.pdf"
+        second_url = "https://example.org/second.pdf"
+        first = link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=first_url,
+            rationale="First PDF creates foreign provenance on the shared override.",
+        )["suggestion_id"]
+        self.assertIn(
+            "done=approved",
+            self.client.post(f"/suggestions/{first}/approve", data={"csrf": csrf}).headers["location"],
+        )
+
+        second = link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=second_url,
+            rationale="Second PDF was written to Neo4j before the process stopped.",
+        )["suggestion_id"]
+        claim = link_suggestions.claim_for_apply(self.db, second, "user:crashed")
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"].append(second_url)
+        self.db[link_suggestions.COLLECTION].update_one(
+            {"_id": second},
+            {
+                "$set": {
+                    "applying_at": claim["applying_at"]
+                    - timedelta(seconds=link_suggestions.APPLYING_LEASE_SECONDS + 10)
+                }
+            },
+        )
+        recovered = self.client.post(f"/suggestions/{second}/recover", data={"csrf": csrf})
+        self.assertIn("problem=", recovered.headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, second)["status"], link_suggestions.APPLYING)
+
+    def test_suggestions_page_falls_back_on_neo4j_query_error(self) -> None:
+        self.sign_in("roman")
+        link_suggestions.submit(
+            self.db,
+            publication_id="W1",
+            proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_id="r-existing",
+            rationale="Neo4j unavailable while rendering card details.",
+        )
+        with patch("pauk.admin.suggestion_routes._resolve_publication", side_effect=Neo4jError("query failed")):
+            response = self.client.get("/suggestions")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Граф не отвечает", response.text)
 
     def test_full_text_already_present_preserves_graph_version(self) -> None:
         from neo4j.time import DateTime

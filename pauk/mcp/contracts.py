@@ -3,11 +3,8 @@
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
-import socket
 from typing import Annotated, Literal
-from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -16,6 +13,9 @@ from pauk.urls import (
 )
 from pauk.urls import (
     normalize_repo_url_query as normalize_repo_url_query,
+)
+from pauk.urls import (
+    safe_evidence_url as safe_evidence_url,
 )
 from pauk.urls import (
     safe_url as safe_url,
@@ -334,85 +334,6 @@ def normalize_doi(value: str) -> str:
         if normalized.startswith(prefix):
             return normalized[len(prefix) :].strip()
     return normalized
-
-
-_EVIDENCE_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
-_RESERVED_HOST_SUFFIXES = (
-    ".local",
-    ".localhost",
-    ".localdomain",
-    ".internal",
-    ".lan",
-    ".arpa",
-    ".invalid",
-    ".test",
-    ".example",
-    ".home",
-    ".corp",
-    ".intranet",
-    ".private",
-)
-
-
-def _valid_public_tld(tld: str) -> bool:
-    return (tld.isalpha() and len(tld) >= 2) or (
-        tld.startswith("xn--") and len(tld) > 4 and tld[4:].replace("-", "").isalnum()
-    )
-
-
-def safe_evidence_url(value: object) -> str | None:
-    """Validate a public http(s) evidence/PDF URL without accepting local hosts, IPs or credentials."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip(" \t\n\r")
-    if (
-        not stripped
-        or len(stripped) > 1000
-        or any(ord(ch) < 33 or 0x7F <= ord(ch) <= 0x9F for ch in stripped)
-        or "@" in stripped
-    ):
-        return None
-    try:
-        parsed = urlsplit(stripped)
-    except ValueError:
-        return None
-    if (
-        parsed.scheme not in ("https", "http")
-        or parsed.username is not None
-        or parsed.password is not None
-        or not parsed.netloc.isascii()
-        or parsed.netloc.endswith(":")
-    ):
-        return None
-    default_port = ":443" if parsed.scheme == "https" else ":80"
-    host = parsed.netloc.lower().removesuffix(default_port)
-    if (
-        not host
-        or ":" in host
-        or host.startswith(".")
-        or host.endswith(".")
-        or ".." in host
-        or "." not in host
-        or not parsed.path.strip("/")
-        or any(ch not in _EVIDENCE_HOST_CHARS for ch in host)
-        or any(not label or label.startswith("-") or label.endswith("-") for label in host.split("."))
-        or host.endswith(_RESERVED_HOST_SUFFIXES)
-        or not _valid_public_tld(host.rsplit(".", 1)[-1])
-    ):
-        return None
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        return None
-    try:
-        socket.inet_aton(host)
-    except OSError:
-        pass
-    else:
-        return None
-    return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
 
 
 class Cursors:

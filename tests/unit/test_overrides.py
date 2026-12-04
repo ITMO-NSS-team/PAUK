@@ -13,6 +13,7 @@ from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
     DELETE,
+    LINK,
     SET,
     DecisionWriteConflict,
     active_overrides,
@@ -31,6 +32,14 @@ from tests.unit.test_mutations import FakeGraph
 class RecordTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
+
+    def test_replacing_a_relationship_claim_retires_its_suggestion_ids(self) -> None:
+        key = (self.db, "Repository", "IMPLEMENTS", "Publication", "repo", "paper")
+        record_relationship_override(*key, op=LINK, applied_suggestion_id="first")
+        repeated = record_relationship_override(*key, op=LINK, applied_suggestion_id="second")
+        self.assertEqual(repeated["applied_suggestion_ids"], ["first", "second"])
+        deleted = record_relationship_override(*key, op=DELETE)
+        self.assertNotIn("applied_suggestion_ids", deleted)
 
     def test_only_active_manual_links_are_claimed(self):
         record_relationship_override(self.db, "Publication", "MENTIONS_LINK", "Repository",
@@ -849,3 +858,55 @@ class AdditiveListOverridesTest(unittest.TestCase):
         apply_overrides(self.graph, self.db)
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], ["https://example.org/p1.pdf"])
         self.assertNotIn("source_value", {k: v for k, v in doc.items() if v})
+
+    def test_append_fields_apply_overrides_records_source_value_even_when_unchanged(self) -> None:
+        already = "https://example.org/p1.pdf"
+        discovered = "https://example.org/p3.pdf"
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            SET,
+            actor="user:roman",
+            auto_value={"pdf_urls": [already]},
+            append_fields={"pdf_urls": [already]},
+        )
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [already, discovered]
+        res = apply_overrides(self.graph, self.db, published_pdf_urls={"W1": [already, discovered]})
+        self.assertEqual((res["overrides_applied"], res["overrides_unchanged"]), (0, 1))
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [already]
+        apply_overrides(self.graph, self.db, published_pdf_urls={"W1": [already]})
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [already, discovered]
+        apply_overrides(self.graph, self.db)
+        doc = self.db[COLLECTION].find_one({"_id": "node:Publication:W1"})
+        self.assertEqual(doc["source_value"]["pdf_urls"], [already])
+
+    def test_new_generation_clears_suggestion_provenance(self) -> None:
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            SET,
+            actor="user:roman",
+            append_fields={"pdf_urls": ["https://example.org/manual.pdf"]},
+            applied_suggestion_id="sug_old",
+        )
+        record_override(self.db, "Publication", "W1", DELETE, actor="user:roman")
+        doc = self.db[COLLECTION].find_one({"_id": "node:Publication:W1"})
+        self.assertNotIn("applied_suggestion_ids", doc)
+
+    def test_later_approval_excludes_older_manual_urls_from_legacy_baseline(self) -> None:
+        source = "https://example.org/p1.pdf"
+        manual = "https://example.org/p2.pdf"
+        later = "https://example.org/p3.pdf"
+        record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [manual]})
+        doc = record_override(
+            self.db,
+            "Publication",
+            "W1",
+            SET,
+            auto_value={"pdf_urls": [source, manual]},
+            append_fields={"pdf_urls": [later]},
+        )
+        self.assertEqual(doc["auto_value"]["pdf_urls"], [source])
+        self.assertEqual(doc["append_fields"]["pdf_urls"], [manual, later])

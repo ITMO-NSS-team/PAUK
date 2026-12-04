@@ -183,12 +183,27 @@ def _merge_append_fields(existing: dict, append_fields: dict[str, list[Any]]) ->
     return merged
 
 
+def _set_suggestion_sources(
+    update: dict, existing: dict, suggestion_id: str | None, *, same_effect: bool,
+) -> None:
+    """Keep contributing IDs only while their original graph effect remains active."""
+    previous = existing.get("applied_suggestion_ids") or []
+    if suggestion_id:
+        sources = list(previous) if same_effect else []
+        if suggestion_id not in sources:
+            sources.append(suggestion_id)
+        update["$set"]["applied_suggestion_ids"] = sources
+    elif previous and not same_effect:
+        update.setdefault("$unset", {})["applied_suggestion_ids"] = ""
+
+
 def record_override(db: Database, label: str, target_id: str, op: str,
                     fields: dict | None = None, actor: str = "unknown",
                     note: str = "", auto_value: dict | None = None,
                     snapshot: dict | None = None, graph_updated_at: object | None = None,
                     expected_generation: int | None = None,
-                    append_fields: dict[str, list[Any]] | None = None) -> dict:
+                    append_fields: dict[str, list[Any]] | None = None,
+                    applied_suggestion_id: str | None = None) -> dict:
     """Write down a manual decision about one node.
 
     Fields are merged into whatever the document already holds rather than
@@ -259,11 +274,16 @@ def record_override(db: Database, label: str, target_id: str, op: str,
             for name in fields:
                 if name not in normalized_append:
                     merged_append.pop(name, None)
+        originals = dict(auto_value or {})
+        earlier_appends = base.get("append_fields") or {}
+        for name in normalized_append:
+            if name in earlier_appends and isinstance(originals.get(name), list):
+                originals[name] = [item for item in originals[name] if item not in earlier_appends[name]]
         update: dict = {
             "$set": {
                 "kind": "node", "label": label, "target_id": target_id,
                 "generation": generation + 1 if op != SET else generation,
-                **_field_updates(base, fields, auto_value or {}, version),
+                **_field_updates(base, fields, originals, version),
             },
             "$setOnInsert": {"created_at": _now()},
         }
@@ -293,6 +313,11 @@ def record_override(db: Database, label: str, target_id: str, op: str,
             update["$set"]["snapshot"] = snapshot
         elif op == CREATE:
             update.setdefault("$unset", {})["snapshot"] = ""
+        superseded_pdf = "pdf_urls" in earlier_appends and "pdf_urls" not in merged_append
+        _set_suggestion_sources(
+            update, existing, applied_suggestion_id,
+            same_effect=bool(existing.get("active")) and op == SET and not superseded_pdf,
+        )
         return update
 
     stored = _write_decision(db, document_id, build)
@@ -304,7 +329,8 @@ def record_override(db: Database, label: str, target_id: str, op: str,
 def record_relationship_override(db: Database, src_label: str, rel_type: str, tgt_label: str,
                                  src_id: str, tgt_id: str, op: str = DELETE,
                                  actor: str = "unknown", note: str = "",
-                                 snapshot: dict | None = None) -> dict:
+                                 snapshot: dict | None = None,
+                                 applied_suggestion_id: str | None = None) -> dict:
     """Record a manual edge deletion or a claim protecting an added edge from prune.
 
     Args:
@@ -329,12 +355,17 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                 else {}
             )
         )
-        return {"$set": {
+        update = {"$set": {
             "kind": "rel", "src_label": src_label, "rel_type": rel_type,
             "tgt_label": tgt_label, "src_id": src_id, "target_id": tgt_id,
             "op": op, "snapshot": preserved_snapshot if op == DELETE else {},
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
         }, "$setOnInsert": {"created_at": _now()}}
+        _set_suggestion_sources(
+            update, existing, applied_suggestion_id,
+            same_effect=bool(existing.get("active")) and existing.get("op") == op,
+        )
+        return update
 
     stored = _write_decision(db, document_id, build)
     logger.info("override recorded: %s (%s %s)-[:%s]->(%s %s)",
@@ -467,7 +498,9 @@ def _needs_write(current: dict, fields: dict[str, Any]) -> bool:
     return any(current.get(name) != value for name, value in fields.items())
 
 
-def apply_overrides(client, db: Database) -> dict[str, int]:
+def apply_overrides(
+    client, db: Database, *, published_pdf_urls: dict[str, list[str]] | None = None,
+) -> dict[str, int]:
     """Reapply every active manual decision to the graph.
 
     Called right after an edit is saved (so it takes effect at once), at
@@ -478,6 +511,7 @@ def apply_overrides(client, db: Database) -> dict[str, int]:
         client: Graph client; pass the audited one so real changes are
             recorded.
         db: Mongo database holding the overrides.
+        published_pdf_urls: Source lists from rows just published, including empty lists.
 
     Returns:
         Counts: how many overrides were applied, how many were already in
@@ -526,6 +560,11 @@ def apply_overrides(client, db: Database) -> dict[str, int]:
             fields = override.get("fields") or {}
             append_fields = override.get("append_fields") or {}
             desired = dict(fields)
+            source_updates: dict[str, Any] = {}
+            if (label == "Publication" and published_pdf_urls is not None
+                    and target_id in published_pdf_urls and append_fields.get("pdf_urls")
+                    and "pdf_urls" not in fields):
+                source_updates["pdf_urls"] = published_pdf_urls[target_id]
             for name, additions in append_fields.items():
                 if not isinstance(additions, list) or not additions:
                     continue
@@ -539,15 +578,23 @@ def apply_overrides(client, db: Database) -> dict[str, int]:
                     if item not in base_list:
                         base_list.append(item)
                 desired[name] = base_list
+            source_updates.update(
+                (name, current.get(name)) for name, value in fields.items()
+                if current.get(name) != value
+            )
+            stated = override.get("source_value") or {}
+            changed_sources = {
+                f"source_value.{name}": value for name, value in source_updates.items()
+                if name not in stated or stated[name] != value
+            }
+            if changed_sources:
+                db[COLLECTION].update_one(
+                    {"_id": override["_id"], "write_id": override.get("write_id"), "active": True},
+                    {"$set": changed_sources},
+                )
             if not desired or not _needs_write(current, desired):
                 unchanged += 1
                 continue
-            covered = {name: current.get(name) for name, value in fields.items()
-                       if current.get(name) != value}
-            if covered:
-                db[COLLECTION].update_one(
-                    {"_id": override["_id"]},
-                    {"$set": {f"source_value.{name}": value for name, value in covered.items()}})
             update_node(client, label, target_id, desired)
             applied += 1
         except MutationError as error:

@@ -320,7 +320,7 @@ def queue(
             try:
                 shown.append(_describe_row(row, prior=prior, graph=active_graph, back=back))
                 continue
-            except (ServiceUnavailable, AuthError, DriverError) as error:
+            except (ServiceUnavailable, AuthError, DriverError, Neo4jError) as error:
                 logger.warning("suggestions page shown without graph facts: %s", error)
                 active_graph = None
         shown.append(_describe_row(row, prior=prior, graph=None, back=back))
@@ -441,7 +441,8 @@ def _apply_implements(
         _record(
             undo=lambda: delete_node(graph, "Repository", repo_id),
             write=lambda: record_override(
-                db, "Repository", repo_id, CREATE, props, actor=actor, note=note
+                db, "Repository", repo_id, CREATE, props, actor=actor, note=note,
+                applied_suggestion_id=str(claimed["_id"]),
             ),
         )
         created_repo = True
@@ -493,7 +494,7 @@ def _apply_implements(
                 undo=_undo_implements,
                 write=lambda: record_relationship_override(
                     db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-                    op=LINK, actor=actor, note=note,
+                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
                 ),
             )
     else:
@@ -501,7 +502,7 @@ def _apply_implements(
             undo=lambda: None,
             write=lambda: record_relationship_override(
                 db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-                op=LINK, actor=actor, note=note,
+                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
             ),
         )
     return {
@@ -550,6 +551,7 @@ def _apply_not_implements(
             write=lambda: record_relationship_override(
                 db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
                 op=DELETE, actor=actor, note=note, snapshot=snapshot,
+                applied_suggestion_id=str(claimed["_id"]),
             ),
         )
         return {
@@ -562,6 +564,7 @@ def _apply_not_implements(
         write=lambda: record_relationship_override(
             db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
             op=DELETE, actor=actor, note=note, snapshot=None,
+            applied_suggestion_id=str(claimed["_id"]),
         ),
     )
     return {"action": "tombstoned_implements", "publication_id": pub_id, "repository_id": repo_id}
@@ -623,7 +626,7 @@ def _apply_mentions(
                 ),
                 write=lambda: record_relationship_override(
                     db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
-                    op=LINK, actor=actor, note=note,
+                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
                 ),
             )
         else:
@@ -631,7 +634,7 @@ def _apply_mentions(
                 undo=lambda: None,
                 write=lambda: record_relationship_override(
                     db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
-                    op=LINK, actor=actor, note=note,
+                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
                 ),
             )
         return {
@@ -662,7 +665,8 @@ def _apply_mentions(
         _record(
             undo=lambda: delete_node(graph, "LinkCandidate", normalized_url),
             write=lambda: record_override(
-                db, "LinkCandidate", normalized_url, CREATE, cand_props, actor=actor, note=note
+                db, "LinkCandidate", normalized_url, CREATE, cand_props, actor=actor, note=note,
+                applied_suggestion_id=str(claimed["_id"]),
             ),
         )
         created_candidate = True
@@ -675,7 +679,8 @@ def _apply_mentions(
             _record(
                 undo=lambda: None,
                 write=lambda: record_override(
-                    db, "LinkCandidate", normalized_url, CREATE, cand_props, actor=actor, note=note
+                    db, "LinkCandidate", normalized_url, CREATE, cand_props, actor=actor, note=note,
+                    applied_suggestion_id=str(claimed["_id"]),
                 ),
             )
             claimed_candidate = True
@@ -735,7 +740,7 @@ def _apply_mentions(
             undo=_undo_mentions_candidate,
             write=lambda: record_relationship_override(
                 db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
-                op=LINK, actor=actor, note=note,
+                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
             ),
         )
     else:
@@ -743,7 +748,7 @@ def _apply_mentions(
             undo=lambda: None,
             write=lambda: record_relationship_override(
                 db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
-                op=LINK, actor=actor, note=note,
+                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
             ),
         )
     return {
@@ -781,9 +786,11 @@ def _apply_full_text(
                 SET,
                 actor=actor,
                 note=note,
+                auto_value={"pdf_urls": list(existing)},
                 graph_updated_at=pub_props.get("updated_at"),
                 expected_generation=generation,
                 append_fields={"pdf_urls": [evidence_url]},
+                applied_suggestion_id=str(claimed["_id"]),
             ),
         )
         return {"action": "full_text_already_present", "publication_id": pub_id, "evidence_url": evidence_url}
@@ -824,20 +831,26 @@ def _apply_full_text(
             SET,
             actor=actor,
             note=note,
+            auto_value={"pdf_urls": list(existing)},
             graph_updated_at=updated.get("updated_at"),
             expected_generation=generation,
             append_fields={"pdf_urls": [evidence_url]},
+            applied_suggestion_id=str(claimed["_id"]),
         ),
     )
     return {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url}
 
 
-def _matches_suggestion_note(override_doc: dict[str, Any] | None, suggestion_id: str) -> bool:
-    note = (override_doc or {}).get("note")
-    if not isinstance(note, str):
-        return False
-    prefix = f"предложение {suggestion_id}"
-    return note == prefix or note.startswith(f"{prefix}:")
+def _has_suggestion_provenance(override_doc: dict[str, Any] | None, suggestion_id: str) -> bool:
+    """Whether an override explicitly records this suggestion as its source."""
+    ids = (override_doc or {}).get("applied_suggestion_ids")
+    return isinstance(ids, list) and suggestion_id in ids
+
+
+def _belongs_to_another_suggestion(override_doc: dict[str, Any] | None, suggestion_id: str) -> bool:
+    """Whether modern provenance proves this override belongs to another suggestion."""
+    ids = (override_doc or {}).get("applied_suggestion_ids")
+    return isinstance(ids, list) and bool(ids) and suggestion_id not in ids
 
 
 def _active_rel_override(
@@ -888,7 +901,7 @@ def _inspect_applied_state(
                 orphan_ov = db[OVERRIDES].find_one(
                     {"_id": override_id("Repository", cand_id), "active": True, "op": CREATE}
                 )
-                if _matches_suggestion_note(orphan_ov, sid):
+                if _has_suggestion_provenance(orphan_ov, sid):
                     return (
                         "partial",
                         "В ручных решениях осталось создание репозитория без узла в графе; проверьте и разберите вручную.",
@@ -901,8 +914,8 @@ def _inspect_applied_state(
         node_ov = db[OVERRIDES].find_one(
             {"_id": override_id("Repository", repo_id), "active": True, "op": CREATE}
         )
-        created_by_this = _matches_suggestion_note(node_ov, sid)
-        if edge is not None and rel_ov is not None:
+        created_by_this = _has_suggestion_provenance(node_ov, sid)
+        if edge is not None and _has_suggestion_provenance(rel_ov, sid):
             return (
                 "applied",
                 {
@@ -913,6 +926,8 @@ def _inspect_applied_state(
                     "created_edge": True,
                 },
             )
+        if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None and not created_by_this:
+            return "not_applied", None
         if edge is None and rel_ov is None and not created_by_this:
             return "not_applied", None
         return (
@@ -932,11 +947,13 @@ def _inspect_applied_state(
         del_ov = _active_rel_override(
             db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id, op=DELETE
         )
-        if edge is None and del_ov is not None:
+        if edge is None and _has_suggestion_provenance(del_ov, sid):
             return (
                 "applied",
                 {"action": "removed_implements", "publication_id": pub_id, "repository_id": repo_id},
             )
+        if _belongs_to_another_suggestion(del_ov, sid) and edge is None:
+            return "not_applied", None
         if edge is not None and del_ov is None:
             return "not_applied", None
         return (
@@ -958,7 +975,7 @@ def _inspect_applied_state(
             rel_ov = _active_rel_override(
                 db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url, op=LINK
             )
-            if edge is not None and rel_ov is not None:
+            if edge is not None and _has_suggestion_provenance(rel_ov, sid):
                 return (
                     "applied",
                     {
@@ -968,6 +985,8 @@ def _inspect_applied_state(
                         "created_edge": True,
                     },
                 )
+            if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None:
+                return "not_applied", None
             if edge is None and rel_ov is None:
                 return "not_applied", None
             return (
@@ -987,8 +1006,13 @@ def _inspect_applied_state(
         rel_ov = _active_rel_override(
             db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url, op=LINK
         )
-        created_by_this = _matches_suggestion_note(cand_ov, sid)
-        if cand is not None and edge is not None and rel_ov is not None and cand_ov is not None:
+        created_by_this = _has_suggestion_provenance(cand_ov, sid)
+        if (
+            cand is not None
+            and edge is not None
+            and _has_suggestion_provenance(rel_ov, sid)
+            and cand_ov is not None
+        ):
             return (
                 "applied",
                 {
@@ -999,6 +1023,8 @@ def _inspect_applied_state(
                     "created_edge": True,
                 },
             )
+        if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None and not created_by_this:
+            return "not_applied", None
         if edge is None and rel_ov is None and not created_by_this:
             return "not_applied", None
         return (
@@ -1017,12 +1043,14 @@ def _inspect_applied_state(
         )
         appended = ((node_ov or {}).get("append_fields") or {}).get("pdf_urls") or []
         has_ov = bool(node_ov and isinstance(appended, list) and evidence_url in appended)
-        if evidence_url in pdf_list and has_ov:
+        if evidence_url in pdf_list and has_ov and _has_suggestion_provenance(node_ov, sid):
             return (
                 "applied",
                 {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url},
             )
-        if not has_ov and not _matches_suggestion_note(node_ov, sid) and evidence_url not in pdf_list:
+        if _belongs_to_another_suggestion(node_ov, sid) and has_ov and evidence_url in pdf_list:
+            return "not_applied", None
+        if not _has_suggestion_provenance(node_ov, sid) and evidence_url not in pdf_list and not has_ov:
             return "not_applied", None
         return (
             "partial",
@@ -1163,7 +1191,6 @@ async def recover(
     """Reconcile a stuck `applying` suggestion against Neo4j and `graph_overrides`."""
     form = await request.form()
     note = str(form.get("note", "")).strip()[:500]
-    force_reset = form.get("force_reset") == "1"
     tab = _tab(form.get("tab"), link_suggestions.PENDING)
     try:
         previous = link_suggestions.get(db, suggestion_id)
@@ -1181,25 +1208,6 @@ async def recover(
         )
 
     token = claimed["apply_token"]
-    if force_reset:
-        if not prev_reason:
-            _safe_mark_needs_recovery(
-                db, suggestion_id, token, reason="Сначала выполните проверку состояния в графе."
-            )
-            return _redirect(
-                tab,
-                problem="Сначала проверьте состояние в графе кнопкой «Проверить и восстановить».",
-            )
-        try:
-            if not link_suggestions.release_claim(db, suggestion_id, token):
-                return _redirect(tab, problem="Предложение обновилось параллельно; обновите страницу.")
-        except PyMongoError as error:
-            logger.warning("mongo failed releasing suggestion %s: %s", suggestion_id, error)
-            _safe_mark_needs_recovery(db, suggestion_id, token, reason=prev_reason)
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, MONGO_SILENT) from None
-        logger.info("%s force-reset suggestion %s back to pending", user.actor, suggestion_id)
-        return _redirect(tab, done="recovered_pending")
-
     try:
         state, detail = _inspect_applied_state(graph, db, claimed)
     except (ServiceUnavailable, AuthError, DriverError, Neo4jError) as error:

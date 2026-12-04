@@ -217,13 +217,19 @@ def source_of_truth(db: Database, label: str, node_id: str) -> dict:
             if name in stated or name in before}
 
 
-def appended_fields(db: Database, label: str, node_id: str) -> dict[str, list]:
-    """Read active additive list overrides so undo can strip only added items."""
+def manual_appends(db: Database, label: str, node_id: str) -> dict[str, list]:
+    """Return active additive items that lack independent source provenance."""
     row = db[COLLECTION].find_one({"_id": f"node:{label}:{node_id}"})
     if not row or not row.get("active"):
         return {}
-    return {
-        name: list(items)
-        for name, items in (row.get("append_fields") or {}).items()
-        if isinstance(items, list) and items
-    }
+    stated, before = row.get("source_value") or {}, row.get("auto_value") or {}
+    manual = {}
+    for name, items in (row.get("append_fields") or {}).items():
+        if not isinstance(items, list) or not items:
+            continue
+        source = stated.get(name, before.get(name))
+        source_items = source if isinstance(source, list) else []
+        added = [item for item in items if item not in source_items]
+        if added:
+            manual[name] = added
+    return manual

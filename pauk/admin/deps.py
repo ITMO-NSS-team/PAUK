@@ -15,7 +15,7 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.templating import Jinja2Templates
-from neo4j.exceptions import AuthError, ServiceUnavailable
+from neo4j.exceptions import AuthError, DriverError, Neo4jError, ServiceUnavailable
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
@@ -152,7 +152,7 @@ def graph_if_up(request: Request, user: Annotated[User, Depends(require_user)]) 
     """
     try:
         client = request.app.state.graph.audited(actor=user.actor, source="admin-ui")
-    except (ValueError, ServiceUnavailable, AuthError) as error:
+    except (ValueError, ServiceUnavailable, AuthError, DriverError, Neo4jError) as error:
         logger.warning("graph unavailable, carrying on without it: %s", error)
         yield None
         return

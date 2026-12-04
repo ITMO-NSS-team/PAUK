@@ -1,23 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import cast
+from typing import NamedTuple, cast
 from urllib.parse import urlencode, urlparse
 
 import pymupdf as fitz
+from pymongo.database import Database
 
-from pauk.graph.overrides import appended_field_values
+from pauk.graph.overrides import COLLECTION, appended_field_values
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpClient
-from pauk.storage import PdfStore
+from pauk.sources.public_pdf import download_public_pdf
+from pauk.storage import PdfStore, link_suggestions
 from pauk.urls import normalize_repo_url
 
 from .base import EnrichmentStage
@@ -545,6 +547,7 @@ def _preserve_pdf_occurrences(
     occurrences_by_url: dict[str, list[LinkOccurrence]],
     previous: RepoLink | None,
     failed_pdf_ids: set[str] | None = None,
+    *, keep_unattributed: bool = True,
 ) -> dict[str, list[LinkOccurrence]]:
     """Keep evidence from the last readable PDF when a retry cannot read it."""
     if previous is None:
@@ -552,7 +555,7 @@ def _preserve_pdf_occurrences(
     for link in previous.links:
         preserved = [
             occ for occ in link.occurrences if occ.page_number is not None
-            and (failed_pdf_ids is None or occ.pdf_id is None or occ.pdf_id in failed_pdf_ids)
+            and (failed_pdf_ids is None or (occ.pdf_id is None and keep_unattributed) or occ.pdf_id in failed_pdf_ids)
         ]
         if not preserved:
             continue
@@ -582,120 +585,199 @@ def _archived_repository_url(publication: Publication) -> str | None:
     return f"https://github.com/{match.group(1)}/{match.group(2)}"
 
 
+def _approved_pdf_id(url: str) -> str:
+    return "approved-" + hashlib.sha256(url.encode()).hexdigest()
+
+
+def _pdf_decision_history(mongo_db: Database | None) -> dict[str, datetime | None]:
+    # Older releases could put a reviewed download under the primary id.
+    if mongo_db is None:
+        return {}
+    history = {
+        row["target_id"]: row.get("created_at")
+        for row in mongo_db[COLLECTION].find(
+            {"label": "Publication", "append_fields.pdf_urls": {"$exists": True}},
+            {"target_id": 1, "created_at": 1},
+        )
+    }
+    # A later full-field edit can remove append_fields from the override record.
+    for row in mongo_db[link_suggestions.COLLECTION].find(
+        {"proposed_relation": link_suggestions.FULL_TEXT, "status": link_suggestions.APPROVED},
+        {"publication_id": 1, "submitted_at": 1},
+    ):
+        target = row["publication_id"]
+        submitted = row.get("submitted_at")
+        if target not in history or (submitted and history[target] and submitted < history[target]):
+            history[target] = submitted
+    return history
+
+
+def _repo_link(
+    publication_id: str, occurrences_by_url: dict[str, list[LinkOccurrence]], archived_identity: str | None,
+) -> RepoLink:
+    return RepoLink(
+        publication_id=publication_id,
+        links=[
+            CodeLink(
+                url=url,
+                host=urlparse(url).netloc,
+                occurrences=occurrences,
+                **(
+                    {
+                        "classification_status": ClassificationStatus.CLASSIFIED,
+                        "is_relevant": True,
+                        "llm_confidence": 1.0,
+                        "llm_reason": ARCHIVED_DEPOSIT_REASON,
+                    }
+                    if normalize_repo_url(url) == archived_identity
+                    else {}
+                ),
+            )
+            for url, occurrences in occurrences_by_url.items()
+        ],
+    )
+
+
+class _PublicationPdfs(NamedTuple):
+    publication: Publication
+    approved: dict[str, str]
+    request_key: str | None
+    legacy: set[str]
+
+
 class CodeLinksStage(EnrichmentStage):
     name = "code_links"
     progress_label = "Publications: finding code links in abstracts and PDFs"
 
     def run(self) -> dict[str, int]:
         publications = list(self.prepared.read_models("publications", Publication))
+        self.http = HttpClient(self.config.request_timeout)
+        self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
+        self.crawler_available = self._crawler_available()
+        links_by_publication = {
+            row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
+        }
+        candidates = self._candidates(publications, links_by_publication)
+        for inputs in self.progress(candidates, total=len(candidates)):
+            key = inputs.publication.id
+            links_by_publication[key] = self._process_publication(inputs, links_by_publication.get(key))
+        self.prepared.write_models("repo_links", links_by_publication.values())
+        self.prepared.write_models("publications", publications)
+        return {"publications": len(candidates), "repo_links": len(links_by_publication)}
+
+    def _candidates(
+        self, publications: list[Publication], links_by_publication: dict[str, RepoLink],
+    ) -> list[_PublicationPdfs]:
         mongo_db = getattr(self.prepared, "db", None)
         approved_pdfs = (
             appended_field_values(mongo_db, "Publication", "pdf_urls")
             if mongo_db is not None
             else {}
         )
-        self.http = HttpClient(self.config.request_timeout)
-        self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
-        self.crawler_available = self._crawler_available()
-        # Keep PreparedStore clean so an editor's undo is not re-published.
-        extra_pdf_urls_by_pub: dict[str, list[str]] = {}
-        if approved_pdfs:
-            for publication in publications:
-                if not self.selected("publications", publication.id):
-                    continue
-                extra = list(dict.fromkeys(
-                    url
-                    for key in (publication.id, *publication.merged_ids)
-                    for url in approved_pdfs.get(key, ())
-                    if isinstance(url, str) and url not in publication.pdf_urls
-                ))
-                if extra:
-                    extra_pdf_urls_by_pub[publication.id] = extra
-        links_by_publication = {
-            row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
-        }
-        candidates = [
-            publication
-            for publication in publications
-            if self.selected("publications", publication.id)
-            and (
-                self.needs_attempt(publication.processing.get(self.name))
-                or (publication.id in extra_pdf_urls_by_pub and not self._has_cached_pdf(publication))
+        history = _pdf_decision_history(mongo_db)
+        self.legacy_pdf_ids: set[str] = set()
+        candidates = []
+        for publication in publications:
+            if not self.selected("publications", publication.id):
+                continue
+            state = publication.processing.get(self.name)
+            aliases = [publication.id, *publication.merged_ids, *(v.openalex_id for v in publication.versions)]
+            extra = {
+                _approved_pdf_id(url): url for alias in aliases for url in approved_pdfs.get(alias, ())
+                if isinstance(url, str)
+            }
+            previous = links_by_publication.get(publication.id)
+            legacy = self._unattributed_ids(publication, previous, aliases, history)
+            self.legacy_pdf_ids.update(legacy)
+            request_key = ",".join(sorted([*extra, *("excluded-" + key for key in legacy)])) or None
+            if not request_key and state and state.request_key:
+                request_key = "reviewed"
+            if self.needs_attempt(state) or request_key != (state.request_key if state else None):
+                candidates.append(_PublicationPdfs(publication, extra, request_key, legacy))
+        return candidates
+
+    def _process_publication(self, inputs: _PublicationPdfs, previous: RepoLink | None) -> RepoLink:
+        pub = inputs.publication
+        state = pub.processing.get(self.name)
+        archived = _archived_repository_url(pub)
+        occurrences_by_url, pdf_error = self._publication_evidence(inputs, previous)
+        if archived and archived not in occurrences_by_url:
+            occurrences_by_url = {
+                archived: [LinkOccurrence(page_number=None, source="deposit_title")],
+                **occurrences_by_url,
+            }
+        occurrences_by_url = _merge_url_spellings(occurrences_by_url)
+        archived_identity = normalize_repo_url(archived) if archived else None
+        urls = list(occurrences_by_url)
+        # Replacing the evidence invalidates any verdict made from the
+        # previous contexts; the next link_relevance pass must judge the
+        # new set even when that stage had already completed.
+        pub.processing.pop("link_relevance", None)
+        pub.processing[self.name] = ProcessingState(
+            status=ProcessingStatus.FAILED
+            if pdf_error
+            else (ProcessingStatus.COMPLETED if urls else ProcessingStatus.COMPLETED_EMPTY),
+            request_key=inputs.request_key,
+            attempts=(state.attempts if state else 0) + 1,
+            finished_at=datetime.now(UTC),
+            result_count=len(urls),
+            error=pdf_error,
+        )
+        return _repo_link(pub.id, occurrences_by_url, archived_identity)
+
+    def _publication_evidence(
+        self, inputs: _PublicationPdfs, previous: RepoLink | None,
+    ) -> tuple[dict[str, list[LinkOccurrence]], str | None]:
+        pub, extra, _, legacy = inputs
+        state = pub.processing.get(self.name)
+        pdf_pages, pdf_page_occurrences, pdf_error = self._pdf_pages(pub, extra=extra)
+        previous_ids = set(state.request_key.split(",")) if state and state.request_key else set()
+        revoked = {key for key in previous_ids.difference(extra) if key.startswith("approved-")} | legacy
+        missing_pdf_ids = {
+            occ.pdf_id for link in previous.links for occ in link.occurrences
+            if occ.pdf_id and occ.pdf_id not in self.parsed_pdf_ids and occ.pdf_id not in revoked
+            and (not occ.pdf_id.startswith("approved-") or occ.pdf_id in extra)
+        } if previous else set()
+        self.failed_pdf_ids.update(missing_pdf_ids)
+        if missing_pdf_ids:
+            pdf_error = "; ".join(filter(None, (pdf_error, f"PDF evidence unavailable: {', '.join(sorted(missing_pdf_ids))}")))
+        if revoked:
+            pub.full_text = None
+            pub.has_code = False
+            pub.code_url = None
+        if pdf_pages and (not pdf_error or not pub.full_text):
+            # A transient failure on a later retry must not erase text a
+            # previous successful run already extracted.
+            pub.full_text = "\n\n".join(pdf_pages)
+        occurrences_by_url = _collect_occurrences(
+            _normalize_ligatures(pub.abstract or ""), pdf_page_occurrences
+        )
+        if pdf_error:
+            occurrences_by_url = _preserve_pdf_occurrences(
+                occurrences_by_url, previous, self.failed_pdf_ids - revoked, keep_unattributed=not revoked,
             )
-        ]
-        changed = 0
-        for pub in self.progress(candidates, total=len(candidates)):
-            state = pub.processing.get(self.name)
-            archived = _archived_repository_url(pub)
-            pdf_pages, pdf_page_occurrences, pdf_error = self._pdf_pages(
-                pub, extra_pdf_urls=extra_pdf_urls_by_pub.get(pub.id, ())
-            )
-            previous = links_by_publication.get(pub.id)
-            missing_pdf_ids = {
-                occ.pdf_id for link in previous.links for occ in link.occurrences
-                if occ.pdf_id and occ.pdf_id not in self.parsed_pdf_ids
-            } if previous else set()
-            self.failed_pdf_ids.update(missing_pdf_ids)
-            if missing_pdf_ids:
-                pdf_error = "; ".join(filter(None, (pdf_error, f"PDF evidence unavailable: {', '.join(sorted(missing_pdf_ids))}")))
-            if pdf_pages and (not pdf_error or not pub.full_text):
-                # A transient failure on a later retry must not erase text a
-                # previous successful run already extracted.
-                pub.full_text = "\n\n".join(pdf_pages)
-            occurrences_by_url = _collect_occurrences(
-                _normalize_ligatures(pub.abstract or ""), pdf_page_occurrences
-            )
-            if pdf_error:
-                occurrences_by_url = _preserve_pdf_occurrences(
-                    occurrences_by_url, previous, self.failed_pdf_ids,
-                )
-            if archived and archived not in occurrences_by_url:
-                # The deposit's own archived repo takes priority as code_url.
-                occurrences_by_url = {
-                    archived: [LinkOccurrence(page_number=None, source="deposit_title")],
-                    **occurrences_by_url,
-                }
-            occurrences_by_url = _merge_url_spellings(occurrences_by_url)
-            archived_identity = normalize_repo_url(archived) if archived else None
-            urls = list(occurrences_by_url)
-            # Replacing the evidence invalidates any verdict made from the
-            # previous contexts; the next link_relevance pass must judge the
-            # new set even when that stage had already completed.
-            pub.processing.pop("link_relevance", None)
-            pub.processing[self.name] = ProcessingState(
-                status=ProcessingStatus.FAILED
-                if pdf_error
-                else (ProcessingStatus.COMPLETED if urls else ProcessingStatus.COMPLETED_EMPTY),
-                attempts=(state.attempts if state else 0) + 1,
-                finished_at=datetime.now(UTC),
-                result_count=len(urls),
-                error=pdf_error,
-            )
-            links_by_publication[pub.id] = RepoLink(
-                publication_id=pub.id,
-                links=[
-                    CodeLink(
-                        url=url,
-                        host=urlparse(url).netloc,
-                        occurrences=occurrences,
-                        **(
-                            {
-                                "classification_status": ClassificationStatus.CLASSIFIED,
-                                "is_relevant": True,
-                                "llm_confidence": 1.0,
-                                "llm_reason": ARCHIVED_DEPOSIT_REASON,
-                            }
-                            if normalize_repo_url(url) == archived_identity
-                            else {}
-                        ),
-                    )
-                    for url, occurrences in occurrences_by_url.items()
-                ],
-            )
-            changed += 1
-        self.prepared.write_models("publications", publications)
-        self.prepared.write_models("repo_links", links_by_publication.values())
-        return {"publications": changed, "repo_links": len(links_by_publication)}
+        return occurrences_by_url, pdf_error
+
+    def _unattributed_ids(
+        self, publication: Publication, previous: RepoLink | None, aliases: list[str], history: dict[str, datetime | None],
+    ) -> set[str]:
+        if not any(alias in history for alias in aliases):
+            return set()
+        state = publication.processing.get(self.name)
+        old_ids = set((state.request_key or "").split(",")) if state else set()
+        legacy_results = (state is None or not state.request_key) and (
+            publication.full_text or publication.has_code or publication.code_url or
+            (previous and any(occ.page_number is not None for link in previous.links for occ in link.occurrences))
+        )
+        legacy: set[str] = set()
+        for alias in aliases:
+            if alias in history:
+                for pdf_id in {publication.id, alias}:
+                    if self.pdf_store.unattributed_since(
+                        pdf_id, history[alias], missing_evidence=bool(legacy_results) or "excluded-" + pdf_id in old_ids
+                    ):
+                        legacy.add(pdf_id)
+        return legacy
 
     def _crawler_available(self) -> bool:
         """Cheap, no-retry probe - PAUK_PDF_CRAWLER_URL unset means the fallback is off."""
@@ -712,71 +794,74 @@ class CodeLinksStage(EnrichmentStage):
             )
             return False
 
-    def _has_cached_pdf(self, pub: Publication) -> bool:
-        """Whether this publication or any of its cached versions already has a local PDF."""
-        if self.pdf_store.exists(pub.id):
-            return True
-        version_ids = dict.fromkeys([*pub.merged_ids, *(version.openalex_id for version in pub.versions)])
-        return any(pdf_id != pub.id and self.pdf_store.exists(pdf_id) for pdf_id in version_ids)
-
     def _pdf_pages(
         self,
         pub: Publication,
         *,
-        extra_pdf_urls: Sequence[str] = (),
+        extra: dict[str, str],
     ) -> tuple[list[str], list[dict[str, list[LinkOccurrence]]], str | None]:
         version_ids = dict.fromkeys([*pub.merged_ids, *(version.openalex_id for version in pub.versions)])
-        cached_versions = [pdf_id for pdf_id in version_ids if pdf_id != pub.id and self.pdf_store.exists(pdf_id)]
-        # An already cached version makes a new download of a missing survivor unnecessary.
-        if cached_versions and not self.pdf_store.exists(pub.id):
-            pages, occurrences, error = [], [], None
-        else:
-            pages, occurrences, error = self._primary_pdf_pages(pub, extra_pdf_urls=extra_pdf_urls)
-        self.parsed_pdf_ids = {pub.id} if pages else set()
-        self.failed_pdf_ids = {pub.id} if error else set()
-        for page_found in occurrences:
-            for found in page_found.values():
-                for occurrence in found:
-                    occurrence.pdf_id = pub.id
-        # Merged records can retain a more complete cached PDF than the survivor.
-        errors = [error] if error else []
+        cached_versions = [
+            pdf_id for pdf_id in version_ids if pdf_id != pub.id and
+            pdf_id not in self.legacy_pdf_ids and self.pdf_store.exists(pdf_id)
+        ]
+        primary_cached = pub.id not in self.legacy_pdf_ids and self.pdf_store.exists(pub.id)
+        pages: list[str] = []
+        occurrences: list[dict[str, list[LinkOccurrence]]] = []
+        errors: list[str] = []
+        self.parsed_pdf_ids: set[str] = set()
+        self.failed_pdf_ids: set[str] = set()
+
+        def collect(pdf_id: str, result: tuple[list[str], list[dict[str, list[LinkOccurrence]]], str | None]) -> None:
+            current_pages, current_occurrences, error = result
+            if error:
+                self.failed_pdf_ids.add(pdf_id)
+                errors.append(error)
+            if current_pages:
+                self.parsed_pdf_ids.add(pdf_id)
+                for page in current_occurrences:
+                    for found in page.values():
+                        for occurrence in found:
+                            occurrence.pdf_id = pdf_id
+                pages.extend(current_pages)
+                occurrences.extend(current_occurrences)
+
+        approved_urls = set(extra.values())
+        if primary_cached or not cached_versions:
+            collect(pub.id, self._primary_pdf_pages(pub, approved_urls))
         for pdf_id in cached_versions:
             try:
-                version_pages, version_occurrences = _extract_pdf(self.pdf_store.read(pdf_id))
+                collect(pdf_id, (*_extract_pdf(self.pdf_store.read(pdf_id)), None))
             except Exception as exc:
-                self.failed_pdf_ids.add(pdf_id)
-                errors.append(f"{pdf_id}: {redact_text(exc)}")
+                collect(pdf_id, ([], [], f"{pdf_id}: {redact_text(exc)}"))
+        if cached_versions and not pages and not primary_cached:
+            collect(pub.id, self._primary_pdf_pages(pub, approved_urls))
+        native_sources = {self.pdf_store.source_digest(key) for key in self.parsed_pdf_ids} if extra else set()
+        for pdf_id, url in extra.items():
+            if pdf_id.removeprefix("approved-") in native_sources:
+                self.parsed_pdf_ids.add(pdf_id)
                 continue
-            self.parsed_pdf_ids.add(pdf_id)
-            for page_found in version_occurrences:
-                for found in page_found.values():
-                    for occurrence in found:
-                        occurrence.pdf_id = pdf_id
-            pages.extend(version_pages)
-            occurrences.extend(version_occurrences)
-        if cached_versions and not pages and not self.pdf_store.exists(pub.id):
-            # Broken version caches must not prevent recovery from the primary sources.
-            primary_pages, primary_occurrences, primary_error = self._primary_pdf_pages(
-                pub, extra_pdf_urls=extra_pdf_urls
-            )
-            if primary_error:
-                self.failed_pdf_ids.add(pub.id)
-                errors.append(primary_error)
-            if primary_pages:
-                self.parsed_pdf_ids.add(pub.id)
-                for page_found in primary_occurrences:
-                    for found in page_found.values():
-                        for occurrence in found:
-                            occurrence.pdf_id = pub.id
-                pages.extend(primary_pages)
-                occurrences.extend(primary_occurrences)
+            try:
+                collect(pdf_id, (*self._approved_pages(pdf_id, url), None))
+            except Exception as exc:
+                collect(pdf_id, ([], [], f"{pdf_id}: {redact_text(exc)}"))
         return pages, occurrences, "; ".join(errors) or None
+
+    def _approved_pages(self, pdf_id: str, url: str) -> tuple[list[str], list[dict[str, list[LinkOccurrence]]]]:
+        if self.pdf_store.exists(pdf_id):
+            try:
+                return _extract_pdf(self.pdf_store.read(pdf_id))
+            except Exception:
+                logger.warning("Replacing unreadable approved PDF %s", pdf_id)
+        data = download_public_pdf(url, self.config.request_timeout)
+        parsed = _extract_pdf(data)
+        self.pdf_store.save(pdf_id, data, source_url=url)
+        return parsed
 
     def _primary_pdf_pages(
         self,
         pub: Publication,
-        *,
-        extra_pdf_urls: Sequence[str] = (),
+        approved_urls: set[str],
     ) -> tuple[list[str], list[dict[str, list[LinkOccurrence]]], str | None]:
         """Download (if not already cached) and extract per-page text + link occurrences.
 
@@ -789,14 +874,14 @@ class CodeLinksStage(EnrichmentStage):
             and error carries the reason (e.g. a 403 for a non-open-access PDF).
         """
         errors = []
-        if self.pdf_store.exists(pub.id):
+        if pub.id not in self.legacy_pdf_ids and self.pdf_store.exists(pub.id):
             try:
                 pages, occurrences = _extract_pdf(self.pdf_store.read(pub.id))
                 return pages, occurrences, None
             except Exception as exc:
                 errors.append(redact_text(exc))
 
-        sources = [(url, {}) for url in dict.fromkeys([*pub.pdf_urls, *extra_pdf_urls])]
+        sources = [(url, {}) for url in dict.fromkeys(pub.pdf_urls)]
         if self.crawler_available and pub.doi:
             sources.append((
                 f"{self.config.pdf_crawler_url}/download?" + urlencode({"url": pub.doi}),
@@ -804,10 +889,13 @@ class CodeLinksStage(EnrichmentStage):
             ))
         for source_url, kwargs in sources:
             try:
-                pdf_bytes = self.http.get_bytes(source_url, **kwargs)
+                pdf_bytes = (
+                    download_public_pdf(source_url, self.config.request_timeout)
+                    if source_url in approved_urls else self.http.get_bytes(source_url, **kwargs)
+                )
                 pages, occurrences = _extract_pdf(pdf_bytes)
                 # Error pages must never poison the cache for subsequent attempts.
-                self.pdf_store.save(pub.id, pdf_bytes)
+                self.pdf_store.save(pub.id, pdf_bytes, source_url=source_url)
                 return pages, occurrences, None
             except Exception as exc:
                 errors.append(redact_text(exc))
