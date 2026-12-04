@@ -20,7 +20,7 @@ In the FEDOT paper, the authors cite DEAP as a library they used to implement th
 
 ```mermaid
 flowchart TB
-    paper["Multi-Objective Evolutionary Design<br/>of Composite Data-Driven Models"]
+    paper["FEDOT paper<br/>Polonskaia et al., 2021"]
     dep["DEAP<br/>Third-party library"]
     repo["FEDOT<br/>Authors’ implementation"]
 
