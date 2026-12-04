@@ -4,13 +4,18 @@ PAUK builds a graph of research papers, the people who wrote them and the softwa
 
 <p align="center"><a href="https://itmo-nss-team.github.io/PAUK/"><img src="docs/images/open-map.svg" alt="Open the map"></a> <a href="docs/full-run.md"><img src="docs/images/run-pipeline.svg" alt="Run the pipeline"></a> <a href="docs/architecture/neo4j-graph.md"><img src="docs/images/graph-schema.svg" alt="Graph schema"></a></p>
 
-## A walk through the map with FEDOT
+## Explore the research map
 
-Take [FEDOT](https://github.com/aimclub/FEDOT), a framework for automated machine learning. In the map, choose **View the map → Repositories**, type **FEDOT** into **Quick Search**, and select it. Under **Publications**, open *Multi-Objective Evolutionary Design of Composite Data-Driven Models*. Its record links both the framework and the benchmarks used in the study.
+The map has three views: **Authors**, **Publications** and **Repositories**. Use Authors to explore co-authorship within and across departments. Open a paper or a repository to follow its links to the other views. Author names are masked on the public map.
 
-[![FEDOT selected on the public map. The right-hand card lists its department, contributors and linked publications.](docs/images/fedot-map.webp)](https://itmo-nss-team.github.io/PAUK/)
+Try it: choose **View the map → Repositories**, find [FEDOT](https://github.com/aimclub/FEDOT) in **Quick Search**, and open the 2021 paper shown below. Its card links to both the framework and its benchmarks.
 
-Switch to **Authors** to explore co-authorship, or **Publications** to browse papers. The public map masks author names. The cover shows a detail of its co-authorship data: each dot represents an ITMO author, coloured by department, and each line joins two authors with at least five papers together.
+<a href="https://itmo-nss-team.github.io/PAUK/">
+  <picture>
+    <source media="(max-width: 600px)" srcset="docs/images/research-map-mobile.webp">
+    <img src="docs/images/research-map.webp" alt="From the FEDOT repository to the 2021 paper Multi-Objective Evolutionary Design of Composite Data-Driven Models. Its repository list includes FEDOT and FEDOT-benchmarks.">
+  </picture>
+</a>
 
 ## Where the links come from
 
@@ -45,7 +50,7 @@ The [PAUK pipeline](docs/architecture/overview.md) stores source records and enr
 
 <p><a href="https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/ITMO-NSS-team/PAUK/tests.yml?branch=main&amp;label=tests&amp;style=flat-square&amp;labelColor=202736" alt="Tests on main"></a> <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.12%2B-635382?style=flat-square&amp;labelColor=202736" alt="Python 3.12+"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD_3--Clause-414c60?style=flat-square&amp;labelColor=202736" alt="License: BSD 3-Clause"></a></p>
 
-The FEDOT paper above has the OpenAlex ID `W3134621132`. To follow it through the first two stages of the pipeline, install PAUK with [uv](https://docs.astral.sh/uv/) and Python 3.12 or later:
+The paper above has the OpenAlex ID `W3134621132`. To follow it through the first two stages of the pipeline, install PAUK with [uv](https://docs.astral.sh/uv/) and Python 3.12 or later:
 
 ```bash
 git clone https://github.com/ITMO-NSS-team/PAUK.git
