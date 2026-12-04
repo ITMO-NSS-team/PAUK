@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="125" height="36" viewBox="0 0 125 36" role="img" aria-label="Open the map">
+  <title>Open the map</title>
+  <rect x=".5" y=".5" width="124" height="35" rx="8" fill="#b59bff" stroke="#c3adff"/>
+  <g fill="none" stroke="#191426" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="21" r="2"/><circle cx="23" cy="13" r="2"/><circle cx="24" cy="23" r="2"/><path d="m15 20 6-6m-6 7 7 2"/></g>
+  <text x="34" y="22.5" font-family="Verdana, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#191426">Open the map</text>
+</svg>

@@ -1,11 +1,10 @@
 # [![PAUK — Research papers and the code behind them. A detail of the ITMO co-authorship map, showing authors who share at least five papers.](docs/images/pauk-atlas-archivoblack.png)](https://itmo-nss-team.github.io/PAUK/)
 
-[![Tests](https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml)
-[![License: BSD 3-Clause](https://img.shields.io/badge/license-BSD_3--Clause-365761)](LICENSE)
+[![Tests on main](https://img.shields.io/github/actions/workflow/status/ITMO-NSS-team/PAUK/tests.yml?branch=main&label=tests&style=flat)](https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml) [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-486889?style=flat)](pyproject.toml) [![License: BSD 3-Clause](https://img.shields.io/badge/license-BSD_3--Clause-365761?style=flat)](LICENSE)
 
 PAUK builds a graph of research papers, the people who wrote them and the software they mention. On the public map of ITMO research, you can start with a department to explore collaborations, open a paper to find its code, or follow a repository back to the studies that used it. You can also run the pipeline on your own selection of papers from OpenAlex.
 
-**[Explore the public map →](https://itmo-nss-team.github.io/PAUK/)** · [Run the pipeline](docs/full-run.md) · [Graph schema](docs/architecture/neo4j-graph.md)
+[![Open the map](docs/images/open-map.svg)](https://itmo-nss-team.github.io/PAUK/) [![Run the pipeline](docs/images/run-pipeline.svg)](docs/full-run.md) [![Graph schema](docs/images/graph-schema.svg)](docs/architecture/neo4j-graph.md)
 
 ## A walk through the map with FEDOT
 
