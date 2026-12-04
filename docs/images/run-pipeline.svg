@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="111" height="36" viewBox="0 0 111 36" role="img" aria-label="Run pipeline">
+<svg xmlns="http://www.w3.org/2000/svg" width="130" height="38" viewBox="0 0 130 38" role="img" aria-label="Run pipeline">
   <title>Run pipeline</title>
-  <rect x=".5" y=".5" width="110" height="35" rx="8" fill="#202936" stroke="#647389"/>
-  <g fill="none" stroke="#f1f3fa" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m13 13 5 5-5 5m8-1h5"/></g>
-  <text x="34" y="22.5" font-family="Verdana, DejaVu Sans, sans-serif" font-size="12" font-weight="500" fill="#f1f3fa">Run pipeline</text>
+  <path d="M5 1h120v2h2v2h2v28h-2v2h-2v2H5v-2H3v-2H1V5h2V3h2z" fill="#151c28" stroke="#586074"/>
+  <path fill="#b69aff" d="M12 12h3v3h3v3h3v2h-3v3h-3v3h-3v-4h3v-3h-3zM21 24h7v2h-7z"/>
+  <text x="38" y="23.5" font-family="system-ui, sans-serif" font-size="13" font-weight="500" fill="#f7f1e2">Run pipeline</text>
 </svg>
