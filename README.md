@@ -13,7 +13,7 @@ Try it: choose **View the map → Repositories**, find [FEDOT](https://github.co
 <a href="https://itmo-nss-team.github.io/PAUK/">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/images/research-map-mobile.webp">
-    <img src="docs/images/research-map.webp" alt="From the FEDOT repository to the 2021 paper Multi-Objective Evolutionary Design of Composite Data-Driven Models. Its repository list includes FEDOT and FEDOT-benchmarks.">
+    <img src="docs/images/research-map.webp" alt="Two views of PAUK: the co-authorship map grouped by ITMO department, and the repository map focused on FEDOT and its neighbours. The linked paper is Multi-Objective Evolutionary Design of Composite Data-Driven Models (2021).">
   </picture>
 </a>
 
