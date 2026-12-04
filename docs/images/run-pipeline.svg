@@ -2,5 +2,5 @@
   <title>Run pipeline</title>
   <path d="M5 1h120v2h2v2h2v28h-2v2h-2v2H5v-2H3v-2H1V5h2V3h2z" fill="#151c28" stroke="#586074"/>
   <path fill="#b69aff" d="M12 12h3v3h3v3h3v2h-3v3h-3v3h-3v-4h3v-3h-3zM21 24h7v2h-7z"/>
-  <text x="38" y="23.5" font-family="system-ui, sans-serif" font-size="13" font-weight="500" fill="#f7f1e2">Run pipeline</text>
+  <text x="38" y="23.5" font-family="system-ui, sans-serif" font-size="13" font-weight="500" fill="#ffffff">Run pipeline</text>
 </svg>
