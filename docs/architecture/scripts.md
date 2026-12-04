@@ -20,6 +20,9 @@ and its GUI graph. It writes only the requested output directory: input
 copies and hashes, score matrices, per-run neighbors, pair CSVs, metrics and
 layouts, and an HTML comparison report. The companion
 `repository_similarity_report.html` is its standalone report template.
+The input graph must contain original repository weights. Semantic-only or
+mixed semantic edges are rejected with a rebuild hint: subtracting their
+rounded contribution cannot reliably restore the original top-K graph.
 See the script's `--help` for required paths. No database access is used.
 
 ## Server operations

@@ -119,9 +119,7 @@ function safeHref(url: string, context: string): string {
     if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
     console.warn(`${context}: disallowed URL scheme, replaced with "about:blank": ${url}`);
   } catch {
-    console.warn(
-      `${context}: not a valid URL, replaced with "about:blank": ${url}`,
-    );
+    console.warn(`${context}: not a valid URL, replaced with "about:blank": ${url}`);
   }
   return "about:blank";
 }
@@ -307,7 +305,13 @@ export function mountPanel(
   /** No fallback to another language: a report the reader can't read is no report. */
   function reportLinksOf(key: string, lang: AppState["lang"]): PanelLink[] {
     return reportKeys.get(lang)?.has(key)
-      ? [{ kind: "link", href: `${DATA_CONFIG.reportsUrl}/${lang}/${encodeURIComponent(key)}.pdf`, text: "PDF" }]
+      ? [
+          {
+            kind: "link",
+            href: `${DATA_CONFIG.reportsUrl}/${lang}/${encodeURIComponent(key)}.pdf`,
+            text: "PDF",
+          },
+        ]
       : [];
   }
 
@@ -323,10 +327,12 @@ export function mountPanel(
   );
   const repoSemanticScores = new Map(
     data.repo_edges.flatMap((edge) =>
-      edge.semantic_score === undefined ? [] : [
-        [`${edge.s}\u0000${edge.t}`, edge.semantic_score] as const,
-        [`${edge.t}\u0000${edge.s}`, edge.semantic_score] as const,
-      ],
+      edge.semantic_score === undefined
+        ? []
+        : [
+            [`${edge.s}\u0000${edge.t}`, edge.semantic_score] as const,
+            [`${edge.t}\u0000${edge.s}`, edge.semantic_score] as const,
+          ],
     ),
   );
   const { authorPubs, pubAuthors } = buildAuthorPubIndex(data);
@@ -769,9 +775,10 @@ export function mountPanel(
           if (repoDetail?.has_readme) rows.push([t("field.hasReadme", lang), "✓"]);
           if (repoDetail?.similar_repos?.length) {
             const scores = new Map(repoDetail.similar_repos.map((item) => [item.key, item.score]));
-            const refs = entityRefsOf(repoDetail.similar_repos.map((item) => item.key), lang).map(
-              (ref) => ({ ...ref, meta: (scores.get(refKey(ref)) ?? 0).toFixed(3) }),
-            );
+            const refs = entityRefsOf(
+              repoDetail.similar_repos.map((item) => item.key),
+              lang,
+            ).map((ref) => ({ ...ref, meta: (scores.get(refKey(ref)) ?? 0).toFixed(3) }));
             rows.push([t("field.similarRepos", lang), { kind: "list", items: refs }]);
           }
         } else {
@@ -817,7 +824,10 @@ export function mountPanel(
         if (detail && detail.fields.length > 0)
           rows.push([t("field.pubFields", lang), detail.fields.join(", ")]);
         if (detail && detail.funding.length > 0)
-          rows.push([t("field.grants", lang), { kind: "list", items: detail.funding.map(fundingItem) }]);
+          rows.push([
+            t("field.grants", lang),
+            { kind: "list", items: detail.funding.map(fundingItem) },
+          ]);
         if (detail?.abstract)
           rows.push([t("field.abstract", lang), { kind: "longText", text: detail.abstract }]);
 
@@ -842,7 +852,10 @@ export function mountPanel(
 
         const pubAuthorKeys = pubAuthors.get(node.key) ?? [];
         if (pubAuthorKeys.length > 0)
-          rows.push([t("tab.authors", lang), { kind: "list", items: entityRefsOf(pubAuthorKeys, lang) }]);
+          rows.push([
+            t("tab.authors", lang),
+            { kind: "list", items: entityRefsOf(pubAuthorKeys, lang) },
+          ]);
       }
 
       return show(
@@ -870,7 +883,8 @@ export function mountPanel(
 
       const via = repoEdgeVia.get(`${from.key}\u0000${to.key}`) ?? [];
       const semanticScore = repoSemanticScores.get(`${from.key}\u0000${to.key}`);
-      if (semanticScore !== undefined) rows.push([t("field.semanticScore", lang), semanticScore.toFixed(3)]);
+      if (semanticScore !== undefined)
+        rows.push([t("field.semanticScore", lang), semanticScore.toFixed(3)]);
       if (via.length > 0)
         rows.push([
           t("field.repoVia", lang),
@@ -878,16 +892,24 @@ export function mountPanel(
         ]);
       if (from.kind === "author" && to.kind === "author") {
         const shared = pubKeysByYear(
-          (authorPubs.get(from.key) ?? []).filter((pub) => (authorPubs.get(to.key) ?? []).includes(pub)),
+          (authorPubs.get(from.key) ?? []).filter((pub) =>
+            (authorPubs.get(to.key) ?? []).includes(pub),
+          ),
         );
         if (shared.length > 0)
-          rows.push([t("field.sharedPubs", lang), { kind: "list", items: entityRefsOf(shared, lang) }]);
+          rows.push([
+            t("field.sharedPubs", lang),
+            { kind: "list", items: entityRefsOf(shared, lang) },
+          ]);
       } else if (from.kind === "pub" && to.kind === "pub") {
         const shared = (pubAuthors.get(from.key) ?? []).filter((author) =>
           (pubAuthors.get(to.key) ?? []).includes(author),
         );
         if (shared.length > 0)
-          rows.push([t("field.sharedAuthors", lang), { kind: "list", items: entityRefsOf(shared, lang) }]);
+          rows.push([
+            t("field.sharedAuthors", lang),
+            { kind: "list", items: entityRefsOf(shared, lang) },
+          ]);
       }
 
       return show(t("kind.edge", lang), t("kind.edge", lang), untitled(rows), true);

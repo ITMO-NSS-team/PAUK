@@ -8,6 +8,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import platform
 import shutil
 import sys
@@ -22,6 +23,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from pauk.gui.graph_builder.layout import ForceAtlasLayouter
 from pauk.similarity.index import _fork_texts, _read_corpus
 from pauk.similarity.neighbors import _load_index
+from pauk.similarity.review_data import review_graph
 
 DENSE_THRESHOLDS = [.45, .5, .55, .6, .625, .65, .675, .7, .725, .75, .8, .85]
 TFIDF_THRESHOLDS = [.05, .1, .14, .16, .18, .2, .22, .26, .3, .35, .4, .5]
@@ -74,6 +76,24 @@ def layout(nodes, edges, seed):
     return positions
 
 
+def baseline_weights(graph_data, repository_ids):
+    """Require original weights: rounded mixed edges cannot be exactly decontaminated."""
+    linked = review_graph(graph_data, set(repository_ids))
+    if any("semantic" in (edge.get("via") or []) for edge in graph_data["repo_edges"]):
+        raise ValueError("sweep requires an original graph; rebuild with pauk gui build without "
+                         "--similarity-edges and --similarity-layout")
+    weights = {}
+    for edge in graph_data["repo_edges"]:
+        pair = tuple(sorted((edge["s"], edge["t"])))
+        weight = edge.get("w")
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0 or pair in weights:
+            raise ValueError("graph contains invalid or duplicate baseline weights")
+        weights[pair] = weight
+    if set(weights) != linked:
+        raise ValueError("graph baseline weights differ from validated repository pairs")
+    return sorted(repository_ids), weights
+
+
 def run(args):
     out = args.out
     if (out / "manifest.json").exists():
@@ -97,10 +117,7 @@ def run(args):
     if sha256(args.snapshot.read_bytes()).hexdigest() != provenance["snapshot_sha256"]:
         raise ValueError("snapshot and corpus differ")
     graph_data = json.loads(args.graph.read_bytes())
-    nodes = sorted(r["key"] for r in graph_data["repos"])
-    if set(nodes) != set(repos):
-        raise ValueError("graph repository IDs differ")
-    base = {tuple(sorted((e["s"], e["t"]))): e["w"] for e in graph_data["repo_edges"]}
+    nodes, base = baseline_weights(graph_data, repos)
     base_iso = set(nodes) - {n for pair in base for n in pair}
     out.mkdir(parents=True, exist_ok=True)
     source = out / "inputs"

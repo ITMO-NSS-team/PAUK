@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from html import unescape
 from pathlib import PurePosixPath
 
-CLEANER_VERSION = 2
+CLEANER_VERSION = 3
 
 _SKIP_SECTION = re.compile(
     r"^(?:cit(?:ation|ing)|how to cite|references|licen[cs]e|authors?|contributors?|"
@@ -150,6 +150,28 @@ def _without_visual_markup(text: str) -> str:
     return _without_images(text)
 
 
+def _without_code_blocks(text: str, *, adoc: bool, rst: bool) -> str:
+    """Hide delimited examples before HTML matching can pair tags across code blocks."""
+    lines = []
+    fence = ""
+    for original in text.splitlines(keepends=True):
+        line = original.strip()
+        if fence:
+            lines.append(_blank(original))
+            if line == fence or (fence[0] in "\x60~" and len(line) >= len(fence)
+                                 and set(line) == {fence[0]}):
+                fence = ""
+        elif (match := _FENCE.match(line)) and not (rst and line.startswith("~")):
+            fence = match[1]
+            lines.append(_blank(original))
+        elif adoc and line in {"----", "....", "++++", "////"}:
+            fence = line
+            lines.append(_blank(original))
+        else:
+            lines.append(original)
+    return "".join(lines)
+
+
 def _prose(line: str) -> str:
     line = _without_visual_markup(line)
     line = re.sub(r"\x60([^<\x60]+?)\s*<[^>]+>\x60_{1,2}", r"\1", line)
@@ -171,7 +193,8 @@ def fragments(path: str, text: str) -> list[Fragment]:
     suffix = PurePosixPath(path).suffix.lower()
     rst = suffix in {".rst", ".rest"}
     adoc = suffix in {".adoc", ".asciidoc", ".asc"}
-    lines = _without_navigation(_without_visual_markup(text.lstrip("\ufeff"))).splitlines()
+    text = _without_code_blocks(text.lstrip("\ufeff"), adoc=adoc, rst=rst)
+    lines = _without_navigation(_without_visual_markup(text)).splitlines()
     kept = []
     fence = ""
     skip_level = 0
