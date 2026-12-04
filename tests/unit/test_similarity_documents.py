@@ -4,6 +4,31 @@ from pauk.similarity.documents import fragments, prepare_document
 
 
 class DocumentMarkupTests(unittest.TestCase):
+    def test_html_examples_in_separate_code_blocks_keep_intervening_description_and_line(self):
+        for path, opening, closing in (("README.md", "```html", "```"),
+                                       ("README.md", "~~~~html", "~~~~~"),
+                                       ("README.adoc", "----", "----")):
+            for tag in ("nav", "script", "style"):
+                with self.subTest(path=path, opening=opening, tag=tag):
+                    text = f"{opening}\n<{tag}>\n{closing}\nThis tool analyses generated graphs\n{opening}\n</{tag}>\n{closing}\n"
+                    self.assertEqual([(p.text, p.line) for p in fragments(path, text)],
+                                     [("This tool analyses generated graphs", 4)])
+
+    def test_masked_examples_do_not_disable_real_html_cleanup(self):
+        text = ("```html\n<nav>\n```\n<nav>Real navigation menu</nav>\n"
+                "This tool analyses generated graphs\n```html\n</nav>\n```\n")
+        self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                         [("This tool analyses generated graphs", 5)])
+
+    def test_unclosed_code_example_does_not_leak_html_or_example_text(self):
+        self.assertEqual(self.texts("Extracts audio features.\n```html\n<nav>\nExample text only."),
+                         ["Extracts audio features."])
+
+    def test_rst_tilde_heading_underlines_are_not_markdown_code_fences(self):
+        text = "Features\n~~~~~~~~\nAnalyses generated graphs.\n\nExamples\n~~~~~~~~\nExports graph statistics.\n"
+        self.assertEqual([(p.text, p.line) for p in fragments("README.rst", text)],
+                         [("Analyses generated graphs.", 3), ("Exports graph statistics.", 7)])
+
     def texts(self, text, path="README.md"):
         return [part.text for part in fragments(path, text)]
 

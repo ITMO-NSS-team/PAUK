@@ -300,6 +300,9 @@ line numbers. The corpus records `cleaner_version`, which also participates
 in the embedding cache identity. Recollect into a separate output to compare
 versions; existing corpus manifests and indexes remain valid for their
 original prepared text and are not silently re-cleaned by `similarity index`.
+Cleaner version 3 additionally masks fenced code examples before matching
+HTML blocks. Example tags in separate code blocks cannot remove intervening
+descriptive text; source line numbers remain unchanged.
 
 ## `similarity index`
 

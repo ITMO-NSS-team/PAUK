@@ -6,6 +6,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import suppress
+from hashlib import sha1
 
 import requests
 
@@ -24,6 +27,7 @@ from pauk.pipeline.stages.author_names import (
     to_cyrillic,
 )
 from pauk.sources.base import HttpRequestError
+from pauk.sources.github import Readme
 
 
 def _http_404(url: str) -> requests.HTTPError:
@@ -88,8 +92,18 @@ class MockGitHubClient:
             raise _http_404(f"https://api.github.com/repos/{owner}/{name}")
         return payload
 
-    def has_readme(self, owner: str, name: str) -> bool:
-        return True
+    def has_readme(self, owner: str, name: str, *, on_result: Callable[[Readme], None] | None = None) -> bool:
+        key = (owner.lower(), name.lower())
+        payload = self.repos.get(self.renamed.get(key, key))
+        result = Readme(status="missing")
+        if payload is not None:
+            body = f"# {name}\n\n{payload.get('description') or 'Repository example.'}\n".encode()
+            digest = sha1(b"blob " + str(len(body)).encode() + b"\0" + body, usedforsecurity=False).hexdigest()
+            result = Readme(status="available", path="README.md", sha=digest, body=body)
+        if on_result is not None:
+            with suppress(OSError):
+                on_result(result)
+        return result.status != "missing"
 
     # Empty answers, because the universe models no contributors: these are
     # here for the bench's first promise, "no network".
@@ -548,14 +562,6 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
                 if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
-
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id") -> int:
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

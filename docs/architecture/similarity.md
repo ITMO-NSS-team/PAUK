@@ -6,20 +6,17 @@ Original texts and review packets are private working data.
 
 For evaluation over existing vectors, `uv sync --extra similarity-eval` installs
 scikit-learn without the neural encoder. `similarity index` needs the full
-`similarity` extra instead. A reproducible local environment is defined by
-`deploy/similarity-review.Dockerfile`; it installs the lightweight extra and
-development test dependencies from `uv.lock`, mounts code at `/workspace`,
-and uses Python as its entrypoint:
+`similarity` extra instead. From a clean checkout, install the locked
+evaluation dependencies and inspect the CLI:
 
 ```powershell
-docker build -f deploy/similarity-review.Dockerfile -t pauk-similarity-review:20261202 .
-docker run --rm --init --mount "type=bind,source=D:\PAUK,target=/workspace,readonly" pauk-similarity-review:20261202 -m pauk.cli similarity pool --help
+uv sync --frozen --extra similarity-eval
+uv run --frozen --extra similarity-eval pauk similarity pool --help
 ```
 
-Mount a separate writable output directory when generating a pool. No models
-or database volumes are copied into the image; the Docker build context
-contains only the dependency manifests. Computation can reuse saved corpora
-and indexes after all earlier containers have been deleted.
+Use a separate output directory when generating a pool. These commands need
+no model download or database service; computation reuses saved corpora and
+indexes. The full `similarity` extra is needed only to encode new vectors.
 
 ## Inputs and text representations
 
