@@ -8,7 +8,7 @@ PAUK builds a graph of research papers, the people who wrote them and the softwa
 
 The map has three views: **Authors**, **Publications** and **Repositories**. Use Authors to explore co-authorship within and across departments. Open a paper or a repository to follow its links to the other views. Author names are masked on the public map.
 
-Try it: choose **View the map → Repositories**, find [FEDOT](https://github.com/aimclub/FEDOT) in **Quick Search**, and open the 2021 paper shown below. Its card links to both the framework and its benchmarks.
+For example, consider [FEDOT](https://github.com/aimclub/FEDOT), a framework for automated machine learning. Its repository card leads to papers that use the framework. Choose **View the map → Repositories**, search for **FEDOT** in **Quick Search**, then open *Multi-Objective Evolutionary Design of Composite Data-Driven Models* under **Publications**. The paper links back to both FEDOT and its benchmarks.
 
 <a href="https://itmo-nss-team.github.io/PAUK/">
   <picture>
@@ -21,7 +21,7 @@ Try it: choose **View the map → Repositories**, find [FEDOT](https://github.co
 
 PAUK [extracts repository URLs](docs/architecture/pipeline/code-links.md) from OpenAlex abstracts and available PDFs. It keeps the surrounding text and the page where each link occurred. That context helps distinguish a library the authors used from software that implements their work.
 
-In their [implementation section](https://arxiv.org/pdf/2103.01301#page=4), the authors cite DEAP as a library they used to implement their algorithms. They describe their own method as part of FEDOT. Their [code availability statement](https://arxiv.org/pdf/2103.01301#page=8) links to the framework and to the scripts used in the experiments.
+In the [implementation section of that 2021 paper](https://arxiv.org/pdf/2103.01301#page=4), Polonskaia and colleagues cite DEAP as a library they used to implement their algorithms. They describe their own method as part of FEDOT. Their [code availability statement](https://arxiv.org/pdf/2103.01301#page=8) links to the framework and to the scripts used in the experiments.
 
 ```mermaid
 flowchart TB
