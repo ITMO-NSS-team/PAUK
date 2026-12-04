@@ -319,7 +319,7 @@ class VersionLinkTest(unittest.TestCase):
             return llm.reply
 
         llm.chat_json = chat_json
-        with patch.object(version_link, "OpenRouterClient", return_value=llm):
+        with patch.object(version_link, "llm_client", return_value=llm):
             self.run_link(llm=True)
         (row,) = versions(self.graph).values()
         self.assertEqual(row["bucket"], "MEDIUM_FUZZY_RELATED")

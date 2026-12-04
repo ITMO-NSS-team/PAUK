@@ -133,6 +133,9 @@ class ResolutionModels:
         self._local = threading.local()
         client = self._client()
         self.model = client.model
+        self.cache_identity = getattr(client, "cache_identity", None)
+        if not isinstance(self.cache_identity, str):
+            self.cache_identity = None
         self._unavailable = client.unavailable_reason()
         self._cache = db[CACHE_COLLECTION]
         self._log = LlmLogStore(db, LOG_COLLECTION)
@@ -186,6 +189,7 @@ class ResolutionModels:
                 api_key=self.config.openrouter_api_key,
                 openrouter_model=self.config.person_resolution_model,
                 proxy_url=self.config.openrouter_proxy_url,
+                **self.config.cloudru_options,
             )
             self._local.client = client
         return client
@@ -194,6 +198,7 @@ class ResolutionModels:
         raw = json.dumps(
             {
                 "model": self.model,
+                **({"provider_identity": self.cache_identity} if self.cache_identity else {}),
                 "stage": request.stage,
                 "system": request.system_prompt,
                 "payload": cache_payload(request.stage, request.payload),

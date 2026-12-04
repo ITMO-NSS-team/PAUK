@@ -217,6 +217,7 @@ class LinkRelevanceStage(EnrichmentStage):
             api_key=self.config.openrouter_api_key,
             openrouter_model=self.config.llm_model,
             proxy_url=self.config.openrouter_proxy_url,
+            **self.config.cloudru_options,
         )
         llm_log = LlmLogStore(self.prepared.db, "llm_logs_link_relevance")
         logger.info(

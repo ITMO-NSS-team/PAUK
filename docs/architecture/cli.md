@@ -276,7 +276,7 @@ Runs OSA on every repository of the snapshot that has no report yet, except
 third-party ones (cited, never `IMPLEMENTS`, no ITMO contributor), and
 writes `data/gui/private/reports/<lang>/<repo id>.pdf` plus the site's
 `reports/index.json`. Repository ids limit the run, `--force` regenerates
-existing reports. Needs `OPENROUTER_API_KEY` and OpenRouter access; on the
+existing reports. Needs `CLOUDRU_API_KEY` (or `OPENROUTER_API_KEY` with the OpenRouter provider) and access to the selected provider; on the
 server use `OPENROUTER_PROXY_URL`. The worker image includes `uvx`.
 Exits non-zero if any report failed. `PAUK_REPORTS_DIR` sets another folder.
 See [reports.md](reports.md).

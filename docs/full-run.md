@@ -26,28 +26,35 @@ Ports `27018`, `7688` and `5173` must be free. You also need free RAM for Mongo
 and Neo4j (on Linux, `free -g`). API keys are checked after `.env` is set up
 (section 1).
 
-A full cycle needs `OPENALEX_API_KEY`, `GITHUB_TOKEN` and `OPENROUTER_API_KEY`
-(plus `OPENROUTER_PROXY_URL` if OpenRouter is not reachable directly).
+A full cycle needs `OPENALEX_API_KEY`, `GITHUB_TOKEN` and `CLOUDRU_API_KEY`.
+Cloud.ru is the default LLM provider. Set `PAUK_LLM_PROVIDER=openrouter` and
+`OPENROUTER_API_KEY` to use OpenRouter instead; `OPENROUTER_PROXY_URL` applies
+only to that provider.
 
 A full run needs about 10 GB of disk: it leaves about 5 GB of downloaded PDFs
-and about 1.5 GB of LLM call logs in Mongo.
-
-Check that the OpenRouter key answers and that its limit covers the whole run:
-if the limit runs out mid-stage, 403 comes back instantly and the stage walks
-through thousands of records in a minute without doing anything. The command
-below only checks that the key answers; look up the remaining limit in
-OpenRouter.
-
-```bash
-uv run python -c "from pauk.sources.llm import OpenRouterClient; from pauk.settings import settings as s; c=OpenRouterClient(s.request_timeout, s.openrouter_api_key, s.person_resolution_model, s.openrouter_proxy_url); print('reply:', bool(c.chat_json('Reply with JSON {\"ok\":true}')), c.last_error or '')"
-```
+and about 1.5 GB of LLM call logs in Mongo. Before a full run, verify the
+selected model and the provider's account limits with a small request.
 
 Set the LLM stage threads in advance: `PAUK_PERSON_RESOLUTION_CONCURRENCY`
 (dedup; 8 by default, about 30 pairs per second at 32) and
 `PAUK_AUTHOR_NAMES_CONCURRENCY` (names; at 16 it takes an hour instead of
 sixteen).
 
-### LLM provider: OpenRouter or a subscription CLI
+### LLM provider
+
+`PAUK_LLM_PROVIDER` defaults to `cloudru`. Cloud.ru uses
+`PAUK_CLOUDRU_BASE_URL=https://foundation-models.api.cloud.ru/v1` and
+`PAUK_CLOUDRU_MODEL=GigaChat/GigaChat-4-708B-A41`. Per-stage settings
+`PAUK_LINK_RELEVANCE_PROVIDER`, `PAUK_AUTHOR_NAMES_PROVIDER`,
+`PAUK_PERSON_RESOLUTION_PROVIDER`, `PAUK_VERSIONS_PROVIDER` and
+`PAUK_REPORTS_PROVIDER` override the default. `cloudru:<model>` selects a
+Cloud.ru model for one stage. Reports support HTTP providers only.
+
+Changing provider does not erase existing completed records, publication
+verdicts or PDFs. Use the stage's explicit rerun/force operation when comparing
+providers on previously processed data.
+
+### Subscription CLI
 
 `link_relevance`, `author_names` and person resolution in dedup can run
 through a subscription CLI instead of OpenRouter: `claude` (`claude -p` on a
@@ -59,10 +66,7 @@ versions and `~/.codex/config.toml` is ignored). `claude:sonnet` or
 full run yet. There
 is no Gemini option: since June 2026 Gemini CLI serves no individual Google
 accounts, and Antigravity's terms do not support calling `agy` from third-party
-applications on consumer plans. Gemini models are available through OpenRouter. `PAUK_LLM_PROVIDER` sets `link_relevance` and
-`author_names`; `PAUK_LINK_RELEVANCE_PROVIDER` and `PAUK_AUTHOR_NAMES_PROVIDER`
-override it for one stage. Person resolution switches only through
-`PAUK_PERSON_RESOLUTION_PROVIDER`. `run`, `enrich` and `dedup` check all three
+applications on consumer plans. Gemini models are available through OpenRouter. `run`, `enrich` and `dedup` check the pipeline and version provider
 settings at start, so a typo or a CLI missing from `PATH` stops the command
 before any stage runs, even if the stage that needs it is not the one being
 run. Whether the CLI is signed in is not checked at start.
@@ -70,7 +74,7 @@ run. Whether the CLI is signed in is not checked at start.
 This mode is for local runs by the owner of the subscription, on their own
 machine. Do not sign in to a subscription on a shared server or share its
 login. Anthropic's terms allow only individual use of a Claude subscription.
-Team runs go through OpenRouter.
+Team runs use the configured HTTP provider.
 
 The CLI must be on `PATH` and signed in to the subscription: `claude auth
 status` shows `"authMethod": "claude.ai"`, `codex login status` shows a

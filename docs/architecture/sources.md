@@ -24,7 +24,7 @@ which runs a local CLI, inherit from `base.py::HttpClient`.
   `HttpRequestError` with a redacted URL.
 - A wait of 10 seconds or more is logged as one warning before the sleep: how
   long, until when, the redacted request and the reason. Shorter waits stay
-  silent. `OpenRouterClient` has its own retry loop and logs its waits the
+  silent. `ChatCompletionsClient` has its own retry loop and logs its waits the
   same way.
 - The optional `cancel` event interrupts waits for retries or host limits.
 - `retries` is a parameter so a caller can tune how aggressive retrying is.
@@ -113,12 +113,13 @@ response survive failed retries.
 | `crossref.py` | `CrossrefClient` | `get_work(doi)`, used by `PersonsStage` to backfill ORCID by surname; optional contact email selects polite-pool limits |
 | `orcid.py` | `OrcidClient` | `get_record(orcid)`. Sessions with the same credentials share a `/read-public` token until expiry or HTTP 401. |
 | `semantic_scholar.py` | `SemanticScholarClient` | `papers_by_doi(dois)`: up to 500 DOIs per `POST /graph/v1/paper/batch`, one record or `None` per DOI in request order, retried up to eight times; `arxiv_id(record)` reads `externalIds.ArXiv`. Used by `ArxivVersionsStage` |
+| `llm.py` | `CloudRuClient` | Default JSON chat-completions client, sharing transport and retries with OpenRouter. Uses `CLOUDRU_API_KEY`, `PAUK_CLOUDRU_BASE_URL`, `PAUK_CLOUDRU_MODEL`; never falls back to another provider. Dedup cache identity includes the endpoint and model. |
 | `llm.py` | `OpenRouterClient` | `chat_json(...)`: OpenRouter chat completions in JSON-object mode. `last_usage` and `last_response` hold the usage and raw body of the latest call. `usage()`: dollars the key has spent so far, read by `pauk reports build` before and after a run |
-| `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through a local subscription CLI: `ClaudeCli` runs `claude -p`, `CodexCli` runs `codex exec`. `llm_client(provider, ...)` picks the client from a provider setting (`openrouter`, `claude:<model>`, `codex:<model>`; a bare CLI name gets `Settings.claude_cli_model` or `Settings.codex_cli_model`), `check_providers` parses every stage's setting and looks for its CLI when `run`, `enrich` or `dedup` starts, `kill_running_clis` kills the CLIs of an interrupted stage and refuses new ones until `resume_clis`. A CLI reports a spent limit with `SubscriptionLimitError` and a lost login or 20 failures in a row with `CliUnusableError`; both stop the command |
+| `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through a local subscription CLI: `ClaudeCli` runs `claude -p`, `CodexCli` runs `codex exec`. `llm_client(provider, ...)` picks the client from a provider setting (`cloudru[:<model>]`, `openrouter`, `claude:<model>`, `codex:<model>`; a bare CLI name gets `Settings.claude_cli_model` or `Settings.codex_cli_model`), `check_providers` parses every stage's setting and looks for its CLI when `run`, `enrich` or `dedup` starts, `kill_running_clis` kills the CLIs of an interrupted stage and refuses new ones until `resume_clis`. A CLI reports a spent limit with `SubscriptionLimitError` and a lost login or 20 failures in a row with `CliUnusableError`; both stop the command |
 
 ## Logging
 
-`OpenRouterClient` logs individual requests at DEBUG. Repeated failures are
+`ChatCompletionsClient` logs individual requests at DEBUG. Repeated failures are
 throttled per kind: the first and every hundredth occurrence are warnings;
 the rest remain visible with `--verbose`. Use stage summaries and progress
 for INFO-level monitoring. File and container log formatting and redaction

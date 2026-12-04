@@ -973,6 +973,7 @@ class AuthorNamesStage(EnrichmentStage):
                     api_key=self.config.openrouter_api_key,
                     openrouter_model=self.config.llm_model,
                     proxy_url=self.config.openrouter_proxy_url,
+                    **self.config.cloudru_options,
                 )
             return local.client
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -14,10 +15,12 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 import requests
 
 from pauk.logging import Throttled
+from pauk.redaction import redact_text
 
 from .base import HttpClient
 
@@ -99,13 +102,27 @@ def _strip_code_fence(content: str) -> str:
     return match.group(1) if match else content
 
 
-class OpenRouterClient(HttpClient):
-    """Minimal OpenRouter chat-completions client, JSON-object mode only."""
+class ChatCompletionsClient(HttpClient):
+    """Shared JSON chat-completions transport; credentials belong to one endpoint."""
 
-    def __init__(self, timeout: int, api_key: str, model: str, proxy_url: str = "") -> None:
+    def __init__(
+        self, timeout: int, api_key: str, model: str, *, base_url: str,
+        provider: str, key_setting: str, proxy_url: str = "",
+    ) -> None:
         super().__init__(timeout, {"Authorization": f"Bearer {api_key}"})
         self.api_key = api_key
         self.model = model
+        parsed = urlsplit(base_url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise ValueError("LLM base URL must be an HTTPS URL without credentials, query or fragment")
+        self.base_url = base_url.rstrip("/")
+        self.url = f"{self.base_url}/chat/completions"
+        self.provider = provider
+        self.key_setting = key_setting
+        self.cache_identity = hashlib.sha256(
+            f"{provider}\n{self.base_url}\n{model}".encode()
+        ).hexdigest()
         # Routes only this client's traffic through a forward proxy (e.g. an
         # internal tunnel that bypasses a geo-block) - other HttpClient
         # instances (OpenAlex, Crossref, ...) are untouched.
@@ -113,26 +130,18 @@ class OpenRouterClient(HttpClient):
         if self.proxies:
             self.session.proxies.update(self.proxies)
         # Token usage from the most recent chat_json() call (or None if it
-        # failed before OpenRouter replied) - read by callers that need to
+        # failed before the provider replied) - read by callers that need to
         # track cost, e.g. the model-comparison script.
         self.last_usage: dict | None = None
-        # The full parsed OpenRouter response body from the most recent
-        # chat_json() call (or None if it failed before OpenRouter replied) -
+        # The full parsed provider response body from the most recent
+        # chat_json() call (or None if it failed before the provider replied) -
         # read by callers that log LLM calls in full (see LlmLogStore).
         self.last_response: Any | None = None
         self.last_error: str | None = None
 
     def unavailable_reason(self) -> str | None:
         """Why no call can be made, or None."""
-        return None if self.api_key else "OPENROUTER_API_KEY not set"
-
-    def usage(self) -> float:
-        """Dollars this API key has spent so far, OpenRouter's running total.
-
-        Raises:
-            HttpRequestError: the key is rejected or OpenRouter is unreachable.
-        """
-        return float(self.get_json(OPENROUTER_KEY_URL)["data"]["usage"])
+        return None if self.api_key else f"{self.key_setting} not set"
 
     def chat_json(
         self,
@@ -155,8 +164,8 @@ class OpenRouterClient(HttpClient):
         self.last_response = None
         self.last_error = None
         if not self.api_key:
-            self.last_error = "OPENROUTER_API_KEY not set"
-            _warn.warning("no-key", "OpenRouter: OPENROUTER_API_KEY not set, skipping request")
+            self.last_error = self.unavailable_reason()
+            _warn.warning("no-key", "%s: %s, skipping request", self.provider, self.last_error)
             return None
         messages = []
         if system_prompt:
@@ -175,7 +184,7 @@ class OpenRouterClient(HttpClient):
         for attempt in range(_TRANSIENT_RETRIES + 1):
             try:
                 response = self.session.post(
-                    OPENROUTER_URL,
+                    self.url,
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json=body,
                     timeout=self.timeout,
@@ -184,27 +193,27 @@ class OpenRouterClient(HttpClient):
             except requests.RequestException as exc:
                 if attempt < _TRANSIENT_RETRIES:
                     self._wait(
-                        self._backoff_delay(attempt), type(exc).__name__, "POST", OPENROUTER_URL,
+                        self._backoff_delay(attempt), type(exc).__name__, "POST", self.url,
                         attempt, _TRANSIENT_RETRIES,
                     )
                     continue
                 self.last_error = type(exc).__name__
-                _warn.warning("request", "OpenRouter: request to %s failed: %s", self.model, exc)
+                _warn.warning("request", f"{self.provider}: request to %s failed: %s", self.model, redact_text(exc, (self.api_key,)))
                 return None
 
             delay = self._retry_delay(response, attempt)
             if delay is not None and attempt < _TRANSIENT_RETRIES:
-                self._wait(delay, self._retry_reason(response), "POST", OPENROUTER_URL, attempt, _TRANSIENT_RETRIES)
+                self._wait(delay, self._retry_reason(response), "POST", self.url, attempt, _TRANSIENT_RETRIES)
                 continue
             break
 
         if response is None:  # pragma: no cover - the loop always returns or assigns it
-            raise RuntimeError("OpenRouter request loop finished without a response")
+            raise RuntimeError(f"{self.provider} request loop finished without a response")
 
         try:
             payload = response.json()
         except ValueError:
-            _warn.warning("non-json", "OpenRouter: %s returned a non-JSON response body", self.model)
+            _warn.warning("non-json", f"{self.provider}: %s returned a non-JSON response body", self.model)
             payload = {
                 "_http_status": response.status_code,
                 "_content_type": response.headers.get("Content-Type"),
@@ -215,13 +224,13 @@ class OpenRouterClient(HttpClient):
             response.raise_for_status()
         except requests.HTTPError:
             self.last_error = f"HTTP {response.status_code}"
-            _warn.warning("http", "OpenRouter: request to %s failed with HTTP %s", self.model, response.status_code)
+            _warn.warning("http", f"{self.provider}: request to %s failed with HTTP %s", self.model, response.status_code)
             return None
         if not isinstance(payload, dict):
-            self.last_error = f"OpenRouter response is {type(payload).__name__}, not an object"
+            self.last_error = f"{self.provider} response is {type(payload).__name__}, not an object"
             _warn.warning(
                 "envelope",
-                "OpenRouter: %s returned a %s response envelope, not an object",
+                f"{self.provider}: %s returned a %s response envelope, not an object",
                 self.model,
                 type(payload).__name__,
             )
@@ -234,29 +243,55 @@ class OpenRouterClient(HttpClient):
             # response_format=json_object replies this way) - raise_for_status()
             # above can't catch this, so it's checked explicitly.
             error = payload["error"]
-            message = error.get("message") if isinstance(error, dict) else str(error or "")
-            self.last_error = f"OpenRouter error: {message or 'unknown error'}"
-            _warn.warning("error-body", "OpenRouter: %s returned an error body: %s", self.model, message)
+            message = redact_text(error.get("message") if isinstance(error, dict) else str(error or ""), (self.api_key,))
+            self.last_error = f"{self.provider} error: {message or 'unknown error'}"
+            _warn.warning("error-body", f"{self.provider}: %s returned an error body: %s", self.model, message)
             return None
         try:
             content = payload["choices"][0]["message"].get("content")
             if not content:
                 self.last_error = "empty model response"
-                _warn.warning("empty", "OpenRouter: %s returned an empty response body", self.model)
+                _warn.warning("empty", f"{self.provider}: %s returned an empty response body", self.model)
                 return None
             parsed = json.loads(_strip_code_fence(content))
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             self.last_error = f"could not parse model response: {type(exc).__name__}"
-            _warn.warning("unparsable", "OpenRouter: could not parse %s's response: %s", self.model, exc)
+            _warn.warning("unparsable", f"{self.provider}: could not parse %s's response: %s", self.model, redact_text(exc, (self.api_key,)))
             return None
         if not isinstance(parsed, dict):
             # response_format=json_object is meant to guarantee an object,
             # but not every model actually honors it (seen in the wild:
             # gpt-oss-20b wrapping the verdict in a list).
             self.last_error = f"model response is {type(parsed).__name__}, not an object"
-            _warn.warning("not-object", "OpenRouter: %s replied with %s, not a JSON object", self.model, type(parsed).__name__)
+            _warn.warning("not-object", f"{self.provider}: %s replied with %s, not a JSON object", self.model, type(parsed).__name__)
             return None
         return parsed
+
+
+class OpenRouterClient(ChatCompletionsClient):
+    """OpenRouter transport and its key-level USD spending endpoint."""
+
+    def __init__(self, timeout: int, api_key: str, model: str, proxy_url: str = "") -> None:
+        super().__init__(timeout, api_key, model, base_url="https://openrouter.ai/api/v1",
+                         provider="OpenRouter", key_setting="OPENROUTER_API_KEY", proxy_url=proxy_url)
+        self.cache_identity = None
+
+    def usage(self) -> float:
+        """Dollars this API key has spent so far, OpenRouter's running total.
+
+        Raises:
+            HttpRequestError: the key is rejected or OpenRouter is unreachable.
+        """
+        return float(self.get_json(OPENROUTER_KEY_URL)["data"]["usage"])
+
+
+class CloudRuClient(ChatCompletionsClient):
+    """Cloud.ru Foundation Models through its OpenAI-compatible API."""
+
+    def __init__(self, timeout: int, api_key: str, model: str,
+                 base_url: str = "https://foundation-models.api.cloud.ru/v1") -> None:
+        super().__init__(timeout, api_key, model, base_url=base_url,
+                         provider="Cloud.ru", key_setting="CLOUDRU_API_KEY")
 
 
 class LlmClient(Protocol):
@@ -647,11 +682,11 @@ def _run_cli(
 
 
 _CLIS = {"claude": ClaudeCli, "codex": CodexCli}
-LLM_STAGES = ("link_relevance", "author_names", "person_resolution")
+LLM_STAGES = ("link_relevance", "author_names", "person_resolution", "versions")
 
 
 def parse_provider(provider: str) -> tuple[str, str]:
-    """The provider name and CLI model of a setting: "openrouter", "claude:<model>" or "codex:<model>".
+    """The provider name and optional model of a setting: "cloudru[:<model>]", "openrouter", "claude:<model>" or "codex:<model>".
 
     Raises:
         ValueError: the name is unknown, a CLI comes without a model, or openrouter comes with one.
@@ -665,9 +700,13 @@ def parse_provider(provider: str) -> tuple[str, str]:
         if separator:
             raise ValueError(f"openrouter takes no model in {provider!r}: it comes from the model settings")
         return "openrouter", ""
+    if name == "cloudru":
+        if separator and not model.strip():
+            raise ValueError("cloudru model must not be empty")
+        return name, model.strip()
     if name not in _CLIS:
         raise ValueError(
-            f"unknown LLM provider {provider!r}, expected openrouter, {', '.join(_CLIS)} or <cli>:<model>"
+            f"unknown LLM provider {provider!r}, expected cloudru, openrouter, {', '.join(_CLIS)} or <cli>:<model>"
         )
     if not model:
         raise ValueError(f"{name} needs a model, e.g. {name}:<model>")
@@ -685,13 +724,19 @@ def check_providers(config: Settings) -> None:
             name, _ = parse_provider(config.provider_for(stage))
         except ValueError as exc:
             raise ValueError(f"{stage}: {exc}") from None
-        if name != "openrouter" and not shutil.which(_CLIS[name].executable):
+        if name in _CLIS and not shutil.which(_CLIS[name].executable):
             raise ValueError(f"{stage}: {_CLIS[name].executable} CLI not found")
 
 
-def llm_client(provider: str, *, timeout: int, api_key: str, openrouter_model: str, proxy_url: str = "") -> LlmClient:
+def llm_client(
+    provider: str, *, timeout: int, api_key: str, openrouter_model: str, proxy_url: str = "",
+    cloudru_api_key: str = "", cloudru_model: str = "GigaChat/GigaChat-4-708B-A41",
+    cloudru_base_url: str = "https://foundation-models.api.cloud.ru/v1",
+) -> LlmClient:
     """A client for a provider setting (see parse_provider). A CLI call gets at least 120 s."""
     name, model = parse_provider(provider)
+    if name == "cloudru":
+        return CloudRuClient(timeout, cloudru_api_key, model or cloudru_model, cloudru_base_url)
     if name == "openrouter":
         return OpenRouterClient(timeout, api_key, openrouter_model, proxy_url)
     return SubscriptionCliClient(max(timeout, 120), _CLIS[name](), model)

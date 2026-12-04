@@ -22,6 +22,23 @@ x-app-env: &app-env
   NEO4J_PASSWORD: ${NEO4J_PASSWORD}
   PAUK_LOG_DIR: /logs
 
+x-llm-env: &llm-env
+  CLOUDRU_API_KEY: ${CLOUDRU_API_KEY:-}
+  PAUK_CLOUDRU_BASE_URL: ${PAUK_CLOUDRU_BASE_URL:-https://foundation-models.api.cloud.ru/v1}
+  PAUK_CLOUDRU_MODEL: ${PAUK_CLOUDRU_MODEL:-GigaChat/GigaChat-4-708B-A41}
+  PAUK_LLM_PROVIDER: ${PAUK_LLM_PROVIDER:-cloudru}
+  PAUK_LINK_RELEVANCE_PROVIDER: ${PAUK_LINK_RELEVANCE_PROVIDER:-}
+  PAUK_AUTHOR_NAMES_PROVIDER: ${PAUK_AUTHOR_NAMES_PROVIDER:-}
+  PAUK_PERSON_RESOLUTION_PROVIDER: ${PAUK_PERSON_RESOLUTION_PROVIDER:-}
+  PAUK_VERSIONS_PROVIDER: ${PAUK_VERSIONS_PROVIDER:-}
+  PAUK_REPORTS_PROVIDER: ${PAUK_REPORTS_PROVIDER:-}
+  PAUK_OSA_PACKAGE: ${PAUK_OSA_PACKAGE:-osa_tool==0.3.5}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_PROXY_URL: ${OPENROUTER_PROXY_URL:-}
+  PAUK_LLM_MODEL: ${PAUK_LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
+  PAUK_PERSON_RESOLUTION_MODEL: ${PAUK_PERSON_RESOLUTION_MODEL:-qwen/qwen3-next-80b-a3b-instruct}
+  PAUK_REPORTS_MODEL: ${PAUK_REPORTS_MODEL:-anthropic/claude-haiku-5.5}
+
 services:
   mongo:
     image: mongo:4.4
@@ -87,16 +104,11 @@ services:
     command: [pauk, admin, worker]
     stop_grace_period: 5m
     environment:
-      <<: *app-env
+      <<: [*app-env, *llm-env]
       PAUK_SERVICE: worker
       OPENALEX_API_KEY: ${OPENALEX_API_KEY}
       ORCID_CLIENT_ID: ${ORCID_CLIENT_ID:-}
       ORCID_CLIENT_SECRET: ${ORCID_CLIENT_SECRET:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      OPENROUTER_PROXY_URL: ${OPENROUTER_PROXY_URL:-}
-      PAUK_LLM_MODEL: ${PAUK_LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
-      PAUK_PERSON_RESOLUTION_MODEL: ${PAUK_PERSON_RESOLUTION_MODEL:-qwen/qwen3-next-80b-a3b-instruct}
-      PAUK_REPORTS_MODEL: ${PAUK_REPORTS_MODEL:-anthropic/claude-haiku-5.5}
       PAUK_PERSON_RESOLUTION_ENABLED: ${PAUK_PERSON_RESOLUTION_ENABLED:-true}
       PAUK_PERSON_RESOLUTION_LOGREG_MODEL_PATH: ${PAUK_PERSON_RESOLUTION_LOGREG_MODEL_PATH:-/app/pauk/graph/artifacts/person_resolution_logreg.pkl}
       PAUK_PERSON_RESOLUTION_SEPARATE_BELOW: ${PAUK_PERSON_RESOLUTION_SEPARATE_BELOW:-0.13}
@@ -138,7 +150,7 @@ services:
     stop_grace_period: 10m
     logging: *docker-logs
     environment:
-      <<: *app-env
+      <<: [*app-env, *llm-env]
       PAUK_HOME: ${PAUK_HOME}
       PAUK_ESSDATA: ${PAUK_ESSDATA}
       PAUK_STAND: ${PAUK_STAND}
@@ -149,8 +161,6 @@ services:
       PAUK_SERVICE: ops
       MONGO_BACKUP_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
       GITHUB_TOKEN: ${GITHUB_TOKEN}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      OPENROUTER_PROXY_URL: ${OPENROUTER_PROXY_URL:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${PAUK_HOME}:${PAUK_HOME}

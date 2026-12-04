@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 
-from pauk.sources import OpenRouterClient
+from pauk.sources.llm import LlmClient
 from pauk.storage import LlmLogStore, review
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,7 @@ class VersionJudge:
     """
 
     def __init__(self, known: dict[frozenset[str], dict] | None = None,
-                 client: OpenRouterClient | None = None, log: LlmLogStore | None = None,
+                 client: LlmClient | None = None, log: LlmLogStore | None = None,
                  force: bool = False, store=None) -> None:
         self.known = known or {}
         self.client = client

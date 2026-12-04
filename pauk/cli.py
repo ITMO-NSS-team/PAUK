@@ -191,7 +191,7 @@ def _add_reports_parsers(sub: argparse._SubParsersAction) -> None:
 
     p = sub.add_parser("reports")
     reports_sub = p.add_subparsers(dest="reports_command", required=True)
-    p = reports_sub.add_parser("build", help="generate the missing OSA reports (needs OpenRouter, not the lab VPN)")
+    p = reports_sub.add_parser("build", help="generate the missing OSA reports (uses the configured HTTP LLM provider)")
     p.add_argument("keys", nargs="*", help="repository ids to limit the run to (default: every repository)")
     p.add_argument("--cache", type=Path, help="snapshot file (default: newest in cache_dir)")
     p.add_argument("--force", action="store_true", help="regenerate reports that already exist")

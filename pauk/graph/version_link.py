@@ -27,7 +27,7 @@ from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.pipeline.stages.dedup import _publication_rank_key
 from pauk.settings import Settings
-from pauk.sources import OpenRouterClient
+from pauk.sources.llm import llm_client
 from pauk.storage import LlmLogStore, review
 from pauk.storage.atomic import AtomicWriter
 
@@ -132,8 +132,9 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
     try:
         judge = VersionJudge(
             known=stored_verdicts(mongo_db, client.fetch_merged_id_map("Publication")),
-            client=OpenRouterClient(config.request_timeout, config.openrouter_api_key,
-                                    config.llm_model, config.openrouter_proxy_url),
+            client=llm_client(config.provider_for("versions"), timeout=config.request_timeout,
+                              api_key=config.openrouter_api_key, openrouter_model=config.llm_model,
+                              proxy_url=config.openrouter_proxy_url, **config.cloudru_options),
             log=LlmLogStore(mongo_db, LOG_COLLECTION),
             force=force,
             store=mongo_db,

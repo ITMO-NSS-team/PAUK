@@ -46,7 +46,10 @@ class Settings:
     semantic_scholar_api_key: str = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
     semantic_scholar_rps: float = float(os.getenv("PAUK_SEMANTIC_SCHOLAR_RPS") or SEMANTIC_SCHOLAR_RPS)
     github_token: str = os.getenv("GITHUB_TOKEN", "")
-    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    openrouter_api_key: str = field(default=os.getenv("OPENROUTER_API_KEY", ""), repr=False)
+    cloudru_api_key: str = field(default=os.getenv("CLOUDRU_API_KEY", ""), repr=False)
+    cloudru_base_url: str = os.getenv("PAUK_CLOUDRU_BASE_URL") or "https://foundation-models.api.cloud.ru/v1"
+    cloudru_model: str = os.getenv("PAUK_CLOUDRU_MODEL") or "GigaChat/GigaChat-4-708B-A41"
     llm_model: str = os.getenv("PAUK_LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
     person_resolution_model: str = (
         os.getenv("PAUK_PERSON_RESOLUTION_MODEL") or "qwen/qwen3-next-80b-a3b-instruct"
@@ -54,9 +57,11 @@ class Settings:
     reports_model: str = os.getenv("PAUK_REPORTS_MODEL") or "anthropic/claude-haiku-5.5"
     claude_cli_model: str = os.getenv("PAUK_CLAUDE_CLI_MODEL") or "claude-haiku-5-5"
     codex_cli_model: str = os.getenv("PAUK_CODEX_CLI_MODEL", "")
-    llm_provider: str = os.getenv("PAUK_LLM_PROVIDER", "openrouter")
+    llm_provider: str = os.getenv("PAUK_LLM_PROVIDER") or "cloudru"
     link_relevance_provider: str = os.getenv("PAUK_LINK_RELEVANCE_PROVIDER", "")
     author_names_provider: str = os.getenv("PAUK_AUTHOR_NAMES_PROVIDER", "")
+    versions_provider: str = os.getenv("PAUK_VERSIONS_PROVIDER", "")
+    reports_provider: str = os.getenv("PAUK_REPORTS_PROVIDER", "")
     person_resolution_provider: str = os.getenv("PAUK_PERSON_RESOLUTION_PROVIDER", "")
     person_resolution_enabled: bool = os.getenv(
         "PAUK_PERSON_RESOLUTION_ENABLED", "true"
@@ -97,15 +102,21 @@ class Settings:
             raise ValueError("persons_concurrency must be a positive integer")
 
     def provider_for(self, stage: str) -> str:
-        """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER; dedup only by its own.
+        """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER.
 
         A bare CLI name gets its model from claude_cli_model or codex_cli_model. Codex has no default: the CLI's
         own changes between versions, so a bare "codex" with no model set stays bare and fails check_providers.
         """
         own = getattr(self, f"{stage}_provider")
-        provider = (own or "openrouter") if stage == "person_resolution" else (own or self.llm_provider)
+        provider = own or self.llm_provider
         model = {"claude": self.claude_cli_model, "codex": self.codex_cli_model}.get(provider.strip())
         return f"{provider.strip()}:{model}" if model else provider
+
+    @property
+    def cloudru_options(self) -> dict[str, str]:
+        """Cloud.ru factory arguments, separate from OpenRouter credentials and model IDs."""
+        return {"cloudru_api_key": self.cloudru_api_key, "cloudru_model": self.cloudru_model,
+                "cloudru_base_url": self.cloudru_base_url}
 
     @property
     def static_dir(self) -> Path:
