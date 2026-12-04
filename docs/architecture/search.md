@@ -1,223 +1,607 @@
-# `pauk/search/` — вопрос к графу на естественном языке
+# `pauk/search/`: natural language questions to graph
 
-**Что здесь:** как свободный вопрос («кто в ИТМО занимается диффузионными
-моделями?», «сколько публикаций у X?») превращается в людей, подразделения,
-публикации и репозитории из графа. Где лежит индекс и почему граф при этом
-не меняется.
+**What it covers:** How question in Russian/English is converted to Cypher query for graph
 
-**Какие файлы задействует:** `pauk/search/*.py`, `pauk/gui/serve.py`
-(`POST /api/ask`), `pauk/gui/web/tab-ask.js`.
+**Files:** `pauk/search/*.py`
 
-## Главный принцип
+## Overview
 
-LLM не пишет запросов к графу и не строит граф. Она только разбирает вопрос
-в план (LLM №1) и оформляет готовый результат в текст (LLM №2). Всё между
-ними детерминировано: точки входа ищутся по индексу, связи извлекаются
-фиксированными Cypher-шаблонами, ранжирование и обрезка — код. Шаблоны
-универсальные: достают вокруг точек входа больше, чем нужно конкретному
-вопросу, а лишнее отсекается кодом. Отсечь лишнее дёшево, а то, что запрос не
-достал, уже не восстановить.
+Depending on the search strategy, the question may be of type:
 
-## Поток одного вопроса (`pipeline.py::Engine.ask`)
+- **Graph search** — querying graph relationships and node properties.
 
+- **Semantic search (RAG)** — retrieving entities relevant to a research topic.
+
+- **Mixed search** — combining semantic retrieval with structural graph constraints.
+
+## Basic workflow components:
 ```
-вопрос
-  → LLM №1 (llm.parse_question) → QueryPlan (plan.py), при сбое — поиск по всему вопросу как по теме
-  → type = topic / graph / mixed (выводится из плана: есть core → тема, есть entities → граф, оба → смешанный)
-      topic : core → retrieval по публикациям и репозиториям → topic_subgraph
-      graph : entities → entities.NameIndex.resolve → person_profile / department_profile
-      mixed : сущность → её публикации → retrieval только среди них → topic_subgraph
-  → ranking.rank + ranking.trim (по expected_values / fields / filter)
-  → LLM №2 (llm.compose_answer): текст только по отобранным строкам
+  → Determine type of search (question) type
+  → Resolve named entities (when required)
+  → Construct Cypher query (when required)
+  → Orchestrate graph queries and semantic retrieval
 ```
 
-`QueryPlan` — тот же JSON, что на схеме архитектуры: `type`, `entities`,
-`expected_values`, `fields`, `filter`, `core`, `graph_type`. Значения —
-английские коды, чтобы код ветвился по ним надёжно. `type` пересчитывается
-валидатором из содержимого плана, а не берётся на веру у модели. Поля из
-`fields`, которых нет в белом списке `plan.FIELDS`, игнорируются. Фразы
-`core`, целиком состоящие из общих слов (`plan.GENERIC_WORDS`: «архитектуры»,
-«методы», «models»…), отбрасываются: модель добавляет их вопреки промпту, а
-поиск по ним уходит к чему угодно со словом «архитектура». Если общими
-оказались все фразы, они остаются, чтобы тема не пропала.
+Different Text-to-Cypher approaches implemented in this workflow, **in reverse chronological order**:
 
-## Только чтение графа (`reader.py`)
+[LLM-based Cypher generation](#llm-generation-baseline)
 
-Поиск не имеет права менять граф: восстановление — это полная публикация
-всех групп. Две независимые защиты: каждый запрос идёт в read-транзакции
-(`execute_read`, `READ_ACCESS` — Neo4j сам откажет в записи), и запрос с
-пишущей конструкцией (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, `DROP`,
-`LOAD CSV`, `CALL { } IN TRANSACTIONS`) отклоняется ещё до отправки.
+[Cypher template combination](#old_cypher-templates)
 
-## Индекс (`index.py`, `readme.py`) — `data/search/`
+How [RAG](#rag) is used:
 
-Эмбеддинги хранятся не в Neo4j, а файлами в `<data_dir>/search`: векторное
-свойство и векторный индекс изменили бы граф, а следующий `pauk publish`
-или `dedup graph` мог бы их потерять при слиянии узлов. При ~14 тысячах
-публикаций numpy-матрица в памяти не медленнее векторного индекса.
+<a id="llm-generation-baseline"></a>
+## LLM-based Cypher generation
 
-| Файл | Что в нём |
+**Files:** `llm_baseline.py`, `t2c_run.py`, `entities.py`,
+`t2c_metrics.py`.
+
+Unlike the template-based approach, the LLM generates Cypher
+directly instead of selecting predefined query templates.
+Entity resolution and semantic retrieval are handled separately.
+
+### Workflow
+
+```text
+Natural-language question
+  → LLM generates a JSON query plan
+  → Plan validation (retry once on failure)
+  → Entity resolution
+  → Route by question type
+      ├─ graph → Bind entity IDs → Execute Cypher
+      ├─ rag   → Semantic retrieval
+      └─ mixed → Semantic retrieval
+               → Bind retrieved and resolved IDs
+               → Execute Cypher
+  → Structured results
+```
+
+For evaluation purposes, mixed queries are executed with
+pre-labelled relevant IDs instead of retrieved IDs, allowing
+Cypher generation and semantic retrieval to be evaluated
+independently.
+
+### Query planning
+
+Implemented in `llm_baseline.py`.
+
+The planner converts a question into a structured JSON plan:
+
+| Field | Description |
 |---|---|
-| `publications.npy` / `.json` | вектор и текст на публикацию: `title + abstract` (без аннотации — `title + fields`) |
-| `repositories.npy` / `.json` | вектор и текст на репозиторий: `name + description + topics + README` |
-| `persons.json`, `departments.json` | имена для поиска сущностей. **Персональные данные — каталог в `.gitignore`** |
-| `readmes/*.md` | тексты README из GitHub API: в графе есть только флаг `has_readme` |
-| `manifest.json` | модель, дата сборки, счётчики |
+| `type` | Search strategy: `graph`, `rag`, `mixed` |
+| `answer_type` | Expected result format: `list`, `scalar`, `table` |
+| `entities` | Named persons and departments to resolve, with corresponding Cypher parameter names |
+| `rag` | Semantic search targets and keywords |
+| `rag_param` | Parameter receiving relevant entity IDs for mixed queries |
+| `cypher` | Generated read-only Cypher query; null for RAG-only questions |
 
-В индекс не попадают записи, которые не являются текстом исследования
-(`index.is_searchable`): типы `paratext` и `peer-review`, а без аннотации —
-типы `other`/`dataset` (обычно отдельный рисунок или таблица статьи со своим
-DOI) и служебные названия вроде «Graphical Abstract», «Preface», «Front matter».
-Короткая подпись без содержания близка к любому расплывчатому запросу и
-выигрывала его. В графе эти записи остаются, профили человека их показывают.
+The LLM generates query logic but does not generate graph node IDs.
 
-Модель — `PAUK_SEARCH_EMBEDDING_MODEL`, по умолчанию `BAAI/bge-m3`:
-мультиязычная, поэтому русский вопрос сопоставляется с английскими
-аннотациями без перевода. Смена модели требует пересборки индекса — та же
-модель кодирует и документы, и вопрос.
+The system prompt contains:
 
-Индекс — снимок графа на момент сборки. После `publish`/`dedup graph`
-его стоит пересобрать, иначе новые узлы не найдутся, а слитые id могут
-не совпасть с графом.
+- Graph schema: node labels, properties and relationship directions.
+- Domain-specific rules consistent with gold answer labelling.
+- Question types and JSON output contract.
+- Keyword generation rules shared with the RAG subsystem.
+- Few-shot examples outside the validation bank.
 
-## Точки входа (`retrieval.py`)
+The generated plan is validated using Pydantic. Validation
+checks the required fields, consistency of the search strategy,
+Cypher parameters and read-only restrictions.
 
-Три режима, оставлены рядом ради сравнения в оценке: `bm25` (совпадение
-слов), `dense` (косинус эмбеддингов), `hybrid` (0.7 × эмбеддинги + 0.3 ×
-BM25). Без установленного `sentence-transformers` поиск откатывается на
-`bm25` и говорит об этом в заметках к ответу.
+An invalid or missing response triggers one additional LLM
+attempt. If both attempts fail, the question is marked as
+an invalid plan.
 
-Несколько фраз `core` сливаются в один запрос — нормированное среднее их
-векторов. Лучшее совпадение по каждой фразе отдельно позволяло побеждать
-самой многозначной: «диффузионные модели» сама по себе тянет диффузию
-ионов и массоперенос.
+### Query execution
 
-Релевантность, которую точка входа несёт дальше, нормируется внутри списка
-(min-max). Косинусы bge-m3 лежат в узкой полосе (≈0.52–0.66 на топ-300), и
-без нормировки сотая статья весила бы почти как первая — человек с
-десятком слабо похожих работ обходил бы автора одной точно попавшей.
+Implemented in `t2c_run.py`.
 
-## Сущности по имени (`entities.py`)
+**Entity resolution** (`entities.py`) is shared by both
+Text-to-Cypher approaches. Named persons and departments
+are matched against local name indexes using normalization,
+transliteration and fuzzy matching.
 
-Полнотекстового индекса в Neo4j нет и создавать его нельзя (это изменение
-графа), поэтому имена ищутся в памяти, `rapidfuzz.token_set_ratio`. Каждое
-имя сравнивается в единой латинской форме: вопрос обычно по-русски,
-OpenAlex пишет латиницей, а русские поля заполнены не у всех. Инициалы
-(«Иванов И.») отсекают кандидатов с другим именем. Сотрудники ИТМО выше
-внешних соавторов; почти равные кандидаты помечаются как неоднозначные, и
-ответ показывает варианты.
+The resolver accounts for initials and alternative spellings.
+ITMO entities are preferred by default. The best candidate
+is selected automatically, while ambiguity is recorded.
+An unresolved entity prevents further Cypher execution.
 
-## Шаблоны (`templates.py`)
+**Cypher execution** is performed in read-only Neo4j
+transactions with a configurable timeout. Resolved IDs
+are passed as query parameters.
 
-`topic_subgraph` — авторы, подразделения (`PRODUCED_BY` и иерархия
-`PART_OF`), репозитории (`IMPLEMENTS`, `CONTRIBUTED_TO`) вокруг найденных
-публикаций и репозиториев. `person_profile` — все публикации, репозитории и
-соавторы человека: авторство берётся тем же запросом, что в `topic_subgraph`
-(все авторы его статей), поэтому ранжирование без отдельной логики ставит
-соавторов в раздел «люди» по числу общих публикаций. `department_profile` — подразделение с дочерними,
-их публикации и сотрудники.
+Query results are normalized into one of three formats:
+a scalar value, a list of first-column values, or a table.
 
-## Ранжирование (`ranking.py`)
+**Evaluation-specific execution.** The baseline runner
+processes the validation bank in three stages:
 
-Релевантность входит только через узлы с текстом (публикации, репозитории);
-люди и подразделения получают её по рёбрам:
+1. Generate and validate plans.
+2. Resolve entities and execute graph and mixed queries.
+3. Build semantic retrieval pools for RAG and mixed questions.
 
-```
-балл(человек) = Σ по его найденным публикациям: релевантность² × вес позиции × вес свежести
-              + 0.5 × релевантность² каждого репозитория, где он контрибьютор
-```
+For mixed questions, the Cypher input consists of IDs
+with relevance grades >= 1 from existing judgments.
+Semantic retrieval pools are evaluated separately.
 
-Квадрат (`relevance_power`) нужен, чтобы одна точно попавшая работа весила
-больше нескольких слабых: с первой степенью на вопрос о диффузионных
-моделях наверх выходили химики с тремя статьями о диффузии ионов.
+### Evaluation
 
-Вес позиции — 1 для первого и последнего автора, 0.5 для остальных; свежесть
-— полураспад 4 года. Подразделение получает публикацию один раз, где бы
-ниже по иерархии она ни была сделана, но с затуханием 0.3 на каждый уровень
-вверх: без него мегафакультет, складывающий все свои лаборатории, всегда
-стоял бы выше лаборатории, которая сделала работу. Пресет `authorship` выключает
-позицию, свежесть, код и иерархию — классическая модель «через документы»
-для сравнения. Затем `trim` оставляет запрошенные разделы, поля и `top_n`.
+Implemented in `t2c_metrics.py`.
 
-## LLM (`llm.py`)
+Graph and mixed query results are compared against gold
+answers obtained from manually constructed Cypher queries.
+Semantic retrieval is evaluated against relevance judgments.
 
-Клиент — общий `pauk/sources/llm.py::OpenRouterClient` (модель
-`PAUK_LLM_MODEL`, прокси `OPENROUTER_PROXY_URL`). LLM №2 получает только
-обрезанный результат; ссылку, которой нет в этих данных, `strip_unknown_links`
-превращает в обычный текст. Оба вызова можно выключить (`--no-llm-parse`,
-`--no-llm-answer`, флажки во вкладке) — для экспериментов и оценки без
-расхода токенов.
+Questions are divided into four evaluation categories:
+`graph`, `mixed`, `rag`, `no_answer`.
 
-## Прогон пачкой (`batch.py`) — разбор ошибок и оценка
+#### Validation dataset
 
-`pauk search batch questions.csv` задаёт каждый вопрос из файла и пишет в
-`<data_dir>/search/batch/` (или `--out`) два файла:
+The validation bank contains 180 natural-language questions.
+Questions and gold answers are stored in `data/search/validation/`.
 
-- `results.jsonl` — полный ответ на каждый вопрос (план, кандидаты сущностей,
-  точки входа, разделы, заметки, время) для детального разбора;
-- `review.csv` — строка на вопрос: как система поняла вопрос и верх каждого
-  раздела, плюс пустые колонки `correct`, `broken_step`, `comment`.
-  `broken_step` — шаг, на котором сломалось: `parse | entities | retrieval |
-  template | ranking | answer | data | unsupported`. Открывается в Excel и
-  Google Sheets как есть.
+**Important:** the validation dataset is snapshot-specific.
 
-Вход — `.txt` (вопрос на строку, `#` — комментарий) или `.csv` с колонкой
-`question` и необязательными `type` (категория вопроса) и `expected` (что
-должно быть в верном ответе). По умолчанию вопрос проходит весь путь, обе LLM включены: ошибки разбора
-и текст ответа — тоже то, что размечаем. `--no-llm-parse` и
-`--no-llm-answer` выключают их, чтобы не тратить токены.
-Ответы, уже полученные с теми же настройками, берутся из `results.jsonl`,
-поэтому повторный прогон тратит токены только на новые вопросы (ответ,
-где вызов LLM не удался, переспрашивается: иначе сбой сети застрял бы в
-прогоне навсегда); `--force`
-переспрашивает всё. Разметка в `review.csv` при повторном прогоне
-сохраняется.
+The CURRENT dataset is labelled against the FOLLOWING Neo4j DUMP:
 
-Смотреть и размечать прогоны удобнее на странице разработчика
-`http://localhost:8501/review` сервера карты (`pauk/gui/web/review.html`,
-`review.js`): слева вопросы с оценкой, справа ответ, разделы, план LLM №1,
-кандидаты сущностей, точки входа и время по этапам. Оценка, шаг поломки и
-комментарий сохраняются в тот же `review.csv`, так что CLI и страница
-работают с одним файлом. Клавиши: ↑/↓ — вопросы, 1/2/3 — да/частично/нет.
-Страница видит все прогоны под `<data_dir>/search` и не открывается в
-`--public`: в ней имена людей.
+`2026-10-16-114952-neo4j/neo4j.dump`
 
-## Сравнение вариантов (`evaluation.py`) — пулинг
+To reproduce the experimental results, use this EXACT snapshot.
 
-Полную разметку всех 13 тысяч публикаций под каждый вопрос не сделать,
-поэтому сравнение устроено как на TREC. `pauk search pool --run batch`
-берёт планы LLM №1 из прогона и прогоняет каждый вопрос через варианты
-`evaluation.VARIANTS`: `bm25`, `dense`, `hybrid` с ранжированием «только
-авторство», и `dense+graph`, `hybrid+graph`. Первые `k` (по умолчанию 10)
-людей и публикаций каждого варианта сливаются в один пул; на странице
-`/review` в режиме «оценка пула» пул размечается 0 / 1 / 2 (не по теме /
-частично / точно). Порядок перемешан, и какой вариант что нашёл, не
-показано. Всё, чего не вернул ни один вариант, считается нерелевантным.
+**Question bank (`questions.csv`):**
 
-`pauk search metrics --run batch` считает по разметке P@5, P@10, nDCG@10,
-MRR и долю размеченных в топ-10 (`judged@10`) по каждому варианту и пишет
-`metrics.csv`. Полнота (recall) не считается: всего релевантного в базе не
-знает никто. Вопросы без темы (профиль, подсчёт) в пул не входят — поиск
-по смыслу в них не участвует. LLM при сборке пула не вызывается: план
-берётся из прогона.
+| Field         | Description | Notes |
+|---------------|---|---|
+| `id`          | Unique question identifier | Format: `q<number>t<group>`, e.g. `q101t1`. Groups: `t1` — graph, `t2` — mixed, `t3` — RAG |
+| `question`    | Original natural-language question | Input to the query planner |
+| `question_en`  | English translation of the question | |
+| `type`        | Question category: `graph`, `mixed`, `topic*`, `code`, `no_answer` | `topic*` and `code` correspond to RAG questions |
+| `answer_type` | Expected answer format: `list`, `scalar`, `table` | `list` for RAG questions; empty for `no_answer` |
+| `targets`     | Comma-separated RAG target types: `persons`, `publications`, `repositories` | Empty for graph questions |
+| `expected`    | Description of what constitutes a relevant answer, used for relevance judging | Empty for graph questions |
+| `expected_en` | English version of `expected` | Empty for graph questions |
+| `entities`    | Named entities requiring resolution, represented as `[{kind, name, role}]` | Empty for purely thematic questions |
 
-Файлы рядом с прогоном: `pool.json`, `judgments.json`, `metrics.csv`.
-Ключи оценок — `вид:id`, поэтому пересборка пула старые оценки сохраняет.
+Only the question text is passed to the query planner.
+The remaining fields are used for validation and evaluation.
 
-## Запуск
+`no_answer` is an evaluation category, not search type
+
+**Gold answers (`gold_graph_mixed.json`):**
+
+For graph and mixed questions, the gold file contains resolved
+entity IDs, manually constructed Cypher queries and reference
+answers in the corresponding answer format.
+
+For mixed questions, both gold and generated Cypher queries
+receive the same set of IDs with relevance grades >= 1.
+
+**Semantic relevance judgments:**
+
+- Mixed questions: `mixed/judgments_luna.json`.
+- RAG questions: `judgments_luna_new.json` and
+  `judgments_qwen50_new.json` under `data/rag/runs/validation/`.
+
+#### Answer quality
+
+Each question receives a score in [0, 1] and a binary
+strict pass indicator.
+
+**Cypher metrics:**
+
+- EM — exact match.
+- EM@10% — exact match with a 10% relative tolerance
+  for numeric values.
+- F1 — set-based matching for lists and row-based matching
+  for tables (with numeric tolerance).
+
+**Semantic retrieval metrics:**
+
+- nDCG@50.
+- F1@50.
+
+Retrieval metrics are averaged across the expected target
+types. The selected variant for baseline scoring is
+`full@qwen3:hybrid:en+kw`.
+
+| Question category | Score | Strict pass |
+|---|---|---|
+| Graph | EM@10% for scalars; F1 for lists and tables | EM@10% for scalars; EM otherwise |
+| RAG | (nDCG@50 + F1@50) / 2 | RAG strict condition |
+| Mixed | (EM + EM@10% + nDCG@50 + F1@50) / 4 | RAG strict condition and Cypher score >= 0.9 |
+| No answer | 1 for a correct empty answer, 0 otherwise | Score = 1 |
+
+For mixed lists and tables, both EM terms in the score
+are replaced with F1.
+
+The RAG strict condition requires, for every target type:
+
+- Recall of grade-2 items >= 0.9 (relative to the maximum
+  possible number of such items in the top 50).
+- Share of grade-0 items among returned top-50 results <= 0.1.
+
+The overall macro score is the mean of the category scores.
+
+#### Error classification
+
+Errors are classified independently of answer quality.
+Only the first error in pipeline order is recorded.
+
+| Class | Description |
+|---|---|
+| 1 | Invalid or missing query plan |
+| 2 | Incorrect question type |
+| 3 | Unresolved or incorrectly resolved entity |
+| 4 | Incorrect RAG targets |
+| 5 | Rejected Cypher query |
+| 6 | Neo4j failure or timeout |
+
+A question without a classified error may still receive
+an incorrect or partially correct answer.
+
+Median and p95 are also calculated for LLM token consumption
+and processing time. Processing time includes planning,
+entity resolution and Cypher execution, excluding RAG
+pool construction.
+
+#### Experimental results
+
+| Question category | Questions | Mean score | Strict pass rate | Pipeline error rate |
+|---|---:|---:|---:|---:|
+| Graph | 38 | 0.561 | 52.6% | 23.7% |
+| Mixed | 24 | 0.614 | 4.2% | 25.0% |
+| RAG | 89 | 0.572 | 5.6% | 4.5% |
+| No answer | 29 | 0.862 | 86.2% | 17.2% |
+| Overall | 180 | 0.652 | 28.3% | 13.3% |
+
+The table reports Luna-based evaluation. The overall score
+is a macro-average across the four question categories;
+the overall strict pass rate is calculated across all questions.
+
+With Qwen50 judgments for RAG questions, the RAG score is
+0.578, the RAG strict pass rate is 10.1%, and the overall
+macro score is 0.654.
+
+**Error distribution:**
+
+| Error class | Graph | Mixed | RAG | No answer | Total |
+|---|---:|---:|---:|---:|---:|
+| 1 — Invalid plan | 1 | 0 | 0 | 1 | 2 |
+| 2 — Wrong question type | 0 | 0 | 4 | 0 | 4 |
+| 3 — Wrong entity | 8 | 1 | 0 | 2 | 11 |
+| 4 — Wrong RAG targets | 0 | 5 | 0 | 2 | 7 |
+| 5 — Cypher rejected | 0 | 0 | 0 | 0 | 0 |
+| 6 — Neo4j failure | 0 | 0 | 0 | 0 | 0 |
+| No classified error | 29 | 18 | 85 | 24 | 156 |
+
+**Computational cost per question:**
+
+| Metric | Median | p95 |
+|---|---:|---:|
+| LLM tokens | 3,874.5 | 3,997.15 |
+| Processing time, s | 3.045 | 9.915 |
+
+**Main findings and limitations:**
+
+- Entity resolution is the main source of classified errors
+  (11 out of 24), followed by incorrect RAG targets (7 out of 24).
+- No Cypher rejection or Neo4j execution failures were
+  recorded in this run.
+- Low strict pass rates for RAG and mixed questions indicate
+  that retrieval quality remains a major limitation.
+- Successful pipeline execution does not guarantee a correct
+  answer: answer quality is evaluated independently.
+- Mixed query scores measure Cypher generation on pre-labelled
+  relevant IDs and semantic retrieval separately, rather than
+  end-to-end mixed search quality.
+
+
+### Running the baseline
+
+#### Prerequisites
+
+On the `feature/text-to-cypher` branch, from the project root:
 
 ```bash
-uv sync --extra search            # sentence-transformers + torch (несколько ГБ)
-uv run pauk search fetch-readmes  # ~400 запросов к GitHub API, по желанию
-uv run pauk search build-index    # читает граф, пишет data/search/
-uv run pauk search ask "Кто занимается диффузионными моделями?" --no-llm-answer
-uv run pauk search batch questions.csv  # пачка вопросов → review.csv для разметки
-uv run pauk search pool                 # пул вариантов для оценки на /review
-uv run pauk search metrics              # P@k, nDCG, MRR по вариантам
-uv run python -m pauk.gui.serve   # вкладка «Вопрос» на карте
+git pull
+uv sync --extra rag --extra search
 ```
 
-Вкладка «Вопрос» ходит в `POST /api/ask` сервера карты. Движок (модель
-эмбеддингов и индексы в памяти) поднимается в фоне при старте сервера,
-если индекс уже собран. В `--public` маршрут закрыт, как `/api/check`:
-ответ содержит имена.
+Required:
+
+- `OPENROUTER_API_KEY` and `NEO4J_*` configured in `.env`.
+- Neo4j database matching the validation dataset snapshot.
+- All 9 RAG indexes available in Neo4j.
+- Search indexes built under `data/search/`.
+- Validation data and relevance judgments available
+  (see directory structure below).
+
+Check RAG indexes:
+
+```bash
+uv run pauk rag profiles
+```
+
+Build search indexes if missing:
+
+```bash
+uv run pauk search build-index
+```
+
+#### Commands
+
+Smoke test on a single question, without retrieval pools:
+
+```bash
+uv run pauk search t2c-run --run smoke --ids q101t1 --no-pool
+```
+
+Full validation run:
+
+```bash
+uv run pauk search t2c-run --run <name> 2>&1 | tee <name>.log
+```
+
+Approximate runtime: 30 minutes on GPU, 1.5 hours on CPU.
+
+Calculate metrics:
+
+```bash
+uv run pauk search t2c-metrics --run <name>
+```
+
+Optional `t2c-run` arguments:
+
+| Argument | Description |
+|---|---|
+| `--ids q001t3,q002t3` | Run selected questions only |
+| `--no-pool` | Skip retrieval pool construction |
+| `--replan` | Regenerate previously saved plans |
+| `--timeout 30` | Cypher transaction timeout in seconds (default: 30) |
+
+Re-running with the same run name reuses valid plans from
+`plans.jsonl` if the LLM model and prompt have not changed.
+Failed plans are regenerated. A new run name starts a new
+experiment.
+
+#### Data and run artifacts
+
+```text
+data/search/
+├── batch/                       # Template-based approach runs
+├── readmes/
+├── validation/
+│   ├── mixed/
+│   │   └── judgments_luna.json  # Mixed question relevance judgments
+│   ├── runs/
+│   │   └── <run_name>/
+│   │       ├── mixed/           # Mixed retrieval pools and metrics
+│   │       ├── rag/             # RAG retrieval pools and metrics
+│   │       ├── answers.jsonl    # Query execution results
+│   │       ├── errors.csv       # Error distribution
+│   │       ├── keywords.json    # Planner-generated keywords
+│   │       ├── metrics_questions.csv  # Per-question metrics
+│   │       ├── plans.jsonl      # LLM plans, raw responses and usage
+│   │       ├── run.json         # Run summary
+│   │       └── summary.json     # Aggregated evaluation metrics
+│   ├── gold_graph_mixed.json    # Gold Cypher queries and answers
+│   ├── keywords.json            # Manually labelled keywords
+│   ├── questions.csv            # Validation question bank
+├── departments.json
+├── manifest.json
+├── persons.json
+├── publications.json
+├── publications.npy
+├── repositories.json
+└── repositories.npy
+```
+
+Search indexes and embeddings are generated by
+`pauk search build-index`.
+
+Additional files required for semantic retrieval evaluation:
+
+```text
+data/rag/runs/validation/
+├── judgments_luna_new.json
+├── judgments_qwen50_new.json
+└── variants.txt
+```
+
+The manually labelled `validation/keywords.json` is not used
+by the current baseline: retrieval keywords are generated by the
+query planner.
+
+Each line of `answers.jsonl` corresponds to one question:
+
+| Field | Contents |
+|---|---|
+| `id`, `question` | Question identifier and text |
+| `plan` | Generated query plan |
+| `planner` | Model, prompt ID, attempts, token usage and planning time |
+| `entities` | Resolved entities with IDs, labels, matching scores and ambiguity flags |
+| `params` | Bound Cypher parameters |
+| `answer` | Cypher answer in the gold answer format |
+| `error_class`, `error` | Execution error class and description |
+| `seconds` | Planning, entity resolution and Cypher execution times |
+
+For RAG-only questions, `answer` is null: retrieval results
+are stored in `rag/pool.json`.
+
+<a id="old_cypher-templates"></a>
+## Cypher template combination
+
+**Files:** `llm.py`, `plan.py`, `templates.py`, `pipeline.py`,
+`reader.py`, `batch.py`.
+
+An earlier experimental Text-to-Cypher approach based on
+a predefined set of parameterized Cypher templates.
+The LLM selects a template and extracts query parameters
+instead of generating Cypher directly.
+
+### Workflow
+
+```mermaid
+flowchart TD
+    Q([Natural-language question]) --> LLM["LLM: select template and extract parameters"]
+    LLM --> PLAN["Validate query plan"]
+    PLAN --> ER["Resolve named entities"]
+    ER --> CHECK{"Entities resolved?"}
+    CHECK -- No --> ERROR["Resolution error"]
+    CHECK -- Yes / not required --> TYPE{"Template ID"}
+
+    TYPE -- "1–5" --> CYPHER["Select predefined Cypher query"]
+    CYPHER --> BIND["Bind parameters"]
+    BIND --> EXEC["Execute Cypher"]
+    EXEC --> POST["Filter and aggregate results"]
+
+    TYPE -- "6–10 / none" --> LEGACY["Legacy retrieval / profile pipeline"]
+    LEGACY --> RANK["Subgraph extraction and ranking"]
+    RANK --> ANSWER["Optional LLM answer composition"]
+
+    POST --> RESULT([Return results])
+    ANSWER --> RESULT
+```
+
+During batch evaluation, the predicted template ID is
+additionally checked against the labelled template ID.
+A **mismatch** terminates question processing.
+
+### Template-based query planning
+
+The approach defines 10 question types, divided into
+three search strategies:
+
+| ID | Search strategy | Question type |
+|---|---|---|
+| 1 | Graph | Persons by attributes and affiliation |
+| 2 | Graph | Publications and publication statistics |
+| 3 | Graph | Co-authorship |
+| 4 | Graph | Repositories and contributors |
+| 5 | Graph | Person–publication–repository patterns |
+| 6 | Semantic | Persons relevant to a research topic |
+| 7 | Semantic | Publications relevant to a research topic |
+| 8 | Mixed | Topic search restricted by department |
+| 9 | Mixed | Topic search with repository-related constraints |
+| 10 | Mixed | Topic search restricted by publication period |
+
+Templates 3 and 5 are further divided into subtypes
+(`3a`–`3e` and `5a`–`5c`, respectively).
+
+The LLM produces a structured query plan containing:
+
+- Template ID and template-specific parameters (`params`).
+- Named entities requiring resolution (`entities`).
+- Topic phrases for semantic retrieval (`core`).
+- Common search filters (`filter`).
+
+The plan is validated against template specifications
+defined in `plan.py`, including allowed targets, parameters,
+filter fields and operators.
+
+Questions that cannot be represented by the available
+templates are assigned `template = "none"`.
+
+Named entity resolution is shared with the
+[LLM baseline](#query-execution).
+
+### Query execution
+
+Implemented in `pipeline.Engine.ask()`.
+
+For graph templates (1–5), a predefined Cypher query is
+selected based on the template, subtype and resolved entities.
+The query is executed through `GraphReader`.
+
+Additional filtering, grouping and counting are performed
+on the returned data in Python.
+
+Templates 6–10 follow the legacy semantic retrieval and
+subgraph ranking pipeline (`retrieval.py`, `ranking.py`).
+They were not included in the reported graph-template
+experiment.
+
+During batch evaluation, a mismatch between the predicted
+and expected template terminates question processing.
+
+### Preliminary results
+
+The experiment was conducted on 120 questions covering
+graph templates 1–5.
+
+44 questions resulted in errors (36.7% of the test set).
+
+| Error cause | Share of errors |
+|---|---:|
+| Template resolution failure | ~25% |
+| Incorrect template selection | ~65% |
+| Named entity resolution failure | ~10% |
+
+The error distribution was obtained through manual analysis.
+Answer quality metrics such as EM and F1 were not calculated.
+
+The results are therefore not directly comparable with
+the evaluation of the LLM-based baseline.
+
+**Main limitations:**
+
+- Limited coverage of natural-language questions by
+  predefined templates and supported parameters.
+- Dependence on correct template classification.
+- Additional implementation effort required to support
+  new query patterns and combinations of constraints.
+- Incomplete execution support for some parameters
+  accepted by the query planner.
+
+### Running the experiment
+
+Labelled test questions are stored as CSV files under
+`pauk/search/tests/`.
+
+This directory is excluded from Git because it contains
+sensitive data.
+
+For the dataset format, template-specific parameters and
+labelling rules, see
+[Search labelling instruction](search-labeling-instruction.md).
+
+The labelled dataset can be checked using
+`pauk/search/validate_questions.py`.
+
+The legacy pipeline requires search indexes generated by:
+
+```bash
+uv run pauk search build-index
+```
+
+Run the experiment from the project root:
+
+```bash
+uv run pauk search batch <test_file_name> --force
+```
+
+Without `--force`, previously obtained results may be
+reused when the batch options have not changed.
+
+Run artifacts are stored under `data/search/batch/`:
+
+| File | Contents |
+|---|---|
+| `results_<name>_<timestamp>.jsonl` | Full pipeline results, plans, resolved entities, answers and timings |
+| `review_<name>_<timestamp>.csv` | Per-question results for manual review |
+| `log_<name>_<timestamp>.log` | Execution logs |
+
+The review CSV contains three fields for manual evaluation:
+`correct`, `broken_step` and `comment`.
+
+
+<a id="rag"></a>
+## RAG
+In the LLM baseline, the RAG subsystem (`pauk.rag.retrieve.Rag`)
+is initialized in `build_pools()` in `pauk/search/t2c_run.py`.
+
+Retrieval pools are constructed via `pauk.rag.evaluation.build_pool()`
+using the target entity types and keywords generated by the query
+planner for RAG and mixed questions.
