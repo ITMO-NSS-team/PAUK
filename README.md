@@ -14,7 +14,30 @@ Switch to **Authors** to explore co-authorship, or **Publications** to browse pa
 
 ## Where the links come from
 
-PAUK collects publication records from OpenAlex and looks for code links in abstracts and available PDFs. It keeps the text around each mention and the page where it appeared. A paper can cite a library, compare against a baseline, or introduce its own software. In Neo4j, `MENTIONS_LINK` records the citation; `IMPLEMENTS` connects a repository to a paper when PAUK classifies it as the authors’ own result.
+PAUK looks for repository URLs in OpenAlex abstracts and available PDFs. It keeps the surrounding text and the page where each link occurred. That context helps distinguish a library the authors used from software that implements their work.
+
+In the FEDOT paper, the authors cite DEAP as a library they used to implement their algorithms. On the same page, they identify FEDOT as the framework containing their new method and give its GitHub URL. [Implementation details, p. 4](https://arxiv.org/pdf/2103.01301#page=4) · [Code and data availability, p. 8](https://arxiv.org/pdf/2103.01301#page=8)
+
+```mermaid
+flowchart TB
+    paper["Multi-Objective Evolutionary Design<br/>of Composite Data-Driven Models"]
+    dep["DEAP<br/>Third-party library"]
+    repo["FEDOT<br/>Authors’ implementation"]
+
+    paper -. "cites ref. 25" .-> dep
+    paper -->|MENTIONS_LINK| repo
+    repo ==>|IMPLEMENTS| paper
+
+    classDef publication fill:#192132,stroke:#8493aa,color:#fff
+    classDef dependency fill:#192132,stroke:#8493aa,color:#fff,stroke-dasharray:4 3
+    classDef implementation fill:#302746,stroke:#ae92ff,stroke-width:2px,color:#fff
+    class paper publication
+    class dep dependency
+    class repo implementation
+    linkStyle 2 stroke:#a182eb,stroke-width:3px
+```
+
+The dotted arrow shows a citation in the paper. The solid arrows are PAUK graph edges: the paper points to the URL it mentions, and the repository points back to the paper it implements.
 
 MongoDB holds the source records and the enriched data. Publishing a group loads it into Neo4j; a snapshot of that graph supplies the interactive map. [Pipeline overview](docs/architecture/overview.md) · [Code link extraction](docs/architecture/pipeline/code-links.md)
 
