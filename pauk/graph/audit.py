@@ -409,6 +409,13 @@ class AuditedNeo4jClient:
         self._emit_diffs("set_relationship_properties", entity_type, before, after)
         return matched
 
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Record how many mentions had withdrawn PDF evidence."""
+        changed = self._client.revoke_mention_pdfs_batch(publications)
+        if changed:
+            self._emit_bulk_summary("revoke_mention_pdfs", "(Publication)-[:MENTIONS_LINK]->()", changed)
+        return changed
+
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]
     ) -> int:

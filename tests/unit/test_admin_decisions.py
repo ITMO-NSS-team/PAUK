@@ -8,7 +8,9 @@ from fastapi.testclient import TestClient
 from pauk.admin import decisions, deps, feed
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.aliases import flatten_merges
 from pauk.graph.audit import AuditedNeo4jClient, MongoAuditSink
+from pauk.graph.client import _merge_duplicate_properties
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import load_jsonl_group
 from pauk.graph.overrides import (
@@ -574,11 +576,30 @@ class UndoingADeletionKeepsTheEditTest(unittest.TestCase):
         self.assertEqual(tombstoned_ids(self.db, "Person"), set())
 
 
+class PublicationFoldGraph(FakePanelGraph):
+    def node_snapshots(self, labels: str | list[str], ids: list[str]) -> dict[str, dict]:
+        label_set = {labels} if isinstance(labels, str) else set(labels)
+        return {node_id: dict(props) for (label, node_id), props in self.nodes.items()
+                if label in label_set and node_id in ids}
+
+    def merge_publication_nodes_batch(self, merges: list[tuple[str, str]]) -> int:
+        removed = 0
+        for alias, survivor in flatten_merges(merges, label="Publication"):
+            key = ("Publication", alias)
+            duplicate = self.nodes.get(key)
+            canonical = self.nodes.get(("Publication", survivor))
+            if duplicate is not None and canonical is not None:
+                canonical.update(_merge_duplicate_properties("Publication", canonical, duplicate))
+                del self.nodes[key]
+                removed += 1
+        return removed
+
+
 class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
     def setUp(self) -> None:
         self.db = mongomock.MongoClient()["pauk_additive_ui_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        self.graph = PublicationFoldGraph()
         self.graph.add(
             "Publication",
             "W1",
@@ -727,7 +748,54 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [discovered_url])
 
     def publish_pdfs(self, pdf_urls: list[str]) -> None:
-        PreparedStore(self.db, "test").write_rows("publications", [{"id": "W1", "pdf_urls": pdf_urls}])
+        self.publish_rows([{"id": "W1", "pdf_urls": pdf_urls}])
+
+    def publish_rows(self, rows: list[dict]) -> None:
+        PreparedStore(self.db, "test").write_rows("publications", rows)
         audited = AuditedNeo4jClient(self.graph, MongoAuditSink(self.db), diff_threshold=1)
-        with patch("pauk.graph.load.audited_client", return_value=audited), patch("pauk.graph.load.create_constraints"):
+        with (patch("pauk.graph.load.audited_client", return_value=audited),
+              patch("pauk.graph.load.create_constraints"),
+              patch.object(audited, "_fetch_node_props", self.graph.node_snapshots)):
             load_jsonl_group(Settings(), self.db, "test")
+
+    def test_undo_preserves_source_discovery_published_under_a_folded_id(self) -> None:
+        manual = "https://arxiv.org/pdf/2501.00001.pdf"
+        later = "https://example.org/found-on-old-id.pdf"
+        unconfirmed = "https://example.org/manual-only.pdf"
+        canonical = self.graph.nodes[("Publication", "W1")]
+        canonical["merged_ids"] = ["W2", "W3"]
+        record_override(self.db, "Publication", "W1", "set", actor="user:roman",
+                        append_fields={"pdf_urls": [unconfirmed]})
+
+        self.publish_rows([{"id": "W2", "pdf_urls": [manual, later]}])
+        self.assertNotIn(("Publication", "W2"), self.graph.nodes)
+        self.publish_rows([{"id": "W3", "pdf_urls": []}])
+
+        self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [manual, later])
+        response = self.client.post("/overrides/undo", data={
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertIn(manual, canonical["pdf_urls"])
+        self.assertIn(later, canonical["pdf_urls"])
+        self.assertNotIn(unconfirmed, canonical["pdf_urls"])
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_explicit_survivor_list_replaces_old_provenance_before_union(self) -> None:
+        manual = "https://arxiv.org/pdf/2501.00001.pdf"
+        other = "https://example.org/source.pdf"
+        canonical = self.graph.nodes[("Publication", "W1")]
+        canonical["merged_ids"] = ["W2", "W3"]
+        self.publish_pdfs([manual])
+        self.publish_rows([
+            {"id": "W1", "pdf_urls": []},
+            {"id": "W2", "pdf_urls": [other]},
+            {"id": "W3", "pdf_urls": [other]},
+        ])
+
+        self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [other])
+        response = self.client.post("/overrides/undo", data={
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(canonical["pdf_urls"], [other])

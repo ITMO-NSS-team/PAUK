@@ -179,8 +179,12 @@ def extract_repo_links(
             props["pdf_id"] = [o.get("pdf_id") or "" for o in occurrences]
             if any(o.get("source") for o in occurrences):
                 props["context_source"] = [o.get("source") or "" for o in occurrences]
+            elif pub_links_row.get("revoked_pdf_ids"):
+                props["context_source"] = None
             if any(o.get("reference_label") for o in occurrences):
                 props["reference_label"] = [o.get("reference_label") or "" for o in occurrences]
+            elif pub_links_row.get("revoked_pdf_ids"):
+                props["reference_label"] = None
         stored_url = known_repository_urls.get(normalize_repo_url(url))
         if stored_url is not None:
             repo_edges.append((publication_id, stored_url, props))
@@ -190,6 +194,27 @@ def extract_repo_links(
             candidate_edges.append((publication_id, url, props))
 
     return candidate_nodes, repo_edges, candidate_edges, candidate_promotions
+
+
+def _revoked_mention_pdfs(rows: list[dict], publications: list[dict], aliases: dict[str, str]) -> dict[str, set[str]]:
+    """Keep revocations unless another prepared source still uses the PDF after folding."""
+    revoked: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        if row.get("revoked_pdf_ids"):
+            key = row["publication_id"]
+            revoked[aliases.get(key, key)].update(row["revoked_pdf_ids"])
+    if revoked:
+        for row in rows:
+            key = aliases.get(row["publication_id"], row["publication_id"])
+            if key in revoked:
+                revoked[key].difference_update(occ.get("pdf_id") for link in row.get("links") or ()
+                                              for occ in link.get("occurrences") or ())
+        for publication in publications:
+            key = aliases.get(publication["id"], publication["id"])
+            if key in revoked:
+                state = (publication.get("_processing") or {}).get("code_links") or {}
+                revoked[key].difference_update((state.get("request_key") or "").split(","))
+    return {key: ids for key, ids in revoked.items() if ids}
 
 
 def _keep_graph_merges(client, label: str, nodes: list[tuple[str, dict]],
@@ -219,6 +244,20 @@ def _keep_graph_merges(client, label: str, nodes: list[tuple[str, dict]],
     return kept
 
 
+def _published_pdf_sources(
+    publication_nodes: list[tuple[str, dict]], aliases: dict[str, str],
+) -> tuple[dict[str, list[str]], set[str]]:
+    """Collect explicit PDF source lists and the survivor lists they replace."""
+    direct = {node_id: props["pdf_urls"] for node_id, props in publication_nodes
+              if isinstance(props.get("pdf_urls"), list)}
+    sources = {node_id: urls for node_id, urls in direct.items() if node_id not in aliases}
+    replaced = set(sources)
+    for alias, survivor in aliases.items():
+        if alias in direct:
+            sources[survivor] = list(dict.fromkeys([*sources.get(survivor, []), *direct[alias]]))
+    return sources, replaced
+
+
 def load_prepared_rows(
     client: Neo4jClient | AuditedNeo4jClient,
     rows_by_file: dict[str, list[dict]],
@@ -226,7 +265,7 @@ def load_prepared_rows(
     dropped_candidates: set[str] | None = None,
     report: Progress | None = None,
     claimed_relationships: set[tuple[str, str, str, str, str]] | None = None,
-) -> None:
+) -> tuple[dict[str, list[str]], set[str]]:
     """Load nodes, relationships, then folds and explicit withdrawals in batches.
 
     Args:
@@ -236,6 +275,10 @@ def load_prepared_rows(
         dropped_candidates: Manually deleted LinkCandidate ids.
         report: Progress callback; may raise to cancel between batches.
         claimed_relationships: Edges added by hand, protected from automatic cleanup.
+
+    Returns:
+        Published PDF source lists keyed by surviving publication id, and
+        ids whose PDF lists were directly replaced before folding.
     """
     node_batches: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     person_nodes: list[tuple[str, dict]] = []
@@ -440,11 +483,16 @@ def load_prepared_rows(
         if row["id"] not in mentions_scope:
             desired_mentions.pop(publication_aliases.get(row["id"], row["id"]), None)
 
-    def keep_mention(publication_id: str, target_label: str, target_id: str) -> None:
+    revoked_pdfs = _revoked_mention_pdfs(repo_links_rows or [], rows_by_file.get("publications.jsonl") or [],
+                                         publication_aliases)
+    claimed_mentions: dict[str, tuple[set[str], set[str]]] = {key: (set(), set()) for key in revoked_pdfs}
+
+    def keep_mention(scope: dict[str, tuple[set[str], set[str]]], publication_id: str,
+                     target_label: str, target_id: str) -> None:
         canonical_id = publication_aliases.get(publication_id, publication_id)
-        if canonical_id not in desired_mentions:
+        if canonical_id not in scope:
             return
-        repositories, candidates = desired_mentions[canonical_id]
+        repositories, candidates = scope[canonical_id]
         if target_label == "LinkCandidate" and target_id in candidate_promotions:
             target_label, target_id = "Repository", candidate_promotions[target_id]
         if target_label == "Repository":
@@ -456,10 +504,22 @@ def load_prepared_rows(
     for (src_label, tgt_label, rel_type, _), rels in rel_batches.items():
         if src_label == "Publication" and rel_type == "MENTIONS_LINK":
             for src_id, tgt_id, _ in rels:
-                keep_mention(src_id, tgt_label, tgt_id)
+                keep_mention(desired_mentions, src_id, tgt_label, tgt_id)
     for src_label, rel_type, tgt_label, src_id, tgt_id in claimed_relationships or ():
         if src_label == "Publication" and rel_type == "MENTIONS_LINK":
-            keep_mention(src_id, tgt_label, tgt_id)
+            keep_mention(desired_mentions, src_id, tgt_label, tgt_id)
+            keep_mention(claimed_mentions, src_id, tgt_label, tgt_id)
+            if tgt_label == "LinkCandidate":
+                # The claim can predate promotion, including a promotion in a previous publish.
+                url = known_repository_urls.get(normalize_repo_url(tgt_id), tgt_id)
+                keep_mention(desired_mentions, src_id, "Repository", url)
+                keep_mention(claimed_mentions, src_id, "Repository", url)
+    for chunk in chunked([
+        {"publication_id": key, "pdf_ids": sorted(ids),
+         "repository_keys": sorted(claimed_mentions[key][0]), "candidate_ids": sorted(claimed_mentions[key][1])}
+        for key, ids in sorted(revoked_pdfs.items())
+    ]):
+        client.revoke_mention_pdfs_batch(chunk)
     mentions_rows = [
         (publication_id, sorted(repositories), sorted(candidates))
         for publication_id, (repositories, candidates) in sorted(desired_mentions.items())
@@ -502,3 +562,4 @@ def load_prepared_rows(
             len(implements_rows),
             removed_implements,
         )
+    return _published_pdf_sources(node_batches.get("Publication", []), publication_aliases)

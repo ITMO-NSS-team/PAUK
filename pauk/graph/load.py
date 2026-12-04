@@ -88,16 +88,14 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         rows_by_file = _drop_tombstoned(rows_by_file, mongo_db)
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
-            load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
-                               tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
-                               claimed_relationships=claimed_relationships(mongo_db))
+            published_pdf_urls, publications_with_replaced_pdf_urls = load_prepared_rows(
+                client, rows_by_file, tombstoned_relationships(mongo_db),
+                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
+                claimed_relationships=claimed_relationships(mongo_db),
+            )
             # Manual decisions take precedence over published source values.
-            published_pdf_urls = {
-                row["id"]: row["pdf_urls"]
-                for row in rows_by_file["publications.jsonl"]
-                if isinstance(row.get("pdf_urls"), list)
-            }
-            counts = apply_overrides(client, mongo_db, published_pdf_urls=published_pdf_urls)
+            counts = apply_overrides(client, mongo_db, published_pdf_urls=published_pdf_urls,
+                                     publications_with_replaced_pdf_urls=publications_with_replaced_pdf_urls)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
         retire_alias_conflicts(mongo_db, "dedup-graph")
     except MergeAliasConflict as conflict:

@@ -204,7 +204,13 @@ If a parsed native cache already records that exact URL, its occurrences are reu
 The stage records the active IDs in its processing request key. Adding or removing
 an approval triggers extraction on the next run, including for completed publications.
 Withdrawal removes evidence and text unique to that file and invalidates the
-publication's previous relevance verdict. For older primary caches without
+publication's previous relevance verdict. The prepared `RepoLink.revoked_pdf_ids`
+retains the withdrawn IDs across retries until the source becomes active again.
+On retry, older rows recover those IDs from approved full-text decisions and
+retained PDF overrides, including decisions for a merged publication ID.
+Publishing applies those withdrawals even if another PDF timed out. A mention
+survives when another source supports it or an editor claimed the relationship.
+For older primary caches without
 provenance, a cache potentially downloaded after a recorded PDF decision is
 excluded until it can be rebuilt from a current source.
 

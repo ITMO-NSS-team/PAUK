@@ -1235,6 +1235,35 @@ class Neo4jClient:
         with self.driver.session() as session:
             return session.execute_write(lambda tx: tx.run(query, batch=batch).single()["removed"])
 
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Remove occurrences from withdrawn PDFs and delete unsupported, unclaimed mentions."""
+        if not publications:
+            return 0
+        query = """
+            UNWIND $batch AS row
+            MATCH (:Publication {id: row.publication_id})-[r:MENTIONS_LINK]->(target)
+            WITH r, target, row, CASE WHEN r.pdf_id IS :: LIST<STRING NOT NULL> THEN r.pdf_id ELSE [] END AS pdfs
+            WHERE any(pdf IN pdfs WHERE pdf IN row.pdf_ids)
+              AND r.context IS :: LIST<STRING NOT NULL> AND r.page_number IS :: LIST<INTEGER NOT NULL>
+              AND r.context_source IS :: LIST<STRING NOT NULL> AND r.reference_label IS :: LIST<STRING NOT NULL>
+            WITH r, target, row, pdfs, reduce(n = size(pdfs),
+                 width IN [size(r.context), size(r.page_number), size(r.context_source), size(r.reference_label)] |
+                 CASE WHEN width > n THEN width ELSE n END) AS width
+            WITH r, [i IN range(0, width - 1) WHERE NOT coalesce(pdfs[i] IN row.pdf_ids, false)] AS keep,
+                 ((target:Repository AND (target.id IN row.repository_keys OR target.url IN row.repository_keys))
+                  OR (target:LinkCandidate AND target.id IN row.candidate_ids)) AS claimed
+            FOREACH (_ IN CASE WHEN size(keep) > 0 OR claimed THEN [1] ELSE [] END |
+                SET r.pdf_id = [i IN keep | coalesce(r.pdf_id[i], '')],
+                    r.context = CASE WHEN r.context IS NOT NULL THEN [i IN keep | coalesce(r.context[i], '')] END,
+                    r.page_number = CASE WHEN r.page_number IS NOT NULL THEN [i IN keep | coalesce(r.page_number[i], 0)] END,
+                    r.context_source = CASE WHEN r.context_source IS NOT NULL THEN [i IN keep | coalesce(r.context_source[i], '')] END,
+                    r.reference_label = CASE WHEN r.reference_label IS NOT NULL THEN [i IN keep | coalesce(r.reference_label[i], '')] END)
+            FOREACH (_ IN CASE WHEN size(keep) = 0 AND NOT coalesce(claimed, false) THEN [1] ELSE [] END | DELETE r)
+            RETURN count(*) AS changed
+        """
+        with self.driver.session() as session:
+            return session.execute_write(lambda tx: tx.run(query, batch=publications).single()["changed"])
+
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]
     ) -> int:

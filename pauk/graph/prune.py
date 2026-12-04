@@ -128,6 +128,10 @@ class _WouldWrite:
 
         return self._retain_edges(("Repository", "IMPLEMENTS", "Publication"), keep)
 
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """The preview records edges from current prepared occurrences, already filtered by the stage."""
+        return 0
+
     def sync_mentions_links_batch(self, publications) -> int:
         wanted = {publication: (set(repositories), set(candidates))
                   for publication, repositories, candidates in publications}

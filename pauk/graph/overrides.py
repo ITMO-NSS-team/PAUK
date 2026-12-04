@@ -500,6 +500,7 @@ def _needs_write(current: dict, fields: dict[str, Any]) -> bool:
 
 def apply_overrides(
     client, db: Database, *, published_pdf_urls: dict[str, list[str]] | None = None,
+    publications_with_replaced_pdf_urls: set[str] | None = None,
 ) -> dict[str, int]:
     """Reapply every active manual decision to the graph.
 
@@ -511,7 +512,9 @@ def apply_overrides(
         client: Graph client; pass the audited one so real changes are
             recorded.
         db: Mongo database holding the overrides.
-        published_pdf_urls: Source lists from rows just published, including empty lists.
+        published_pdf_urls: Source lists from rows just published, keyed by surviving id.
+        publications_with_replaced_pdf_urls: Publications whose lists were overwritten by a prepared row.
+            Omit to treat all supplied source lists as replacements.
 
     Returns:
         Counts: how many overrides were applied, how many were already in
@@ -564,7 +567,19 @@ def apply_overrides(
             if (label == "Publication" and published_pdf_urls is not None
                     and target_id in published_pdf_urls and append_fields.get("pdf_urls")
                     and "pdf_urls" not in fields):
-                source_updates["pdf_urls"] = published_pdf_urls[target_id]
+                urls = published_pdf_urls[target_id]
+                if publications_with_replaced_pdf_urls is not None:
+                    confirmed = set(urls)
+                    if target_id not in publications_with_replaced_pdf_urls:
+                        # An alias fold adds to the survivor without replacing its source URLs.
+                        previous = (override.get("source_value") or {}).get(
+                            "pdf_urls", (override.get("auto_value") or {}).get("pdf_urls"),
+                        )
+                        if isinstance(previous, list):
+                            confirmed.update(previous)
+                    current_urls = current.get("pdf_urls")
+                    urls = [url for url in current_urls if url in confirmed] if isinstance(current_urls, list) else []
+                source_updates["pdf_urls"] = urls
             for name, additions in append_fields.items():
                 if not isinstance(additions, list) or not additions:
                     continue

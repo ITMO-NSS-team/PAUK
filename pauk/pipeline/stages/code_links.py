@@ -20,7 +20,7 @@ from pauk.redaction import redact_text
 from pauk.sources.base import HttpClient
 from pauk.sources.public_pdf import download_public_pdf
 from pauk.storage import PdfStore, link_suggestions
-from pauk.urls import normalize_repo_url
+from pauk.urls import normalize_repo_url, safe_evidence_url
 
 from .base import EnrichmentStage
 
@@ -589,27 +589,35 @@ def _approved_pdf_id(url: str) -> str:
     return "approved-" + hashlib.sha256(url.encode()).hexdigest()
 
 
-def _pdf_decision_history(mongo_db: Database | None) -> dict[str, datetime | None]:
+def _pdf_decision_history(mongo_db: Database | None) -> tuple[dict[str, datetime | None], dict[str, set[str]]]:
     # Older releases could put a reviewed download under the primary id.
+    history: dict[str, datetime | None] = {}
+    source_ids: dict[str, set[str]] = defaultdict(set)
     if mongo_db is None:
-        return {}
-    history = {
-        row["target_id"]: row.get("created_at")
-        for row in mongo_db[COLLECTION].find(
-            {"label": "Publication", "append_fields.pdf_urls": {"$exists": True}},
-            {"target_id": 1, "created_at": 1},
-        )
-    }
+        return history, source_ids
+    for row in mongo_db[COLLECTION].find(
+        {"label": "Publication", "append_fields.pdf_urls": {"$exists": True}},
+        {"target_id": 1, "created_at": 1, "append_fields.pdf_urls": 1},
+    ):
+        target = row["target_id"]
+        history[target] = row.get("created_at")
+        urls = row["append_fields"]["pdf_urls"]
+        if isinstance(urls, list):
+            source_ids[target].update(_approved_pdf_id(url) for url in urls if isinstance(url, str))
     # A later full-field edit can remove append_fields from the override record.
     for row in mongo_db[link_suggestions.COLLECTION].find(
         {"proposed_relation": link_suggestions.FULL_TEXT, "status": link_suggestions.APPROVED},
-        {"publication_id": 1, "submitted_at": 1},
+        {"publication_id": 1, "submitted_at": 1, "evidence_url": 1, "applied_effect": 1},
     ):
         target = row["publication_id"]
         submitted = row.get("submitted_at")
         if target not in history or (submitted and history[target] and submitted < history[target]):
             history[target] = submitted
-    return history
+        receipt = row.get("applied_effect") or {}
+        url = safe_evidence_url(receipt.get("evidence_url") or row.get("evidence_url"))
+        if url:
+            source_ids[receipt.get("publication_id") or target].add(_approved_pdf_id(url))
+    return history, source_ids
 
 
 def _repo_link(
@@ -643,6 +651,7 @@ class _PublicationPdfs(NamedTuple):
     approved: dict[str, str]
     request_key: str | None
     legacy: set[str]
+    historical_approvals: set[str]
 
 
 class CodeLinksStage(EnrichmentStage):
@@ -674,7 +683,7 @@ class CodeLinksStage(EnrichmentStage):
             if mongo_db is not None
             else {}
         )
-        history = _pdf_decision_history(mongo_db)
+        history, source_ids = _pdf_decision_history(mongo_db)
         self.legacy_pdf_ids: set[str] = set()
         candidates = []
         for publication in publications:
@@ -693,14 +702,15 @@ class CodeLinksStage(EnrichmentStage):
             if not request_key and state and state.request_key:
                 request_key = "reviewed"
             if self.needs_attempt(state) or request_key != (state.request_key if state else None):
-                candidates.append(_PublicationPdfs(publication, extra, request_key, legacy))
+                past = {source_id for alias in aliases for source_id in source_ids.get(alias, ())}
+                candidates.append(_PublicationPdfs(publication, extra, request_key, legacy, past))
         return candidates
 
     def _process_publication(self, inputs: _PublicationPdfs, previous: RepoLink | None) -> RepoLink:
         pub = inputs.publication
         state = pub.processing.get(self.name)
         archived = _archived_repository_url(pub)
-        occurrences_by_url, pdf_error = self._publication_evidence(inputs, previous)
+        occurrences_by_url, pdf_error, revoked = self._publication_evidence(inputs, previous)
         if archived and archived not in occurrences_by_url:
             occurrences_by_url = {
                 archived: [LinkOccurrence(page_number=None, source="deposit_title")],
@@ -723,15 +733,23 @@ class CodeLinksStage(EnrichmentStage):
             result_count=len(urls),
             error=pdf_error,
         )
-        return _repo_link(pub.id, occurrences_by_url, archived_identity)
+        result = _repo_link(pub.id, occurrences_by_url, archived_identity)
+        # A retry may replace this row several times before a graph publish.
+        pending = set(previous.revoked_pdf_ids) if previous else set()
+        result.revoked_pdf_ids = sorted(
+            (pending | revoked | inputs.historical_approvals) - inputs.approved.keys() - self.parsed_pdf_ids
+        )
+        return result
 
     def _publication_evidence(
         self, inputs: _PublicationPdfs, previous: RepoLink | None,
-    ) -> tuple[dict[str, list[LinkOccurrence]], str | None]:
-        pub, extra, _, legacy = inputs
+    ) -> tuple[dict[str, list[LinkOccurrence]], str | None, set[str]]:
+        pub, extra, legacy = inputs.publication, inputs.approved, inputs.legacy
         state = pub.processing.get(self.name)
         pdf_pages, pdf_page_occurrences, pdf_error = self._pdf_pages(pub, extra=extra)
         previous_ids = set(state.request_key.split(",")) if state and state.request_key else set()
+        if previous:
+            previous_ids.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
         revoked = {key for key in previous_ids.difference(extra) if key.startswith("approved-")} | legacy
         missing_pdf_ids = {
             occ.pdf_id for link in previous.links for occ in link.occurrences
@@ -756,7 +774,7 @@ class CodeLinksStage(EnrichmentStage):
             occurrences_by_url = _preserve_pdf_occurrences(
                 occurrences_by_url, previous, self.failed_pdf_ids - revoked, keep_unattributed=not revoked,
             )
-        return occurrences_by_url, pdf_error
+        return occurrences_by_url, pdf_error, revoked
 
     def _unattributed_ids(
         self, publication: Publication, previous: RepoLink | None, aliases: list[str], history: dict[str, datetime | None],

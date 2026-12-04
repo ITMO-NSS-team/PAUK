@@ -276,6 +276,21 @@ class MentionsSynchronizationTest(unittest.TestCase):
         load_prepared_rows(client, rows)
         self.assertEqual(len(client.edges), 1)
 
+    def test_withdrawal_resolves_aliases_and_excludes_sources_still_active_on_a_sibling(self):
+        client = RecordingNeo4jClient()
+        rows = self.rows([], "failed")
+        rows["repo_links.jsonl"][0]["revoked_pdf_ids"] = ["approved-active", "cached-active", "withdrawn"]
+        rows["publications.jsonl"].append({"id": "W2", "merged_ids": ["W1"],
+                                           "_processing": {"code_links": {"request_key": "approved-active"}}})
+        rows["repo_links.jsonl"].append({"publication_id": "W2", "links": [
+            {"url": self.OLD, "occurrences": [{"pdf_id": "cached-active"}]}
+        ]})
+        claim = ("Publication", "MENTIONS_LINK", "LinkCandidate", "W1", self.URL)
+        with mock.patch.object(client, "revoke_mention_pdfs_batch", create=True) as revoke:
+            load_prepared_rows(client, rows, claimed_relationships={claim})
+        revoke.assert_called_once_with([{"publication_id": "W2", "pdf_ids": ["withdrawn"],
+                                        "candidate_ids": [self.URL], "repository_keys": ["R1"]}])
+
     def test_cleanup_is_idempotent(self):
         client = RecordingNeo4jClient()
         load_prepared_rows(client, self.rows([self.URL, self.OLD]))

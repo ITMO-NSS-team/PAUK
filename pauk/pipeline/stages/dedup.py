@@ -1222,6 +1222,7 @@ class DedupStage(EnrichmentStage):
             if existing is None:
                 merged_links[row.publication_id] = row
                 continue
+            existing.revoked_pdf_ids = _union(existing.revoked_pdf_ids, row.revoked_pdf_ids)
             known = {normalize_repo_url(link.url): link for link in existing.links}
             for link in row.links:
                 key = normalize_repo_url(link.url)

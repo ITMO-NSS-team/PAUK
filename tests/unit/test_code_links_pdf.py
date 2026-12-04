@@ -403,6 +403,44 @@ class ExtractPdfTest(unittest.TestCase):
 
 
 class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
+    def test_failed_legacy_retry_recovers_withdrawals_from_receipt_and_inactive_override(self):
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage, _approved_pdf_id
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore, RawStore, link_suggestions
+
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "test")
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        active = "https://publisher.org/current.pdf"
+        withdrawn = "https://publisher.org/withdrawn.pdf"
+        old_alias_pdf = "https://publisher.org/alias.pdf"
+        record_override(db, "Publication", "W0", SET, append_fields={"pdf_urls": [old_alias_pdf]})
+        deactivate_override(db, "Publication", "W0")
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [active]})
+        db[link_suggestions.COLLECTION].insert_one({
+            "proposed_relation": link_suggestions.FULL_TEXT, "status": link_suggestions.APPROVED,
+            "publication_id": "W1", "evidence_url": withdrawn,
+        })
+        state = ProcessingState(status=ProcessingStatus.FAILED, request_key=_approved_pdf_id(active))
+        store.write_models("publications", [
+            Publication(id="W1", title="Legacy run", merged_ids=["W0"], processing={"code_links": state}),
+        ])
+        store.write_models("repo_links", [RepoLink(publication_id="W1")])
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=TimeoutError()) as download:
+            CodeLinksStage(store, RawStore(db, "test"), config=config).run()
+        self.assertEqual([call.args[0] for call in download.call_args_list], [active])
+        [links] = store.read_models("repo_links", RepoLink)
+        self.assertEqual(links.links, [])
+        self.assertCountEqual(links.revoked_pdf_ids, [_approved_pdf_id(withdrawn), _approved_pdf_id(old_alias_pdf)])
+
     def test_native_candidate_with_different_cached_source_and_unattributed_withdrawal(self):
         import tempfile
         from pathlib import Path

@@ -17,6 +17,9 @@ description of all nodes and relationships:
 
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
+Publish records which URLs came from prepared rows under the surviving
+publication ID. Undoing a manual PDF addition therefore preserves a URL
+that the pipeline later found under an alias.
 
 | Node | Unique key | Labels |
 |---|---|---|
@@ -202,12 +205,17 @@ alone does not rewrite historical `merged_ids`.
 
 `sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges to
 `Repository` and `LinkCandidate` that are absent from the current `RepoLink`.
-Cleanup is limited to publications with `code_links=completed/completed_empty`
+Full reconciliation is limited to publications with `code_links=completed/completed_empty`
 and an explicitly provided `RepoLink.links` list (an empty list is a result).
 An absent row, incomplete result or error does not mean deletion. Alias
 results are combined; an incomplete alias blocks cleanup of the folded
 publication. Manual claims (`graph_overrides.op=link`) are preserved; cleanup
 does not delete nodes. Deletions are audited.
+
+A PDF withdrawal is more specific. On publish, `RepoLink.revoked_pdf_ids`
+identifies occurrences to remove from the surviving publication's mention
+edges even if another PDF timed out. An edge survives when another source
+still supports it or an editor has claimed it.
 
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
@@ -249,7 +257,7 @@ fail on the uniqueness constraint.
 
 `AuditedNeo4jClient` is a transparent wrapper around `Neo4jClient`. It
 intercepts only mutating methods (`upsert_*_batch`, `merge_*_batch`,
-`delete_*_batch`, `sync_mentions_links_batch`, `sync_implements_relationships_batch`,
+`delete_*_batch`, `revoke_mention_pdfs_batch`, `sync_mentions_links_batch`, `sync_implements_relationships_batch`,
 `promote_link_candidates_batch`); everything else (`fetch_*`, `close`, access
 to `driver`) goes to the wrapped client through `__getattr__`. For each
 intercepted call it takes a snapshot of the affected nodes and relationships
@@ -353,7 +361,7 @@ the next publish, and a node deleted by hand comes back because `MERGE`
 creates it again.
 
 Publishing normally adds and updates records. Exceptions are the
-`MENTIONS_LINK`/`IMPLEMENTS` synchronization after successful stages,
+`MENTIONS_LINK`/`IMPLEMENTS` synchronization after successful stages, explicit PDF withdrawals,
 duplicate folding and reapplication of manual deletions. Mongo cleans itself
 (a row no group claims is deleted), so `pauk admin prune` ([cli.md](cli.md))
 reconciles the rest of the display copy with the source as a separate,

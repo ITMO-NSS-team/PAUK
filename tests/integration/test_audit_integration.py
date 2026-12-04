@@ -268,6 +268,119 @@ class PromoteLinkCandidatesIntegrationTest(Neo4jIntegrationTestCase):
 
 
 class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
+    @staticmethod
+    def _mentions():
+        with _raw_client.driver.session() as session:
+            return {(r["pub"], r["target"]): r["props"] for r in session.run(
+                "MATCH (p:Publication)-[r:MENTIONS_LINK]->(t) RETURN p.id AS pub, t.id AS target, properties(r) AS props"
+            )}
+
+    def _pdf_pipeline(self, abstract):
+        from unittest.mock import patch
+
+        import mongomock
+
+        from pauk.graph.jsonl_loader import load_prepared_rows
+        from pauk.models import Publication
+        from pauk.pipeline.stages.code_links import CodeLinksStage
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore, RawStore
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "test")
+        raw = RawStore(db, "test")
+        config = Settings(data_dir=Path(temp.name), pdf_crawler_url="")
+        store.write_models("publications", [
+            Publication(id="W1", title="Paper", abstract=abstract, pdf_urls=["https://example.org/other.pdf"])
+        ])
+        http = self.enterContext(patch("pauk.pipeline.stages.code_links.HttpClient"))
+        http.return_value.get_bytes.side_effect = TimeoutError("other PDF timed out")
+        graph, _ = self._audited()
+
+        def extract():
+            CodeLinksStage(store, raw, config=config, force=True).run()
+
+        def publish():
+            rows = {name + ".jsonl": list(store.read_rows(name)) for name in ("publications", "repo_links")}
+            load_prepared_rows(graph, rows)
+
+        return store, extract, publish
+
+    def test_withdrawn_approved_pdf_during_another_pdf_timeout(self):
+        from unittest.mock import patch
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models import Publication, RepoLink
+        from pauk.pipeline.stages.code_links import _approved_pdf_id
+        from tests.unit.test_code_links_pdf import _make_pdf_bytes
+
+        approved = "https://example.org/review.pdf"
+        removed = "https://github.com/org/removed"
+        shared = "https://github.com/org/shared"
+        store, extract, publish = self._pdf_pipeline(shared)
+        source_id = _approved_pdf_id(approved)
+        self.enterContext(patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                                return_value=_make_pdf_bytes(f"{removed}\n{shared}")))
+        record_override(store.db, "Publication", "W1", SET, append_fields={"pdf_urls": [approved]})
+        extract()
+        publish()
+        self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
+        self.assertCountEqual(self._mentions()["W1", shared]["pdf_id"], ["", source_id])
+        deactivate_override(store.db, "Publication", "W1")
+        for _ in range(2):
+            extract()
+            [prepared] = store.read_models("repo_links", RepoLink)
+            self.assertEqual(prepared.revoked_pdf_ids, [source_id])
+            [pub] = store.read_models("publications", Publication)
+            self.assertEqual(pub.processing["code_links"].status, "failed")
+        for _ in range(2):
+            publish()
+            current = self._mentions()
+            self.assertNotIn(("W1", removed), current)
+            self.assertEqual(current["W1", shared]["pdf_id"], [""])
+        record_override(store.db, "Publication", "W1", SET, append_fields={"pdf_urls": [approved]})
+        extract()
+        [prepared] = store.read_models("repo_links", RepoLink)
+        self.assertEqual(prepared.revoked_pdf_ids, [])
+        publish()
+        self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
+
+    def test_withdrawal_filters_mixed_evidence_and_respects_claims_and_legacy_properties(self):
+        _raw_client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {})])
+        _raw_client.upsert_nodes_batch("Repository", [("claimed", {"url": "https://github.com/org/claimed"})])
+        _raw_client.upsert_nodes_batch("LinkCandidate", [
+            ("mixed", {}), ("timed-out", {}), ("short-ids", {}), ("legacy-scalar", {}),
+        ])
+        attrs = {"pdf_id": ["revoked"], "context": ["withdrawn"]}
+        _raw_client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "claimed", {**attrs, "note": "confirmed"}), ("W2", "claimed", attrs)])
+        _raw_client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
+            ("W1", "mixed", {"pdf_id": ["revoked", "other"], "page_number": [1, 7],
+                             "context": ["old", "keep"], "context_source": ["reference", "citation"],
+                             "reference_label": ["12", "9"]}),
+            ("W1", "timed-out", {"pdf_id": ["other"]}),
+            ("W1", "short-ids", {"pdf_id": ["revoked"], "context": ["old", "unattributed"]}),
+            ("W1", "legacy-scalar", {"pdf_id": "revoked", "context": "unattributed"}),
+        ])
+        graph, sink = self._audited()
+        batch = [{"publication_id": "W1", "pdf_ids": ["revoked"], "repository_keys": ["https://github.com/org/claimed"],
+                  "candidate_ids": []}]
+        self.assertEqual(graph.revoke_mention_pdfs_batch(batch), 3)
+        self.assertEqual(graph.revoke_mention_pdfs_batch(batch), 0)
+        current = self._mentions()
+        self.assertEqual(current["W1", "claimed"]["note"], "confirmed")
+        self.assertEqual(current["W1", "claimed"]["context"], [])
+        self.assertEqual(current["W2", "claimed"]["context"], ["withdrawn"])
+        self.assertEqual(current["W1", "timed-out"]["pdf_id"], ["other"])
+        self.assertEqual(current["W1", "short-ids"]["context"], ["unattributed"])
+        self.assertEqual(current["W1", "legacy-scalar"]["context"], "unattributed")
+        mixed = current["W1", "mixed"]
+        self.assertEqual([mixed[k] for k in ("pdf_id", "page_number", "context", "context_source", "reference_label")],
+                         [["other"], [7], ["keep"], ["citation"], ["9"]])
+        self.assertEqual([entry.operation for entry in sink.entries], ["revoke_mention_pdfs"])
+
     def test_cleanup_keeps_current_targets_and_other_publications(self):
         _raw_client.upsert_nodes_batch("Publication", [("pub1", {}), ("pub2", {})])
         _raw_client.upsert_nodes_batch("Repository", [("keep", {"url": "https://github.com/org/keep"}),
