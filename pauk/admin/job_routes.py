@@ -13,6 +13,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError
+from pymongo.errors import ConnectionFailure, ExecutionTimeout
 
 from pauk.admin.deps import Admin, CsrfChecked, CurrentUser, Db, Session, templates
 from pauk.jobs import locks, store
@@ -148,9 +149,15 @@ def _jobs_context(db, user, session, kind: str, state: str, actor: str, page: in
         if page > pages:
             page = pages
             rows = store.recent(db, **filters, skip=(page - 1) * store.PAGE)
+    try:
+        workers = store.workers_present(db)
+    except (ConnectionFailure, ExecutionTimeout) as error:
+        logger.warning("could not read worker heartbeat: %s", error)
+        workers = None
     return {
         "user": user, "csrf": session["csrf"],
         "under_way": [_shown(job) for job in running],
+        "workers": workers,
         "has_active_jobs": bool(running) or bool(store.count(db, state=str(JobState.QUEUED))),
         "groups_active": ",".join(job.id for job in running if job.kind in {JobKind.COLLECT, JobKind.PIPELINE}),
         "rows": [_shown(job) for job in rows],
@@ -169,7 +176,7 @@ def jobs(request: Request, user: CurrentUser, session: Session, db: Db,
     context.update({
         "kinds": KINDS, "states": STATES,
         "actors": sorted(db[store.COLLECTION].distinct("actor")),
-        "last_done": _last_done(db), "workers": store.workers_present(db),
+        "last_done": _last_done(db),
         "stages": [stage.name for stage in ALL_STAGES],
         "groups": PreparedStore.known_groups(db), "today": date.today().isoformat(),
     })

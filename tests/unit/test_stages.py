@@ -1683,6 +1683,165 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertEqual(github_client.return_value.get_repository.call_count, 1)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_renamed_repository_has_one_attempt_in_progress_total(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/nccr-itmo/FEDOT"
+        current_url = "https://github.com/aimclub/FEDOT"
+        github_client.return_value.get_repository.return_value = {
+            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
+        }
+        self.prepared.write_models("repositories", [
+            Repository(id="github_nccr-itmo_fedot", name="FEDOT", url=current_url),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id=work, links=[CodeLink(url=url)])
+            for work, url in [("W1", old_url), ("W2", old_url), ("W3", current_url)]
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        github_client.return_value.get_repository.assert_called_once_with("aimclub", "FEDOT")
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(reports[-1][1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_saved_repository_aliases_share_the_attempt_and_provenance(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/nccr-itmo/FEDOT"
+        current_url = "https://github.com/aimclub/FEDOT"
+        old_id, canonical_id = "github_nccr-itmo_fedot", "github_aimclub_fedot"
+        github_client.return_value.get_repository.return_value = {
+            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
+            "owner": {"login": "aimclub"},
+        }
+        for stored_id, aliases, citations in (
+            (old_id, ["curated"], ["https://example.test/fedot"]),
+            (canonical_id, [old_id, "curated"], []),
+            (canonical_id, ["curated"], [old_url]),
+        ):
+            for links in ((old_url, current_url), (current_url, old_url)):
+                for force, completed in ((True, True), (False, True), (False, False)):
+                    with self.subTest(stored_id=stored_id, aliases=aliases, links=links,
+                                      force=force, completed=completed):
+                        db = mongomock.MongoClient()["pauk_test"]
+                        prepared, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
+                        status = ProcessingStatus.COMPLETED if completed else ProcessingStatus.FAILED
+                        prepared.write_models("repositories", [
+                            Repository(id=stored_id, url=current_url, name="FEDOT",
+                                       owner_login="aimclub", github_id=7, cited_urls=citations,
+                                       publication_ids=["curated-work"], merged_ids=aliases,
+                                       processing={"repositories": ProcessingState(
+                                           status=status, attempts=4,
+                                       )}),
+                        ])
+                        prepared.write_models("repo_links", [
+                            RepoLink(publication_id=f"W{index}",
+                                     links=[CodeLink(url=url, is_relevant=True)])
+                            for index, url in enumerate(links, start=1)
+                        ])
+                        github_client.return_value.get_repository.reset_mock()
+                        reports = Mock()
+                        result = RepositoriesStage(prepared, raw, force=force, on_progress=reports).run()
+
+                        attempts = int(force or not completed)
+                        self.assertEqual(github_client.return_value.get_repository.call_count, attempts)
+                        self.assertEqual(result["repositories"], attempts)
+                        self.assertEqual(reports.call_args.args[1:], (attempts, attempts))
+                        repo, = prepared.read_models("repositories", Repository)
+                        self.assertEqual(repo.id, canonical_id)
+                        self.assertEqual(repo.github_id, 7)
+                        self.assertEqual(set(repo.cited_urls), {old_url, current_url, *citations})
+                        self.assertEqual(set(repo.publication_ids), {"W1", "W2", "curated-work"})
+                        self.assertTrue(set(aliases) <= set(repo.merged_ids))
+                        self.assertEqual(repo.processing["repositories"].attempts, 4 + attempts)
+                        for row in prepared.read_models("repo_links", RepoLink):
+                            self.assertEqual(row.links[0].availability, "available")
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_saved_github_id_links_rows_with_different_urls(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/old/curated"
+        current_url = self.PAYLOAD["html_url"]
+        self.prepared.write_models("repositories", [
+            Repository(id="github_old_curated", url=old_url, name="curated",
+                       github_id=7, publication_ids=["W1"]),
+            Repository(id="github_org_curated", url=current_url, name="curated",
+                       github_id=7, publication_ids=["W2"],
+                       processing={"repositories": ProcessingState(
+                           status=ProcessingStatus.COMPLETED, attempts=8,
+                       )}),
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        github_client.return_value.get_repository.assert_called_once_with("org", "curated")
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(reports[-1][1:], (1, 1))
+        repo, = self._row().values()
+        self.assertEqual(repo.processing["repositories"].attempts, 9)
+        self.assertEqual(set(repo.publication_ids), {"W1", "W2"})
+        self.assertIn("github_old_curated", repo.merged_ids)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_reused_url_does_not_merge_distinct_saved_github_ids(self, github_client):
+        self._client(github_client)
+        url = self.PAYLOAD["html_url"]
+        self.prepared.write_models("repositories", [
+            Repository(id="old_import", url=url, name="curated", github_id=8,
+                       publication_ids=["old-work"]),
+            Repository(id="github_org_curated", url=url, name="curated", github_id=7,
+                       publication_ids=["current-work"]),
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        self.assertEqual(github_client.return_value.get_repository.call_count, 2)
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(reports[-1][1:], (2, 2))
+        rows = self._row()
+        old, current = rows["old_import"], rows["github_org_curated"]
+        self.assertEqual((old.github_id, current.github_id), (8, 7))
+        self.assertEqual(old.publication_ids, ["old-work"])
+        self.assertEqual(current.publication_ids, ["current-work"])
+        self.assertEqual(old.processing["repositories"].status, ProcessingStatus.FAILED)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_unknown_redirect_counts_both_actual_requests(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/nccr-itmo/FEDOT"
+        current_url = "https://github.com/aimclub/FEDOT"
+        github_client.return_value.get_repository.return_value = {
+            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
+            "owner": {"login": "aimclub"},
+        }
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id=work, links=[CodeLink(url=url, is_relevant=True)])
+            for work, url in (("W1", current_url), ("W2", old_url))
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        self.assertEqual(
+            [call.args for call in github_client.return_value.get_repository.call_args_list],
+            [("aimclub", "FEDOT"), ("nccr-itmo", "FEDOT")],
+        )
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(reports[-1][1:], (2, 2))
+        repo, = self._row().values()
+        self.assertEqual(repo.id, "github_aimclub_fedot")
+        self.assertIn("github_nccr-itmo_fedot", repo.merged_ids)
+        self.assertEqual(set(repo.cited_urls), {old_url, current_url})
+        self.assertEqual(set(repo.publication_ids), {"W1", "W2"})
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_two_rows_for_one_url_are_folded_rather_than_dropped(self, github_client):
         """Same repository under two ids: a curated import and a link pass.
 

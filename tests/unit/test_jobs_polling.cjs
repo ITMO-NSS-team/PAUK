@@ -19,12 +19,14 @@ function fixture(initialActive = false, initialPage = '2') {
   const incoming = { childNodes: ['active'] };
   const incomingHistory = { childNodes: ['history'], querySelectorAll: () => [incomingDetail] };
   const banner = { contains: (x) => x === focusedElement && focused === 'banner', replaceChildren(...nodes) { this.nodes = nodes; } };
+  const workers = { contains: () => false, replaceChildren(...nodes) { this.nodes = nodes; } };
+  const incomingWorkers = { childNodes: ['offline'] };
   const incomingBanner = { childNodes: ['graph warning'] };
   const marker = { dataset: { active: String(initialActive), page: initialPage } };
   const box = { children: [], replaceChildren(...items) { this.children = items; },
     append(...items) { this.children.push(...items); }, hidden: true };
   const elements = { 'jobs-fragment': marker, 'jobs-active': active, 'jobs-history': history,
-    'jobs-refresh-status': box, 'jobs-graph-banner': banner };
+    'jobs-refresh-status': box, 'jobs-graph-banner': banner, 'jobs-workers': workers };
   const document = { hidden: false, activeElement: null, getElementById: (id) => elements[id],
     addEventListener: (_, fn) => { listener = fn; }, createTextNode: (s) => s,
     createElement: () => ({}) };
@@ -33,11 +35,11 @@ function fixture(initialActive = false, initialPage = '2') {
     clearTimeout: (id) => timers.delete(id),
     DOMParser: class { parseFromString() { return { getElementById: (id) => ({
       'jobs-fragment': { dataset: { active: String(responseActive), page: responsePage } },
-      'jobs-active': incoming, 'jobs-history': incomingHistory, 'jobs-graph-banner': incomingBanner,
+      'jobs-active': incoming, 'jobs-history': incomingHistory, 'jobs-graph-banner': incomingBanner, 'jobs-workers': incomingWorkers,
     })[id] }; } },
     fetch: async () => ({ ok: true, status: 200, redirected: false, text: async () => 'fragment' }),
   };
-  return { env, timers, box, detail, incomingDetail, active, history, banner, incomingBanner,
+  return { env, timers, box, detail, incomingDetail, active, history, banner, incomingBanner, workers, incomingWorkers,
     setPage: (value) => { responsePage = value; },
     visibility: (hidden) => { document.hidden = hidden; listener(); },
     setActive: (value) => { responseActive = value; },
@@ -135,6 +137,18 @@ test('graph warning follows the fragment', async () => {
   await poller.poll(); assert.deepEqual(f.banner.nodes, ['graph warning']);
   f.incomingBanner.childNodes = [];
   await poller.poll(); assert.deepEqual(f.banner.nodes, []);
+});
+
+test('worker indicator follows polling while the active jobs block has focus', async () => {
+  const f = fixture(true);
+  const poller = createJobsPoller(f.env);
+  f.focus('active');
+  for (const label of ['offline', 'online', 'offline']) {
+    f.incomingWorkers.childNodes = [label];
+    await poller.poll();
+    assert.deepEqual(f.workers.nodes, [label]);
+    assert.equal(f.active.nodes, undefined);
+  }
 });
 
 test('focused block alone is deferred and updates after blur', async () => {

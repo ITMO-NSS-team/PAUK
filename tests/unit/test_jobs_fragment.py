@@ -1,9 +1,11 @@
 import re
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
+from pymongo.errors import ConnectionFailure
 
 from pauk.admin.app import build
 from pauk.admin.auth import SESSIONS, create_user
@@ -71,6 +73,55 @@ class JobsFragmentTest(unittest.TestCase):
             self.assertIn("repositories 1/2", body)
             self.assertIn('action="/jobs/cancel"', body)
             self.assertIn(job.id, body)
+
+    def test_worker_indicator_in_fragment_follows_heartbeat_with_job_running(self):
+        job = store.enqueue(self.db, JobKind.COLLECT, {"group": "sample", "work_id": "W1"})
+        store.claim(self.db, "worker-1")
+        store.start(self.db, job.id)
+        store.progress(self.db, job.id, "repositories 1/2", 0, 1)
+        moment = store.now()
+
+        for elapsed, expected in [(None, "kind-deleted"), (0, "kind-created"),
+                                  (store.PRESENT_SECONDS + 1, "kind-deleted")]:
+            with self.subTest(elapsed=elapsed):
+                if elapsed == 0:
+                    with patch.object(store, "now", return_value=moment):
+                        store.mark_present(self.db, "worker-1")
+                with patch.object(store, "now", return_value=moment + timedelta(seconds=elapsed or 0)):
+                    for url in ("/jobs/fragment", "/jobs"):
+                        body = self.client.get(url).text
+                        self.assertRegex(body, rf'id="jobs-workers"[^>]*>\s*<p[^>]*>\s*'
+                                               rf'<span class="kind {expected}">')
+                        self.assertIn("repositories 1/2", body)
+
+    def test_heartbeat_read_failure_keeps_fresh_jobs_and_graph_warning(self):
+        finished = store.enqueue(self.db, JobKind.COLLECT, {"group": "sample", "work_id": "W1"})
+        store.finish(self.db, finished.id, {"publication_count": 2})
+        active = store.enqueue(self.db, JobKind.PUBLISH, {"group": "sample"})
+        store.claim(self.db, "worker-1")
+        store.start(self.db, active.id)
+        store.progress(self.db, active.id, "new progress", 1, 2)
+        unknown = "Не удалось проверить состояние воркеров"
+
+        with patch.object(store, "workers_present", side_effect=ConnectionFailure("heartbeat unavailable")):
+            for url in ("/jobs/fragment", "/jobs"):
+                with self.subTest(url=url):
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(unknown, response.text)
+                    self.assertIn("new progress", response.text)
+                    self.assertIn('class="note bad"', response.text)
+                    self.assertIn(finished.id, response.text)
+
+        store.mark_present(self.db, "worker-1")
+        response = self.client.get("/jobs/fragment")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(unknown, response.text)
+        self.assertRegex(response.text, r'id="jobs-workers"[^>]*>\s*<p[^>]*>\s*'
+                                       r'<span class="kind kind-created">')
+
+    def test_jobs_has_live_status_for_group_refresh_errors(self):
+        self.assertRegex(self.client.get("/jobs").text, r'id="jobs-groups-status"[^>]*role="status"')
 
     def test_graph_warning_tracks_running_job_without_extra_queries(self):
         job = store.enqueue(self.db, JobKind.PUBLISH, {"group": "sample"})

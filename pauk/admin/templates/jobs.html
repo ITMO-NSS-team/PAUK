@@ -5,15 +5,7 @@
 
 {% set problem = request.query_params.get("problem") %}
 {% if problem %}<p class="note bad">{{ problem }}</p>{% endif %}
-<p class="muted" style="margin:-8px 0 22px">
-  {% if workers %}
-  <span class="kind kind-created">Воркер работает</span>
-  {% if workers|length > 1 %}<span class="muted">, их {{ workers|length }}</span>{% endif %}
-  {% else %}
-  <span class="kind kind-deleted">Воркер не работает</span>
-  <span>Запустить воркер <code>pauk admin worker</code></span>
-  {% endif %}
-</p>
+{% include "jobs_workers.html" %}
 
 {% if user.can_run %}
 <div class="card">
@@ -191,6 +183,7 @@
 
 <div id="jobs-fragment" data-active="{{ 'true' if has_active_jobs else 'false' }}" data-page="{{ page }}" data-groups-active="{{ groups_active }}"></div>
 <p id="jobs-refresh-status" role="status" hidden></p>
+<div id="jobs-groups-status" role="status"></div>
 <div id="jobs-active">{% include "jobs_active.html" %}</div>
 
 <h2 class="section-title">История</h2>

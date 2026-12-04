@@ -1,4 +1,4 @@
-/* Poll only the job lists; forms and filters outside them stay untouched. */
+/* Refresh the job blocks and, when needed, the publication group picker. */
 (function () {
   "use strict";
   const ACTIVE_MS = 15000;
@@ -49,9 +49,9 @@
 
     function replaceLists(parsed) {
       const current = [doc.getElementById("jobs-active"), doc.getElementById("jobs-history"),
-        doc.getElementById("jobs-graph-banner")];
+        doc.getElementById("jobs-graph-banner"), doc.getElementById("jobs-workers")];
       const incoming = [parsed.getElementById("jobs-active"), parsed.getElementById("jobs-history"),
-        parsed.getElementById("jobs-graph-banner")];
+        parsed.getElementById("jobs-graph-banner"), parsed.getElementById("jobs-workers")];
       if (incoming.some((item) => !item)) throw new Error("Invalid jobs fragment");
       const historyFocused = current[1].contains(doc.activeElement);
       if (!historyFocused) {
@@ -65,6 +65,14 @@
         if (!item.contains(doc.activeElement)) item.replaceChildren(...incoming[index].childNodes);
       });
       return !historyFocused;
+    }
+
+    function groupsStatus(message) {
+      const box = doc.getElementById("jobs-groups-status");
+      if (box.textContent !== message) {
+        box.className = message ? "note bad" : "";
+        box.textContent = message;
+      }
     }
 
     async function refreshGroups(marker) {
@@ -114,9 +122,11 @@
         groupsLastSuccess = env.Date.now();
         groupsRetryAfter = 0;
         groupsPending = false;
+        groupsStatus("");
       } catch (error) {
         groupsPending = true;
         groupsRetryAfter = env.Date.now() + GROUPS_INTERVAL_MS;
+        groupsStatus("Не удалось обновить список групп. Показан предыдущий список.");
       } finally {
         env.clearTimeout(timeout);
       }

@@ -152,6 +152,21 @@ def finish(db: Database, job_id: str, result: dict[str, int] | None = None) -> b
     return _settle(db, job_id, JobState.DONE, result=dict(result or {}))
 
 
+def _finish_running(db: Database, job_id: str, result: dict[str, int]) -> JobState | None:
+    """Let an accepted cancellation win over successful worker completion.
+
+    Both transitions match the current state and flag on the job document.
+    Once set on a running job, the flag cannot be cleared by another writer.
+    """
+    running = {"state": str(JobState.RUNNING)}
+    if _settle(db, job_id, JobState.DONE, when={**running, "cancel_requested": {"$ne": True}},
+               result=dict(result)):
+        return JobState.DONE
+    if _settle(db, job_id, JobState.CANCELLED, when={**running, "cancel_requested": True}):
+        return JobState.CANCELLED
+    return None
+
+
 def fail(db: Database, job_id: str, error: str) -> bool:
     """Record a run that raised. The message is kept for the page to show."""
     return _settle(db, job_id, JobState.FAILED, error=error)
@@ -182,12 +197,13 @@ def request_cancel(db: Database, job_id: str) -> bool:
     return running.matched_count > 0
 
 
-def _settle(db: Database, job_id: str, state: JobState, **fields) -> bool:
+def _settle(db: Database, job_id: str, state: JobState, *,
+            when: dict | None = None, **fields) -> bool:
     """Move a job to a state it will not leave."""
+    if when is None:
+        when = {"state": {"$nin": [str(name) for name in FINAL]}}
     update = {"state": str(state), "finished_at": now(), **fields}
-    result = db[COLLECTION].update_one(
-        {"_id": job_id, "state": {"$nin": [str(name) for name in FINAL]}},
-        {"$set": update})
+    result = db[COLLECTION].update_one({"_id": job_id, **when}, {"$set": update})
     if result.matched_count:
         logger.info("job %s %s", job_id, state)
     return result.matched_count > 0

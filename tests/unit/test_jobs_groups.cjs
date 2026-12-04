@@ -12,8 +12,9 @@ function fixture(initial = []) {
   const other = {childNodes: [], contains: () => false, replaceChildren(){}, querySelectorAll: () => []};
   const marker = {dataset: {active: 'true', page: '1', groupsActive: 'job'}};
   const box = {replaceChildren(){}, append(){}, hidden:true};
+  const groupStatus = { textContent: '' };
   const elements = {'jobs-fragment':marker,'jobs-groups':group,'jobs-active':other,'jobs-history':other,
-    'jobs-graph-banner':other,'jobs-refresh-status':box};
+    'jobs-graph-banner':other,'jobs-refresh-status':box,'jobs-workers':other,'jobs-groups-status':groupStatus};
   const document = {hidden:false,activeElement:{},getElementById:id=>elements[id],addEventListener(){},
     createElement:()=>({}),createTextNode:s=>s};
   const env = {document,AbortController,Date:{now:()=>now},location:{search:'',pathname:'/jobs',hash:''},
@@ -32,7 +33,7 @@ function fixture(initial = []) {
       }
       return {ok:true,status:200,redirected:false,text:async()=> 'fragment'};
     }};
-  return {env,select,setGroups:g=>{responseGroups=g;},setVersion:v=>{version=v;},
+  return {env,select,groupStatus,setGroups:g=>{responseGroups=g;},setVersion:v=>{version=v;},
     time:t=>{now=t;},focus:v=>{focused=v;},failed:v=>{fail=v;},setPending:p=>{pending=p;},calls:()=>calls};
 }
 
@@ -61,6 +62,30 @@ test('fallback refresh and failures are bounded per tab', async()=>{
   assert.deepEqual(a.select.options, []);
   assert.equal(a.calls(),1); assert.equal(b.calls(),1); await pa.poll(); assert.equal(a.calls(),1);
   a.time(240000); a.failed(false); await pa.poll(); assert.equal(a.calls(),2);
+});
+
+test('group refresh error survives jobs polling and clears after groups recover', async () => {
+  const f = fixture(['old']);
+  const poller = createJobsPoller(f.env);
+  f.setVersion('');
+  f.setGroups(['old', 'new']);
+  f.failed(true);
+  await poller.poll();
+  assert.notEqual(f.groupStatus.textContent, '');
+  assert.deepEqual(f.select.options.map(option => option.value), ['old']);
+
+  const message = f.groupStatus.textContent;
+  f.failed(false);
+  f.time(119999);
+  await poller.poll();
+  assert.equal(f.calls(), 1);
+  assert.equal(f.groupStatus.textContent, message);
+
+  f.time(120000);
+  await poller.poll();
+  assert.equal(f.calls(), 2);
+  assert.equal(f.groupStatus.textContent, '');
+  assert.deepEqual(f.select.options.map(option => option.value), ['old', 'new']);
 });
 
 test('groups requests do not overlap', async()=>{
