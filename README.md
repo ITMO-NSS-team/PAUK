@@ -8,7 +8,7 @@ PAUK builds a graph of research papers, the people who wrote them and the softwa
 
 The map has three views: **Authors**, **Publications** and **Repositories**. Use Authors to explore co-authorship within and across departments. Open a paper or a repository to follow its links to the other views. Author names are masked on the public map.
 
-For example, consider [FEDOT](https://github.com/aimclub/FEDOT), a framework for automated machine learning. Its repository card leads to papers that use the framework. Choose **View the map → Repositories**, search for **FEDOT** in **Quick Search**, then open *Multi-Objective Evolutionary Design of Composite Data-Driven Models* under **Publications**. The paper links back to both FEDOT and its benchmarks.
+For example, find [FEDOT](https://github.com/aimclub/FEDOT), an automated machine learning framework, in the **Repositories** view. Under **Publications**, open the 2021 paper shown below. Its card links to both the framework and the benchmarks used in the study.
 
 <a href="https://itmo-nss-team.github.io/PAUK/">
   <picture>
@@ -21,7 +21,7 @@ For example, consider [FEDOT](https://github.com/aimclub/FEDOT), a framework for
 
 PAUK [extracts repository URLs](docs/architecture/pipeline/code-links.md) from OpenAlex abstracts and available PDFs. It keeps the surrounding text and the page where each link occurred. That context helps distinguish a library the authors used from software that implements their work.
 
-In the [implementation section of that 2021 paper](https://arxiv.org/pdf/2103.01301#page=4), Polonskaia and colleagues cite DEAP as a library they used to implement their algorithms. They describe their own method as part of FEDOT. Their [code availability statement](https://arxiv.org/pdf/2103.01301#page=8) links to the framework and to the scripts used in the experiments.
+The example paper [cites DEAP](https://arxiv.org/pdf/2103.01301#page=4) as a library the authors used and [links to FEDOT](https://arxiv.org/pdf/2103.01301#page=8) as the framework where they implemented their method.
 
 ```mermaid
 flowchart TB
@@ -66,7 +66,7 @@ uv run pauk collect --id W3134621132 --name fedot-example
 uv run pauk normalize --group fedot-example
 ```
 
-To enrich those records, publish them to Neo4j and build a map, follow the [full run guide](docs/full-run.md). It covers API credentials and the staff directory required by the author-name stage.
+After `normalize`, MongoDB contains the prepared publication record. To add it to a local map, follow the [full run guide](docs/full-run.md) to enrich the data, publish the group to Neo4j, export a snapshot and build the map. The guide covers API credentials and the staff directory required by the author-name stage.
 
 ## Documentation
 
