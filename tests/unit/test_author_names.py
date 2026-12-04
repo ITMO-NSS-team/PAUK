@@ -530,6 +530,157 @@ class AuthorNamesStageTest(unittest.TestCase):
             again = AuthorNamesStage(self.prepared, self.raw, self.config).run()
         self.assertEqual(again["author_names"], 0)
 
+    def test_known_full_name_shortened_in_russian_is_retried_and_preserved(self):
+        incomplete = {
+            "matched_candidate": None,
+            "surname_ru": "Кашевник", "first_name_ru": "А", "second_name_ru": "М",
+            "surname_en": "Kashevnik", "first_name_en": "Alexey", "second_name_en": "Mihajlovich",
+        }
+        complete = {**incomplete, "first_name_ru": "Алексей", "second_name_ru": "Михайлович"}
+        result, rows = self.run_stage(
+            [person("A1", "Alexey Mihajlovich Kashevnik", variants=["Кашевник А. М."])],
+            [], replies=[incomplete, complete],
+        )
+        self.assertEqual(result["names_failed"], 0)
+        self.assertEqual(rows["A1"].name_ru, "Кашевник Алексей Михайлович")
+        logs = list(self.db.llm_logs_author_names.find().sort("called_at", 1))
+        self.assertEqual(len(logs), 2)
+        self.assertIn("shortened known name parts", logs[0]["error"])
+        self.assertIn("first_name_ru must preserve", logs[1]["prompt"])
+        self.assertIsNone(logs[1]["error"])
+
+    def test_repeated_shortening_does_not_replace_an_existing_full_split(self):
+        existing = person("A1", "Alexey Mihajlovich Kashevnik")
+        existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Кашевник", "Алексей", "Михайлович"
+        existing.surname_en, existing.first_name_en, existing.second_name_en = "Kashevnik", "Alexey", "Mihajlovich"
+        existing.name_ru, existing.name_en = "Кашевник Алексей Михайлович", "Kashevnik Alexey Mihajlovich"
+        abbreviated = {
+            "matched_candidate": None,
+            "surname_ru": "Кашевник", "first_name_ru": "А", "second_name_ru": "М",
+            "surname_en": "Kashevnik", "first_name_en": "Alexey", "second_name_en": "Mihajlovich",
+        }
+        result, rows = self.run_stage([existing], [], replies=[abbreviated, abbreviated], force=True)
+        self.assertEqual(result["names_failed"], 1)
+        self.assertEqual(rows["A1"].name_ru, existing.name_ru)
+        self.assertEqual(rows["A1"].first_name_ru, "Алексей")
+        self.assertEqual(rows["A1"].second_name_ru, "Михайлович")
+        self.assertEqual(rows["A1"].processing["author_names"].status, ProcessingStatus.FAILED)
+
+
+class NamePartCompletenessTest(unittest.TestCase):
+    def validate(self, raw, parsed, *, variants=(), candidates=()):
+        from pauk.pipeline.stages.author_names import _validate_name_split_response
+
+        return _validate_name_split_response(person("A1", raw, variants=variants), parsed, list(candidates))[0]
+
+    def test_full_russian_patronymic_must_not_be_an_english_initial(self):
+        for value in ("A", "A.", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "second_name_en must preserve"):
+                self.validate("Дмитрий Андреевич Усольцев", {
+                    "surname_ru": "Усольцев", "first_name_ru": "Дмитрий", "second_name_ru": "Андреевич",
+                    "surname_en": "Usoltsev", "first_name_en": "Dmitry", "second_name_en": value,
+                })
+
+    def test_selected_catalog_full_parts_cannot_be_shortened_in_both_languages(self):
+        with self.assertRaisesRegex(ValueError, "first_name_ru must preserve"):
+            self.validate("D. A. Usoltsev", {
+                "matched_candidate": 0,
+                "surname_ru": "Усольцев", "first_name_ru": "Д", "second_name_ru": "А",
+                "surname_en": "Usoltsev", "first_name_en": "D", "second_name_en": "A",
+            }, candidates=[{"surname": "Усольцев", "name": "Дмитрий", "patronymic": "Андреевич"}])
+
+    def test_unselected_namesake_catalog_does_not_require_expansion(self):
+        parsed = {
+            "matched_candidate": None,
+            "surname_ru": "Иванов", "first_name_ru": "И", "second_name_ru": None,
+            "surname_en": "Ivanov", "first_name_en": "I", "second_name_en": None,
+        }
+        result = self.validate("I. Ivanov", parsed, candidates=[
+            {"surname": "Иванов", "name": "Иван", "patronymic": "Иванович"},
+            {"surname": "Иванов", "name": "Игорь", "patronymic": "Иванович"},
+        ])
+        self.assertEqual(result["first_name_ru"], "И")
+        self.assertIsNone(result["second_name_ru"])
+
+    def test_surname_does_not_expand_a_same_letter_given_name(self):
+        result = self.validate("Ivanov I.", {
+            "surname_ru": "Иванов", "first_name_ru": "И",
+            "surname_en": "Ivanov", "first_name_en": "I",
+        })
+        self.assertEqual(result["first_name_en"], "I")
+
+    def test_unknown_full_counterpart_does_not_become_source_evidence(self):
+        result = self.validate("I. Ivanov", {
+            "surname_ru": "Иванов", "first_name_ru": "И",
+            "surname_en": "Ivanov", "first_name_en": "Ivan",
+        })
+        self.assertEqual(result["first_name_ru"], "И")
+
+    def test_short_foreign_given_name_is_not_an_initial(self):
+        result = self.validate("Li Wang", {
+            "surname_ru": "Ван", "first_name_ru": "Ли",
+            "surname_en": "Wang", "first_name_en": "Li",
+        })
+        self.assertEqual(result["first_name_en"], "Li")
+
+    def test_romanized_short_name_can_be_complete_even_with_a_selected_catalog_record(self):
+        for selected in (None, 0):
+            with self.subTest(selected=selected):
+                result = self.validate("Yu Li", {
+                    "matched_candidate": selected,
+                    "surname_ru": "Ли", "first_name_ru": "Юй",
+                    "surname_en": "Li", "first_name_en": "Yu",
+                }, candidates=[{"surname": "Ли", "name": "Юй", "patronymic": ""}])
+                self.assertEqual(result["first_name_en"], "Yu")
+
+    def test_short_complete_name_can_transcribe_to_one_cyrillic_letter(self):
+        for name_en, name_ru in (("Wu", "У"), ("Oo", "О")):
+            with self.subTest(name=name_en):
+                result = self.validate(f"{name_en} Li", {
+                    "surname_ru": "Ли", "first_name_ru": name_ru,
+                    "surname_en": "Li", "first_name_en": name_en,
+                })
+                self.assertEqual(result["first_name_ru"], name_ru)
+
+    def test_apostrophe_does_not_turn_a_full_name_into_an_initial(self):
+        for spelling in ("D'Arcy", "D’Arcy"):
+            with self.subTest(spelling=spelling):
+                result = self.validate(f"{spelling} McGee", {
+                    "matched_candidate": 0,
+                    "surname_ru": "Макги", "first_name_ru": "Дарси",
+                    "surname_en": "McGee", "first_name_en": spelling,
+                }, candidates=[{"surname": "Макги", "name": "Дарси", "patronymic": ""}])
+                self.assertEqual(result["first_name_en"], spelling)
+
+    def test_apostrophe_prefixed_particle_does_not_become_a_surname_initial(self):
+        result = self.validate("Gerard 't Hooft", {
+            "matched_candidate": 0,
+            "surname_ru": "т Хоофт", "first_name_ru": "Герард",
+            "surname_en": "'t Hooft", "first_name_en": "Gerard",
+        }, candidates=[{"surname": "т Хоофт", "name": "Герард", "patronymic": ""}])
+        self.assertEqual(result["surname_en"], "'t Hooft")
+
+    def test_multiletter_transliterated_initials_are_not_forced_to_expand(self):
+        result = self.validate("Yu. Zh. Ivanov", {
+            "surname_ru": "Иванов", "first_name_ru": "Ю", "second_name_ru": "Ж",
+            "surname_en": "Ivanov", "first_name_en": "Yu", "second_name_en": "Zh",
+        })
+        self.assertEqual(result["first_name_ru"], "Ю")
+
+    def test_compound_given_names_keep_their_full_tokens(self):
+        with self.assertRaisesRegex(ValueError, "first_name_ru must preserve"):
+            self.validate("Pedro Luis Gonzalez", {
+                "surname_ru": "Гонзалез", "first_name_ru": "Педро Л",
+                "surname_en": "Gonzalez", "first_name_en": "Pedro Luis",
+            })
+
+    def test_full_names_in_conflicting_variants_are_not_chosen_by_initial(self):
+        result = self.validate("I. Ivanov", {
+            "surname_ru": "Иванов", "first_name_ru": "И",
+            "surname_en": "Ivanov", "first_name_en": "I",
+        }, variants=["Ivan Ivanov", "Igor Ivanov"])
+        self.assertEqual(result["first_name_en"], "I")
+
 
 class ToCyrillicTest(unittest.TestCase):
     def test_common_romanizations(self):

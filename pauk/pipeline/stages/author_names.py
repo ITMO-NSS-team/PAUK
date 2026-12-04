@@ -23,7 +23,9 @@ name second name" string per language, matching gui/nodes.py's author_label()).
    patronymic invented from a bare initial; _guard_misclassified_second_name
    folds a second_name that does not look like a patronymic back into
    first_name (e.g. Spanish "Pedro Luis González"); _guard_broken_transliteration
-   fixes or drops a *_ru field that is not in Cyrillic. An incomplete reply gets
+   fixes or drops a *_ru field that is not in Cyrillic. A completeness check
+   also rejects shortening a source-backed full part to initials in the other
+   language. An incomplete reply gets
    one corrective retry. A failed call or an invalid second reply falls back to
    reverse transliteration (to_cyrillic) for name_ru only, is marked FAILED and
    is retried on the next run without overwriting an earlier complete split.
@@ -576,7 +578,12 @@ STRICT rules - follow exactly, do not deviate:
 2. If several candidates could plausibly be this person and you cannot tell which, set
    matched_candidate to null. Never guess between namesakes.
 3. Extraction only, never invention of MISSING information:
-   - If a name part is spelled out in full somewhere in the input, extract it in full.
+   - If a name part is spelled out in full somewhere in the input, extract it in full
+     in BOTH languages. A shorter spelling among the variants must not override it.
+     Transcribing a known full name into the other script is not inventing an expansion.
+     For example, Alexey Mihajlovich Kashevnik plus a variant "Кашевник А. М."
+     requires first_name_ru="Алексей" and second_name_ru="Михайлович", not "А"/"М".
+     Likewise a known "Андреевич" requires a full second_name_en, not "A".
    - If a name part appears ONLY as a bare initial (e.g. "I." in "I. Ivanov"), extract
      exactly that: a single letter, WITHOUT a period. Do not expand an initial into a full
      name you are not certain of - not even a "standard" or "common" expansion, and not from
@@ -869,6 +876,59 @@ def _validate_required_name_fields(parsed: dict) -> None:
         raise ValueError(f"invalid required name fields: {details}")
 
 
+def _validate_unshortened_name_parts(person: Person, parsed: dict, candidates: list[dict]) -> None:
+    """Reject abbreviated counterparts of full, source-backed name parts.
+
+    Roles come from the bilingual response or the selected directory record,
+    never from guessing word order or expanding an initial against arbitrary
+    source tokens. A failed check uses the existing semantic retry instead of
+    writing a guessed transliteration into the person's record.
+    """
+    def words(value: str) -> list[str]:
+        return re.findall(r"['’]?[^\W\d_]+(?:['’][^\W\d_]+)*", value, flags=re.UNICODE)
+
+    def abbreviated(value: str | None) -> bool:
+        return not value or any(_is_bare_initial(word) for word in words(value))
+
+    def full_anchor(value: str | None) -> bool:
+        # A Russian initial may need several Latin letters. These ambiguous
+        # short forms prove neither fullness nor truncation: Yu can also be
+        # a complete given name, and Wu/Oo legitimately become one Cyrillic
+        # letter. Exclude them as anchors, not as output values.
+        romanized_initials = {"zh", "kh", "sh", "shch", "sch", "ch", "ts", "yu", "ya", "yo", "ye", "ju", "ja", "iu", "ia"}
+        tokens = words(value or "")
+        return bool(tokens) and not abbreviated(value) and all(
+            len(_fold(word)) > 2 and word.casefold() not in romanized_initials for word in tokens
+        )
+
+    source_tokens = [
+        _fold(word)
+        for name in (person.name_raw, *person.name_variants)
+        if name
+        for word in words(name)
+    ]
+    selected_index = parsed.get("matched_candidate")
+    selected = candidates[selected_index] if selected_index is not None else {}
+    issues = []
+    for part, catalog_key in (("surname", "surname"), ("first_name", "name"), ("second_name", "patronymic")):
+        anchor = selected.get(catalog_key)
+        if not full_anchor(anchor):
+            anchor = next((
+                value for lang in ("ru", "en")
+                if (value := parsed.get(f"{part}_{lang}"))
+                and full_anchor(value)
+                and all(_plausibly_in_source(word, source_tokens) for word in words(value))
+            ), None)
+        if not anchor:
+            continue
+        for lang in ("ru", "en"):
+            field = f"{part}_{lang}"
+            if abbreviated(parsed.get(field)):
+                issues.append(f"{field} must preserve the known full {part} {anchor!r}, not initials or null")
+    if issues:
+        raise ValueError("shortened known name parts: " + "; ".join(issues))
+
+
 def _validate_name_split_response(
     person: Person, parsed: dict, candidates: list[dict]
 ) -> tuple[dict, bool]:
@@ -878,6 +938,7 @@ def _validate_name_split_response(
     normalized = _guard_misclassified_second_name(normalized)
     normalized = _guard_broken_transliteration(normalized)
     _validate_required_name_fields(normalized)
+    _validate_unshortened_name_parts(person, normalized, candidates)
     corrected = (normalized.get("second_name_ru"), normalized.get("second_name_en")) != before_second_names
     return normalized, corrected
 

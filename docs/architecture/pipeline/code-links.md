@@ -36,9 +36,10 @@ occurrence list is replaced.
 ## The regex `GITHUB_URL`
 
 ```python
-_LINE_WRAP = r"(?:-\n[ \t]*|(?<=_)\n[ \t]*)"
+_LINE_BREAK = r"[ \t]*\r?\n[ \t]*"
+_LINE_WRAP = r"(?:-" + _LINE_BREAK + r"|(?<=_)" + _LINE_BREAK + r")"
 _WRAP = _LINE_WRAP + "?"
-_CHAR = r"(?:-(?!\n)|[\w.])"
+_CHAR = r"(?:-(?!" + _LINE_BREAK + r")|[\w.])"
 _SEGMENT = _CHAR + r"+(?:" + _LINE_WRAP + _CHAR + r"+)*"
 GITHUB_URL = re.compile(
     r"(?<![\w.])(?:https?://)?(?:www\.)?github" + _WRAP + r"\.com" + _WRAP + r"/"
@@ -58,7 +59,9 @@ GITHUB_URL = re.compile(
   The atomic owner group avoids retrying shorter prefixes when `/` is absent.
 - **A break after `_` is also recognized**: both the short address and the one
   with the next line's continuation are kept. Other ordinary line breaks are not
-  joined; blank lines and page boundaries are not crossed.
+  joined. LF and CRLF, including horizontal padding around the break, are
+  supported without changing the source text or its offsets; blank lines and
+  page boundaries are not crossed.
 - **A deep path collapses to `owner/repo`** (`_canonical_github_url`):
   `.../org/repo/blob/main/README.md` becomes `.../org/repo`. This matters for
   PDF hyperlinks: unlike regex matches in text (which cannot go beyond two
