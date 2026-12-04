@@ -20,8 +20,9 @@ the copy before trusting it.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 
-from pauk.sources import OpenRouterClient
+from pauk.sources.llm import LlmClient
 from pauk.storage import LlmLogStore, review
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,7 @@ class VersionJudge:
     """
 
     def __init__(self, known: dict[frozenset[str], dict] | None = None,
-                 client: OpenRouterClient | None = None, log: LlmLogStore | None = None,
+                 client: LlmClient | None = None, log: LlmLogStore | None = None,
                  force: bool = False, store=None) -> None:
         self.known = known or {}
         self.client = client
@@ -150,7 +151,11 @@ class VersionJudge:
         if self.client is None:
             return None
         prompt = build_prompt(a, b)
-        result = self.client.chat_json(prompt)
+        diagnostic = self.log.capture_failure(
+            self.client, group="graph", prompt=prompt, context={"record_a": a["id"], "record_b": b["id"]},
+        ) if self.log is not None else nullcontext()
+        with diagnostic:
+            result = self.client.chat_json(prompt)
         self.asked += 1
         verdict, error = None, None
         if result is None:

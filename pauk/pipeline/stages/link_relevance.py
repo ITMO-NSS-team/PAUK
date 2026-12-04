@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.sources.llm import LlmClient, llm_client
+from pauk.sources.llm import LlmClient, llm_client, require_http_credentials
 from pauk.storage import LlmLogStore
 from pauk.urls import deduplicate_repo_urls
 
@@ -217,6 +217,7 @@ class LinkRelevanceStage(EnrichmentStage):
             api_key=self.config.openrouter_api_key,
             openrouter_model=self.config.llm_model,
             proxy_url=self.config.openrouter_proxy_url,
+            **self.config.cloudru_options,
         )
         llm_log = LlmLogStore(self.prepared.db, "llm_logs_link_relevance")
         logger.info(
@@ -251,11 +252,23 @@ class LinkRelevanceStage(EnrichmentStage):
                 )
             ]
             candidates.append((row, pub, pending))
-        try:
-            changed = self._classify(candidates, client, llm_log)
-        finally:
+        if any(pending for _, _, pending in candidates):
+            require_http_credentials(client)
+
+        def save_progress() -> None:
             self.prepared.write_models("publications", publications.values())
             self.prepared.write_models("repo_links", links_by_publication)
+
+        try:
+            changed = self._classify(candidates, client, llm_log)
+        except BaseException:
+            try:
+                save_progress()
+            except Exception as error:
+                logger.error("Could not save link relevance progress after interruption (%s)", type(error).__name__)
+            raise
+        else:
+            save_progress()
         logger.info("link_relevance: done, %d publication(s) processed", changed)
         return {"publications": changed}
 
@@ -269,7 +282,11 @@ class LinkRelevanceStage(EnrichmentStage):
             error = None
             for link in pending:
                 prompt = _build_prompt(pub.title, link.url, link.occurrences)
-                result = client.chat_json(prompt)
+                with llm_log.capture_failure(
+                    client, group=self.prepared.group, prompt=prompt,
+                    context={"publication_id": pub.id, "url": link.url},
+                ):
+                    result = client.chat_json(prompt)
                 llm_error = None
                 if result is None:
                     llm_error = client.last_error if isinstance(client.last_error, str) else "no response"

@@ -8,6 +8,7 @@ from pauk.pipeline.enrich import Enricher, OnStage
 from pauk.pipeline.selectors import PeriodSelector, WorkSelector, WorksFileSelector
 from pauk.settings import Settings
 from pauk.sources import OpenAlexClient
+from pauk.sources.llm import check_providers
 from pauk.storage import PreparedStore, RawStore
 
 
@@ -31,6 +32,9 @@ class PipelineRunner:
         Raises:
             Busy: Another run is already working on this group.
         """
+        check_providers(
+            self.config, stages=("link_relevance", "author_names", "person_resolution"), require_keys=True,
+        )
         with held(self.db, f"group:{self.group}"):
             return self._run(selector, on_stage, source)
 

@@ -43,7 +43,7 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.settings import Settings
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, require_http_credentials, resume_clis
 from pauk.storage import LlmLogStore
 
 logger = logging.getLogger(__name__)
@@ -133,6 +133,9 @@ class ResolutionModels:
         self._local = threading.local()
         client = self._client()
         self.model = client.model
+        self.cache_identity = getattr(client, "cache_identity", None)
+        if not isinstance(self.cache_identity, str):
+            self.cache_identity = None
         self._unavailable = client.unavailable_reason()
         self._cache = db[CACHE_COLLECTION]
         self._log = LlmLogStore(db, LOG_COLLECTION)
@@ -186,6 +189,7 @@ class ResolutionModels:
                 api_key=self.config.openrouter_api_key,
                 openrouter_model=self.config.person_resolution_model,
                 proxy_url=self.config.openrouter_proxy_url,
+                **self.config.cloudru_options,
             )
             self._local.client = client
         return client
@@ -194,6 +198,7 @@ class ResolutionModels:
         raw = json.dumps(
             {
                 "model": self.model,
+                **({"provider_identity": self.cache_identity} if self.cache_identity else {}),
                 "stage": request.stage,
                 "system": request.system_prompt,
                 "payload": cache_payload(request.stage, request.payload),
@@ -242,11 +247,16 @@ class ResolutionModels:
         error = None
         verdict = None
         for _attempt in range(2):
-            parsed = client.chat_json(
-                json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
-                system_prompt=request.system_prompt,
-                max_tokens=request.max_tokens,
-            )
+            with self._log.capture_failure(
+                client, group=self.group,
+                prompt=json.dumps({"system": request.system_prompt, "input": request.payload}, ensure_ascii=False),
+                context={"pair_id": request.pair_id, "stage": request.stage},
+            ):
+                parsed = client.chat_json(
+                    json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
+                    system_prompt=request.system_prompt,
+                    max_tokens=request.max_tokens,
+                )
             if parsed is None:
                 error = client.last_error or "no response"
                 continue
@@ -276,11 +286,16 @@ class ResolutionModels:
 
     def _ask_batch(self, client: LlmClient, batch: list[_Request], batch_id: str) -> dict | None:
         payload = batch_payload([request.payload for request in batch])
-        parsed = client.chat_json(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            system_prompt=BATCH_SYSTEM_PROMPT,
-            max_tokens=sum(request.max_tokens for request in batch),
-        )
+        with self._log.capture_failure(
+            client, group=self.group,
+            prompt=json.dumps({"system": BATCH_SYSTEM_PROMPT, "input": payload}, ensure_ascii=False),
+            context={"stage": BATCH_STAGE, "batch_id": batch_id, "pair_ids": [request.pair_id for request in batch]},
+        ):
+            parsed = client.chat_json(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                system_prompt=BATCH_SYSTEM_PROMPT,
+                max_tokens=sum(request.max_tokens for request in batch),
+            )
         self._log.record(
             group=self.group,
             model=self.model,
@@ -381,7 +396,10 @@ class ResolutionModels:
             }
         results: list[_Result] = []
         if self._unavailable:
-            results = [self._hit(request, batch_size) or self._invoke(request) for request in requests]
+            hits = [self._hit(request, batch_size) for request in requests]
+            if any(hit is None for hit in hits):
+                require_http_credentials(self._client())
+            results = [hit or self._invoke(request) for request, hit in zip(requests, hits, strict=True)]
         else:
             results, jobs = self._jobs(requests, batch_size)
             try:

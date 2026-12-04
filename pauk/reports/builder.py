@@ -1,7 +1,7 @@
 """`pauk reports build`: OSA reports on every repository of a graph snapshot.
 
 Reports use the same graph snapshot as `pauk gui build` and an LLM via
-OpenRouter, optionally through a configured proxy.
+the configured HTTP provider.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from tqdm import tqdm
 from pauk.cache.graph_snapshot import read_snapshot
 from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
-from pauk.sources.llm import OpenRouterClient
+from pauk.sources.llm import CloudRuClient, OpenRouterClient, llm_client
 from pauk.storage import AtomicWriter
 
 from .osa import OsaRunner
@@ -78,14 +78,14 @@ class ReportsBuilder:
         """Stores the config; nothing is checked or run until `build()`.
 
         Args:
-            config: Project settings, in particular `openrouter_api_key`,
-                `reports_model`, `openrouter_proxy_url` and `osa_dir`.
+            config: Provider credentials, model selection and `osa_dir`.
             settings: OSA version, context window and the reports folder.
         """
         self.config = config
         self.settings = settings
-        self.llm = OpenRouterClient(
-            config.request_timeout, config.openrouter_api_key, config.reports_model, config.openrouter_proxy_url
+        self.llm = llm_client(
+            config.provider_for("reports"), timeout=config.request_timeout, api_key=config.openrouter_api_key,
+            openrouter_model=config.reports_model, proxy_url=config.openrouter_proxy_url, **config.cloudru_options,
         )
 
     def build(
@@ -109,12 +109,12 @@ class ReportsBuilder:
 
         Returns:
             Counts of generated, skipped (already there) and failed reports,
-            of third-party repositories left out, plus the dollars OpenRouter
-            charged for the run (None if it could not be read).
+            of third-party repositories left out, plus USD spending for OpenRouter
+            (None for Cloud.ru or if it could not be read).
 
         Raises:
             ValueError: an id is not in the snapshot, or the key is not set.
-            RuntimeError: uvx is missing, or OpenRouter is unreachable with the key.
+            RuntimeError: uvx is missing, the model is unavailable or the API is unreachable.
         """
         out_dir = out_dir or self.settings.out_dir or self.config.gui_dir / "private" / "reports"
         graph = read_snapshot(snapshot)
@@ -142,7 +142,7 @@ class ReportsBuilder:
             "skipped": len(selected) * len(self.settings.languages) - len(jobs),
             "failed": failed,
             "third_party": len(third_party),
-            "spent_usd": 0.0 if spent_before is None else self._spent_since(spent_before),
+            "spent_usd": 0.0 if not jobs else (None if spent_before is None else self._spent_since(spent_before)),
         }
 
     def _run_all(
@@ -150,8 +150,9 @@ class ReportsBuilder:
     ) -> tuple[int, int]:
         """Runs OSA for every `(key, lang)` job in parallel; returns (generated, failed)."""
         runner = OsaRunner(
-            self.llm.api_key, self.config.osa_dir, self.config.openrouter_proxy_url, self.settings,
-            model=self.llm.model,
+            self.llm.api_key, self.config.osa_dir,
+            self.config.openrouter_proxy_url if isinstance(self.llm, OpenRouterClient) else "", self.settings,
+            model=self.llm.model, base_url=self.llm.base_url,
         )
         generated = failed = 0
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -175,20 +176,27 @@ class ReportsBuilder:
                 raise
         return generated, failed
 
-    def _preflight(self) -> float:
+    def _preflight(self) -> float | None:
         """Checks what OSA would otherwise fail on slowly; returns the key's spend so far.
 
         Without a working key OSA does not fail, it retries through its
         fallback models for minutes; a wrong network (the lab VPN) looks the same.
         """
-        if not self.llm.api_key:
-            raise ValueError("OPENROUTER_API_KEY is not set in .env")
+        if not isinstance(self.llm, (OpenRouterClient, CloudRuClient)):
+            raise ValueError("OSA reports require an HTTP provider: cloudru or openrouter")
+        if reason := self.llm.unavailable_reason():
+            raise ValueError(reason)
         if shutil.which("uvx") is None:
             raise RuntimeError("uvx not found: OSA runs through uv, install it first")
         try:
-            return self.llm.usage()
+            if isinstance(self.llm, OpenRouterClient):
+                return self.llm.usage()
+            payload = self.llm.get_json(f"{self.llm.base_url}/models")
+            if self.llm.model not in {row.get("id") for row in payload.get("data", []) if isinstance(row, dict)}:
+                raise RuntimeError(f"Cloud.ru model is unavailable: {self.llm.model}")
+            return None
         except HttpRequestError as error:
-            raise RuntimeError(f"OpenRouter is not reachable with this key: {error}") from None
+            raise RuntimeError(f"{self.llm.provider} is not reachable with this key: {error}") from None
 
     def _spent_since(self, before: float) -> float | None:
         """Dollars spent since `before`; None rather than losing the summary after hours of work."""

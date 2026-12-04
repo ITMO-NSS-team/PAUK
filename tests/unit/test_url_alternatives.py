@@ -98,6 +98,50 @@ class UrlAlternativesTest(unittest.TestCase):
         found = self.collect("github.com/org/my-\nrepo", "github.com/org/myrepo")
         self.assertEqual(list(found), ["https://github.com/org/myrepo"])
 
+    def test_reference_wrap_preserves_the_hyphenated_repository_and_alternative(self):
+        raw = "https://github.com/sshra/database-\nrussian-morphology"
+        text = f"[9] Korol Y. Russian morphology SQL dump. 2017. URL: {raw} (accessed 2025)."
+        found = self.collect(text)
+        self.assertEqual(set(found), {
+            "https://github.com/sshra/database-russian-morphology",
+            "https://github.com/sshra/databaserussian-morphology",
+        })
+        for link in self.links(found):
+            self.assertTrue(link.url_ambiguous)
+            occurrence = link.occurrences[0]
+            self.assertEqual(occurrence.raw_url, raw)
+            self.assertEqual(text[occurrence.text_start:occurrence.text_end], raw)
+            self.assertEqual(set(occurrence.candidate_urls), set(found))
+
+    def test_wrapped_urls_accept_crlf_and_horizontal_padding_without_changing_offsets(self):
+        for newline in ("\n", "\r\n", " \n  ", "\t\r\n\t"):
+            for body, expected in (
+                ("org/my-" + newline + "repo", {"org/myrepo", "org/my-repo"}),
+                ("my-" + newline + "org/repo", {"myorg/repo", "my-org/repo"}),
+                ("org/my_" + newline + "repo", {"org/my_", "org/my_repo"}),
+            ):
+                with self.subTest(newline=newline, body=body):
+                    raw = "github.com/" + body
+                    text = "Available at " + raw + " for reproducibility."
+                    found = self.collect(text)
+                    self.assertEqual(set(found), {"https://github.com/" + path for path in expected})
+                    for link in self.links(found):
+                        self.assertTrue(link.url_ambiguous)
+                        occurrence = link.occurrences[0]
+                        self.assertEqual(occurrence.raw_url, raw)
+                        self.assertEqual(text[occurrence.text_start:occurrence.text_end], raw)
+
+    def test_padded_crlf_can_be_resolved_by_continuous_spelling(self):
+        found = self.collect("github.com/org/my- \r\n\trepo", "github.com/org/my-repo")
+        self.assertEqual(list(found), ["https://github.com/org/my-repo"])
+        self.assertFalse(self.links(found)[0].url_ambiguous)
+
+    def test_padded_crlf_does_not_cross_blank_lines(self):
+        for boundary in ("\r\n\r\n", " \r\n \t\r\n", "\n \t\n"):
+            with self.subTest(boundary=boundary):
+                found = self.collect(self.SHORT + boundary + "public")
+                self.assertEqual(list(found), [self.SHORT])
+
     def test_confirmation_compares_owner_and_repo_not_scheme_or_case(self):
         found = self.collect("github.com/org/my-\nrepo", "http://www.github.com/ORG/MY-REPO")
         self.assertNotIn("https://github.com/org/myrepo", found)

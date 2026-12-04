@@ -568,12 +568,12 @@ class LlmProviderTest(unittest.TestCase):
         with patch("pauk.sources.llm.shutil.which", return_value=None):
             check_providers(config)
 
-    def test_a_stage_setting_wins_and_dedup_switches_only_by_its_own(self):
+    def test_a_stage_setting_wins_and_dedup_inherits_the_default(self):
         config = Settings(llm_provider="claude", author_names_provider="openrouter", person_resolution_provider="")
 
         self.assertEqual(config.provider_for("author_names"), "openrouter")
         self.assertEqual(config.provider_for("link_relevance"), f"claude:{config.claude_cli_model}")
-        self.assertEqual(config.provider_for("person_resolution"), "openrouter")
+        self.assertEqual(config.provider_for("person_resolution"), f"claude:{config.claude_cli_model}")
 
     def test_a_bare_cli_name_takes_its_model_from_the_settings(self):
         config = Settings(

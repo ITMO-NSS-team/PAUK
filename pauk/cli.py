@@ -21,7 +21,14 @@ from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.settings import settings
 from pauk.sources import OpenAlexClient
-from pauk.sources.llm import CliUnusableError, SubscriptionLimitError, check_providers
+from pauk.sources.llm import (
+    CliUnusableError,
+    LlmConfigurationError,
+    SubscriptionLimitError,
+    check_providers,
+    kill_running_clis,
+    resume_clis,
+)
 from pauk.storage import PreparedStore, RawStore, ensure_indexes, get_mongo_client
 from pauk.storage.naming import group_name, validate_group
 
@@ -191,7 +198,7 @@ def _add_reports_parsers(sub: argparse._SubParsersAction) -> None:
 
     p = sub.add_parser("reports")
     reports_sub = p.add_subparsers(dest="reports_command", required=True)
-    p = reports_sub.add_parser("build", help="generate the missing OSA reports (needs OpenRouter, not the lab VPN)")
+    p = reports_sub.add_parser("build", help="generate the missing OSA reports (uses the configured HTTP LLM provider)")
     p.add_argument("keys", nargs="*", help="repository ids to limit the run to (default: every repository)")
     p.add_argument("--cache", type=Path, help="snapshot file (default: newest in cache_dir)")
     p.add_argument("--force", action="store_true", help="regenerate reports that already exist")
@@ -392,14 +399,42 @@ def _interrupt_on_termination() -> None:
             signal.signal(received, interrupt)
 
 
+def _uses_llm(args) -> bool:
+    """Include version judgments, but leave offline version linking unchanged."""
+    return args.command in _LLM_COMMANDS or (
+        args.command == "versions" and args.versions_command == "link" and args.llm
+    )
+
+
+def _requested_llm_stages(args) -> tuple[str, ...]:
+    stages = ("link_relevance", "author_names", "person_resolution")
+    if args.command == "run":
+        return stages
+    if args.command == "dedup":
+        return ("person_resolution",)
+    if args.command == "enrich":
+        if args.stage == "all":
+            return stages
+        stage = "person_resolution" if args.stage == "dedup" else args.stage
+        return (stage,) if stage in stages else ()
+    return ("versions",)
+
+
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
     configure_logging(args.verbose)
-    if args.command in _LLM_COMMANDS:
+    if _uses_llm(args):
         _interrupt_on_termination()
     try:
         _dispatch(args, parser)
+    except KeyboardInterrupt:
+        if _uses_llm(args):
+            kill_running_clis()
+            resume_clis()
+        raise
+    except LlmConfigurationError as error:
+        raise SystemExit(str(error)) from None
     except Busy as error:
         # Something else holds the graph or the group. Waiting is the
         # answer, and a stack trace does not say so.
@@ -411,9 +446,9 @@ def main() -> None:
 
 
 def _dispatch(args, parser: argparse.ArgumentParser) -> None:
-    if args.command in _LLM_COMMANDS:
+    if _uses_llm(args):
         try:
-            check_providers(settings)
+            check_providers(settings, stages=_requested_llm_stages(args), require_keys=True)
         except ValueError as error:
             parser.error(str(error))
     if args.command == "run":
