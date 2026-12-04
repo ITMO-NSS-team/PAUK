@@ -43,7 +43,7 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.settings import Settings
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, require_http_credentials, resume_clis
 from pauk.storage import LlmLogStore
 
 logger = logging.getLogger(__name__)
@@ -386,7 +386,10 @@ class ResolutionModels:
             }
         results: list[_Result] = []
         if self._unavailable:
-            results = [self._hit(request, batch_size) or self._invoke(request) for request in requests]
+            hits = [self._hit(request, batch_size) for request in requests]
+            if any(hit is None for hit in hits):
+                require_http_credentials(self._client())
+            results = [hit or self._invoke(request) for request, hit in zip(requests, hits, strict=True)]
         else:
             results, jobs = self._jobs(requests, batch_size)
             try:

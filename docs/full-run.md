@@ -66,10 +66,14 @@ versions and `~/.codex/config.toml` is ignored). `claude:sonnet` or
 full run yet. There
 is no Gemini option: since June 2026 Gemini CLI serves no individual Google
 accounts, and Antigravity's terms do not support calling `agy` from third-party
-applications on consumer plans. Gemini models are available through OpenRouter. `run`, `enrich` and `dedup` check the pipeline and version provider
-settings at start, so a typo or a CLI missing from `PATH` stops the command
-before any stage runs, even if the stage that needs it is not the one being
-run. Whether the CLI is signed in is not checked at start.
+applications on consumer plans. Gemini models are available through OpenRouter.
+`run`, `enrich`, `dedup` and `versions link --llm` check the providers needed
+by the selected stages before work starts: malformed selectors, missing HTTP
+keys and CLIs missing from `PATH` stop the command. HTTP 401/403 also stop
+processing rather than producing failed records or manual-review entries.
+Deterministic stages and version linking without `--llm` need no LLM key.
+Whether a subscription CLI is signed in is not checked at start. Interrupting
+an LLM command terminates its subscription CLI children.
 
 This mode is for local runs by the owner of the subscription, on their own
 machine. Do not sign in to a subscription on a shared server or share its

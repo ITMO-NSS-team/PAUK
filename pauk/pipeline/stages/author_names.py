@@ -54,7 +54,7 @@ from pathlib import Path
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, require_http_credentials, resume_clis
 from pauk.storage import LlmLogStore
 
 from .base import EnrichmentStage
@@ -975,6 +975,7 @@ class AuthorNamesStage(EnrichmentStage):
                     proxy_url=self.config.openrouter_proxy_url,
                     **self.config.cloudru_options,
                 )
+            require_http_credentials(local.client)
             return local.client
 
         def ask(person: Person) -> tuple[Person, dict | None, bool, str | None]:

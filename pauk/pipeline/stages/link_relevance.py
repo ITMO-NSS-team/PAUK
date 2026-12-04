@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.sources.llm import LlmClient, llm_client
+from pauk.sources.llm import LlmClient, llm_client, require_http_credentials
 from pauk.storage import LlmLogStore
 from pauk.urls import deduplicate_repo_urls
 
@@ -252,6 +252,8 @@ class LinkRelevanceStage(EnrichmentStage):
                 )
             ]
             candidates.append((row, pub, pending))
+        if any(pending for _, _, pending in candidates):
+            require_http_credentials(client)
         try:
             changed = self._classify(candidates, client, llm_log)
         finally:

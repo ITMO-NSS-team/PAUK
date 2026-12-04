@@ -141,7 +141,7 @@ class ChatCompletionsClient(HttpClient):
 
     def unavailable_reason(self) -> str | None:
         """Why no call can be made, or None."""
-        return None if self.api_key else f"{self.key_setting} not set"
+        return None if self.api_key.strip() else f"{self.key_setting} not set"
 
     def chat_json(
         self,
@@ -163,7 +163,7 @@ class ChatCompletionsClient(HttpClient):
         self.last_usage = None
         self.last_response = None
         self.last_error = None
-        if not self.api_key:
+        if self.unavailable_reason():
             self.last_error = self.unavailable_reason()
             _warn.warning("no-key", "%s: %s, skipping request", self.provider, self.last_error)
             return None
@@ -224,6 +224,10 @@ class ChatCompletionsClient(HttpClient):
             response.raise_for_status()
         except requests.HTTPError:
             self.last_error = f"HTTP {response.status_code}"
+            if response.status_code in (401, 403):
+                raise LlmConfigurationError(
+                    f"{self.provider}: HTTP {response.status_code}; check {self.key_setting} and model access"
+                ) from None
             _warn.warning("http", f"{self.provider}: request to %s failed with HTTP %s", self.model, response.status_code)
             return None
         if not isinstance(payload, dict):
@@ -307,6 +311,16 @@ class LlmClient(Protocol):
     def chat_json(
         self, prompt: str, *, system_prompt: str | None = None, max_tokens: int | None = None
     ) -> dict | None: ...
+
+
+class LlmConfigurationError(ValueError):
+    """The selected HTTP provider cannot run with the supplied credentials."""
+
+
+def require_http_credentials(client: LlmClient) -> None:
+    """Reject missing HTTP credentials; subscription clients use their own availability checks."""
+    if isinstance(client, ChatCompletionsClient) and (reason := client.unavailable_reason()):
+        raise LlmConfigurationError(reason)
 
 
 class SubscriptionLimitError(RuntimeError):
@@ -713,19 +727,30 @@ def parse_provider(provider: str) -> tuple[str, str]:
     return name, model
 
 
-def check_providers(config: Settings) -> None:
-    """Check every LLM stage's provider, so that a typo or a missing CLI stops a run at its start, not hours in.
+def check_providers(
+    config: Settings, *, stages: tuple[str, ...] = LLM_STAGES, require_keys: bool = False,
+) -> None:
+    """Check selected stages before work starts; optionally require their HTTP credentials.
 
     Raises:
         ValueError: a stage's provider setting does not parse (see parse_provider), or its CLI is not on PATH.
     """
-    for stage in LLM_STAGES:
+    providers = []
+    for stage in stages:
+        if stage == "person_resolution" and not config.person_resolution_enabled:
+            continue
         try:
             name, _ = parse_provider(config.provider_for(stage))
         except ValueError as exc:
             raise ValueError(f"{stage}: {exc}") from None
         if name in _CLIS and not shutil.which(_CLIS[name].executable):
             raise ValueError(f"{stage}: {_CLIS[name].executable} CLI not found")
+        providers.append((stage, name))
+    if require_keys:
+        for stage, name in providers:
+            key_setting = {"cloudru": "cloudru_api_key", "openrouter": "openrouter_api_key"}.get(name)
+            if key_setting and not getattr(config, key_setting).strip():
+                raise LlmConfigurationError(f"{stage}: {key_setting.upper()} not set")
 
 
 def llm_client(

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -307,6 +308,7 @@ class VersionLinkTest(unittest.TestCase):
         self.assertEqual(versions(self.graph), {})
 
     def test_the_llm_is_asked_before_the_graph_is_held(self):
+        self.config = replace(self.config, cloudru_api_key="test-key")
         pub(self.graph, "W1", "Robust output feedback MPC: an interval observer approach",
             doi="10.1/a", journal="Automatica", venue_type="journal", day="2020-12-01")
         pub(self.graph, "W2", "Robust output feedback MPC for LPV systems using interval observers",

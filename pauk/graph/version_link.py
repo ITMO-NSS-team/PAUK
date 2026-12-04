@@ -27,7 +27,7 @@ from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.pipeline.stages.dedup import _publication_rank_key
 from pauk.settings import Settings
-from pauk.sources.llm import llm_client
+from pauk.sources.llm import check_providers, kill_running_clis, llm_client, resume_clis
 from pauk.storage import LlmLogStore, review
 from pauk.storage.atomic import AtomicWriter
 
@@ -128,6 +128,7 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
     Returns:
         (calls made, calls that gave no verdict).
     """
+    check_providers(config, stages=("versions",), require_keys=True)
     client = audited_client(config, mongo_db)
     try:
         judge = VersionJudge(
@@ -141,7 +142,11 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
         )
         find_version_candidates(client, judge, client.fetch_publications_for_dedup())
         return judge.asked, judge.failed
+    except BaseException:
+        kill_running_clis()
+        raise
     finally:
+        resume_clis()
         client.close()
 
 

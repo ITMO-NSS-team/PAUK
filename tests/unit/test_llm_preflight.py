@@ -1,0 +1,338 @@
+import io
+import unittest
+from contextlib import redirect_stderr
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import mongomock
+import requests
+
+from pauk import cli
+from pauk.graph.person_resolution import PairEvidence
+from pauk.models import CodeLink, Person, Publication, RepoLink
+from pauk.pipeline.person_resolution import ResolutionModels
+from pauk.pipeline.runner import PipelineRunner
+from pauk.pipeline.selectors import WorkSelector
+from pauk.pipeline.stages.author_names import AuthorNamesStage
+from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
+from pauk.settings import Settings
+from pauk.sources.llm import CloudRuClient, LlmConfigurationError, check_providers
+from pauk.storage import PreparedStore, RawStore
+
+
+def configured(**changes):
+    settings = Settings(
+        llm_provider="cloudru",
+        cloudru_api_key="",
+        openrouter_api_key="",
+        link_relevance_provider="",
+        author_names_provider="",
+        person_resolution_provider="",
+        versions_provider="",
+        reports_provider="",
+        person_resolution_enabled=True,
+    )
+    return replace(settings, **changes)
+
+
+class ProviderSelectionTest(unittest.TestCase):
+    def test_whitespace_stage_override_inherits_cloud_instead_of_openrouter(self):
+        for stage in ("author_names", "link_relevance", "person_resolution", "versions", "reports"):
+            with self.subTest(stage=stage):
+                settings = configured(**{f"{stage}_provider": " \t "})
+                self.assertEqual(settings.provider_for(stage), "cloudru")
+
+    def test_empty_or_whitespace_global_setting_uses_cloud_default(self):
+        for provider in ("", " ", "\t\n"):
+            with self.subTest(provider=repr(provider)):
+                self.assertEqual(configured(llm_provider=provider).provider_for("person_resolution"), "cloudru")
+
+    def test_explicit_provider_is_trimmed_without_changing_model(self):
+        settings = configured(versions_provider="  cloudru:GigaChat/custom  ", reports_provider=" openrouter ")
+        self.assertEqual(settings.provider_for("versions"), "cloudru:GigaChat/custom")
+        self.assertEqual(settings.provider_for("reports"), "openrouter")
+
+
+class CredentialPreflightTest(unittest.TestCase):
+    def test_missing_or_whitespace_cloud_key_is_rejected(self):
+        for key in ("", " \t"):
+            with self.subTest(key_present=bool(key)), self.assertRaisesRegex(ValueError, "CLOUDRU_API_KEY"):
+                check_providers(configured(cloudru_api_key=key), stages=("author_names",), require_keys=True)
+
+    def test_openrouter_cannot_use_the_cloud_key(self):
+        settings = configured(llm_provider="openrouter", cloudru_api_key="cloud-test", openrouter_api_key="  ")
+        with self.assertRaisesRegex(ValueError, "OPENROUTER_API_KEY"):
+            check_providers(settings, stages=("link_relevance",), require_keys=True)
+
+    def test_selected_http_provider_needs_only_its_own_key(self):
+        for settings in (
+            configured(cloudru_api_key="cloud-test"),
+            configured(llm_provider="openrouter", openrouter_api_key="or-test"),
+        ):
+            with self.subTest(provider=settings.llm_provider), patch("requests.sessions.Session.request") as request:
+                check_providers(settings, require_keys=True)
+                request.assert_not_called()
+
+    def test_unselected_stage_does_not_require_its_key(self):
+        settings = configured(cloudru_api_key="cloud-test", versions_provider="openrouter")
+        check_providers(settings, stages=("link_relevance", "author_names"), require_keys=True)
+        with self.assertRaisesRegex(ValueError, "OPENROUTER_API_KEY"):
+            check_providers(settings, stages=("versions",), require_keys=True)
+
+    def test_disabled_person_resolution_does_not_require_its_http_key(self):
+        settings = configured(person_resolution_enabled=False, person_resolution_provider="openrouter")
+        check_providers(settings, stages=("person_resolution",), require_keys=True)
+
+    def test_disabled_person_resolution_does_not_require_its_cli(self):
+        settings = configured(person_resolution_enabled=False, person_resolution_provider="codex:test")
+        with patch("pauk.sources.llm.shutil.which", return_value=None):
+            check_providers(settings, stages=("person_resolution",), require_keys=True)
+
+    def test_syntax_only_preflight_preserves_offline_use(self):
+        check_providers(configured())
+        with self.assertRaises(ValueError):
+            check_providers(configured(author_names_provider="misspelled"))
+
+    def test_cli_preflight_requires_no_http_key(self):
+        with patch("pauk.sources.llm.shutil.which", return_value="/bin/claude"):
+            check_providers(configured(llm_provider="claude:test"), stages=("author_names",), require_keys=True)
+
+
+class FullCollectionPreflightTest(unittest.TestCase):
+    def test_missing_key_stops_before_lock_collection_or_database_mutation(self):
+        db = mongomock.MongoClient().pauk_test
+        db.persons.insert_one({"_id": "P1", "name": "Existing person", "processing": {"author_names": "completed"}})
+        db.raw.insert_one({"_id": "R1", "payload": {"title": "Existing work"}})
+        before = {name: list(db[name].find()) for name in db.list_collection_names()}
+        runner = PipelineRunner(configured(), "new-run", db)
+        with (
+            patch("pauk.pipeline.runner.held") as held,
+            patch.object(runner, "_run") as collect,
+            self.assertRaisesRegex(ValueError, "CLOUDRU_API_KEY"),
+        ):
+            runner.run(WorkSelector("W1"))
+        held.assert_not_called()
+        collect.assert_not_called()
+        after = {name: list(db[name].find()) for name in db.list_collection_names()}
+        self.assertEqual(after, before)
+
+    def test_collection_does_not_validate_unrelated_versions_override(self):
+        settings = configured(cloudru_api_key="cloud-test", versions_provider="openrouter")
+        runner = PipelineRunner(settings, "new-run", mongomock.MongoClient().pauk_test)
+        with (
+            patch("pauk.pipeline.runner.held"),
+            patch.object(runner, "_run", return_value={"raw_works": 1}) as collect,
+        ):
+            self.assertEqual(runner.run(WorkSelector("W1")), {"raw_works": 1})
+        collect.assert_called_once()
+
+
+class VersionCommandPreflightTest(unittest.TestCase):
+    def test_preflight_validates_only_stages_the_command_will_use(self):
+        cases = (
+            (["run", "--work", "W1"], ("link_relevance", "author_names", "person_resolution")),
+            (["enrich", "author_names", "--group", "sample"], ("author_names",)),
+            (["enrich", "dedup", "--group", "sample"], ("person_resolution",)),
+            (["enrich", "crossref", "--group", "sample"], ()),
+            (["dedup", "graph"], ("person_resolution",)),
+            (["versions", "link", "--llm"], ("versions",)),
+        )
+        parser = cli._build_parser()
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(cli._requested_llm_stages(parser.parse_args(arguments)), expected)
+
+    def test_only_llm_version_mode_is_an_llm_command(self):
+        for command in ("run", "enrich", "dedup"):
+            with self.subTest(command=command):
+                self.assertTrue(cli._uses_llm(SimpleNamespace(command=command)))
+        self.assertTrue(cli._uses_llm(SimpleNamespace(command="versions", versions_command="link", llm=True)))
+        self.assertFalse(cli._uses_llm(SimpleNamespace(command="versions", versions_command="link", llm=False)))
+        self.assertFalse(cli._uses_llm(SimpleNamespace(command="versions", versions_command="report")))
+        self.assertFalse(cli._uses_llm(SimpleNamespace(command="collect")))
+
+    def test_versions_llm_validates_only_its_provider_before_work(self):
+        settings = configured(versions_provider="openrouter", openrouter_api_key="or-test")
+        args = cli._build_parser().parse_args(["versions", "link", "--llm"])
+        with (
+            patch.object(cli, "settings", settings),
+            patch.object(cli, "check_providers", wraps=check_providers) as check,
+            patch.object(cli, "_cmd_versions") as run,
+        ):
+            cli._dispatch(args, cli._build_parser())
+        check.assert_called_once_with(settings, stages=("versions",), require_keys=True)
+        run.assert_called_once_with(args)
+
+    def test_versions_without_llm_stays_offline_with_unusable_provider(self):
+        settings = configured(versions_provider="misspelled")
+        for command in (["versions", "link"], ["versions", "report"]):
+            with self.subTest(command=command):
+                parser = cli._build_parser()
+                args = parser.parse_args(command)
+                with (
+                    patch.object(cli, "settings", settings),
+                    patch.object(cli, "check_providers") as check,
+                    patch.object(cli, "_cmd_versions") as run,
+                ):
+                    cli._dispatch(args, parser)
+                check.assert_not_called()
+                run.assert_called_once_with(args)
+
+    def test_missing_versions_key_fails_before_graph_or_database_work(self):
+        parser = cli._build_parser()
+        args = parser.parse_args(["versions", "link", "--llm"])
+        with (
+            patch.object(cli, "settings", configured()),
+            patch.object(cli, "_cmd_versions") as run,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            cli._dispatch(args, parser)
+        self.assertEqual(error.exception.code, 2)
+        run.assert_not_called()
+
+    def test_versions_llm_installs_termination_handler(self):
+        for arguments, expected in ((["versions", "link", "--llm"], 1), (["versions", "link"], 0)):
+            with (
+                self.subTest(arguments=arguments),
+                patch("sys.argv", ["pauk", *arguments]),
+                patch.object(cli, "configure_logging"),
+                patch.object(cli, "_dispatch"),
+                patch.object(cli, "_interrupt_on_termination") as hook,
+            ):
+                cli.main()
+            self.assertEqual(hook.call_count, expected)
+
+    def test_interrupt_stops_subscription_children_and_resets_stop_flag(self):
+        calls = []
+        with (
+            patch("sys.argv", ["pauk", "versions", "link", "--llm"]),
+            patch.object(cli, "configure_logging"),
+            patch.object(cli, "_interrupt_on_termination"),
+            patch.object(cli, "_dispatch", side_effect=KeyboardInterrupt),
+            patch.object(cli, "kill_running_clis", side_effect=lambda: calls.append("kill")),
+            patch.object(cli, "resume_clis", side_effect=lambda: calls.append("resume")),
+            self.assertRaises((KeyboardInterrupt, SystemExit)),
+        ):
+            cli.main()
+        self.assertEqual(calls, ["kill", "resume"])
+
+
+class DirectStageCredentialTest(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient().pauk_test
+        self.prepared = PreparedStore(self.db, "sample")
+        self.raw = RawStore(self.db, "sample")
+
+    def snapshot(self):
+        return {name: list(self.db[name].find()) for name in self.db.list_collection_names()}
+
+    def test_links_missing_key_leaves_pending_rows_untouched(self):
+        self.prepared.write_models("publications", [Publication(id="W1", title="Existing work")])
+        self.prepared.write_models(
+            "repo_links",
+            [
+                RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/lab/repo")]),
+            ],
+        )
+        before = self.snapshot()
+        with patch("requests.sessions.Session.request") as request, self.assertRaises(LlmConfigurationError):
+            LinkRelevanceStage(self.prepared, self.raw, config=configured()).run()
+        self.assertEqual(self.snapshot(), before)
+        request.assert_not_called()
+
+    def test_links_without_pending_work_do_not_require_a_key(self):
+        self.prepared.write_models("publications", [Publication(id="W1", title="Existing work")])
+        with patch("requests.sessions.Session.request") as request:
+            self.assertEqual(
+                LinkRelevanceStage(self.prepared, self.raw, config=configured()).run(), {"publications": 0}
+            )
+        request.assert_not_called()
+
+    def test_links_authentication_failure_does_not_create_a_failed_verdict(self):
+        self.prepared.write_models("publications", [Publication(id="W1", title="Existing work")])
+        self.prepared.write_models(
+            "repo_links",
+            [
+                RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/lab/repo")]),
+            ],
+        )
+        before_publications = list(self.prepared.read_models("publications", Publication))
+        before_links = list(self.prepared.read_models("repo_links", RepoLink))
+        with (
+            patch.object(CloudRuClient, "chat_json", side_effect=LlmConfigurationError("HTTP 401")) as request,
+            self.assertRaisesRegex(LlmConfigurationError, "401"),
+        ):
+            LinkRelevanceStage(self.prepared, self.raw, config=configured(cloudru_api_key="invalid-test")).run()
+        self.assertEqual(list(self.prepared.read_models("publications", Publication)), before_publications)
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), before_links)
+        request.assert_called_once()
+
+    def test_author_names_missing_key_preserves_people_and_processing_status(self):
+        with TemporaryDirectory() as directory:
+            settings = configured(data_dir=Path(directory), author_names_concurrency=1)
+            settings.static_dir.mkdir(parents=True)
+            (settings.static_dir / "russian_names.csv").write_text(
+                "name_ru,surname,name,patronymic,degree\n", encoding="utf-8"
+            )
+            self.prepared.write_models(
+                "persons", [Person(id="A1", openalex_id="A1", name_raw="Ivan Petrov", is_itmo=False)]
+            )
+            before = self.snapshot()
+            with patch("requests.sessions.Session.request") as request, self.assertRaises(LlmConfigurationError):
+                AuthorNamesStage(self.prepared, self.raw, config=settings).run()
+            self.assertEqual(self.snapshot(), before)
+            request.assert_not_called()
+
+    def test_dedup_without_key_rejects_uncached_work_without_creating_review_or_error_logs(self):
+        resolver = ResolutionModels(configured(), self.db, "sample")
+        evidence = PairEvidence(person_a="A1", name_a="Ivan Petrov", person_b="A2", name_b="I. Petrov")
+        before = self.snapshot()
+        with patch("requests.sessions.Session.request") as request, self.assertRaises(LlmConfigurationError):
+            resolver.first_many([(1, evidence)])
+        self.assertEqual(self.snapshot(), before)
+        request.assert_not_called()
+
+    def test_dedup_cached_verdict_remains_usable_without_key(self):
+        evidence = PairEvidence(person_a="A1", name_a="Ivan Petrov", person_b="A2", name_b="I. Petrov")
+        seeded = ResolutionModels(configured(cloudru_api_key="cloud-test"), self.db, "sample")
+        answer = {"results": [{"id": 7, "duplicate": True, "confidence": 0.9, "reason": "same"}]}
+        with patch.object(CloudRuClient, "chat_json", return_value=answer):
+            self.assertTrue(seeded.first_many([(7, evidence)])[7].duplicate)
+        offline = ResolutionModels(configured(), self.db, "sample")
+        with patch.object(CloudRuClient, "chat_json", side_effect=AssertionError("unexpected model request")):
+            self.assertTrue(offline.first_many([(19, evidence)])[19].duplicate)
+
+    def test_dedup_cache_only_miss_stays_offline(self):
+        resolver = ResolutionModels(configured(), self.db, "sample", cache_only=True)
+        evidence = PairEvidence(person_a="A1", name_a="Ivan Petrov", person_b="A2", name_b="I. Petrov")
+        before = self.snapshot()
+        with patch.object(CloudRuClient, "chat_json", side_effect=AssertionError("unexpected model request")):
+            self.assertEqual(resolver.first_many([(7, evidence)]), {7: None})
+        self.assertEqual(self.snapshot(), before)
+
+
+class HttpAuthenticationFailureTest(unittest.TestCase):
+    def test_rejected_credentials_stop_after_one_request_without_disclosing_key(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                client = CloudRuClient(5, "cloud-secret", "GigaChat/test")
+                response = MagicMock(status_code=status, headers={})
+                response.json.return_value = {"error": {"message": "key cloud-secret rejected"}}
+                response.raise_for_status.side_effect = requests.HTTPError(response=response)
+                with (
+                    patch.object(client.session, "post", return_value=response) as post,
+                    self.assertRaises(LlmConfigurationError) as error,
+                ):
+                    client.chat_json("prompt")
+                post.assert_called_once()
+                self.assertNotIn("cloud-secret", str(error.exception))
+
+    def test_network_failure_still_returns_none_after_bounded_retries(self):
+        client = CloudRuClient(5, "cloud-secret", "GigaChat/test")
+        with patch.object(client.session, "post", side_effect=requests.Timeout) as post, patch.object(client, "_wait"):
+            self.assertIsNone(client.chat_json("prompt"))
+        self.assertEqual(post.call_count, 3)

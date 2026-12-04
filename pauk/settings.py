@@ -107,8 +107,8 @@ class Settings:
         A bare CLI name gets its model from claude_cli_model or codex_cli_model. Codex has no default: the CLI's
         own changes between versions, so a bare "codex" with no model set stays bare and fails check_providers.
         """
-        own = getattr(self, f"{stage}_provider")
-        provider = own or self.llm_provider
+        own = getattr(self, f"{stage}_provider").strip()
+        provider = own or self.llm_provider.strip() or "cloudru"
         model = {"claude": self.claude_cli_model, "codex": self.codex_cli_model}.get(provider.strip())
         return f"{provider.strip()}:{model}" if model else provider
 
