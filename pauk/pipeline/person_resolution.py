@@ -247,11 +247,16 @@ class ResolutionModels:
         error = None
         verdict = None
         for _attempt in range(2):
-            parsed = client.chat_json(
-                json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
-                system_prompt=request.system_prompt,
-                max_tokens=request.max_tokens,
-            )
+            with self._log.capture_failure(
+                client, group=self.group,
+                prompt=json.dumps({"system": request.system_prompt, "input": request.payload}, ensure_ascii=False),
+                context={"pair_id": request.pair_id, "stage": request.stage},
+            ):
+                parsed = client.chat_json(
+                    json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
+                    system_prompt=request.system_prompt,
+                    max_tokens=request.max_tokens,
+                )
             if parsed is None:
                 error = client.last_error or "no response"
                 continue
@@ -281,11 +286,16 @@ class ResolutionModels:
 
     def _ask_batch(self, client: LlmClient, batch: list[_Request], batch_id: str) -> dict | None:
         payload = batch_payload([request.payload for request in batch])
-        parsed = client.chat_json(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            system_prompt=BATCH_SYSTEM_PROMPT,
-            max_tokens=sum(request.max_tokens for request in batch),
-        )
+        with self._log.capture_failure(
+            client, group=self.group,
+            prompt=json.dumps({"system": BATCH_SYSTEM_PROMPT, "input": payload}, ensure_ascii=False),
+            context={"stage": BATCH_STAGE, "batch_id": batch_id, "pair_ids": [request.pair_id for request in batch]},
+        ):
+            parsed = client.chat_json(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                system_prompt=BATCH_SYSTEM_PROMPT,
+                max_tokens=sum(request.max_tokens for request in batch),
+            )
         self._log.record(
             group=self.group,
             model=self.model,

@@ -905,7 +905,11 @@ class AuthorNamesStage(EnrichmentStage):
         request_prompt = prompt
         last_error = None
         for response_attempt in range(1, _SEMANTIC_ATTEMPTS + 1):
-            raw_parsed = client.chat_json(request_prompt)
+            with llm_log.capture_failure(
+                client, group=self.prepared.group, prompt=request_prompt,
+                context={"person_id": person.id, "response_attempt": response_attempt},
+            ):
+                raw_parsed = client.chat_json(request_prompt)
             corrected = False
             validated = None
             if raw_parsed is None:

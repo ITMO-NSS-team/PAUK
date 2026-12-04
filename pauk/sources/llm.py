@@ -153,12 +153,13 @@ class ChatCompletionsClient(HttpClient):
         """POST one user message, return the parsed JSON reply or None.
 
         None on: no API key, exhausted network/transient-HTTP retries,
-        non-retryable status, empty content (reasoning models sometimes do
+        other non-retryable status, empty content (reasoning models sometimes do
         this) or invalid JSON - the caller treats all of these as one failed
         classification, not a crash. Every final failure is logged with the
         reason: the first of each kind and every hundredth as a warning, the
         rest at debug, so a batch run shows what went wrong without one line
-        per request.
+        per request. HTTP 401/403/404 raise LlmConfigurationError: credentials,
+        model access or the configured endpoint need fixing before more calls.
         """
         self.last_usage = None
         self.last_response = None
@@ -224,9 +225,9 @@ class ChatCompletionsClient(HttpClient):
             response.raise_for_status()
         except requests.HTTPError:
             self.last_error = f"HTTP {response.status_code}"
-            if response.status_code in (401, 403):
+            if response.status_code in (401, 403, 404):
                 raise LlmConfigurationError(
-                    f"{self.provider}: HTTP {response.status_code}; check {self.key_setting} and model access"
+                    f"{self.provider}: HTTP {response.status_code}; check {self.key_setting}, model and base URL"
                 ) from None
             _warn.warning("http", f"{self.provider}: request to %s failed with HTTP %s", self.model, response.status_code)
             return None
@@ -314,7 +315,7 @@ class LlmClient(Protocol):
 
 
 class LlmConfigurationError(ValueError):
-    """The selected HTTP provider cannot run with the supplied credentials."""
+    """The selected HTTP provider cannot run with these credentials, model or endpoint."""
 
 
 def require_http_credentials(client: LlmClient) -> None:

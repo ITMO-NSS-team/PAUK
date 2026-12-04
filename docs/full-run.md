@@ -69,8 +69,9 @@ accounts, and Antigravity's terms do not support calling `agy` from third-party
 applications on consumer plans. Gemini models are available through OpenRouter.
 `run`, `enrich`, `dedup` and `versions link --llm` check the providers needed
 by the selected stages before work starts: malformed selectors, missing HTTP
-keys and CLIs missing from `PATH` stop the command. HTTP 401/403 also stop
+keys and CLIs missing from `PATH` stop the command. HTTP 401/403/404 also stop
 processing rather than producing failed records or manual-review entries.
+The failed response is saved in the stage's LLM log with credentials redacted.
 Deterministic stages and version linking without `--llm` need no LLM key.
 Whether a subscription CLI is signed in is not checked at start. Interrupting
 an LLM command terminates its subscription CLI children.

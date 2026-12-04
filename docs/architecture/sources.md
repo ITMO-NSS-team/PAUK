@@ -125,6 +125,11 @@ the rest remain visible with `--verbose`. Use stage summaries and progress
 for INFO-level monitoring. File and container log formatting and redaction
 are configured by `pauk/logging.py`.
 
+HTTP 401/403/404 raise `LlmConfigurationError` and stop the stage. Its LLM
+log keeps the response and record identifiers before the exception propagates,
+with credentials redacted. Other request failures retain the per-record retry
+and failure handling.
+
 ## PDF-Crawler-Service is not in this package
 
 Fallback PDF download by DOI through the external

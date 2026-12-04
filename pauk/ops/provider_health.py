@@ -16,7 +16,11 @@ def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
     """Check selected HTTP providers once; subscription CLIs have no API-key probe."""
     stages = ("author_names", "link_relevance", "person_resolution", "versions", "reports")
     try:
-        providers = {parse_provider(config.provider_for(stage))[0] for stage in stages}
+        providers = {
+            parse_provider(config.provider_for(stage))[0]
+            for stage in stages
+            if stage != "person_resolution" or config.person_resolution_enabled
+        }
     except ValueError:
 
         def invalid_configuration() -> None:
@@ -25,7 +29,7 @@ def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
         return [("LLM · конфигурация", invalid_configuration)]
 
     def probe(label: str, key: str, url: str, proxy: str = "") -> None:
-        if not key:
+        if not key.strip():
             raise TokenIssue(f"{label}: API key is not configured")
         response = requests.get(
             url,
