@@ -14,9 +14,9 @@ Switch to **Authors** to explore co-authorship, or **Publications** to browse pa
 
 ## Where the links come from
 
-PAUK looks for repository URLs in OpenAlex abstracts and available PDFs. It keeps the surrounding text and the page where each link occurred. That context helps distinguish a library the authors used from software that implements their work.
+PAUK [extracts repository URLs](docs/architecture/pipeline/code-links.md) from OpenAlex abstracts and available PDFs. It keeps the surrounding text and the page where each link occurred. That context helps distinguish a library the authors used from software that implements their work.
 
-In the FEDOT paper, the authors cite DEAP as a library they used to implement their algorithms. On the same page, they identify FEDOT as the framework containing their new method and give its GitHub URL. [Implementation details, p. 4](https://arxiv.org/pdf/2103.01301#page=4) · [Code and data availability, p. 8](https://arxiv.org/pdf/2103.01301#page=8)
+In their [implementation section](https://arxiv.org/pdf/2103.01301#page=4), the authors cite DEAP as a library they used to implement their algorithms. They describe their own method as part of FEDOT. Their [code availability statement](https://arxiv.org/pdf/2103.01301#page=8) links to the framework and to the scripts used in the experiments.
 
 ```mermaid
 flowchart TB
@@ -39,7 +39,7 @@ flowchart TB
 
 The dotted arrow shows a citation in the paper. The solid arrows are PAUK graph edges: the paper points to the URL it mentions, and the repository points back to the paper it implements.
 
-MongoDB holds the source records and the enriched data. Publishing a group loads it into Neo4j; a snapshot of that graph supplies the interactive map. [Pipeline overview](docs/architecture/overview.md) · [Code link extraction](docs/architecture/pipeline/code-links.md)
+The [PAUK pipeline](docs/architecture/overview.md) stores source records and enriched data in MongoDB. Publishing a group loads its records into Neo4j. The interactive map reads a snapshot of that graph.
 
 ## Collect the example paper locally
 
