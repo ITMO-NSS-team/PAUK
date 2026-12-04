@@ -319,9 +319,15 @@ class Worker:
             current = store.read(self.db, job.id)
             return bool(current and current.cancel_requested)
 
+        last_progress = None
+
         def report(step: str, done: int = 0, total: int = 0,
                    phase: int | None = None) -> None:
-            store.progress(self.db, job.id, step, done, total, phase)
+            nonlocal last_progress
+            current = (step, done, total, phase)
+            if current != last_progress:
+                store.progress(self.db, job.id, step, done, total, phase)
+                last_progress = current
             # Between two parts nothing is half written: the seam for a cancel.
             if stop():
                 raise Cancelled(f"остановлено перед шагом «{step}»")
@@ -350,7 +356,7 @@ class Worker:
             return True
         finally:
             set_run(None)
-        store.finish(self.db, job.id, result)
-        logger.info("job %s done: %s", job.id,
-                    ", ".join(f"{k}={v}" for k, v in sorted(result.items())) or "nothing to do")
+        if store._finish_running(self.db, job.id, result):
+            logger.info("job %s done: %s", job.id,
+                        ", ".join(f"{k}={v}" for k, v in sorted(result.items())) or "nothing to do")
         return True
