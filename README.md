@@ -1,166 +1,49 @@
-# PAUK
+# [![PAUK — Research papers and the code behind them. A detail of the ITMO co-authorship map, showing authors who share at least five papers.](docs/images/pauk-atlas-archivoblack.png)](https://itmo-nss-team.github.io/PAUK/)
 
-PAUK collects publications through typed source adapters (OpenAlex is the
-first built-in adapter), enriches them with data from external sources
-(Crossref, ORCID, GitHub), finds code links in them, and loads the result into Neo4j.
+[![Tests](https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/ITMO-NSS-team/PAUK/actions/workflows/tests.yml)
+[![License: BSD 3-Clause](https://img.shields.io/badge/license-BSD_3--Clause-365761)](LICENSE)
 
-## Data
+PAUK builds a graph of research papers, the people who wrote them and the software they mention. On the public map of ITMO research, you can start with a department to explore collaborations, open a paper to find its code, or follow a repository back to the studies that used it. You can also run the pipeline on your own selection of papers from OpenAlex.
 
-```text
-data/static/                 # versioned reference data, including departments_catalog.json
-MongoDB: raw                 # full immutable API responses, per group
-MongoDB: publications/persons/departments/organizations/repositories/github_profiles/repo_links
-                             # prepared entities for Neo4j, global (not per group)
-```
+**[Explore the public map →](https://itmo-nss-team.github.io/PAUK/)** · [Run the pipeline](docs/full-run.md) · [Graph schema](docs/architecture/neo4j-graph.md)
 
-## Usage
+## A walk through the map with FEDOT
 
-```bash
-# One OpenAlex work
-pauk run --work W2741809807
+Take [FEDOT](https://github.com/aimclub/FEDOT), a framework for automated machine learning. In the map, choose **View the map → Repositories**, type **FEDOT** into **Quick Search**, and select it. Under **Publications**, open *Multi-Objective Evolutionary Design of Composite Data-Driven Models*. Its record links both the framework and the benchmarks used in the study.
 
-# Publications for a period
-pauk run --from <start-date> --to <end-date>
+[![FEDOT selected on the public map. The right-hand card lists its department, contributors and linked publications.](docs/images/fedot-map.webp)](https://itmo-nss-team.github.io/PAUK/)
 
-# Arbitrary list of OpenAlex IDs
-pauk run --works-file selected_works.txt --name selected-july
+Switch to **Authors** to explore co-authorship, or **Publications** to browse papers. The public map masks author names. The cover shows a detail of its co-authorship data: each dot represents an ITMO author, coloured by department, and each line joins two authors with at least five papers together.
 
-# Individual steps
-pauk collect --work W2741809807 --name example-work
-pauk normalize --group example-work
-pauk enrich code_links --group example-work --input selected_ids.txt --entity publications
-pauk publish graph --group example-work
-```
+## Where the links come from
 
-`enrich --group` is always required; `--input <file> --entity <entity>`
-further narrows the run to the ids listed in the file (one per line). A
-repeated `collect` does not add OpenAlex works that are already stored, and a
-repeated `normalize` keeps enrichment data, even when the same work appears in
-another, overlapping group: entities in MongoDB are global, not per group.
-`enrich --force` reprocesses rows with status `completed` too (for example,
-after fixing a stage).
+PAUK collects publication records from OpenAlex and looks for code links in abstracts and available PDFs. It keeps the text around each mention and the page where it appeared. A paper can cite a library, compare against a baseline, or introduce its own software. In Neo4j, `MENTIONS_LINK` records the citation; `IMPLEMENTS` connects a repository to a paper when PAUK classifies it as the authors’ own result.
 
-Code links are extracted from the abstract and, when `pdf_urls` exist (or a PDF
-is found by DOI via `PAUK_PDF_CRAWLER_URL`, see `.env.example`), from the PDF
-page by page (`pauk enrich code_links`; PDFs are cached in `data/pdf/`). Both
-bare mentions like `github.com/org/repo` and real hyperlinks are found. The PDF
-text is saved in `Publication.full_text`.
+MongoDB holds the source records and the enriched data. Publishing a group loads it into Neo4j; a snapshot of that graph supplies the interactive map. [Pipeline overview](docs/architecture/overview.md) · [Code link extraction](docs/architecture/pipeline/code-links.md)
 
-`context` and `page_number` on `MENTIONS_LINK` are lists of occurrences per
-publication (abstract and PDF pages). Hyphenated breaks and breaks after underscores preserve alternative URL
-readings. A continuous spelling in the same PDF can resolve the ambiguity;
-other line breaks are not joined. If a PDF cannot be downloaded or parsed, the
-stage is marked `failed` and retried on the next run, but the abstract result
-is kept.
+## Collect the example paper locally
 
-Every prepared document has a `_processing` field with a status per stage:
-`not_started`, `completed`, `completed_empty`, `not_applicable` or `failed`.
-This field is not loaded into the graph.
-
-## Graph schema
-
-`pauk publish graph --group <group>` loads this group's prepared collections
-from MongoDB into Neo4j with `MERGE`. `id` is unique for every node type;
-`GitHubProfile` also has a unique `login`.
-
-Publication and person `id` values are opaque PAUK identities. Existing
-OpenAlex `W…`/`A…` ids remain valid; new rows use `pub_<uuid>`/`per_<uuid>`.
-External ids and provenance live in `identifiers` and `source_records`.
-`is_itmo` is derived from source-backed membership evidence; only a complete
-newer assessment can withdraw an earlier positive claim. Repositories whose
-`repositories` stage ended with status `failed` (for example, a 404) are not
-loaded until a successful retry; their links remain `LinkCandidate` nodes.
-
-| Node | Neo4j label | Main properties |
-|---|---|---|
-| Department | `Department` | `id`, `name_en`, `name_ru`, `name_variants` |
-| Organization | `Organization` | `id`, `name_en` |
-| ITMO employee | `Person {is_itmo: true}` | `id`, `openalex_id`, `orcid`, full name, contacts, profiles |
-| External author | `Person {is_itmo: false}` | `id`, `openalex_id`, `orcid`, `name_raw`, `name_variants`, `email` |
-| Publication | `Publication` | `id`, identifiers, source records/links, title, DOI, date, journal, code, funding, PDF URLs, abstract |
-| Repository | `Repository` | `id`, `name`, `url`, description, stars, license, dates |
-| GitHub profile | `GitHubProfile` | `id`, `login`, `name`, URL, description, location, type |
-| Link candidate | `LinkCandidate` | `id` (the URL), `url`, `host` |
-
-Relationships:
-
-```text
-(:Person {is_itmo: true})  -[:BELONGS_TO]->  (:Department)
-(:Person {is_itmo: true})  -[:AUTHORED]->    (:Publication)
-(:Person {is_itmo: false}) -[:AUTHORED]->    (:Publication)
-(:Person {is_itmo: true})  -[:CONTRIBUTED_TO]-> (:Repository)
-
-(:Department)  -[:PART_OF]->       (:Department | :Organization)
-
-(:Publication) -[:PRODUCED_BY]->   (:Department)
-(:Publication) -[:MENTIONS_LINK]-> (:Repository | :LinkCandidate)
-
-(:Repository) -[:DEVELOPED_BY]-> (:Department)
-(:Repository) -[:IMPLEMENTS]->   (:Publication)
-(:Repository) -[:OWNED_BY]->     (:GitHubProfile)
-```
-
-`AUTHORED` keeps `position`, `affiliation` and `is_corresponding`;
-`CONTRIBUTED_TO` keeps `role`; `MENTIONS_LINK` keeps the context, page number
-and link-check result. The internal `_processing` field and any fields not
-listed in `pauk/graph/extract.py` do not reach Neo4j.
-
-`MENTIONS_LINK` means the link occurred in the publication, regardless of the
-check result. `IMPLEMENTS` is created only for a repository classified as the
-authors' own result for that publication.
-
-Full details: [`docs/architecture/neo4j-graph.md`](docs/architecture/neo4j-graph.md).
-
-## GUI
-
-The visualization lives in `pauk/gui`. After the data is in Neo4j, snapshot the
-graph, build the site data, and start the dev server:
+The FEDOT paper above has the OpenAlex ID `W3134621132`. To follow it through the first two stages of the pipeline, install PAUK with [uv](https://docs.astral.sh/uv/) and Python 3.12 or later:
 
 ```bash
-pauk cache export
-pauk gui build
-pauk reports build   # optional
-cd pauk/gui/web && npm install && npm run dev
+git clone https://github.com/ITMO-NSS-team/PAUK.git
+cd PAUK
+uv sync
+uv run pauk --help
 ```
 
-- `pauk cache export` writes a graph snapshot to `data/cache/graph_snapshot_<date>.json`.
-  `--output` sets another path; `--only persons,publications,repos,departments,organizations`
-  re-reads just those groups and takes the rest from the newest snapshot.
-- `pauk cache inspect [path_to_snapshot] [--table T] [--sample N]` prints table
-  sizes and field stats; with `--table` and `--sample` it prints N sample rows.
-- `pauk gui build` reads the newest snapshot (`--cache` picks another) and writes
-  the site data into `data/gui/public` and `data/gui/private` (`--out-dir` changes
-  the base folder). `--seed` sets the layout seed (default 42). The public variant
-  masks author names, remaps author IDs and contains only whitelisted fields;
-  personal author fields stay in the private variant.
-- `pauk reports build [<repo id> ...]` runs [OSA](https://github.com/aimclub/OSA)
-  on every repository of the newest snapshot that has no report yet, except
-  repositories only cited as third-party code, and writes
-  `data/gui/private/reports/<lang>/<repo id>.pdf` (`en` and `ru`) plus
-  `reports/index.json`; the repository card links the report in the interface
-  language. `--force` regenerates existing reports, `--workers` sets the
-  parallel runs (default 6). It needs `OPENROUTER_API_KEY` and `uv`; when every
-  report exists it only rebuilds the index, offline. `PAUK_REPORTS_DIR` moves
-  the PDFs elsewhere.
-- The Vite dev server serves `data/gui/private`.
-- `npm run build:public` builds GitHub Pages from `data/gui/public` into
-  `dist-public`. `scripts/publish_pages.sh` validates public data, uploads it
-  and waits for the existing Pages workflow; running it publishes to GitHub.
+For collection, start MongoDB and set `MONGO_URI`, `MONGO_DB` and your `OPENALEX_API_KEY` in a local `.env` file (see [.env.example](.env.example)). To collect the paper from the map example and prepare its records in MongoDB:
 
-Details: [`docs/architecture/gui.md`](docs/architecture/gui.md),
-[`docs/architecture/cache.md`](docs/architecture/cache.md) and
-[`docs/architecture/reports.md`](docs/architecture/reports.md).
+```bash
+uv run pauk collect --id W3134621132 --name fedot-example
+uv run pauk normalize --group fedot-example
+```
 
-## Server deployment
+To enrich those records, publish them to Neo4j and build a map, follow the [full run guide](docs/full-run.md). It covers API credentials and the staff directory required by the author-name stage.
 
-The lab server runs Mongo, Neo4j, admin, worker, nginx and OPS from
-`deploy/compose.yml`. The live site is on port 8520, the admin panel on 8505,
-and OPS on 8506 with the `ops` profile enabled.
-Map-data generation and site publication are separate steps. See
-[deployment](docs/architecture/deploy.md) and
-[Compose setup](deploy/README.md).
+## Documentation
 
-The optional `ops` Compose profile provides the operations panel without authentication
-on port 8506: service status, full backups and restore, site releases, GitHub
-Pages and persistent operation logs. Its own frontend is built without map
-data. Setup and recovery behavior: [OPS](docs/architecture/ops.md).
+- [CLI reference](docs/architecture/cli.md) — select a date range, run one enrichment stage, or retry a group.
+- [Map and public export](docs/architecture/gui.md) — build the site from a snapshot and see which fields the public version includes.
+- [Repository reports](docs/architecture/reports.md) — generate the OSA reports linked from repository cards.
+- [Deployment](docs/architecture/deploy.md) — run the lab services and publish a site release.
