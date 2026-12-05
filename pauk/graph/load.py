@@ -2,6 +2,8 @@
 
 import argparse
 import logging
+from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from pymongo.database import Database
@@ -9,8 +11,10 @@ from pymongo.database import Database
 from pauk.aliases import MergeAliasConflict
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
+from pauk.models import Repository
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
+from pauk.urls import normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -77,8 +81,10 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
                  report: Progress | None = None) -> dict[str, int]:
     """Keep both locks through loading and reapplying manual overrides."""
     prepared = PreparedStore(mongo_db, group)
+    # Legacy completed assessments have no key. Read their status after the links.
+    links = list(prepared.read_rows("repo_links"))
     rows_by_file = {
-        filename: list(prepared.read_rows(entity))
+        filename: links if entity == "repo_links" else list(prepared.read_rows(entity))
         for entity, filename in ENTITY_FILES.items()
     }
     client = audited_client(config, mongo_db)
@@ -86,11 +92,20 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         create_constraints(client)
         rows_by_file = _github_context(prepared, client, rows_by_file)
         rows_by_file = _drop_tombstoned(rows_by_file, mongo_db)
+        references = []
+        if links or rows_by_file["repositories.jsonl"]:
+            deleted = tombstoned_ids(mongo_db, "Repository")
+            references = [row for row in client.fetch_repository_references() if row["id"] not in deleted]
+            repositories = rows_by_file["repositories.jsonl"]
+            _include_repository_moves(prepared, repositories, references)
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
             load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
-                               claimed_relationships=claimed_relationships(mongo_db))
+                               claimed_relationships=claimed_relationships(mongo_db),
+                               accepted_implements=lambda ids: _prepared_implements_claims(mongo_db, ids),
+                               repository_references=references,
+                               prior_automatic_claims=_legacy_citation_claims(mongo_db, links))
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
@@ -102,6 +117,50 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         client.close()
     return {f"rows_{filename.removesuffix('.jsonl')}": len(rows)
             for filename, rows in rows_by_file.items()} | counts
+
+
+def _include_repository_moves(prepared: PreparedStore, repositories: list[dict], references: list[dict]) -> None:
+    """Publish the previous occupant's new address even if it is in another group."""
+    published_by_url = {normalize_repo_url(row["url"]): row for row in references}
+    present = {row["id"] for row in repositories}
+    displaced = {}
+    for row in repositories:
+        previous = published_by_url.get(normalize_repo_url(row["url"]))
+        github_id = row.get("github_id")
+        if (previous and previous["id"] not in present and github_id is not None
+                and previous.get("github_id") not in (None, github_id)):
+            displaced[previous["id"]] = previous
+    for row in prepared.get_rows("repositories", displaced):
+        previous = displaced[row["id"]]
+        if row.get("github_id") == previous["github_id"] and row["url"] != previous["url"]:
+            repositories.append(row)
+
+
+def _prepared_implements_claims(db: Database, confirmed: dict[str, set[str] | None]) -> Iterator[tuple[str, str]]:
+    """Keep manual imports and confirmed automatic claims across groups."""
+    for row in db.repositories.find({"publication_ids": {"$in": sorted(confirmed)}}, {
+        "id": 1, "name": 1, "url": 1, "publication_ids": 1,
+        "automatic_publication_ids": 1, "curated_publication_ids": 1,
+    }):
+        repository = Repository.model_validate(row)
+        protected = repository.protected_publication_claims()
+        for publication_id in set(repository.publication_ids).intersection(confirmed):
+            if publication_id in protected or repository.id in (confirmed[publication_id] or ()):
+                yield repository.id, publication_id
+
+
+def _legacy_citation_claims(db: Database, rows: list[dict]) -> dict[str, set[str]]:
+    publication_ids = {row["publication_id"] for row in rows if any(
+        link.get("repository_github_id") is None for link in row.get("links") or ()
+    )}
+    claims = defaultdict(set)
+    if publication_ids:
+        for repo in db.repositories.find({"automatic_publication_ids": {"$in": sorted(publication_ids)}}, {
+            "id": 1, "automatic_publication_ids": 1,
+        }):
+            for publication_id in publication_ids.intersection(repo["automatic_publication_ids"]):
+                claims[publication_id].add(repo["id"])
+    return claims
 
 
 def _github_context(prepared: PreparedStore, client, rows_by_file: dict[str, list[dict]]) -> dict[str, list[dict]]:

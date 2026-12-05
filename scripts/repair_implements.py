@@ -1,15 +1,14 @@
-"""Remove IMPLEMENTS claims not backed by a classified positive link.
+"""Remove tracked automatic IMPLEMENTS claims without a classified positive link.
 
 The fix in `repositories.py` stops new claims from appearing and refreshes the
 ones it sees, but historical rows remain until that stage is rerun or this
 repair removes them.
 
-The rule is subtractive on purpose. A publication id is dropped only when
+The rule is subtractive on purpose. An automatic publication id is dropped only when
 *every* link from that publication to this repository was classified and none
 has `is_relevant=true`. Both `false` and a classified `null` remove an old
-claim, while `pending` and `failed` preserve it for a safe retry. Recomputing
-`publication_ids` from `repo_links` would erase the curated-CSV claims, which
-no `repo_links` row mentions, so this walks the removals instead.
+claim, while `pending` and `failed` preserve it for a safe retry. Curated
+claims and legacy claims without recorded provenance are kept.
 
 Reads every group at once: a repository can be cited by publications in several
 groups, so a per-group pass would judge a link absent merely because it belongs
@@ -28,24 +27,14 @@ import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from pauk.models import ClassificationStatus, CodeLink, Repository
-from pauk.pipeline.stages.repositories import GITHUB_HOSTS
 from pauk.settings import settings
 from pauk.storage import PreparedStore
 from pauk.storage.mongo import get_mongo_client
-from pauk.urls import normalize_repo_url
+from pauk.urls import github_repo_id, normalize_repo_url
 
 logger = logging.getLogger(__name__)
-
-
-def repo_id_from_url(url: str) -> str | None:
-    parsed = urlparse((url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() not in GITHUB_HOSTS or len(parts) != 2:
-        return None
-    return f"github_{parts[0].lower()}_{parts[1].lower()}"
 
 
 def url_to_repo_id(db) -> dict[str, str]:
@@ -87,7 +76,7 @@ def unsupported_claims(db) -> dict[str, set[str]]:
             url = link.get("url") or ""
             # The stored row wins; the URL-derived id is only for links that
             # never became a repository row at all, which own no claim anyway.
-            repo_id = known.get(normalize_repo_url(url)) or repo_id_from_url(url)
+            repo_id = known.get(normalize_repo_url(url)) or github_repo_id(url)
             if repo_id:
                 evidence[repo_id][publication].append(link)
     return {
@@ -118,7 +107,10 @@ def main() -> int:
         collection = db[PreparedStore.COLLECTIONS["repositories"]]
         for doc in collection.find({}):
             stored = list(doc.get("publication_ids") or [])
-            remove = [p for p in stored if p in drop.get(doc["_id"], ())]
+            removable = set(drop.get(doc["_id"], ())).intersection(
+                doc.get("automatic_publication_ids") or [],
+            ).difference(doc.get("curated_publication_ids") or [])
+            remove = [p for p in stored if p in removable]
             if remove:
                 changes.append({"id": doc["_id"], "url": doc.get("url"), "groups": doc.get("groups"),
                                 "before": stored, "removed": remove,
@@ -147,10 +139,11 @@ def main() -> int:
                     continue
                 payload = {k: v for k, v in doc.items() if k not in ("_id", "groups", "_version")}
                 payload["id"] = doc["_id"]
-                payload["publication_ids"] = c["after"]
+                repo = Repository.model_validate(payload)
+                repo.drop_automatic_claims(set(c["removed"]))
                 # Written under a group the repository already belongs to, so
                 # the upsert's $addToSet adds no tag it did not already carry.
-                by_group[sorted(groups)[0]].append(Repository.model_validate(payload))
+                by_group[sorted(groups)[0]].append(repo)
             for group, repos in by_group.items():
                 PreparedStore(db, group).upsert_models("repositories", repos)
             print(f"\napplied to {sum(len(v) for v in by_group.values())} repositories "

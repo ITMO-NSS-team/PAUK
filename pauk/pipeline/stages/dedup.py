@@ -94,7 +94,7 @@ from pauk.storage.identity_refs import repoint_person_references
 from pauk.storage.person_identity import openalex_orcid_references, person_orcid_references
 from pauk.storage.person_merge_sources import preserve as preserve_person_sources
 from pauk.storage.review import DIFFERENT, SAME
-from pauk.urls import deduplicate_repo_urls, normalize_repo_url
+from pauk.urls import deduplicate_repo_urls, normalize_repo_url, repository_merge_groups
 
 from .author_names import (
     RussianNamesCatalog,
@@ -103,6 +103,7 @@ from .author_names import (
     catalog_path,
 )
 from .base import EnrichmentStage
+from .code_links import ARCHIVED_DEPOSIT_REASON
 
 logger = logging.getLogger(__name__)
 
@@ -941,30 +942,23 @@ def _merge_code_link(base: CodeLink, extra: CodeLink) -> None:
             seen.add(key)
             base.occurrences.append(occurrence)
     base.host = base.host or extra.host
+    if base.repository_github_id is None:
+        base.repository_github_id = extra.repository_github_id
 
     base_classified = base.classification_status == ClassificationStatus.CLASSIFIED
     extra_classified = extra.classification_status == ClassificationStatus.CLASSIFIED
-    if base_classified and extra_classified and base.is_relevant == extra.is_relevant:
-        if (extra.llm_confidence or 0.0) > (base.llm_confidence or 0.0):
-            base.llm_confidence = extra.llm_confidence
-            base.llm_reason = extra.llm_reason
-    elif base_classified != extra_classified:
-        unjudged_evidence = extra_keys - base_keys if base_classified else base_keys - extra_keys
-        if unjudged_evidence:
-            base.classification_status = ClassificationStatus.PENDING
-            base.is_relevant = None
-            base.llm_confidence = None
-            base.llm_reason = None
-        elif extra_classified:
-            base.classification_status = extra.classification_status
-            base.is_relevant = extra.is_relevant
-            base.llm_confidence = extra.llm_confidence
-            base.llm_reason = extra.llm_reason
-    elif base_classified and extra_classified:
-        base.classification_status = ClassificationStatus.PENDING
-        base.is_relevant = None
-        base.llm_confidence = None
-        base.llm_reason = None
+    base_covers_merge = base_classified and extra_keys <= base_keys
+    extra_covers_merge = extra_classified and base_keys <= extra_keys
+    if extra.llm_reason == ARCHIVED_DEPOSIT_REASON:
+        base.copy_verdict_from(extra)
+    elif base.llm_reason == ARCHIVED_DEPOSIT_REASON:
+        pass
+    elif base_classified and extra_classified and base.is_relevant != extra.is_relevant:
+        base.set_verdict(ClassificationStatus.PENDING)
+    elif extra_covers_merge and (not base_covers_merge or (extra.llm_confidence or 0.0) > (base.llm_confidence or 0.0)):
+        base.copy_verdict_from(extra)
+    elif (base_classified or extra_classified) and not base_covers_merge:
+        base.set_verdict(ClassificationStatus.PENDING)
     elif (
         base.classification_status == ClassificationStatus.FAILED
         or extra.classification_status == ClassificationStatus.FAILED
@@ -1093,7 +1087,7 @@ def _merge_repository(base: Repository, extra: Repository) -> Repository:
     """
     base.cited_urls = _union(base.cited_urls, [extra.url], extra.cited_urls)
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
-    base.publication_ids = _union(base.publication_ids, extra.publication_ids)
+    base.merge_publication_claims(extra)
     base.department_ids = _union(base.department_ids, extra.department_ids)
     base.contributors = _union(base.contributors, extra.contributors)
     for field in ("github_id", "description", "access_date", "stars_num",
@@ -1342,8 +1336,7 @@ class DedupStage(EnrichmentStage):
 
         repositories = list(self.prepared.read_models("repositories", Repository))
         for repository in repositories:
-            repository.publication_ids = _union(
-                id_map.get(pid, pid) for pid in repository.publication_ids)
+            repository.repoint_publication_claims(id_map)
 
         merged_links: dict[str, RepoLink] = {}
         for row in self.prepared.read_models("repo_links", RepoLink):
@@ -1360,8 +1353,6 @@ class DedupStage(EnrichmentStage):
                 else:
                     known[key] = link
                     existing.links.append(link)
-        self.prepared.write_models("repo_links", merged_links.values())
-
         affected_publications = set(id_map.values())
         retry_publications = {
             publication_id
@@ -1378,8 +1369,9 @@ class DedupStage(EnrichmentStage):
                 if publication.id in retry_publications:
                     # Keep the last complete publication/repository claims
                     # until the combined evidence has been judged successfully.
-                    publication.processing.pop("link_relevance", None)
+                    publication.invalidate_link_relevance()
             self.prepared.write_models("publications", publications)
+        self.prepared.write_models("repo_links", merged_links.values())
         self.prepared.write_models("repositories", repositories)
 
     def _repoint_person_references(self, id_map: dict[str, str]) -> None:
@@ -1410,7 +1402,7 @@ class DedupStage(EnrichmentStage):
         pairs.extend(self._bucket_pairs(by_cited.values(), in_scope))
 
         id_map: dict[str, str] = {}
-        for members in _grouped(pairs):
+        for members in repository_merge_groups(_grouped(pairs), {repo.id: repo.github_id for repo in repositories}):
             ranked = sorted(
                 (by_id[member] for member in members),
                 # An enriched row carries GitHub's current canonical URL; the

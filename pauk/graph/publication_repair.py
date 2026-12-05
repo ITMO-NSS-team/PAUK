@@ -4,12 +4,12 @@ from collections import defaultdict
 
 from pauk.graph.client import chunked, resolve_folded_id
 from pauk.graph.extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
-from pauk.graph.jsonl_loader import extract_repo_links
+from pauk.graph.jsonl_loader import extract_repo_links, resolve_repo_link_targets
 from pauk.graph.mutations import RELATIONSHIPS, as_stored
 from pauk.graph.overrides import DELETE, LINK, override_id, tombstoned_ids
 from pauk.graph.version_link import REL_TYPE, reconcile_version_pair
 from pauk.storage import review
-from pauk.urls import normalize_repo_url
+from pauk.urls import RepositoryLookup
 
 _REBUILT_RELATIONS = {"AUTHORED", "PRODUCED_BY", "MENTIONS_LINK", "IMPLEMENTS"}
 _MENTION_FIELDS = (
@@ -66,7 +66,7 @@ def _manual_relationships(db, ids):
 
 
 def _repair_nodes(client, db, rows):
-    repository_urls = {}
+    references = {}
     persons = {}
     repositories = {}
     skipped = set()
@@ -74,17 +74,31 @@ def _repair_nodes(client, db, rows):
     for entity, spec_name in (("organizations", "organization"), ("departments", "department"),
                               ("persons", "itmo_person"), ("github_profiles", "github_profile"),
                               ("repositories", "repository"), ("publications", "publication")):
-        for row in rows.get(entity, ()):
+        entity_rows = rows.get(entity, ())
+        if entity == "repositories":
+            # Release reused URLs before creating nodes for their new occupants.
+            entity_rows = sorted(entity_rows, key=lambda row: not row.get("keep_id_on_rename"))
+        for row in entity_rows:
             spec = person_spec(row) if entity == "persons" else NODE_REGISTRY[spec_name]
             label, (work_id, props) = extract_node(row, spec)
-            if label in ("Person", "Repository"):
+            if label == "Person":
                 work_id = resolve_folded_id(client, label, work_id)
+            before = client.fetch_node_properties(label, work_id)
+            github_id = row.get("github_id")
+            if label == "Repository" and before is None:
+                canonical_id = resolve_folded_id(client, label, work_id)
+                if canonical_id != work_id:
+                    canonical = client.fetch_node_properties(label, canonical_id)
+                    if github_id is None or not canonical or canonical.get("github_id") in (None, github_id):
+                        work_id, before = canonical_id, canonical
             manual = db.graph_overrides.find_one({"_id": override_id(label, work_id), "active": True}) or {}
             manual_fields = as_stored(manual.get("fields") or {})
             if manual.get("op") == DELETE:
                 skipped.add((label, work_id))
                 continue
-            before = client.fetch_node_properties(label, work_id)
+            if (label == "Repository" and before is not None and github_id is not None
+                    and before.get("github_id") not in (None, github_id)):
+                raise ValueError(f"Repository {work_id} has a different GitHub ID in Neo4j")
             if label == "Publication":
                 props = {**dict.fromkeys(spec.prop_fields), **props, **manual_fields}
                 if before is None or any(before.get(key) != value for key, value in props.items()):
@@ -97,13 +111,25 @@ def _repair_nodes(client, db, rows):
                     client.upsert_person_nodes_batch([(work_id, props)])
                 else:
                     client.upsert_nodes_batch(label, [(work_id, props)])
+            elif label == "Repository" and row.get("keep_id_on_rename") and github_id is not None:
+                url = manual_fields.get("url", row["url"])
+                if url is not None and before.get("url") != url:
+                    address = {"url": url, "name": manual_fields.get("name", row["name"]), "github_id": github_id}
+                    client.upsert_nodes_batch(label, [(work_id, address)])
+                    before = {**before, **address}
             if label == "Person":
                 persons[row["id"]] = work_id
             if label == "Repository":
                 repositories[row["id"]] = work_id
-                url = (before or props)["url"]
-                repository_urls.update({normalize_repo_url(key): url
-                                        for key in [url, row["url"], *(row.get("cited_urls") or [])]})
+                live = before or props
+                previous = references.get(work_id, {})
+                references[work_id] = {
+                    "id": work_id, "url": live["url"], "github_id": live.get("github_id") or row.get("github_id"),
+                    "cited_urls": [*(previous.get("cited_urls") or ()), *(live.get("cited_urls") or ()),
+                                   row["url"], *(row.get("cited_urls") or ())],
+                    "merged_ids": [*(previous.get("merged_ids") or ()), *(live.get("merged_ids") or ()),
+                                   row["id"], *(row.get("merged_ids") or ())],
+                }
     for node_id, row, spec in created:
         for (src, tgt, rel, match), edges in extract_relationships(row, spec).items():
             if rel not in {"PART_OF", "OWNED_BY"}:
@@ -111,10 +137,10 @@ def _repair_nodes(client, db, rows):
             for _, key, props in edges:
                 if (tgt, key) not in skipped:
                     client.upsert_relationships_batch(src, tgt, rel, [(node_id, key, props)], tgt_match_prop=match)
-    return persons, repositories, repository_urls, skipped
+    return persons, repositories, references, skipped
 
 
-def _prepared_edges(client, db, rows, targets, persons, repositories, urls, skipped):
+def _prepared_edges(client, db, rows, targets, persons, repositories, lookup, references, skipped):
     desired = {}
     for row in rows["persons"]:
         if row["id"] not in persons:
@@ -133,14 +159,19 @@ def _prepared_edges(client, db, rows, targets, persons, repositories, urls, skip
         for department in row.get("department_ids") or []:
             if ("Department", department) not in skipped:
                 desired["Publication", "PRODUCED_BY", "Department", row["id"], department] = {}
+    automatic_claims = defaultdict(set)
     for row in rows["repositories"]:
         if row["id"] in repositories:
+            for work in row.get("automatic_publication_ids") or ():
+                automatic_claims[work].add(repositories[row["id"]])
             for work in set(row.get("publication_ids") or []) & targets:
                 desired["Repository", "IMPLEMENTS", "Publication", repositories[row["id"]], work] = {}
     deleted_candidates = tombstoned_ids(db, "LinkCandidate")
     for row in rows["repo_links"]:
+        targets_by_url, _ = resolve_repo_link_targets(row, lookup, references, automatic_claims[row["publication_id"]])
         nodes, repos, candidates, _ = extract_repo_links(
-            row, urls, dropped_candidates=deleted_candidates, synchronize_relevance=True,
+            row, {url: references[repo_id]["url"] for url, repo_id in targets_by_url.items()},
+            dropped_candidates=deleted_candidates, synchronize_relevance=True,
         )
         for node_id, props in nodes:
             before = client.fetch_node_properties("LinkCandidate", node_id)
@@ -184,7 +215,8 @@ def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, ve
         if change["entity"] in {"publications", "repo_links"} and change["key"] not in targets:
             continue
         rows[change["entity"]].append(change["row"])
-    persons, repositories, urls, skipped = _repair_nodes(client, db, rows)
+    persons, repositories, references, skipped = _repair_nodes(client, db, rows)
+    lookup = RepositoryLookup.from_rows(references.values())
     # A fold may have existed only in prepared data when the repair started.
     live_aliases = [(alias, survivor) for alias, survivor in aliases.items()
                     if client.fetch_node_properties("Publication", alias) is not None]
@@ -192,7 +224,7 @@ def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, ve
         client.merge_publication_nodes_batch(live_aliases)
         _repair_nodes(client, db, {"publications": rows["publications"]})
     current = {key: props for key, props in _incident(client, targets).items() if key[1] in _REBUILT_RELATIONS}
-    desired = _prepared_edges(client, db, rows, targets, persons, repositories, urls, skipped)
+    desired = _prepared_edges(client, db, rows, targets, persons, repositories, lookup, references, skipped)
     old_parents = {work_id: survivor for survivor, work_id in original_pairs}
     prior_aliases = {**aliases, **old_parents}
     deleted = set()
@@ -201,10 +233,14 @@ def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, ve
         if rel not in _REBUILT_RELATIONS:
             continue
         src, tgt = row["src_id"], row["target_id"]
-        if sl in ("Person", "Repository"):
+        if sl == "Person":
             src = resolve_folded_id(client, sl, src)
+        elif sl == "Repository":
+            src = repositories.get(src) or resolve_folded_id(client, sl, src)
         if tl == "Repository":
-            tgt = urls.get(normalize_repo_url(tgt), tgt)
+            matches = lookup.matches(tgt)
+            if len(matches) == 1:
+                tgt = references[next(iter(matches))]["url"]
         key = (sl, rel, tl, aliases.get(src, src) if sl == "Publication" else src,
                aliases.get(tgt, tgt) if tl == "Publication" else tgt)
         if row["op"] == DELETE:

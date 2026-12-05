@@ -14,6 +14,7 @@ from pathlib import Path
 
 import mongomock
 
+from pauk.models import Publication, Repository
 from pauk.storage import PreparedStore
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "import_curated_repos.py"
@@ -96,6 +97,48 @@ class RenamedRepositoryTest(unittest.TestCase):
                    merged_ids=["github_aimclub_fedot"]))
         documents, _ = self.build()
         self.assertEqual(documents[0]["document"]["merged_ids"], ["github_nccr-itmo_fedot"])
+
+
+class BackfillCuratedClaimsTest(unittest.TestCase):
+    def test_old_plan_marks_only_existing_selected_claims_after_renames(self):
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "curated-2025")
+        planned_id = "github_aimclub_fedot"
+        repository_id = "github_current_fedot"
+        chosen = [selected_row("nccr-itmo", "FEDOT", pub_id) for pub_id in ("W0", "W3", "W4")]
+        plan = {
+            "group": store.group,
+            "selected": chosen,
+            "failures": [chosen[-1] | {"reason": "github_fetch_failed"}],
+            "documents": [{
+                "id": planned_id,
+                "added_publication_ids": [],
+                "document": {
+                    "id": planned_id, "name": "FEDOT", "url": "https://github.com/aimclub/FEDOT",
+                    "cited_urls": ["https://github.com/nccr-itmo/FEDOT"],
+                    "publication_ids": ["W0", "W2", "W3", "W4"],
+                },
+            }],
+        }
+        PreparedStore(db, "papers").upsert_models("publications", [
+            Publication(id="W1", title="Paper", merged_ids=["W0"]),
+            *(Publication(id=pub_id, title=pub_id) for pub_id in ("W2", "W3", "W4")),
+        ])
+        store.upsert_models("repositories", [Repository(
+            id=repository_id, name="FEDOT", url="https://github.com/current/FEDOT", merged_ids=[planned_id],
+            publication_ids=["W1", "W2", "W4"], automatic_publication_ids=["W1", "W2"],
+        )])
+        location = Path(self.enterContext(tempfile.TemporaryDirectory())) / "plan.json"
+        location.write_text(json.dumps(plan), encoding="utf-8")
+        args = Namespace(plan=location, group=None, yes=True)
+        import_curated_repos.command_backfill(args, None, db)
+        saved = db.repositories.find_one(repository_id)
+        self.assertEqual(saved["curated_publication_ids"], ["W1"])
+        self.assertEqual(saved["automatic_publication_ids"], ["W2"])
+        self.assertEqual(saved["publication_ids"], ["W1", "W2", "W4"])
+        self.assertEqual(saved["groups"], [store.group])
+        import_curated_repos.command_backfill(args, None, db)
+        self.assertEqual(db.repositories.find_one(repository_id), saved)
 
 
 class ApplyRetiresSupersededRowsTest(unittest.TestCase):

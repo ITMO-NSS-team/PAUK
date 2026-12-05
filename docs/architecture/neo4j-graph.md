@@ -188,13 +188,12 @@ relationship refers to a node that does not exist, it is simply not created
 (a warning with the exact count goes to the log). A placeholder node is never
 created; that is deliberate.
 
-`repo_links` is not a node and is handled separately
-(`extract_repo_links()`): each link's URL is compared with known
-`Repository.url` and `cited_urls` values (through `normalize_repo_url`:
-case-insensitive, ignoring `www.`, trailing slash and `.git`, and treating
-HTTP and HTTPS as the same URL). A match gives `MENTIONS_LINK` to the
-`Repository`; otherwise a `LinkCandidate` is created on the fly and the
-link points to it. This is the **actual** path links take into the graph.
+`extract_repo_links()` resolves citations against repositories in the current
+batch and those already published by other groups. It prefers a current URL
+over an old citation or merged ID. A match gives `MENTIONS_LINK` to the
+`Repository`. An unknown URL becomes a `LinkCandidate`. If historical
+aliases match multiple repositories, publishing keeps the existing edges
+until the URL can be resolved.
 `Publication.mentions_links` remains a legacy fallback, but is not used when
 a complete result from successful `code_links` is available.
 
@@ -202,11 +201,13 @@ A `repositories` row whose `repositories` stage ended as `failed` is skipped:
 the `name`/`url` stub from an unsuccessful GitHub API request is not loaded
 until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
-During each load, `promote_link_candidates_batch` handles the case where an
-earlier publish created a `LinkCandidate` while GitHub was unavailable and
-the repository has since resolved: the old relationships move to the
-`Repository` with their properties, and a candidate left with no other links
-is deleted. `fetch_merged_id_map` runs for each label: if this publish brought
+Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using the GitHub ID
+recorded for each citation. `promote_link_candidates_batch` moves that
+publication's earlier `LinkCandidate` edge to the `Repository`, keeping its
+properties. The candidate is deleted once no edges reference it.
+When a repository takes over an existing URL, publishing updates the previous
+occupant's URL first, including across groups.
+`fetch_merged_id_map` runs for each label: if this publish brought
 an id that graph dedup had already folded into another node, it is folded
 again immediately, without waiting for the next `pauk dedup graph`.
 Folding runs after relationship upserts: deleting an alias earlier would
@@ -219,11 +220,10 @@ the loader does not select a survivor or silently discard the conflicting
 data. Existing alias corruption needs repair before retrying. A review answer
 alone does not rewrite historical `merged_ids`.
 
-`sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges to
-`Repository` and `LinkCandidate` that are absent from the current `RepoLink`.
-Cleanup is limited to publications with `code_links=completed/completed_empty`
-and an explicitly provided `RepoLink.links` list (an empty list is a result).
-An absent row, incomplete result or error does not mean deletion. Alias
+`sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges after
+completed extraction with an explicit `RepoLink.links` list. When there is
+an assessment in progress or its saved key no longer matches, the previous
+verdicts and contexts stay in the graph and cleanup waits. Alias
 results are combined; an incomplete alias blocks cleanup of the folded
 publication. Manual claims (`graph_overrides.op=link`) are preserved; cleanup
 does not delete nodes. Deletions are audited.
@@ -231,12 +231,17 @@ does not delete nodes. Deletions are audited.
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
 confirmed repositories. Stale edges are removed only for publications whose
-`link_relevance` ended as `completed` or `completed_empty`. A `failed` status
-removes nothing: a transient model error must not destroy the last confirmed
-state of the graph. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
+`link_relevance` ended as `completed` or `completed_empty` and its saved key,
+when present, matches the title and link row being published. Pending, failed
+or mismatched assessments preserve the last published code fields and
+block automatic `IMPLEMENTS` upserts. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
 are protected from cleanup, including after publication or repository ids
 are folded. A claim neither recreates an absent edge nor expands the cleanup
-scope.
+scope. Curated imports and untracked legacy claims recorded in MongoDB are
+also protected, including when their repository belongs to another group.
+Cross-group automatic claims are preserved when the current assessment confirms
+the repository URL or an alias. An already rejected automatic claim is skipped
+even if the repositories stage has yet to refresh its record.
 
 ## `client.py`: talking to Neo4j
 

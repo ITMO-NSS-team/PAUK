@@ -114,6 +114,13 @@ through its uniqueness constraint.
 Order for a curated list: `plan`, review the report, `apply`,
 `harvest_orphan_repos.py`, `pauk publish graph`, `verify_curated_repos.py`.
 
+When a reviewed plan was applied before curated claim tracking existed, run
+`uv run python scripts/import_curated_repos.py backfill --plan <path>`.
+Use the plan's original apply group (`--group` if it was overridden).
+The command marks existing selected pairs in that group, including pairs
+already present before import. It resolves stored aliases and reports pairs
+that are missing or ambiguous.
+
 The list itself is not in the repository: it is kept by whoever maintains
 it, and its path is passed with `--csv`. The flag's default
 (`itmo-github-repos.csv` in the repository root) assumes that file sits next
@@ -123,11 +130,14 @@ to the checkout.
 
 | Script | What it does | Writes |
 |---|---|---|
-| `repair_implements.py` | Removes historical `IMPLEMENTS` claims if every link to the repository is classified and none has `is_relevant=true`; leaves `pending`/`failed` alone. Dry run by default, `--apply` writes | Mongo |
+| `repair_implements.py` | Removes tracked automatic `IMPLEMENTS` claims if every link to the repository is classified and none has `is_relevant=true`. Curated and untracked claims persist. Dry run by default, `--apply` writes | Mongo |
 | `migrate_source_neutral.py` | Plans/backfills source records (including legacy authors from prepared authorships), identity keys, DOI/person components, references and PDF pointers. It also imports legacy graph-only publications and people into the `legacy-graph` prepared group, then repoints source-record authors through existing graph aliases. Only source-owned raw OpenAlex ORCIDs or existing explicit identifiers become identity keys; enriched `Person.orcid` values are not migration evidence, and conflicting trusted ORCIDs block apply. Dry run by default; `--apply` is resumable and refuses to start while a worker or job is active. During DOI and person-identity folding the complete survivor is persisted before references are repointed and each duplicate is removed, so an interrupted phase can be replayed without losing the duplicate's data. The plan reads Neo4j even with `--mongo-only`, because graph aliases and graph-only rows are migration inputs. Without `--mongo-only`, apply republishes groups, reapplies overrides through the normal graph loader, exports the cache and rebuilds the GUI. Heuristic graph dedup remains a separate explicit command | `--apply`: Mongo, Neo4j and derived files |
 | `plan_author_names_repair.py` | Finds `author_names=completed` rows with empty required name parts and builds a manifest plus per-group id files (unique across groups) for a targeted `--force` rerun; does not change Mongo | only `data/reports/` |
 | `prune_stranger_profiles.py` | Deletes GitHub profiles harvested only from repositories nobody implements. Dry run by default, `--apply` writes | Mongo |
 | `split_publication_versions.py` | Rebuilds publications folded under different DOIs from their own sources and reconciles their prepared rows and incident graph edges. Dry run by default. `--apply` writes. `--from-report PATH` repairs a legacy split or resumes from a saved checkpoint. | Mongo, Neo4j |
+
+Publication repair preserves the GitHub ID recorded for each citation when
+rebuilding `IMPLEMENTS` and `MENTIONS_LINK` after an address is reused.
 
 ## Catalogs and quality measurement
 

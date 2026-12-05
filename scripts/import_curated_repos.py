@@ -11,6 +11,8 @@ a JSON file plus a report of everything it refused to touch. `apply` writes that
 reviewed file into Mongo and nothing else, so what is written is exactly what
 was reviewed.
 
+`backfill` marks existing pairs from old, already applied plans as curated.
+
 A paper the graph has never heard of is never created here: a Publication
 invented from a title alone would have no OpenAlex id to reconcile with. Those
 rows go to the report.
@@ -38,6 +40,7 @@ from pauk.settings import Settings, settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore
 from pauk.storage.mongo import get_mongo_client
+from pauk.storage.prepared import PreparedRowMissing
 
 logger = logging.getLogger("import_curated_repos")
 
@@ -253,8 +256,7 @@ def build_documents(db: Database, selected: list[dict],
         repo.owner_login = owner_login
         repo.access_date = date.today()
 
-        if row["publication_id"] not in repo.publication_ids:
-            repo.publication_ids.append(row["publication_id"])
+        repo.add_curated_publication(row["publication_id"])
         for url in (cited_url, repo.url):
             if url and url not in repo.cited_urls:
                 repo.cited_urls.append(url)
@@ -390,6 +392,76 @@ def command_plan(args, config: Settings, db: Database) -> None:
         print(f"      {renamed} row(s) renamed on GitHub; apply retires the old id")
 
 
+def _planned_curated_pairs(plan: dict) -> dict[str, set[str]]:
+    """Recover selected pairs even when they were already present before import."""
+    documents = {
+        item["id"]: Repository.model_validate(item["document"]) for item in plan["documents"]
+    }
+    candidates: dict[str, set[str]] = defaultdict(set)
+    for repo_id, repo in documents.items():
+        aliases = {repo_id, *repo.merged_ids}
+        for url in (repo.url, *repo.cited_urls):
+            if match := REPO_URL.fullmatch(url):
+                aliases.add(repo_id_for(*match.groups()))
+        for alias in aliases:
+            candidates[alias].add(repo_id)
+
+    failed = {(row["repo_id"], row["publication_id"]) for row in plan.get("failures", ())}
+    pairs: dict[str, set[str]] = defaultdict(set)
+    for row in plan.get("selected", ()):
+        cited, publication = row["repo_id"], row["publication_id"]
+        if (cited, publication) in failed:
+            continue
+        matching = [repo_id for repo_id in candidates[cited] if publication in documents[repo_id].publication_ids]
+        if len(matching) == 1:
+            pairs[matching[0]].add(publication)
+        else:
+            logger.warning("skipping %s / %s: plan has no unique repository document", cited, publication)
+    return pairs
+
+
+def _live_ids(store: PreparedStore, entity: str, keys: set[str], *, in_group: bool = False) -> dict[str, str]:
+    matches: dict[str, set[str]] = defaultdict(set)
+    for row in store.get_rows(entity, keys, include_merged=True, in_group=in_group):
+        for key in keys.intersection([row["id"], *row.get("merged_ids", [])]):
+            matches[key].add(row["id"])
+    return {key: next(iter(ids)) for key, ids in matches.items() if len(ids) == 1}
+
+
+def command_backfill(args, config: Settings, db: Database) -> None:
+    """Mark existing claims from an already applied, reviewed plan."""
+    plan = json.loads(args.plan.read_text(encoding="utf-8"))
+    pairs = _planned_curated_pairs(plan)
+    group = args.group or plan["group"]
+    store = PreparedStore(db, group)
+    repositories = _live_ids(store, "repositories", set(pairs), in_group=True)
+    publications = _live_ids(store, "publications", set().union(*pairs.values()))
+    live: dict[str, set[str]] = defaultdict(set)
+    for repo_id, publication_ids in pairs.items():
+        for publication_id in sorted(publication_ids):
+            if repo_id in repositories and publication_id in publications:
+                live[repositories[repo_id]].add(publications[publication_id])
+            else:
+                logger.warning("skipping %s / %s: no unique live pair in %s", repo_id, publication_id, group)
+    print(f"checking {sum(map(len, live.values()))} planned pair(s) in {db.name}, group {group!r}")
+    if not live or (not args.yes and input("type 'write' to continue: ").strip() != "write"):
+        return
+    for repo_id, publication_ids in live.items():
+        def mark(repo: Repository, ids: set[str] = publication_ids) -> None:
+            for publication_id in sorted(ids.intersection(repo.publication_ids)):
+                repo.add_curated_publication(publication_id)
+
+        try:
+            repo = store.modify_model("repositories", repo_id, Repository, mark, in_group=True)
+        except PreparedRowMissing:
+            logger.warning("skipping %s: repository no longer belongs to group %s", repo_id, group)
+            continue
+        for missing in sorted(publication_ids.difference(repo.publication_ids)):
+            logger.warning("skipping %s / %s: claim is absent", repo_id, missing)
+        logger.info("%s: %d planned claim(s) marked curated",
+                    repo_id, len(publication_ids.intersection(repo.curated_publication_ids)))
+
+
 def command_apply(args, config: Settings, db: Database) -> None:
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     documents = plan["documents"]
@@ -408,8 +480,12 @@ def command_apply(args, config: Settings, db: Database) -> None:
     # repositories the group contains, only on the rows it touched. Every
     # replaced document is snapshotted into `revisions` by the store itself.
     store = PreparedStore(db, group)
-    store.upsert_models("repositories", [Repository.model_validate(doc["document"])
-                                         for doc in documents])
+    pairs = _planned_curated_pairs(plan)
+    repositories = [Repository.model_validate(doc["document"]) for doc in documents]
+    for repo in repositories:
+        for publication_id in sorted(pairs.get(repo.id, ())):
+            repo.add_curated_publication(publication_id)
+    store.upsert_models("repositories", repositories)
     logger.info("wrote %d repository row(s) to group %s", len(documents), group)
 
     # After the upsert, never before it: if the write fails, the row the plan
@@ -435,8 +511,8 @@ def main() -> None:
                         help="group to write under (plan: today's date; apply: the plan's group)")
     parser.add_argument("--confidence", nargs="+", default=["high"],
                         help="which CSV confidence levels to import (default: high)")
-    parser.add_argument("--yes", action="store_true", help="skip the apply confirmation")
-    parser.add_argument("command", choices=("plan", "apply"))
+    parser.add_argument("--yes", action="store_true", help="skip the write confirmation")
+    parser.add_argument("command", choices=("plan", "apply", "backfill"))
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -445,6 +521,8 @@ def main() -> None:
         db = client[settings.mongo_db]
         if args.command == "plan":
             command_plan(args, settings, db)
+        elif args.command == "backfill":
+            command_backfill(args, settings, db)
         else:
             command_apply(args, settings, db)
     finally:

@@ -207,9 +207,9 @@ When publications merge, `Publication.code_url` is combined alongside
 equal normalized URLs become one `CodeLink` whose occurrences are the
 deduplicated union of all versions' `LinkOccurrence` entries. A preprint's
 context therefore survives even when the journal record is canonical.
-Matching classifications are retained; contradictory verdicts reset the
-combined `CodeLink` to `pending` and clear the publication's `link_relevance`
-processing state so the next run judges all contexts together. The last fully
+An automatic verdict is reused when it covers all merged occurrences and
+agrees with any other verdict. Otherwise the combined `CodeLink` becomes
+`pending` and `link_relevance` judges the evidence together. The last fully
 calculated `code_url` and `Repository.publication_ids` are kept until the
 retry succeeds, as they are on a transient LLM failure.
 
@@ -236,10 +236,10 @@ to the survivor.
 The same `github_id` means the same repository even if the URLs have diverged
 (rename or ownership transfer). For rows whose `github_id` is not known yet
 (the `repositories` stage did not finish or failed), the fallback is a match on
-the normalized `url`. Also, a URL cited by two different rows signals a rename
-between runs: the old row holds the citation under the old name, and the new
-one was created under the URL already canonicalized by the server. Every URL
-under which a repository was ever cited accumulates in `cited_urls`.
+the normalized `url`. A shared citation can also identify an old address.
+When the same address connects distinct GitHub IDs, both repositories stay
+separate. Any row without a GitHub ID in that component stays separate until
+its identity is known. Every cited address is recorded in `cited_urls`.
 
 ## The journal: nothing is lost, nothing is trusted blindly
 

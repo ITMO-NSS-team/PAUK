@@ -5,7 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import cast
 from urllib.parse import urlencode, urlparse
@@ -17,6 +17,7 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpClient
 from pauk.storage import PdfStore
+from pauk.storage.prepared import PreparedRowMissing
 from pauk.urls import normalize_repo_url
 
 from .arxiv_versions import arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints, native_arxiv_pdf_url
@@ -595,10 +596,7 @@ def _archived_repository_url(publication: Publication) -> str | None:
 
 def _clear_verdict(link: CodeLink) -> bool:
     """Reset a link verdict to pending so relevance is re-assessed."""
-    link.classification_status = ClassificationStatus.PENDING
-    link.is_relevant = None
-    link.llm_confidence = None
-    link.llm_reason = None
+    link.set_verdict(ClassificationStatus.PENDING)
     return True
 
 
@@ -706,10 +704,7 @@ def _merge_additional_evidence(
             or link.llm_confidence != 1.0
             or link.llm_reason != ARCHIVED_DEPOSIT_REASON
         ):
-            link.classification_status = ClassificationStatus.CLASSIFIED
-            link.is_relevant = True
-            link.llm_confidence = 1.0
-            link.llm_reason = ARCHIVED_DEPOSIT_REASON
+            link.set_verdict(ClassificationStatus.CLASSIFIED, True, 1.0, ARCHIVED_DEPOSIT_REASON)
             reopen = True
         seen = {occ.model_dump_json() for occ in link.occurrences}
         abstract_seen = {
@@ -762,6 +757,10 @@ _ARXIV_PREPRINT_QUERY = {
 }
 
 
+class _ExtractionChanged(Exception):
+    """The publication sources changed during extraction."""
+
+
 class CodeLinksStage(EnrichmentStage):
     name = "code_links"
     progress_label = "Publications: finding code links in abstracts and PDFs"
@@ -776,9 +775,6 @@ class CodeLinksStage(EnrichmentStage):
 
     def run(self) -> dict[str, int]:
         publications = list(self.prepared.read_models("publications", Publication))
-        links_by_publication = {
-            row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
-        }
         self.http = HttpClient(self.config.request_timeout)
         self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
         self.crawler_available = self._crawler_available()
@@ -793,100 +789,104 @@ class CodeLinksStage(EnrichmentStage):
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
         changed = 0
-        for pub in self.progress(candidates, total=len(candidates)):
-            if pub.arxiv_sources:
-                previous = links_by_publication.get(pub.id)
-                links_by_publication[pub.id] = self._process_with_arxiv(pub, previous)
-                changed += 1
+        for before in self.progress(candidates, total=len(candidates)):
+            pub = before.model_copy(deep=True)
+            try:
+                if pub.arxiv_sources:
+                    self._process_with_arxiv(pub, before)
+                else:
+                    self._process_primary(pub, before)
+            except (_ExtractionChanged, PreparedRowMissing):
+                logger.info("code_links: publication %s changed during extraction", pub.id)
                 continue
-            state = pub.processing.get(self.name)
-            archived = _archived_repository_url(pub)
-            pdf_pages, pdf_page_occurrences, pdf_error = self._pdf_pages(pub)
-            previous = links_by_publication.get(pub.id)
-            missing_pdf_ids = {
-                occ.pdf_id for link in previous.links for occ in link.occurrences
-                if occ.pdf_id and occ.pdf_id not in self.parsed_pdf_ids
-            } if previous else set()
-            self.failed_pdf_ids.update(missing_pdf_ids)
-            if missing_pdf_ids:
-                pdf_error = "; ".join(filter(None, (pdf_error, f"PDF evidence unavailable: {', '.join(sorted(missing_pdf_ids))}")))
-            if pdf_pages and (not pdf_error or not pub.full_text):
-                # A transient failure on a later retry must not erase text a
-                # previous successful run already extracted.
-                pub.full_text = "\n\n".join(pdf_pages)
-            occurrences_by_url = _collect_occurrences(
-                _normalize_ligatures(pub.abstract or ""), pdf_page_occurrences
-            )
-            if pdf_error:
-                occurrences_by_url = _preserve_pdf_occurrences(
-                    occurrences_by_url, previous, self.failed_pdf_ids,
-                )
-            if archived and archived not in occurrences_by_url:
-                # The deposit's own archived repo takes priority as code_url.
-                occurrences_by_url = {
-                    archived: [LinkOccurrence(page_number=None, source="deposit_title")],
-                    **occurrences_by_url,
-                }
-            occurrences_by_url = _merge_url_spellings(occurrences_by_url)
-            archived_identity = normalize_repo_url(archived) if archived else None
-            if not self.force and previous is not None:
-                reopen = _remove_stale_evidence(
-                    previous,
-                    occurrences_by_url,
-                    self.parsed_pdf_ids,
-                    reconcile_abstract=True,
-                    archived=archived,
-                )
-                reopen |= _merge_additional_evidence(previous, occurrences_by_url, archived)
-                if reopen:
-                    pub.processing.pop("link_relevance", None)
-                pub.processing[self.name] = self._extraction_state(state, len(previous.links), pdf_error)
-                links_by_publication[pub.id] = previous
-                changed += 1
-                continue
-            urls = list(occurrences_by_url)
-            # Replacing the evidence invalidates any verdict made from the
-            # previous contexts; the next link_relevance pass must judge the
-            # new set even when that stage had already completed.
-            pub.processing.pop("link_relevance", None)
-            pub.processing[self.name] = ProcessingState(
-                status=ProcessingStatus.FAILED
-                if pdf_error
-                else (ProcessingStatus.COMPLETED if urls else ProcessingStatus.COMPLETED_EMPTY),
-                attempts=(state.attempts if state else 0) + 1,
-                finished_at=datetime.now(UTC),
-                result_count=len(urls),
-                error=pdf_error,
-            )
-            links_by_publication[pub.id] = RepoLink(
-                publication_id=pub.id,
-                links=[
-                    CodeLink(
-                        url=url,
-                        host=urlparse(url).netloc,
-                        occurrences=occurrences,
-                        **(
-                            {
-                                "classification_status": ClassificationStatus.CLASSIFIED,
-                                "is_relevant": True,
-                                "llm_confidence": 1.0,
-                                "llm_reason": ARCHIVED_DEPOSIT_REASON,
-                            }
-                            if normalize_repo_url(url) == archived_identity
-                            else {}
-                        ),
-                    )
-                    for url, occurrences in occurrences_by_url.items()
-                ],
-            )
             changed += 1
-        self.prepared.write_models("repo_links", links_by_publication.values())
-        self.prepared.write_models("publications", publications)
-        return {"publications": changed, "repo_links": len(links_by_publication)}
+        count = self.prepared.db["repo_links"].count_documents({"groups": self.prepared.group})
+        return {"publications": changed, "repo_links": count}
 
-    def _process_with_arxiv(self, pub: Publication, previous: RepoLink | None) -> RepoLink:
+    def _check_inputs(self, before: Publication, current: Publication | None) -> None:
+        fields = {"title", "type", "abstract", "doi", "pdf_urls", "source_records", "arxiv_sources"}
+        if (current is None or current.model_dump(include=fields) != before.model_dump(include=fields)
+                or current.processing.get(self.name) != before.processing.get(self.name)):
+            raise _ExtractionChanged
+
+    def _save_extraction(
+        self, pub: Publication, before: Publication, change: Callable[[RepoLink], bool],
+    ) -> None:
+        current = next(self.prepared.get_models("publications", [pub.id], Publication, in_group=True), None)
+        self._check_inputs(before, current)
+        checkpoint = before
+        reopen = False
+
+        def begin(current: Publication) -> None:
+            self._check_inputs(checkpoint, current)
+            state = current.processing.get(self.name)
+            if state is not None and state.status in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}:
+                current.processing[self.name] = ProcessingState(attempts=state.attempts)
+            current.invalidate_link_relevance()
+
+        def update_links(row: RepoLink) -> None:
+            nonlocal reopen, checkpoint
+            reopen = change(row)
+            if reopen:
+                # Publish may read the new contexts before the extraction result is finalized.
+                checkpoint = self.prepared.modify_model("publications", pub.id, Publication, begin, in_group=True)
+
+        self.prepared.modify_model(
+            "repo_links", pub.id, RepoLink, update_links, create=RepoLink(publication_id=pub.id),
+        )
+
+        def update_publication(current: Publication) -> None:
+            self._check_inputs(checkpoint, current)
+            if pub.full_text != before.full_text:
+                current.full_text = pub.full_text
+            if pub.arxiv_sources != before.arxiv_sources:
+                current.arxiv_sources = pub.arxiv_sources
+            if self.name in pub.processing:
+                current.processing[self.name] = pub.processing[self.name]
+            if reopen:
+                current.invalidate_link_relevance()
+
+        self.prepared.modify_model("publications", pub.id, Publication, update_publication, in_group=True)
+
+    def _process_primary(self, pub: Publication, before: Publication) -> None:
+        state = pub.processing.get(self.name)
+        archived = _archived_repository_url(pub)
+        pdf_pages, pdf_occurrences, download_error = self._pdf_pages(pub)
+        evidence = _collect_occurrences(_normalize_ligatures(pub.abstract or ""), pdf_occurrences)
+
+        def update(row: RepoLink) -> bool:
+            missing = {
+                occ.pdf_id for link in row.links for occ in link.occurrences
+                if occ.pdf_id and occ.pdf_id not in self.parsed_pdf_ids
+            }
+            error = download_error
+            if missing:
+                error = "; ".join(filter(None, (error, f"PDF evidence unavailable: {', '.join(sorted(missing))}")))
+            fresh = {url: list(occurrences) for url, occurrences in evidence.items()}
+            if error:
+                _preserve_pdf_occurrences(fresh, row, self.failed_pdf_ids | missing)
+            if archived and archived not in fresh:
+                fresh = {archived: [LinkOccurrence(source="deposit_title")], **fresh}
+            fresh = _merge_url_spellings(fresh)
+
+            if self.force:
+                row.links = [link for link in row.links if _is_manual_link(link)]
+                reopen = True
+            else:
+                reopen = _remove_stale_evidence(
+                    row, fresh, self.parsed_pdf_ids, reconcile_abstract=True, archived=archived,
+                )
+            reopen |= _merge_additional_evidence(row, fresh, archived)
+            pub.full_text = before.full_text
+            if pdf_pages and (not error or not before.full_text):
+                pub.full_text = "\n\n".join(pdf_pages)
+            pub.processing[self.name] = self._extraction_state(state, len(row.links), error)
+            return reopen
+
+        self._save_extraction(pub, before, update)
+
+    def _process_with_arxiv(self, pub: Publication, before: Publication) -> None:
         """Collect the primary and supplemental sources without discarding earlier evidence."""
-        row = previous if previous is not None else RepoLink(publication_id=pub.id)
         archived = _archived_repository_url(pub)
         main_state = pub.processing.get(self.name)
         run_main = self.needs_attempt(main_state)
@@ -925,16 +925,18 @@ class CodeLinksStage(EnrichmentStage):
         for url, occurrences in supplemental_evidence.items():
             evidence.setdefault(url, []).extend(occurrences)
         evidence = _merge_url_spellings(evidence)
-        reopen = bool(reread or run_main) and _remove_stale_evidence(
-            row, evidence, reread, reconcile_abstract=run_main, archived=archived,
-        )
-        reopen |= _merge_additional_evidence(row, evidence, archived)
-        if reopen:
-            pub.processing.pop("link_relevance", None)
-        if run_main:
-            pub.processing[self.name] = self._extraction_state(main_state, len(row.links),
-                                                               None if arxiv_readable and not pages else main_error)
-        return row
+
+        def update(row: RepoLink) -> bool:
+            reopen = bool(reread or run_main) and _remove_stale_evidence(
+                row, evidence, reread, reconcile_abstract=run_main, archived=archived,
+            )
+            reopen |= _merge_additional_evidence(row, evidence, archived)
+            if run_main:
+                error = None if arxiv_readable and not pages else main_error
+                pub.processing[self.name] = self._extraction_state(main_state, len(row.links), error)
+            return reopen
+
+        self._save_extraction(pub, before, update)
 
     @staticmethod
     def _update_full_text(
