@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 from collections import Counter
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from heapq import heappush
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -705,6 +705,146 @@ class PdfStageTest(LocalPdfTest):
         self.assertTrue(saved.is_set())
         self.assertEqual(len(observations), 2)
         self.assertTrue(all(value for _, value in observations), observations)
+
+    def test_long_same_host_queue_keeps_cache_and_other_host_moving_with_bounded_work(self):
+        slow = "https://first.test/0.pdf"
+        fast = "https://second.test/other.pdf"
+        records = [Publication(id=f"W{i:02}", title="Paper", pdf_urls=[f"https://first.test/{i}.pdf"])
+                   for i in range(60)]
+        self.prepared.upsert_models("publications", [*records, Publication(id="W100", title="Other", pdf_urls=[fast])])
+        cached_id = records[-1].id
+        PdfStore(self.db, self.config.pdf_dir).save(cached_id, _pdf("cached"))
+        both_saved, slow_finished = threading.Event(), threading.Event()
+        observed, pending_sizes, requests = [], [], []
+
+        def download(url):
+            requests.append(url)
+            if url == slow:
+                observed.append(both_saved.wait(timeout=2))
+                slow_finished.set()
+            return _pdf("downloaded")
+
+        def progress(_label, done, _total):
+            if done and self.db.repo_links.count_documents({"_id": {"$in": [cached_id, "W100"]}}) == 2:
+                both_saved.set()
+
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        original_workflow = stage._pdf_workflow
+
+        def workflow(publication, previous, partial):
+            if not slow_finished.is_set():
+                pending_sizes.append(len(partial) + 1)
+            return (yield from original_workflow(publication, previous, partial))
+
+        with (self.stub_downloads(stage, download), patch.object(stage, "_pdf_workflow", side_effect=workflow)):
+            self.assertEqual(stage.run()["publications"], 61)
+
+        self.assertEqual(observed, [True])
+        self.assertLessEqual(max(pending_sizes), 2 * config.code_links_concurrency)
+        self.assertNotIn(records[-1].pdf_urls[0], requests)
+        self.assertEqual(requests.count(fast), 1)
+
+    def test_partial_cache_hits_still_count_toward_the_workflow_limit(self):
+        records = [Publication(id=f"W{i:02}", title="Paper", arxiv_sources=[
+            ArxivSource(url=f"https://arxiv.org/pdf/2601.{i:05}"),
+        ]) for i in range(1, 13)]
+        self.prepared.upsert_models("publications", records)
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        cached_pdf = _pdf("cached")
+        for publication in records:
+            cache.save(publication.id, cached_pdf)
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config)
+        release = threading.Event()
+        peak, observation = [], []
+        original_workflow = stage._pdf_workflow
+        first_url = records[0].arxiv_sources[0].url
+
+        def workflow(publication, previous, partial):
+            peak.append(len(partial) + 1)
+            return (yield from original_workflow(publication, previous, partial))
+
+        def observe_wait(pending, *, timeout, return_when):
+            if timeout and not observation:
+                observation.append(max(peak))
+                release.set()
+            return wait(pending, timeout=timeout, return_when=return_when)
+
+        def download(url):
+            if url == first_url:
+                self.assertTrue(release.wait(timeout=2))
+            return _pdf("arxiv"), url
+
+        with (self.stub_downloads(stage, download), patch.object(stage, "_pdf_workflow", side_effect=workflow),
+              patch("pauk.pipeline.stages.code_links.wait", side_effect=observe_wait)):
+            self.assertEqual(stage.run()["publications"], len(records))
+
+        self.assertEqual(observation, [2 * config.code_links_concurrency])
+        self.assertLessEqual(max(peak), 2 * config.code_links_concurrency)
+
+    def test_complete_cache_hit_still_runs_when_partial_cache_hits_fill_the_window(self):
+        def primary_url(number):
+            return f"https://arxiv.org/pdf/2501.{number:05}"
+
+        records = [Publication(id=f"W{i:02}", title="Paper", pdf_urls=[primary_url(i)], arxiv_sources=[
+            ArxivSource(url=f"https://arxiv.org/pdf/2601.{i:05}"),
+        ]) for i in range(1, 13)]
+        cached = Publication(id="W60", title="Cache only", pdf_urls=[primary_url(60)])
+        self.prepared.upsert_models("publications", [*records, cached])
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        for publication in records:
+            cache.save(publication.id, _pdf("first-source"))
+        cache.save(cached.id, _pdf("complete-cache"))
+        cached_saved = threading.Event()
+        observations = []
+        first_url = records[0].arxiv_sources[0].url
+
+        def progress(_label, done, _total):
+            if done and self.db.repo_links.find_one({"_id": cached.id}):
+                cached_saved.set()
+
+        def download(url):
+            if url == first_url:
+                observations.append(cached_saved.wait(timeout=2))
+            return _pdf("arxiv"), url
+
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with self.stub_downloads(stage, download):
+            self.assertEqual(stage.run()["publications"], len(records) + 1)
+
+        self.assertEqual(observations, [True])
+        [links] = self.prepared.get_models("repo_links", [cached.id], RepoLink)
+        self.assertEqual([link.url for link in links.links], ["https://github.com/org/complete-cache"])
+
+    def test_ctrl_c_while_receiving_a_finished_cache_write_keeps_its_evidence(self):
+        url = "https://first.test/paper.pdf"
+        publication = Publication(id="W1", title="Paper", pdf_urls=[url])
+        self.prepared.upsert_models("publications", [publication])
+        stage = CodeLinksStage(self.prepared, self.raw, self.config)
+        pdf = _pdf("already-written")
+        future_result = Future.result
+        interrupted = False
+
+        def interrupt_after_write(future, *args, **kwargs):
+            nonlocal interrupted
+            data = future_result(future, *args, **kwargs)
+            if data is None and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+            return data
+
+        with (self.stub_downloads(stage, lambda _url: pdf), patch.object(Future, "result", interrupt_after_write),
+              self.assertRaises(KeyboardInterrupt)):
+            stage.run()
+
+        self.assertTrue(interrupted)
+        self.assertTrue(PdfStore(self.db, self.config.pdf_dir).exists(publication.id))
+        [links] = self.prepared.get_models("repo_links", [publication.id], RepoLink)
+        self.assertEqual([link.url for link in links.links], ["https://github.com/org/already-written"])
 
 
     def test_waiting_for_admission_does_not_spend_the_attempt_deadline(self):

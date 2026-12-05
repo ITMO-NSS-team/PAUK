@@ -183,10 +183,15 @@ PDF was read. Recovering one source leaves the others eligible for retry.
 ## Download and cache
 
 Downloads use a sliding window: each finished task frees a slot for
-the next one. Publications are grouped by their primary host from metadata.
-The stage checks each publication's cache before queuing network work.
-It can check another window of publications while the network workers are
-busy. Host pauses and concurrency limits apply only to network requests.
+the next one. Publications from hosts with an available slot enter the
+window first. The stage also checks the cache for publications from busy
+hosts. If a probe finds no usable PDF and the request has to wait, the
+publication returns to the queue. At most twice as many publications as
+workers keep an active workflow, including partial cache results.
+When that window is full, a cache check can still finish a publication
+whose PDFs are cached. If more data must be downloaded, the publication
+waits in the queue and checks the cache again when admitted.
+Host pauses and concurrency limits apply only to network requests.
 Each source URL is queued under its own host; a failed source
 releases that host before an alternative URL or the crawler is queued.
 Sources waiting in the host queue do not occupy network workers.

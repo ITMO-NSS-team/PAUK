@@ -1004,6 +1004,7 @@ class CodeLinksStage(EnrichmentStage):
                    persist: Callable[[Publication, _PdfResult], None]) -> None:
         """Queue individual sources and checkpoint their results on the caller thread."""
         workers = self.config.code_links_concurrency
+        workflow_limit = 2 * workers
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pauk-pdf")
         pending: dict[Future[_PdfResponse], tuple[_PdfWorkflow, _PdfTask, str]] = {}
         remaining: dict[str, list[tuple[float, int, _PdfWorkflow, _PdfTask]]] = {}
@@ -1014,6 +1015,7 @@ class CodeLinksStage(EnrichmentStage):
         partial: dict[str, tuple[Publication, _PdfResult]] = {}
         crawler_waiters: list[tuple[Publication, _PdfWorkflow]] = []
         publications = self._group_by_primary_host(candidates)
+        waiting_for_network: dict[str, deque[Publication]] = {}
         active_arxiv: set[str] = set()
         waiting_arxiv: dict[str, list[tuple[Publication, set[str]]]] = defaultdict(list)
         released_arxiv: deque[tuple[Publication, set[str]]] = deque()
@@ -1039,8 +1041,21 @@ class CodeLinksStage(EnrichmentStage):
                 deadline if deadline is not None else float("inf"), next(sequence), workflow, task,
             ))
 
+        def host_can_start(host: str, now: float) -> bool:
+            return not host or (reserved[host] < self.config.pdf_host_concurrency and host_ready_at.get(host, 0) <= now)
+
+        def wait_for_network(publication: Publication, task: _PdfTask) -> None:
+            waiting_for_network.setdefault(task.host, deque()).append(publication)
+
+        def release(publication: Publication, workflow: _PdfWorkflow) -> None:
+            partial.pop(publication.id, None)
+            work_ids = workflows.pop(workflow)
+            active_arxiv.difference_update(work_ids)
+            for work_id in work_ids:
+                released_arxiv.extend(waiting_arxiv.pop(work_id, ()))
+
         def advance(publication: Publication, workflow: _PdfWorkflow, *, data: _PdfResponse = None,
-                    error: Exception | None = None) -> None:
+                    error: Exception | None = None, starting: bool = False) -> None:
             try:
                 if error is not None:
                     task = workflow.throw(error)
@@ -1049,21 +1064,34 @@ class CodeLinksStage(EnrichmentStage):
                 else:
                     task = next(workflow)
             except (StopIteration, _PdfInputsChanged) as finished:
-                partial.pop(publication.id, None)
-                work_ids = workflows.pop(workflow)
-                active_arxiv.difference_update(work_ids)
-                for work_id in work_ids:
-                    released_arxiv.extend(waiting_arxiv.pop(work_id, ()))
+                release(publication, workflow)
                 if isinstance(finished, StopIteration):
                     completed.append((publication, finished.value))
                 else:
                     logger.info("code_links: inputs changed for %s", publication.id)
             else:
+                if (starting and isinstance(task, _PdfRequest) and not partial[publication.id][1].parsed_ids
+                        and (len(pending) >= workers or not host_can_start(task.host, monotonic()))):
+                    # The cache probe produced no evidence. Keep only the publication until it can download.
+                    wait_for_network(publication, task)
+                    release(publication, workflow)
+                    workflow.close()
+                    return
                 if isinstance(task, _PdfRequest) and task.crawler_probe:
                     crawler_waiters.append((publication, workflow))
                     if len(crawler_waiters) > 1:
                         return
                 enqueue(workflow, task)
+
+        def check_cache(publication: Publication) -> None:
+            """Finish a cache hit without retaining another network workflow."""
+            with closing(self._pdf_workflow(publication, previous_links.get(publication.id), {})) as probe:
+                try:
+                    task = next(probe)
+                except StopIteration as finished:
+                    completed.append((publication, finished.value))
+                else:
+                    wait_for_network(publication, task)
 
         def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
                         data: _PdfResponse = None, error: Exception | None = None) -> None:
@@ -1089,11 +1117,49 @@ class CodeLinksStage(EnrichmentStage):
             else:
                 finish_task(workflow, task, data=data)
 
-        def can_check_cache() -> bool:
-            # One extra window can check the cache while all network workers are busy.
-            return bool(publications or released_arxiv) and (
-                len(pending) < workers or len(workflows) < 2 * workers
+        def receive_result(future: Future[_PdfResponse]) -> _PdfResponse:
+            # Keep completed writes available to the cancellation handler until their result is received.
+            error = None
+            data = None
+            try:
+                data = future.result()
+            except Exception as failure:
+                error = failure
+            _, _, host = pending.pop(future)
+            reserved[host] -= 1
+            if error is not None:
+                raise error
+            return data
+
+        def ready_host(queues: dict[str, deque[Publication]], now: float) -> str | None:
+            return next((host for host in queues if host_can_start(host, now)), None)
+
+        def can_start_workflow() -> bool:
+            return bool(publications or released_arxiv) or (
+                len(workflows) < workflow_limit and len(pending) < workers
+                and ready_host(waiting_for_network, monotonic()) is not None
             )
+
+        def take_publication(now: float, *, admit_network: bool) -> tuple[Publication, set[str]] | None:
+            if released_arxiv:
+                return released_arxiv.popleft()
+            queues = publications
+            host = None
+            if admit_network and len(pending) < workers:
+                host = ready_host(waiting_for_network, now)
+                if host is not None:
+                    queues = waiting_for_network
+                else:
+                    host = ready_host(publications, now)
+            if host is None:
+                if not publications:
+                    return None
+                host = next(iter(publications))
+            group = queues.pop(host)
+            publication = group.popleft()
+            if group:
+                queues[host] = group
+            return publication, _arxiv_work_ids(publication)
 
         def fill_window() -> None:
             checked = 0
@@ -1107,11 +1173,7 @@ class CodeLinksStage(EnrichmentStage):
                 for host in sorted(remaining, key=bool):
                     deadline, _, workflow, task = remaining[host][0]
                     expired = deadline <= now
-                    if not expired and (
-                        len(pending) >= workers or (host and (
-                            reserved[host] >= self.config.pdf_host_concurrency or host_ready_at.get(host, 0) > now
-                        ))
-                    ):
+                    if not expired and (len(pending) >= workers or not host_can_start(host, now)):
                         continue
                     heappop(remaining[host])
                     if not remaining[host]:
@@ -1127,36 +1189,33 @@ class CodeLinksStage(EnrichmentStage):
                     return
                 if submitted:
                     continue
-                if checked == workers or not can_check_cache():
+                if checked == workers:
                     return
-                # The source host is only a scheduling hint until the cache has been checked.
-                if released_arxiv:
-                    publication, work_ids = released_arxiv.popleft()
-                elif publications:
-                    host = next(iter(publications))
-                    group = publications.pop(host)
-                    publication = group.popleft()
-                    if group:
-                        publications[host] = group
-                    work_ids = _arxiv_work_ids(publication)
-                else:
+                admit_network = len(workflows) < workflow_limit
+                candidate = take_publication(now, admit_network=admit_network)
+                if candidate is None:
                     return
+                publication, work_ids = candidate
                 checked += 1
                 if overlap := work_ids & active_arxiv:
                     # Recheck the cache once the related publication has saved its PDF.
                     waiting_arxiv[min(overlap)].append((publication, work_ids))
                     continue
+                if not admit_network:
+                    check_cache(publication)
+                    continue
                 workflow = self._pdf_workflow(publication, previous_links.get(publication.id), partial)
                 workflows[workflow] = work_ids
                 active_arxiv.update(work_ids)
-                advance(publication, workflow)
+                advance(publication, workflow, starting=True)
 
         try:
             if not candidates:
                 return
             with self.progress_bar(total=len(candidates)) as bar:
                 try:
-                    while (pending or remaining or deferred or completed or publications or released_arxiv) and heartbeat():
+                    while (pending or remaining or deferred or completed or publications or waiting_for_network
+                           or released_arxiv) and heartbeat():
                         fill_window()
                         while completed and stopped is None:
                             persist(*completed[0])
@@ -1166,22 +1225,22 @@ class CodeLinksStage(EnrichmentStage):
                             fill_window()
                         if stopped is not None:
                             break
-                        checking_cache = can_check_cache()
+                        starting_work = can_start_workflow()
                         if not pending:
-                            if not checking_cache:
+                            if not starting_work:
                                 now = monotonic()
-                                wakeups = [host_ready_at[host] for host in remaining if host_ready_at.get(host, 0) > now]
+                                wakeups = [host_ready_at[host] for host in remaining.keys() | waiting_for_network.keys()
+                                           if host_ready_at.get(host, 0) > now]
                                 if deferred:
                                     wakeups.append(deferred[0][0])
                                 if wakeups:
                                     sleep(min(PDF_POLL_SECONDS, max(0., min(wakeups) - now)))
                             continue
-                        ready, _ = wait(pending, timeout=0 if checking_cache else PDF_POLL_SECONDS,
+                        ready, _ = wait(pending, timeout=0 if starting_work else PDF_POLL_SECONDS,
                                         return_when=FIRST_COMPLETED)
                         for future in ready:
-                            workflow, task, host = pending.pop(future)
-                            reserved[host] -= 1
-                            handle_attempt(workflow, task, future.result)
+                            workflow, task, _host = pending[future]
+                            handle_attempt(workflow, task, lambda future=future: receive_result(future))
                     heartbeat()
                 except KeyboardInterrupt as error:
                     stopped = error
