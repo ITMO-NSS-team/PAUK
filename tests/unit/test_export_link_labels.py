@@ -7,7 +7,8 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.models import CodeLink, LinkOccurrence, Publication, RepoLink
-from pauk.storage import PreparedStore
+from pauk.storage import PdfStore, PreparedStore
+from pauk.storage.pdf import pdf_inputs_key
 from scripts.export_link_labels import export_links, export_papers
 
 
@@ -42,7 +43,7 @@ class ExportLinkLabelsTest(unittest.TestCase):
         self.assertEqual(row["full_context"], row["model_context"])
         self.assertEqual(row["resolved_on_github"], "failed")
 
-    def test_papers_export_uses_the_flat_pdf_store_path(self):
+    def test_papers_export_tracks_the_legacy_and_current_cache_paths(self):
         self.store.write_models("publications", [Publication(
             id="W1",
             title="Paper",
@@ -57,8 +58,13 @@ class ExportLinkLabelsTest(unittest.TestCase):
                 SimpleNamespace(pdf_dir=pdf_dir),
             ):
                 [row] = export_papers(self.store, limit=None, seed=42, show_extracted=False)
+                self.assertEqual(row["local_pdf"], str(local_pdf))
 
-        self.assertEqual(row["local_pdf"], str(local_pdf))
+                cache = PdfStore(self.store.db, pdf_dir)
+                cache.save("W1", b"current PDF", inputs_key=pdf_inputs_key(["https://example.test/paper.pdf"], None))
+                [row] = export_papers(self.store, limit=None, seed=42, show_extracted=False)
+                self.assertEqual(row["local_pdf"], str(cache.cache_path("W1")))
+                self.assertEqual(Path(row["local_pdf"]).read_bytes(), b"current PDF")
 
 
 if __name__ == "__main__":

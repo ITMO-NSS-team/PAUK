@@ -98,11 +98,11 @@ keyed by `publication_id`.
   Enrichment stages use it after an external request completes. Passing a
   subset to `write_models` would retract the group's claim on everything not
   in the subset, which is why `upsert_models` exists.
-- **`modify_model`**: rereads one existing row, applies a callback and saves it
-  only if its `_version` still matches. A conflict retries from the fresh row;
-  deletion or repeated conflicts raise `PreparedWriteConflict`. It keeps other
-  groups' claims and adds the current one. GitHub handoffs use it for both former
-  and new owners, preserving unrelated concurrent enrichment.
+- **`modify_model`**: applies a callback to the current row and retries if its
+  version changes. A `create` seed allows the callback to insert a new row.
+  Both `get_models` and `modify_model` look up records by `_id`. Pass
+  `in_group=True` to restrict reads and updates to the group's current members.
+  An optional confirmation can reject the edit and revert its written version.
 
 ### Versioning: `_version` and `revisions`
 
@@ -255,24 +255,16 @@ repair and validated closure are separate from this queue.
 
 ## PDFs: on disk, Mongo holds only a pointer (`pdf.py::PdfStore`)
 
-`pauk/pipeline/stages/code_links.py` reads and writes PDFs through
-`PdfStore(db, pdf_dir)`. The bytes are a plain file
-`<pdf_dir>/<sha256(source-record-key)>.pdf` (`Settings.pdf_dir`, default
-`data/pdf/`). Mongo pointers store `record_key`, `filename` and `fetched_at`.
-Legacy `W….pdf` files remain readable through an OpenAlex-key fallback and
-do not have to be renamed.
+`PdfStore(db, pdf_dir)` stores PDF bytes on disk and pointers in MongoDB.
+A stage download uses `<record-key hash>-<content digest>.pdf`. The stage
+checks its inputs before conditionally reserving the pointer, then writes
+the bytes with an atomic rename. Readers verify the input fingerprint and
+digest. A pointer whose file was never written is retried. Older files
+remain on disk when the pointer moves to newer bytes.
 
-`PdfStore.exists(record_key)` first reads the Mongo pointer to resolve its
-filename, then checks that path on disk. Without a pointer it derives the
-hashed filename and finally tries the legacy OpenAlex `W….pdf` fallback. If
-the file is missing it is downloaded and written atomically
-(`atomic_write_bytes`), and only after the write succeeds is the pointer
-upserted. The order matters: if the process dies in between, a file may exist
-without a pointer, but a pointer never promises a file that is not there.
-
-`PdfStore.read()` is a single `path.read_bytes()` call, so no file handle
-outlives it (important on Windows, where an open file cannot be deleted).
-`_extract_pdf()` takes `bytes`, not a path.
+`PdfStore.exists(record_key)` resolves the stored filename before checking
+the disk. Legacy pointers and OpenAlex `W….pdf` files remain readable.
+`PdfStore.read()` closes the file before returning the bytes to the parser.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 

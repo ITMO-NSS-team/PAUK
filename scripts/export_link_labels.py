@@ -38,7 +38,7 @@ from pauk.models.processing import ProcessingStatus
 from pauk.pipeline.stages.code_links import ARCHIVED_DEPOSIT_REASON
 from pauk.pipeline.stages.link_relevance import _format_contexts, _model_occurrences
 from pauk.settings import settings
-from pauk.storage import PreparedStore
+from pauk.storage import PdfStore, PreparedStore
 from pauk.storage.mongo import get_mongo_client
 from pauk.urls import normalize_repo_url
 
@@ -229,13 +229,17 @@ def export_papers(
     for repo_link in store.read_models("repo_links", RepoLink):
         extracted[repo_link.publication_id] = [link.url for link in repo_link.links]
 
+    pdfs = PdfStore(store.db, settings.pdf_dir)
     rows: list[dict] = []
     for pub in store.read_models("publications", Publication):
         # Only papers whose PDF the annotator can actually open - a recall
         # sample over papers with no retrievable full text measures nothing.
         if not (pub.pdf_urls or pub.full_text):
             continue
-        local_pdf = settings.pdf_dir / f"{pub.id}.pdf"
+        local_pdf = next((
+            path for key in (*pub.source_keys, pub.id)
+            if (path := pdfs.cache_path(key)).is_file()
+        ), None)
         row = {
             "ground_truth_urls": "",
             "notes": "",
@@ -243,7 +247,7 @@ def export_papers(
             "title": pub.title or "",
             "doi": pub.doi or "",
             "pdf_urls": " ".join(pub.pdf_urls),
-            "local_pdf": str(local_pdf) if local_pdf.exists() else "",
+            "local_pdf": str(local_pdf) if local_pdf else "",
             "has_abstract": "yes" if pub.abstract else "no",
         }
         if show_extracted:

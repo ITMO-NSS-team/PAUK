@@ -1,13 +1,32 @@
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from .atomic import atomic_write_bytes
+
+LegacyPdfChanged = Callable[[str, str], bool]
+
+
+def pdf_inputs_key(urls: Iterable[str], doi: str | None) -> str:
+    """Fingerprint the source set used to look up a record's PDF."""
+    return sha256(json.dumps([sorted(set(urls)), doi]).encode()).hexdigest()
+
+
+class PdfCacheMismatch(ValueError):
+    """The cached bytes cannot be used with the current source inputs."""
+
+
+class PdfSourcesChanged(PdfCacheMismatch):
+    """The cached PDF belongs to a previous source set."""
 
 
 class PdfStore:
@@ -32,6 +51,10 @@ class PdfStore:
         digest = sha256(record_key.encode("utf-8")).hexdigest()
         return f"{digest}.pdf"
 
+    @staticmethod
+    def _version_prefix(record_key: str) -> str:
+        return sha256(record_key.encode()).hexdigest() + "-"
+
     def _source_path(self, source_url: str) -> Path:
         """Keep URL-keyed PDFs outside the source-record key namespace."""
         return self.pdf_dir / "sources" / f"{sha256(source_url.encode()).hexdigest()}.pdf"
@@ -44,67 +67,110 @@ class PdfStore:
         """Cache validated PDF bytes without creating a record pointer."""
         atomic_write_bytes(self._source_path(source_url), data)
 
-    def _path(self, record_key: str) -> Path:
-        pointer = self.pointers.find_one({"_id": record_key}, {"filename": 1})
-        filename = (pointer or {}).get("filename") or self._filename(record_key)
+    def _location(self, record_key: str) -> tuple[Path, str, dict]:
+        pointer = self.pointers.find_one({"_id": record_key}) or {}
+        filename = pointer.get("filename") or self._filename(record_key)
         if not isinstance(filename, str) or Path(filename).name != filename:
             filename = self._filename(record_key)
         path = self.pdf_dir / filename
-        if path.exists():
-            return path
-        # An OpenAlex source key may still have the transition-era W file.
-        # Reading it is enough; migration adds a pointer without renaming it.
-        if record_key.startswith("openalex:"):
+        if pointer.get("inputs_key") is None and record_key.startswith("openalex:"):
             legacy = record_key.split(":", 1)[1]
-            if self.LEGACY_ID.fullmatch(legacy):
-                return self.pdf_dir / f"{legacy}.pdf"
-        return path
+            if self.LEGACY_ID.fullmatch(legacy) and (
+                filename == self._filename(legacy)
+                or filename.startswith(self._version_prefix(legacy))
+                or not path.exists()
+            ):
+                return self._location(legacy)
+        return path, record_key, pointer
+
+    def cache_path(self, record_key: str) -> Path:
+        """Return the path for the current cache pointer."""
+        return self._location(record_key)[0]
 
     def exists(self, record_key: str) -> bool:
-        return self._path(record_key).exists()
+        return self.cache_path(record_key).exists()
 
     def cache_identity(self, record_key: str) -> str:
         """Stable identity of the file a record key currently resolves to."""
-        return str(self._path(record_key).resolve())
+        return str(self.cache_path(record_key).resolve())
 
-    def read(self, record_key: str) -> bytes:
-        """Bytes for a key already known to exist (see `exists`)."""
-        return self._path(record_key).read_bytes()
+    def sources_changed(self, record_key: str, inputs_key: str, *, legacy_changed: LegacyPdfChanged | None = None) -> bool:
+        """Check the provenance of previously recorded evidence without rereading the file."""
+        _, resolved_key, pointer = self._location(record_key)
+        return self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed)
 
-    def _pointer(self, record_key: str) -> dict:
-        pointer = self.pointers.find_one({"_id": record_key})
-        if pointer is None and record_key.startswith("openalex:"):
-            legacy = record_key.split(":", 1)[1]
-            if self.LEGACY_ID.fullmatch(legacy):
-                pointer = self.pointers.find_one({"_id": legacy})
-        return pointer or {}
+    @staticmethod
+    def _sources_changed(record_key: str, pointer: dict, inputs_key: str | None,
+                         legacy_changed: LegacyPdfChanged | None) -> bool:
+        if inputs_key is None:
+            return False
+        saved = pointer.get("inputs_key")
+        if saved is not None:
+            return saved != inputs_key
+        fetched_at = pointer.get("fetched_at")
+        return legacy_changed is not None and isinstance(fetched_at, str) and legacy_changed(record_key, fetched_at)
 
-    def read_with_source(self, record_key: str) -> tuple[bytes, str | None]:
+    def read(self, record_key: str, *, inputs_key: str | None = None,
+             legacy_changed: LegacyPdfChanged | None = None) -> bytes:
+        """Return the cached PDF, checking recorded inputs when supplied."""
+        return self.read_with_source(record_key, inputs_key=inputs_key, legacy_changed=legacy_changed)[0]
+
+    def read_with_source(self, record_key: str, *, inputs_key: str | None = None,
+                         legacy_changed: LegacyPdfChanged | None = None) -> tuple[bytes, str | None]:
         """Return bytes and their recorded source only if the recorded digest agrees."""
-        metadata = self._pointer(record_key)
-        data = self.read(record_key)
+        path, resolved_key, pointer = self._location(record_key)
+        if self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed):
+            raise PdfSourcesChanged("PDF source inputs changed")
+        versioned = pointer.get("inputs_key") is not None and "_write_id" in pointer
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            if versioned:
+                raise PdfCacheMismatch("PDF cache file is missing") from None
+            raise
+        # A versioned filename and its digest are fixed together.
+        metadata = pointer if versioned else (self.pointers.find_one({"_id": resolved_key}) or {})
+        saved_inputs = metadata.get("inputs_key")
         source = metadata.get("source_url")
-        if isinstance(source, str) and metadata.get("sha256") == sha256(data).hexdigest():
+        if self._sources_changed(resolved_key, metadata, inputs_key, legacy_changed):
+            raise PdfSourcesChanged("PDF source inputs changed")
+        matches_digest = (saved_inputs or isinstance(source, str)) and metadata.get("sha256") == sha256(data).hexdigest()
+        if saved_inputs and not matches_digest:
+            raise PdfCacheMismatch("PDF bytes differ from the cache pointer")
+        if isinstance(source, str) and matches_digest:
             return data, source
         return data, None
 
-    def save(self, record_key: str, data: bytes, *, source_url: str | None = None) -> None:
-        """Write the PDF atomically, then record the pointer and provenance digest.
-
-        The order matters: if the process dies between the two steps, the next
-        run sees a file without a pointer and re-saves it, instead of a pointer
-        promising a file that was never written.
-        """
+    def save(
+        self, record_key: str, data: bytes, *, source_url: str | None = None, inputs_key: str | None = None,
+        confirm: Callable[[], None] | None = None,
+    ) -> None:
+        """Bind validated stage downloads to a content-specific path."""
+        digest = sha256(data).hexdigest()
         filename = self._filename(record_key)
-        atomic_write_bytes(self.pdf_dir / filename, data)
-        self.pointers.update_one(
-            {"_id": record_key},
-            {"$set": {
-                "record_key": record_key,
-                "filename": filename,
-                "fetched_at": datetime.now(UTC).isoformat(),
-                "source_url": source_url,
-                "sha256": sha256(data).hexdigest(),
-            }},
-            upsert=True,
-        )
+        if inputs_key is not None:
+            filename = f"{self._version_prefix(record_key)}{digest}.pdf"
+        path = self.pdf_dir / filename
+        update = {"$set": {
+            "record_key": record_key,
+            "filename": filename,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "inputs_key": inputs_key,
+            "source_url": source_url,
+            "sha256": digest,
+            "_write_id": uuid4().hex,
+        }}
+        query = {"_id": record_key}
+        if inputs_key is None:
+            atomic_write_bytes(path, data)
+            self.pointers.update_one(query, update, upsert=True)
+            return
+
+        before = self.pointers.find_one(query, {"_write_id": True})
+        if confirm is not None:
+            confirm()
+        query["_write_id"] = (before or {}).get("_write_id", {"$exists": False})
+        result = self.pointers.update_one(query, update, upsert=before is None)
+        if not (result.matched_count or result.upserted_id is not None):
+            raise PyMongoError("PDF cache pointer changed during save")
+        atomic_write_bytes(path, data)

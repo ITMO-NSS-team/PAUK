@@ -254,7 +254,7 @@ class MockPdfHttpClient:
 
     The stage's PDF-fetch fallback, used when a publication carries a
     pdf_url but the universe models no PDF bytes for it (e.g. W020), always
-    fails here like a real 404, and code_links._pdf_pages falls back to the
+    fails here like a real 404, and the code-links stage falls back to the
     abstract. This keeps that outcome local instead of reaching example.org.
     """
 
@@ -263,6 +263,12 @@ class MockPdfHttpClient:
 
     def get_bytes(self, url: str, **kwargs) -> bytes:
         raise HttpRequestError("GET", url, status_code=404)
+
+    def cancel(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class RecordingNeo4jClient:
@@ -566,14 +572,6 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
                 if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
-
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id") -> int:
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

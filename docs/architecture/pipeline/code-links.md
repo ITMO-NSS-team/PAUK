@@ -4,7 +4,7 @@
 links: text sources, the regex and its defenses against PDF text-extraction
 artifacts, the cache, and the fallback through an external service.
 
-**Files involved:** `pauk/pipeline/stages/code_links.py`.
+**Files involved:** `pauk/pipeline/stages/code_links.py`, `pauk/sources/pdf.py`.
 
 Looks for mentions of GitHub repositories in the abstract (always), in the full
 PDF text (if a PDF could be obtained), and, for archived Zenodo deposits, in
@@ -24,14 +24,12 @@ the title.
 3. **PDF, page by page**: page text plus real PDF hyperlinks (annotations), see
    below.
 
-All sources are merged in `_collect_occurrences()`: one `CodeLink` per
-canonical URL, with `occurrences: list[LinkOccurrence]` listing every place it
-appeared. The order is stable: archive, abstract, then PDF pages.
-`code_links` itself no longer treats a found link as author code and does not
-set `has_code`/`code_url` from it; the next stage, `link_relevance`,
-recomputes those fields. A repeat `code_links` run removes its old processing
-status, because a verdict on the earlier contexts is invalid once the
-occurrence list is replaced.
+Each `CodeLink` holds one repository URL and all extracted occurrences.
+Repeated mentions in an abstract retain their own text offsets even when they
+share the same context.
+`link_relevance` computes `has_code` and `code_url` from the collected evidence.
+`code_links` clears that stage's status when it replaces links or changes
+automatic evidence.
 
 ## The regex `GITHUB_URL`
 
@@ -48,14 +46,15 @@ GITHUB_URL = re.compile(
 - **The scheme is optional**: it catches a bare `github.com/org/repo` in prose,
   not only `https://...`. The lookbehind `(?<![\w.])` stops a match inside a
   longer host (`mygithub.com` and `sub.github.com` do not match).
+- **A repeated group requires a line break**: making it optional causes
+  exponential backtracking on a long `github.com/owner` without `/repo`.
 - **A hyphenated line break is recognized, but only inside an already started
   match**: `_LINE_WRAP` is built into the pattern's segments rather than applied as
   preprocessing of the whole text. A break is handled only while the regex
   engine is still parsing `github.com/owner/repo`, not after it. The next
   line's continuation may be ordinary text, so the joined result is kept as a
-  candidate. The break is required inside the repeated segment; making it
-  optional causes exponential backtracking on a long owner without a repo.
-  The atomic owner group avoids retrying shorter prefixes when `/` is absent.
+  candidate. The atomic owner group avoids retrying shorter prefixes when
+  `/` is absent.
 - **A break after `_` is also recognized**: both the short address and the one
   with the next line's continuation are kept. Other ordinary line breaks are not
   joined; blank lines and page boundaries are not crossed.
@@ -170,44 +169,113 @@ For ordinary extraction, direct `pdf_urls` are tried in source order:
 `best_oa_location.pdf_url`, then the non-empty `locations[].pdf_url`.
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
 processed separately, even if a primary PDF was read. They are tried before
-falling back to the crawler and paced at one request every 15 seconds. If
-no PDF could be read, but the publication has a `doi` and
-`PAUK_PDF_CRAWLER_URL` is set, the stage probes `GET {url}/health` once per
-stage run (not per publication, no retries); on success, for such publications
-it calls `GET {url}/download?url=<urlencoded doi>`. Service details and
-configuration: [../deploy.md](../deploy.md).
+falling back to the crawler and use the same download queue, with arXiv paced
+at one request every 15 seconds per host. Publications that share an arXiv
+work check the cache after the first one finishes, so a verified PDF can be
+reused. If a publication needs the crawler, has a DOI and
+`PAUK_PDF_CRAWLER_URL` is set, the stage queues `GET {url}/health`. All
+publications needing the crawler share that check. On success they queue
+`GET {url}/download?url=<urlencoded doi>`. Cached PDFs and direct downloads
+can proceed while the check is pending. See [../deploy.md](../deploy.md).
+The crawler can recover an unavailable primary source even when another
+PDF was read. Recovering one source leaves the others eligible for retry.
 
 ## Download and cache
 
-`data/pdf/<sha256(source-record-key)>.pdf` (`PdfStore`, with a
-`{record_key, filename, fetched_at}` pointer plus optional `sha256` and
-`source_url` provenance in the `pdfs` collection; crawler and other unverified
-downloads do not prove an arXiv revision). Legacy `W….pdf` files remain
-readable without renaming. The write is atomic (temporary file plus `os.replace`)
-and happens only after the PDF parsed successfully, so HTML error pages never
-reach the cache. If an old cached file cannot be read, direct links and the
-crawler are tried, and a successful PDF replaces the corrupt file. A valid
-cache is not downloaded again. Normalized page texts are joined into
-`Publication.full_text` with `"\n\n"`.
+Downloads use a sliding window: each finished task frees a slot for
+the next one. Publications from hosts with an available slot enter the
+window first. The stage also checks the cache for publications from busy
+hosts. If a probe finds no usable PDF and the request has to wait, the
+publication returns to the queue. At most twice as many publications as
+workers keep an active workflow, including partial cache results.
+When that window is full, a cache check can still finish a publication
+whose PDFs are cached. If more data must be downloaded, the publication
+waits in the queue and checks the cache again when admitted.
+Host pauses and concurrency limits apply only to network requests.
+Each source URL is queued under its own host; a failed source
+releases that host before an alternative URL or the crawler is queued.
+Sources waiting in the host queue do not occupy network workers.
+Retry delays and host admission waits release the worker. A redirect to another
+host releases the source slot and queues the next request with the same deadline.
+Queued redirects are ordered by deadline. Expired attempts use the usual retry
+policy without taking a network slot.
+Each download thread has its own session. Downloads and cache writes share
+a worker pool; PDF extraction runs on the coordinating thread.
+`PDF_HOST_RPS` in `pauk/settings.py` sets request rates for specific publishers.
+
+Settings in `pauk/settings.py`:
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `PAUK_CODE_LINKS_CONCURRENCY` | `8` | Parallel download and cache-write tasks |
+| `PAUK_PDF_HOST_CONCURRENCY` | `2` | Concurrent requests per host |
+| `PAUK_PDF_CONNECT_TIMEOUT` | `5` | Connection timeout, seconds |
+| `PAUK_PDF_READ_TIMEOUT` | `15` | Socket read timeout, seconds |
+| `PAUK_PDF_DOWNLOAD_DEADLINE` | `120` | Seconds from admission of the first request through redirects, headers and body reads |
+| `PAUK_PDF_RETRIES` | `2` | Retries per direct URL after the first attempt; `0` disables retries |
+| `PAUK_PDF_MAX_RETRY_WAIT` | `120` | Maximum retry/shared-host wait, seconds |
+
+Concurrent downloaders share the lowest active per-host cap.
+Read timeout limits silence on the socket, not total download time.
+If a retry or host pause exceeds `PAUK_PDF_MAX_RETRY_WAIT`, that URL fails
+without waiting; the shared host pause remains in force. `0` rejects any
+positive pause. A failed extraction stays eligible for a later `enrich` run.
+The crawler has no retries and uses a 180-second read
+timeout and deadline.
+
+Results update the current publication and link records. If source inputs
+change, the stage discards the outdated result. Before replacing links, it
+makes the relevant stages retryable. If inputs changed during the link write,
+it reverts its own write. A subsequent edit can prevent that rollback and
+stop the stage with a write conflict.
+On cancellation, including Ctrl+C during a MongoDB write, the stage finishes
+queued cache writes and saves the ready results. Publications with unfinished
+primary sources stay retryable.
+A later run reuses saved PDFs and continues pending sources and crawler fallback.
+Cancellation interrupts proxy CONNECT, response reads and retry/host waits.
+TCP and TLS setup use socket timeouts. OS DNS lookup has no hard deadline.
+Sessions close after workers finish.
+
+`PdfStore` reserves a MongoDB pointer after parsing. The filename includes
+the record-key hash and the PDF digest, so concurrent writes of different
+bytes use separate files. The pointer records the PDF URLs and DOI fingerprint
+and is updated conditionally. Legacy `W….pdf` files remain readable.
+A changed fingerprint, missing file or mismatched digest triggers a fresh
+download when the record has a source. Only downloads with verified arXiv
+provenance can be reused for a specific arXiv revision. For older entries without a fingerprint, the
+stage uses the publication revision at the cache's fetch date to detect changes
+in primary PDF URLs or DOI. If history is unavailable, the old cache stays usable.
+After retiring a primary PDF, the stage rereads cached preprints before
+deciding whether to call the crawler.
+A cache write error retries the same bytes once. If that write
+also fails, the stage records the error and stops processing that PDF.
+If an old cached file cannot be read, direct links and the crawler are tried.
+Normalized page texts are joined into `Publication.full_text` with `"\n\n"`.
 
 After the highest-ranked source record, the stage reads already-cached files
-from the other `source_keys`, `merged_ids` and `versions[].openalex_id`, once
-per key. If no cached record is usable, it tries the remaining source records'
-own PDF URLs/DOI in rank order. Every occurrence therefore names the record
-whose PDF supplied it. If all version caches are corrupt, the normal source
-records are still tried; the cache error remains explicit and earlier
-occurrences are not lost.
+from the other `source_keys`, `merged_ids` and `versions[].openalex_id`.
+If no cached PDF is usable, it tries the source records' URLs and DOIs in
+rank order. A corrupt cache or missing PDF with saved evidence can trigger a
+download, including when another group saved that evidence.
 
 Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
-disappearance of a previously used version PDF preserves its old occurrences
-and sets `failed`; evidence from a successfully reread PDF is replaced rather
-than mixed with stale evidence. URL spellings differing only by HTTP/HTTPS,
-case or cosmetic suffixes are combined into one `CodeLink` with all occurrences.
+disappearance of a version's cached PDF preserves its old occurrences and
+keeps it retryable even when a supplemental arXiv PDF succeeded. A changed
+PDF source or removal of a known source record retires its
+occurrences. A record still referenced by `merged_ids`, the version ledger or
+an active arXiv source remains eligible for reuse. After retirement, `full_text`
+is rebuilt from available PDFs.
+Evidence from a successfully reread PDF replaces its previous occurrences.
+For supplemental arXiv sources, the stage records which cache key supplied
+the evidence so a refresh can replace it even if the cache key changes.
+URL spellings differing only by HTTP/HTTPS, case or cosmetic suffixes are
+combined into one `CodeLink` with all occurrences.
 
 During the compatibility release, `openalex:W…` and legacy `W….pdf` may resolve
-to the same file. Cached candidates are deduplicated by the resolved file path,
-so that file contributes text and occurrences only once.
+to the same file. Reading that file once replaces earlier link evidence under
+either key. A current source record can also replace evidence from its
+missing legacy file. Separate files keep separate evidence.
 
 ## Statuses
 
@@ -215,11 +283,9 @@ so that file contributes text and occurrences only once.
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`
   depending on whether links were found.
 - PDF download or parsing failed (from `pdf_urls` or the crawler): `FAILED`
-  with the error text in `error`; the abstract result is not lost. If a PDF was
-  read successfully before, its `LinkOccurrence` entries are kept until a
-  successful retry: a temporary 403 or timeout must not erase evidence
-  collected earlier. It is retried on the next `enrich` run even without
-  `--force` (`FAILED` is among the retried statuses).
+  with details in `error`. Abstract evidence and previously extracted
+  occurrences from still-active PDF sources are kept. The next `enrich`
+  run retries the failed work even without `--force`.
 - A crawler health check that itself fails does not move publications to
   `FAILED`: it disables the fallback for that run and counts as "nothing to
   try".
