@@ -176,7 +176,8 @@ the relation-like models.
   `classification_status` (`pending`, `classified`, `failed`),
   `is_relevant`/`llm_confidence`/`llm_reason`, and `availability`
   (`unchecked`, `available`, `not_found`, `failed`). Model verdicts also
-  store `llm_title_key` in MongoDB. Older rows may omit it. The `url_ambiguous`
+  store `llm_title_key` in MongoDB. `repository_github_id` records which GitHub
+  repository this publication cites. Both fields are optional. The `url_ambiguous`
   property is true when every occurrence has more than one candidate URL. See
   [pipeline/code-links.md](pipeline/code-links.md).
 - **`RepoLink`**: a wrapper `{publication_id, links: list[CodeLink]}`, one

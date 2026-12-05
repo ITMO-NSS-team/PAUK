@@ -10,6 +10,7 @@ from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror,
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 2000
+type CandidatePromotion = tuple[str, str] | tuple[str, str, str]
 
 # false and [] are meaningful values rather than missing data. Keep this
 # explicit per graph label so newly added fields do not acquire lossy behaviour.
@@ -491,7 +492,7 @@ class Neo4jClient:
         with self.driver.session() as session:
             session.execute_write(upsert)
 
-    def promote_link_candidates_batch(self, candidates: list[tuple[str, str]]) -> None:
+    def promote_link_candidates_batch(self, candidates: list[CandidatePromotion]) -> None:
         """Replace resolved LinkCandidates with their Repository targets.
 
         A publish performed while GitHub enrichment failed creates a
@@ -500,14 +501,15 @@ class Neo4jClient:
         Repository, then remove the candidate if nothing else references it.
 
         Args:
-            candidates: (candidate_id, repository_url) pairs.
+            candidates: (candidate_id, repository_url) pairs, optionally scoped by publication ID.
         """
         if not candidates:
             return
 
         batch = [
-            {"candidate_id": candidate_id, "repository_url": repository_url}
-            for candidate_id, repository_url in candidates
+            {"candidate_id": candidate_id, "repository_url": repository_url,
+             "publication_id": publication[0] if publication else None}
+            for candidate_id, repository_url, *publication in candidates
         ]
         move_query = cast(
             LiteralString,
@@ -516,6 +518,7 @@ class Neo4jClient:
             MATCH (candidate:LinkCandidate {id: row.candidate_id})
             MATCH (repository:Repository {url: row.repository_url})
             MATCH (publication:Publication)-[old:MENTIONS_LINK]->(candidate)
+            WHERE row.publication_id IS NULL OR publication.id = row.publication_id
             MERGE (publication)-[new:MENTIONS_LINK]->(repository)
             ON CREATE SET new += properties(old), new.created_at = coalesce(old.created_at, datetime()), new.updated_at = datetime()
             ON MATCH SET new += properties(old), new.updated_at = datetime()

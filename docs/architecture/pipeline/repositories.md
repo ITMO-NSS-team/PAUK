@@ -26,10 +26,12 @@ the metadata and claim changes to the current MongoDB row, preserving updates
 made while GitHub was responding. Repeated citations share a metadata lookup,
 including under `--force`.
 
-New citations to a historical address and forced refreshes check that address
-on GitHub. If it now belongs to a different repository, the returned GitHub ID
-and current URL are used for that citation. If the check fails, the stage keeps
-existing claims and retries the address on a later run.
+New citations to known GitHub addresses are checked once per address per run.
+The numeric GitHub ID is stored on each publication's `CodeLink`. If an
+address changes owner, the stage finds the former repository by ID and records
+its new URL before saving the new occupant. Both keep separate PAUK keys.
+Older citations can recover their ID from an existing automatic claim.
+Failed checks leave new citations eligible for retry.
 
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage
@@ -79,7 +81,8 @@ The work list is the union of two sets:
 
 1. **`repo_links` rows**: this is how repositories are *found*. The id
    `github_{owner}_{name}` is derived from the link if there is no existing
-   match. The current URL takes precedence over `cited_urls` and `merged_ids`;
+   match. Without a recorded GitHub ID, the current URL takes precedence over
+   `cited_urls` and `merged_ids`;
 2. **existing `repositories` rows of the group**: this is how they are
    *enriched* further.
 
@@ -119,9 +122,9 @@ stays visible in the graph as a `LinkCandidate` until a retry succeeds.
 
 After the main loop, a separate pass (`_canonical_repo_id`) moves rows that were
 created under the cited URL to `github_{owner}_{name}` built from the payload
-**returned by the API** (not from the original URL). A repository renamed on
-GitHub, or cited in a different letter case, must not split into two graph
-nodes that share one `Repository.url` constraint.
+returned by the API. When an address is reused, the previous repository keeps
+its PAUK key so its existing relationships follow the URL change. The new
+occupant uses `github-id:<numeric GitHub ID>` if the name-based key is taken.
 
 Re-keying is also a merge, so the id a row was stored under goes into
 `merged_ids` rather than being overwritten: already published edges may point

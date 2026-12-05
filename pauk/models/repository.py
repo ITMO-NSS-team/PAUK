@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .processing import ClassificationStatus, ProcessingState
 
-LINK_AVAILABILITY_FIELDS = {"availability", "availability_error"}
+LINK_REPOSITORY_FIELDS = {"availability", "availability_error", "repository_github_id"}
 
 
 def relevance_title_key(title: str | None) -> str:
@@ -74,6 +74,7 @@ class CodeLink(BaseModel):
     llm_title_key: str | None = None
     availability: Literal["unchecked", "available", "not_found", "failed"] = "unchecked"
     availability_error: str | None = None
+    repository_github_id: int | None = None
 
     def set_verdict(
         self, status: ClassificationStatus, relevant: bool | None = None, confidence: float | None = None,
@@ -116,6 +117,7 @@ class Repository(BaseModel):
     # GitHub's numeric id: stable across renames and owner transfers, so dedup
     # can recognise rows created before a rename as the same repository.
     github_id: int | None = None
+    keep_id_on_rename: bool = False
     # URLs this repo was cited by before canonicalization (renames, case
     # variants); lets the graph loader resolve old links to this node.
     cited_urls: list[str] = Field(default_factory=list)
@@ -187,7 +189,7 @@ class RepoLink(BaseModel):
 
     def relevance_snapshot(self) -> str:
         """Snapshot evidence and verdicts independently of repository availability."""
-        return self.model_dump_json(exclude={"links": {"__all__": LINK_AVAILABILITY_FIELDS}})
+        return self.model_dump_json(exclude={"links": {"__all__": LINK_REPOSITORY_FIELDS}})
 
     def relevance_key(self, title: str | None) -> str:
         return f"{relevance_title_key(title)}:{sha256(self.relevance_snapshot().encode()).hexdigest()}"

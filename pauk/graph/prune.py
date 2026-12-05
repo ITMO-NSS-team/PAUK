@@ -149,8 +149,8 @@ class _WouldWrite:
         return removed
 
     def promote_link_candidates_batch(self, candidates) -> None:
-        # A promoted candidate is removed by the publish itself.
-        self.folding.update(candidate for candidate, _url in candidates)
+        expected = self.nodes.get("LinkCandidate", set())
+        self.folding.update(row[0] for row in candidates if row[0] not in expected)
 
 
 def _all_rows(mongo_db: Database) -> dict[str, list[dict]]:

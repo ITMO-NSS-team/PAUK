@@ -16,9 +16,11 @@ import mongomock
 import pymupdf
 
 from pauk.graph.overrides import LINK, record_relationship_override
+from pauk.graph.publication_repair import apply_graph_repair
 from pauk.models import CodeLink, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.relations import Authorship
+from pauk.pipeline.publication_repair import _save_change, _stage_repositories, apply_prepared_changes
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
@@ -226,6 +228,49 @@ class ApplyTest(unittest.TestCase):
         before = self.db.publications.find_one("W2")["_version"]
         self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 0)
         self.assertEqual(self.db.publications.find_one("W2")["_version"], before)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_repairs_each_citation_to_the_github_id_recorded_for_its_publication(self, github):
+        cited, moved = self.article, self.preprint
+        old_id, current_id = "github_lab_article", "github-id:2"
+        completed = {"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)}
+        former = Repository(id=old_id, url=moved, name="preprint", owner_login="lab", github_id=1,
+                            keep_id_on_rename=True, cited_urls=[cited], processing=completed)
+        current = Repository(id=current_id, url=cited, name="article", owner_login="lab", github_id=2,
+                              processing=completed)
+        self.prepared.upsert_models("repositories", [former, current])
+        scratch = self.mongo.scratch
+        prepared = PreparedStore(scratch, "repair")
+        raw = RawStore(scratch, prepared.group)
+        self.graph.upsert_nodes_batch("Repository", [
+            (old_id, {"url": cited, "github_id": 1}),
+        ])
+        links = [RepoLink(publication_id=key, links=[CodeLink(
+            url=cited, is_relevant=True, repository_github_id=identity,
+        )]) for key, identity in (("W1", 1), ("W2", 2))]
+        pubs = [Publication(id=link.publication_id, title=link.publication_id) for link in links]
+        prepared.upsert_models("publications", pubs)
+        prepared.upsert_models("repo_links", [RepoLink(publication_id=row.publication_id, links=[CodeLink(
+            url=cited, is_relevant=True,
+        )]) for row in links])
+        groups = {pub.id: {self.prepared.group} for pub in pubs}
+        _stage_repositories(self.db, scratch, prepared, raw, Settings(),
+                            {pub.id: {cited} for pub in pubs}, groups, {},
+                            old_links={row.publication_id: row.model_dump() for row in links})
+        github.return_value.get_repository.assert_not_called()
+        rebuilt = list(prepared.read_models("repo_links", RepoLink))
+        self.assertEqual({row.publication_id: row.links[0].repository_github_id for row in rebuilt}, {"W1": 1, "W2": 2})
+        for entity, rows in (("publications", pubs), ("repo_links", rebuilt)):
+            for row in rows:
+                _save_change(scratch, entity, row.model_dump(mode="json", by_alias=True), None, {self.prepared.group})
+
+        apply_prepared_changes(self.db, scratch)
+        apply_graph_repair(self.graph, self.db, scratch, set(groups), {}, (), (), {})
+        apply_graph_repair(self.graph, self.db, scratch, set(groups), {}, (), (), {})
+        self.assertEqual(self.db.repositories.find_one(old_id)["automatic_publication_ids"], ["W1"])
+        self.assertEqual(self.db.repositories.find_one(current_id)["automatic_publication_ids"], ["W2"])
+        self.assertEqual(self.graph.edge_pairs("IMPLEMENTS"), {(old_id, "W1"), (current_id, "W2")})
+        self.assertEqual(self.graph.edge_pairs("MENTIONS_LINK"), {("W1", moved), ("W2", cited)})
 
 
 if __name__ == "__main__":

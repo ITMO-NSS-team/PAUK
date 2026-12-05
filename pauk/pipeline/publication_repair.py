@@ -27,11 +27,11 @@ from pauk.pipeline.stages.dedup import (
 from pauk.pipeline.stages.departments import _context_names, _match_names, _match_person
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.pipeline.stages.persons import PersonsStage
-from pauk.pipeline.stages.repositories import RepositoriesStage
+from pauk.pipeline.stages.repositories import REPOSITORY_METADATA_FIELDS, RepositoriesStage
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
 from pauk.storage.static import StaticStore
-from pauk.urls import github_repo_id, normalize_repo_url
+from pauk.urls import RepositoryLookup, github_repo_id, normalize_repo_url
 
 STAGING_GROUP = "publication-split"
 REPOSITORY_CLAIM_FIELDS = {"publication_ids", "automatic_publication_ids", "curated_publication_ids"}
@@ -212,6 +212,8 @@ def _repo_sources(db, old_urls, links):
         normalize_repo_url(link.url) for row in links for link in row.links
     }
     ids = sorted({repo_id for url in urls if (repo_id := github_repo_id(url))})
+    github_ids = sorted({link.repository_github_id for row in links for link in row.links
+                         if link.repository_github_id is not None})
     patterns = [
         re.compile(r"^https?://(?:www\.)?" + re.escape(urlsplit(url).netloc + urlsplit(url).path)
                    + r"(?:\.git)?/*$", re.IGNORECASE)
@@ -219,26 +221,38 @@ def _repo_sources(db, old_urls, links):
     ]
     query = {"$or": [
         {"publication_ids": {"$in": sorted(old_urls)}}, {"_id": {"$in": ids}},
-        {"url": {"$in": patterns}}, {"cited_urls": {"$in": patterns}},
+        {"url": {"$in": patterns}}, {"cited_urls": {"$in": patterns}}, {"github_id": {"$in": github_ids}},
     ]}
     return {row["_id"]: row for row in db.repositories.find(query)}
 
 
-def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, aliases):
-    links = list(prepared.read_models("repo_links", RepoLink))
-    existing = _repo_sources(db, old_urls, links)
-    by_url = {key: row for row in existing.values() for key in _repo_keys(row)}
-    seeded = {}
+def _restore_repository_ids(prepared, links, old_links):
     for row in links:
+        known = defaultdict(set)
+        for link in old_links.get(row.publication_id, {}).get("links") or ():
+            if link.get("repository_github_id") is not None:
+                known[normalize_repo_url(link["url"])].add(link["repository_github_id"])
+        changed = False
         for link in row.links:
-            key = normalize_repo_url(link.url)
-            doc = by_url.get(key)
-            repo_id = github_repo_id(key)
-            if doc and repo_id:
-                seeded[repo_id] = Repository.model_validate({
-                    **doc, "id": repo_id, **dict.fromkeys(REPOSITORY_CLAIM_FIELDS, []),
-                })
-    prepared.upsert_models("repositories", seeded.values())
+            identities = known.get(normalize_repo_url(link.url), ())
+            if link.repository_github_id is None and len(identities) == 1:
+                link.repository_github_id = next(iter(identities))
+                changed = True
+        if changed:
+            prepared.upsert_models("repo_links", [row])
+
+
+def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, aliases, *, old_links=None):
+    links = list(prepared.read_models("repo_links", RepoLink))
+    if old_links:
+        _restore_repository_ids(prepared, links, old_links)
+    existing = _repo_sources(db, old_urls, links)
+    lookup = RepositoryLookup.from_rows(existing.values())
+    seeded = {repo_id for row in links for link in row.links if github_repo_id(link.url)
+              for repo_id in lookup.matches(link.url, link.repository_github_id)}
+    prepared.upsert_models("repositories", (Repository.model_validate({
+        **existing[repo_id], **dict.fromkeys(REPOSITORY_CLAIM_FIELDS, []),
+    }) for repo_id in sorted(seeded)))
     RepositoriesStage(prepared, raw, config).run()
     rebuilt = list(prepared.read_models("repositories", Repository))
     for repo in rebuilt:
@@ -247,6 +261,16 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
         canonical = db.repositories.find_one({"_id": repo.id})
         if canonical:
             existing[repo.id] = canonical
+    lookup = RepositoryLookup.from_rows(existing.values())
+    rebuilt_links = list(prepared.read_models("repo_links", RepoLink))
+    rebuilt_github_ids = {repo.github_id for repo in rebuilt}
+    for row in rebuilt_links:
+        for link in row.links:
+            github_id = link.repository_github_id
+            unresolved = (github_id not in rebuilt_github_ids if github_id is not None
+                          else link.availability in {"not_found", "failed"})
+            if link.is_relevant is True and unresolved:
+                raise CannotRebuild(f"{row.publication_id}: repository could not be verified for {link.url}")
     desired = {}
     for repo_id, doc in existing.items():
         repo = Repository.model_validate({**doc, "id": repo_id})
@@ -256,15 +280,20 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
         desired[repo_id] = {**_content(doc), "id": repo_id, **repo.model_dump(include=REPOSITORY_CLAIM_FIELDS)}
     for repo in rebuilt:
         state = repo.processing.get("repositories")
-        old = existing.get(repo.id) or by_url.get(normalize_repo_url(repo.url))
+        old = existing.get(repo.id)
+        if old is not None and repo.github_id is not None and old.get("github_id") not in (None, repo.github_id):
+            raise CannotRebuild(f"{repo.id}: repository has a different GitHub ID")
+        if old is None:
+            matches = lookup.matches(repo.url, repo.github_id)
+            if len(matches) == 1:
+                old = existing[next(iter(matches))]
         repo_id = old["_id"] if old else repo.id
         target = desired.setdefault(repo_id, {**_dump(repo), "id": repo_id})
         old_state = (target.get("_processing") or {}).get("repositories") or {}
-        if old and state and old_state.get("status") != ProcessingStatus.COMPLETED:
+        moved = old and repo.keep_id_on_rename and repo.github_id == old.get("github_id") and repo.url != old["url"]
+        if old and state and (moved or old_state.get("status") != ProcessingStatus.COMPLETED):
             enriched = _dump(repo)
-            for field in ("name", "url", "github_id", "owner_login", "description", "stars_num", "topics",
-                          "language", "forks_num", "archived", "is_fork", "last_updated", "license",
-                          "has_readme", "access_date"):
+            for field in REPOSITORY_METADATA_FIELDS:
                 target[field] = enriched[field]
             target["_processing"] = {**(target.get("_processing") or {}),
                                      "repositories": enriched["_processing"]["repositories"]}
@@ -273,14 +302,16 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
         target.update(combined.model_dump(include=REPOSITORY_CLAIM_FIELDS))
         target["cited_urls"] = list(dict.fromkeys([*(target.get("cited_urls") or []), *repo.cited_urls]))
     all_groups = set().union(*groups.values())
+    lookup = RepositoryLookup.from_rows(desired.values())
     mentioned_by = defaultdict(set)
-    for link_row in links:
+    for link_row in rebuilt_links:
         for link in link_row.links:
-            mentioned_by[normalize_repo_url(link.url)].add(link_row.publication_id)
+            for repo_id in lookup.matches(link.url, link.repository_github_id):
+                mentioned_by[repo_id].add(link_row.publication_id)
     for repo_id, row in desired.items():
         before = existing.get(repo_id)
         work_ids = set(row["publication_ids"])
-        work_ids.update(set().union(*(mentioned_by[key] for key in _repo_keys(row))))
+        work_ids.update(mentioned_by[repo_id])
         repo_groups = set().union(*(groups.get(work_id, set()) for work_id in work_ids))
         _save_change(scratch, "repositories", row, before, repo_groups or (
             set(before.get("groups") or []) if before else all_groups
@@ -380,7 +411,7 @@ def stage_repair(db, scratch, config, staging_dir, targets, aliases, source_data
         _check_relevance(pub)
         _save_change(scratch, "publications", _dump(pub), old_pubs.get(pub.id), groups[pub.id])
     old_urls = _old_repository_evidence(db, ids, old_pubs, old_links)
-    _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, aliases)
+    _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, aliases, old_links=old_links)
     for row in prepared.read_models("repo_links", RepoLink):
         work_id = row.publication_id
         _save_change(scratch, "repo_links", _dump(row), old_links.get(work_id), groups[work_id])

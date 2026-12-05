@@ -15,7 +15,7 @@ from uuid import uuid4
 from pauk.jobs.locks import Busy, held, this_process
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.models.repository import LINK_AVAILABILITY_FIELDS, relevance_title_key
+from pauk.models.repository import LINK_REPOSITORY_FIELDS, relevance_title_key
 from pauk.sources.llm import (
     CliFailureStreak,
     CliStoppedError,
@@ -223,9 +223,9 @@ def _matching_answers(
     answers: dict[str, deque[CodeLink]] = defaultdict(deque)
     for original, answer in zip(before.links, result.links, strict=True):
         if original != answer:
-            answers[original.model_dump_json(exclude=LINK_AVAILABILITY_FIELDS)].append(answer)
+            answers[original.model_dump_json(exclude=LINK_REPOSITORY_FIELDS)].append(answer)
     for link in current.links:
-        matches = answers.get(link.model_dump_json(exclude=LINK_AVAILABILITY_FIELDS))
+        matches = answers.get(link.model_dump_json(exclude=LINK_REPOSITORY_FIELDS))
         if matches:
             yield link, matches.popleft()
 

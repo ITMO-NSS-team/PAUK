@@ -293,6 +293,12 @@ class RecordingNeo4jClient:
         primary = label_str.split(":")[0]
         for node_id, props in nodes:
             clean = {k: v for k, v in props.items() if k not in ("id", "created_at", "updated_at")}
+            if primary == "Repository" and (url := clean.get("url")):
+                previous = self.nodes[primary].get(node_id, {}).get("url")
+                if previous and previous != url:
+                    for edge in list(self.edges):
+                        if edge[1:3] == ("MENTIONS_LINK", "Repository") and edge[4] == previous:
+                            self.edges[(*edge[:4], url)] = self.edges.pop(edge)
             self._set_properties(self.nodes[primary].setdefault(node_id, {}), clean)
 
     def upsert_person_nodes_batch(self, nodes) -> None:
@@ -404,7 +410,7 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.promote_link_candidates_batch: move
         MENTIONS_LINK edges from a LinkCandidate to the now-known Repository
         (matched by url) and delete the candidate node."""
-        for candidate_id, repository_url in candidates:
+        for candidate_id, repository_url, *publication in candidates:
             if candidate_id not in self.nodes.get("LinkCandidate", {}):
                 continue
             repo_exists = any(props.get("url") == repository_url
@@ -414,12 +420,16 @@ class RecordingNeo4jClient:
             moved = {}
             for key, props in list(self.edges.items()):
                 _src, rel_type, tgt_primary, src_id, tgt_id = key
-                if tgt_primary == "LinkCandidate" and tgt_id == candidate_id and rel_type == "MENTIONS_LINK":
-                    del self.edges[key]
-                    moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
+                if tgt_primary != "LinkCandidate" or tgt_id != candidate_id or rel_type != "MENTIONS_LINK":
+                    continue
+                if publication and src_id != publication[0]:
+                    continue
+                del self.edges[key]
+                moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
                 self.edges.setdefault(key, {}).update(props)
-            del self.nodes["LinkCandidate"][candidate_id]
+            if not any(tgt == "LinkCandidate" and node == candidate_id for _, _, tgt, _, node in self.edges):
+                del self.nodes["LinkCandidate"][candidate_id]
 
     def _fold_nodes(self, label: str, merges) -> int:
         """Mirror of Neo4jClient._fold_nodes_batch: move the duplicate node's

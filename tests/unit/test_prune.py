@@ -20,7 +20,7 @@ from pauk.graph.unmerge import split_person
 from pauk.jobs import locks
 from pauk.jobs.models import PrunePayload
 from pauk.jobs.worker import _prune
-from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Publication, Repository
+from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Publication, RepoLink, Repository
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
@@ -68,6 +68,24 @@ class PruneTest(unittest.TestCase):
 
 
 class NothingToDoTest(PruneTest):
+    def test_preview_keeps_the_older_citation_to_a_reused_address(self):
+        old_url = "https://github.com/lab/old"
+        new_url = "https://github.com/lab/new"
+        old = repository("github_lab_new", new_url, ["W1"])
+        old.github_id = 1
+        old.cited_urls.append(old_url)
+        old.automatic_publication_ids = ["W1"]
+        current = repository("github_lab_old", old_url)
+        current.github_id = 2
+        work = Publication(id="W1", title="Work")
+        link = RepoLink(publication_id="W1", links=[{"url": old_url}])
+        self.write(publications=[work], repositories=[old], repo_links=[link])
+        self.publish()
+        self.write(repositories=[old, current])
+
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", new_url), self.graph.relationships)
+        self.assertEqual(self.plan().edges, {})
+
     def test_a_graph_that_matches_its_rows_is_left_alone(self):
         self.write(persons=[person("A1", "Ivan", ["W1"])],
                    publications=[Publication(id="W1", title="One")])

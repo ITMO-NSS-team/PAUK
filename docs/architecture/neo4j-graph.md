@@ -201,11 +201,13 @@ A `repositories` row whose `repositories` stage ended as `failed` is skipped:
 the `name`/`url` stub from an unsuccessful GitHub API request is not loaded
 until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
-During each load, `promote_link_candidates_batch` handles the case where an
-earlier publish created a `LinkCandidate` while GitHub was unavailable and
-the repository has since resolved: the old relationships move to the
-`Repository` with their properties, and a candidate left with no other links
-is deleted. `fetch_merged_id_map` runs for each label: if this publish brought
+Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using the GitHub ID
+recorded for each citation. `promote_link_candidates_batch` moves that
+publication's earlier `LinkCandidate` edge to the `Repository`, keeping its
+properties. The candidate is deleted once no edges reference it.
+When a repository takes over an existing URL, publishing updates the previous
+occupant's URL first, including across groups.
+`fetch_merged_id_map` runs for each label: if this publish brought
 an id that graph dedup had already folded into another node, it is folded
 again immediately, without waiting for the next `pauk dedup graph`.
 Folding runs after relationship upserts: deleting an alias earlier would
