@@ -123,12 +123,19 @@ class PdfStoreTest(unittest.TestCase):
 
     def test_interrupted_cache_write_does_not_assign_old_bytes_to_new_inputs(self):
         store = PdfStore(self.db, self.pdf_dir)
-        store.save("W1", b"old pdf")
+        old_key = pdf_inputs_key(["https://example.org/old.pdf"], None)
         key = pdf_inputs_key(["https://example.org/new.pdf"], None)
-        with (patch("pauk.storage.pdf.atomic_write_bytes", side_effect=OSError("disk unavailable")),
+        store.save("W1", b"old pdf", inputs_key=old_key)
+
+        def fail_write(_path, _data):
+            self.assertEqual(store.read("W1", inputs_key=old_key), b"old pdf")
+            raise OSError("disk unavailable")
+
+        with (patch("pauk.storage.pdf.atomic_write_bytes", side_effect=fail_write),
               self.assertRaisesRegex(OSError, "disk unavailable")):
             store.save("W1", b"new pdf", inputs_key=key)
-        with self.assertRaisesRegex(PdfCacheMismatch, "file is missing"):
+        self.assertEqual(store.read("W1", inputs_key=old_key), b"old pdf")
+        with self.assertRaisesRegex(PdfCacheMismatch, "source inputs changed"):
             store.read("W1", inputs_key=key)
         store.save("W1", b"new pdf", inputs_key=key)
         self.assertEqual(store.read("W1", inputs_key=key), b"new pdf")

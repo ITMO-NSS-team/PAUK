@@ -257,10 +257,9 @@ repair and validated closure are separate from this queue.
 
 `PdfStore(db, pdf_dir)` stores PDF bytes on disk and pointers in MongoDB.
 A stage download uses `<record-key hash>-<content digest>.pdf`. The stage
-checks its inputs before conditionally reserving the pointer, then writes
-the bytes with an atomic rename. Readers verify the input fingerprint and
-digest. A pointer whose file was never written is retried. Older files
-remain on disk when the pointer moves to newer bytes.
+atomically writes the file, checks its inputs again and updates the pointer
+conditionally. Readers verify the input fingerprint and digest. Files stay
+on disk when a pointer changes or a concurrent write wins.
 
 `PdfStore.exists(record_key)` resolves the stored filename before checking
 the disk. Legacy pointers and OpenAlex `W….pdf` files remain readable.

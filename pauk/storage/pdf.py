@@ -167,10 +167,10 @@ class PdfStore:
             return
 
         before = self.pointers.find_one(query, {"_write_id": True})
+        atomic_write_bytes(path, data)
         if confirm is not None:
             confirm()
         query["_write_id"] = (before or {}).get("_write_id", {"$exists": False})
         result = self.pointers.update_one(query, update, upsert=before is None)
         if not (result.matched_count or result.upserted_id is not None):
             raise PyMongoError("PDF cache pointer changed during save")
-        atomic_write_bytes(path, data)
