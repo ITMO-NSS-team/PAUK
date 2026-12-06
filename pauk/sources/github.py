@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import requests
 
@@ -194,8 +194,11 @@ class GitHubClient(HttpClient):
                 results.append(HttpRequestError("POST", self.GRAPHQL_URL, cause_type="Missing GraphQL result"))
         return results, global_error
 
-    def prefetch_repositories(self, pairs: Iterable[tuple[str, str]]) -> None:
-        """Fetch metadata and common README paths for repositories in scope."""
+    def prefetch_repositories(
+        self, pairs: Iterable[tuple[str, str]], *,
+        on_batch: Callable[[int, int], None] | None = None,
+    ) -> None:
+        """Fetch repository metadata and report each attempted batch after caching its result."""
         if not self._has_token:
             return
         unique_pairs = dict.fromkeys((owner.lower(), name.lower()) for owner, name in pairs)
@@ -204,7 +207,8 @@ class GitHubClient(HttpClient):
             f"readme{i}: object(expression: {json.dumps('HEAD:' + name)}) {{ ... on Blob {{ id }} }}"
             for i, name in enumerate(self.README_NAMES)
         )
-        for start in range(0, len(pending), self.REPOSITORIES_PER_QUERY):
+        batches = range(0, len(pending), self.REPOSITORIES_PER_QUERY)
+        for done, start in enumerate(batches, start=1):
             chunk = pending[start:start + self.REPOSITORIES_PER_QUERY]
             fields = (
                 f"repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{"
@@ -214,28 +218,31 @@ class GitHubClient(HttpClient):
                 f" owner {{ __typename login url }} {readme_fields} }}"
                 for owner, name in chunk
             )
+            blocked = False
             try:
                 nodes = self._graphql_nodes(fields)
             except HttpRequestError as error:
                 blocked = self._graphql_blocked is not None
                 self._prefetched_repositories.update(dict.fromkeys(pending[start:] if blocked else chunk, error))
-                if blocked:
-                    break
-                continue
-            for pair, node in zip(chunk, nodes, strict=True):
-                if isinstance(node, HttpRequestError):
-                    self._prefetched_repositories[pair] = node
-                elif node is not None and node.get("fullDatabaseId") is not None:
-                    try:
-                        payload = self._repository_payload(node)
-                    except (KeyError, TypeError, ValueError):
-                        self._prefetched_repositories[pair] = HttpRequestError(
-                            "POST", self.GRAPHQL_URL, cause_type="Invalid GraphQL repository",
-                        )
-                        continue
-                    has_readme = any(file.get("id") for key, file in node.items()
-                                     if key.startswith("readme") and isinstance(file, dict))
-                    self._prefetched_repositories[pair] = (payload, has_readme)
+            else:
+                for pair, node in zip(chunk, nodes, strict=True):
+                    if isinstance(node, HttpRequestError):
+                        self._prefetched_repositories[pair] = node
+                    elif node is not None and node.get("fullDatabaseId") is not None:
+                        try:
+                            payload = self._repository_payload(node)
+                        except (KeyError, TypeError, ValueError):
+                            self._prefetched_repositories[pair] = HttpRequestError(
+                                "POST", self.GRAPHQL_URL, cause_type="Invalid GraphQL repository",
+                            )
+                            continue
+                        has_readme = any(file.get("id") for key, file in node.items()
+                                         if key.startswith("readme") and isinstance(file, dict))
+                        self._prefetched_repositories[pair] = (payload, has_readme)
+            if on_batch is not None:
+                on_batch(done, len(batches))
+            if blocked:
+                break
 
     @staticmethod
     def _repository_payload(node: dict) -> dict:

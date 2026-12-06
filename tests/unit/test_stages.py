@@ -1719,7 +1719,9 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         github_client.return_value.get_repository.return_value = {
             **self.PAYLOAD, "html_url": "https://github.com/org/renamed", "name": "renamed",
         }
-        github_client.return_value.has_readme.side_effect = RuntimeError("502")
+        github_client.return_value.has_readme.side_effect = HttpRequestError(
+            "GET", "https://api.github.com/repos/org/curated/readme", status_code=502,
+        )
         self.prepared.write_models("repositories", [
             Repository(id="github_org_curated", name="curated",
                        url="https://github.com/org/curated"),
@@ -1830,22 +1832,96 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
                 self.assertEqual(progress.call_args.args[1:], (1, 1))
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_failed_alias_verification_does_not_change_saved_data_or_links(self, github_client):
+    def test_missing_alias_does_not_stop_the_next_repository(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        next_url = "https://github.com/org/next"
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W3", links=[CodeLink(url=next_url, is_relevant=True)]),
+        ])
+        api = github_client.return_value
+        api.get_repository.side_effect = [
+            HttpRequestError("GET", link.links[0].url, status_code=404),
+            {"id": 8, "html_url": next_url, "name": "next", "owner": {"login": "org", "type": "User"}},
+        ]
+        api.has_readme.return_value = True
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+
+        repositories = {repo.id: repo for repo in self.prepared.read_models("repositories", Repository)}
+        self.assertEqual(repositories[original.id], original)
+        self.assertEqual(repositories["github_org_next"].publication_ids, ["W3"])
+        self.assertEqual(repositories["github_org_next"].processing["repositories"].status,
+                         ProcessingStatus.COMPLETED)
+        links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(links["W2"].availability, "not_found")
+        self.assertEqual(links["W3"].availability, "available")
+        self.assertEqual([call.args for call in api.get_repository.call_args_list],
+                         [("old", "FEDOT"), ("org", "next")])
+        api.has_readme.assert_called_once_with("org", "next")
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(progress.call_args.args[1:], (2, 2))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_force_does_not_treat_a_missing_known_alias_as_a_new_repository(self, github_client):
         original, link = self._completed_renamed_repository(rekeyed=True)
         api = github_client.return_value
-        for error in (HttpRequestError("GET", link.links[0].url, status_code=404),
-                      HttpRequestError("GET", link.links[0].url, status_code=503), TimeoutError()):
-            with self.subTest(error=str(error)):
+        api.get_repository.side_effect = HttpRequestError("GET", link.links[0].url, status_code=404)
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, force=True, on_progress=progress).run()
+
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
+        saved, = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(saved.links[0].availability, "not_found")
+        api.get_repository.assert_called_once_with("old", "FEDOT")
+        api.has_readme.assert_not_called()
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(progress.call_args.args[1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_failed_alias_verification_preserves_old_claims_and_rejects_new_ones(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        old_url = link.links[0].url
+        original.cited_urls = [original.url]
+        self.prepared.write_models("repositories", [original])
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W1", links=[
+                CodeLink(url=original.url, is_relevant=False), CodeLink(url=old_url, is_relevant=False),
+            ]),
+        ])
+        api = github_client.return_value
+        for error in (HttpRequestError("GET", old_url, status_code=503), TimeoutError("GitHub timed out")):
+            with self.subTest(error=type(error)):
                 api.get_repository.reset_mock()
                 api.get_repository.side_effect = error
+                progress = Mock()
 
-                with self.assertRaises(RepositoryIdentityConflict):
-                    RepositoriesStage(self.prepared, self.raw).run()
+                result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
 
                 api.get_repository.assert_called_once_with("old", "FEDOT")
                 api.has_readme.assert_not_called()
                 self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
-                self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+                for row in self.prepared.read_models("repo_links", RepoLink):
+                    for saved_link in row.links:
+                        if saved_link.url == old_url:
+                            self.assertEqual(saved_link.availability, "failed")
+                            self.assertTrue(saved_link.availability_error)
+                        else:
+                            self.assertEqual(saved_link.availability, "available")
+                self.assertEqual(result["repositories"], 1)
+                self.assertEqual(progress.call_args.args[1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_alias_verification_does_not_hide_unexpected_errors(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        github_client.return_value.get_repository.side_effect = RuntimeError("unexpected failure")
+
+        with self.assertRaisesRegex(RuntimeError, "^unexpected failure$"):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_reused_alias_stops_before_rewriting_publication_links(self, github_client):
@@ -2000,7 +2076,9 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         """With no payload on either row, the one that has already been tried
         wins - folding it away would reset the attempt counter."""
         self._client(github_client)
-        github_client.return_value.get_repository.side_effect = RuntimeError("404")
+        github_client.return_value.get_repository.side_effect = HttpRequestError(
+            "GET", "https://api.github.com/repos/org/curated", status_code=404,
+        )
         tried = Repository(id="zzz_last_by_id", name="curated",
                            url="https://github.com/org/curated")
         tried.processing["repositories"] = ProcessingState(

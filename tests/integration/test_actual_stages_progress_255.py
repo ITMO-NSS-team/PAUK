@@ -1,5 +1,6 @@
 """Progress reporting from the real repository and group-dedup stages."""
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -123,6 +124,61 @@ class ActualStagesProgressTest(unittest.TestCase):
         self.assertTrue(saved.has_readme)
         self.assertEqual(saved.processing["repositories"], state)
         self.assertEqual(saved.publication_ids, ["W1"])
+
+    def _run_prefetch_batches(self, events, on_batch_report=None):
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[
+                CodeLink(url=f"https://github.com/org/repo{i}") for i in range(52)
+            ]),
+        ])
+        config = Settings(data_dir=Path(self.tmp.name), github_token="test-token")
+
+        def respond(method, url, *, json, **kwargs):
+            self.assertEqual((method, url), ("POST", GitHubClient.GRAPHQL_URL))
+            names = re.findall(r'repository\(owner: "org", name: "(repo\d+)"\)', json["query"])
+            events.append(("request", len(names)))
+            return {"data": {f"item{i}": {
+                "fullDatabaseId": int(name.removeprefix("repo")) + 1,
+                "url": f"https://github.com/org/{name}", "name": name,
+                "stargazerCount": 0, "forkCount": 0, "isArchived": False, "isFork": False,
+                "repositoryTopics": {"nodes": []}, "readme0": {"id": "blob"},
+                "owner": {"__typename": "User", "login": "org", "url": "https://github.com/org"},
+            } for i, name in enumerate(names)}}
+
+        def report(label, done, total):
+            events.append((label, done, total))
+            if label == "Fetching GitHub metadata (batches)" and on_batch_report:
+                on_batch_report()
+
+        stage = RepositoriesStage(self.prepared, self.raw, config, on_progress=report)
+        with patch.object(GitHubClient, "request_json", side_effect=respond):
+            return stage.run()
+
+    def test_repositories_reports_each_prefetch_batch_before_starting_the_next(self):
+        events = []
+        result = self._run_prefetch_batches(events)
+        batch, enrichment = "Fetching GitHub metadata (batches)", RepositoriesStage.progress_label
+        self.assertEqual(events[:7], [
+            ("request", 25), (batch, 1, 3), ("request", 25), (batch, 2, 3), ("request", 2),
+            (batch, 3, 3), (enrichment, 0, 52),
+        ])
+        self.assertEqual(events[-1], (enrichment, 52, 52))
+        self.assertEqual([event for event in events if event[0] == "request"],
+                         [("request", 25), ("request", 25), ("request", 2)])
+        self.assertEqual(result["repositories"], 52)
+        self.assertEqual(len(list(self.prepared.read_models("repositories", Repository))), 52)
+
+    def test_prefetch_progress_can_cancel_before_the_next_request(self):
+        events = []
+
+        def cancel():
+            raise Cancelled("stop between batches")
+
+        with self.assertRaisesRegex(Cancelled, "stop between batches"):
+            self._run_prefetch_batches(events, on_batch_report=cancel)
+
+        self.assertEqual(events, [("request", 25), ("Fetching GitHub metadata (batches)", 1, 3)])
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [])
 
     def test_dedup_reports_each_actual_step(self):
         received = []

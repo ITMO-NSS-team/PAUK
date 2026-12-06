@@ -3,6 +3,8 @@ from collections import defaultdict
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
 
+from requests.exceptions import Timeout
+
 from pauk.models import GitHubProfile, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
@@ -110,89 +112,93 @@ class RepositoriesStage(EnrichmentStage):
         fallback when the payload carries no html_url. Checking a retired URL
         for a completed row counts as a metadata lookup but does not refresh it.
         """
-        fetched = False
         current_url_id = _url_repo_id(repo.url)
         verification_only = not self.needs_attempt(state)
-        historical_key = verification_only or (
-            current_url_id is not None and current_url_id != _url_repo_id(source_url)
-        )
+        historical_key = self._is_historical_lookup(repo, _url_repo_id(source_url))
         try:
             payload = client.get_repository(owner, name)
-            github_id = payload.get("id")
-            if repo.github_id is not None and github_id is not None and repo.github_id != github_id:
-                raise RepositoryIdentityConflict(f"Repository {source_url} has a different GitHub ID")
-            if historical_key and (
-                github_id is None or (
-                    repo.github_id is None and _url_repo_id(payload.get("html_url")) != current_url_id
-                )
-            ):
-                raise RepositoryIdentityConflict(f"Could not verify the repository for {source_url}")
-            if verification_only:
-                self._queue_unfilled_organization(repo, profiles, pending_orgs)
-                return "available", None
-            fetched = True
-            self.raw.append("github", payload, {"repository": source_url})
-            repo.url = payload.get("html_url") or source_url
-            repo.name = payload.get("name") or name
-            # Survives renames and owner transfers; dedup uses it to recognise
-            # rows created before a rename.
-            if github_id is not None:
-                repo.github_id = github_id
-            repo.description = payload.get("description")
-            repo.stars_num = payload.get("stargazers_count")
-            repo.topics = payload.get("topics") or []
-            repo.language = payload.get("language")
-            repo.forks_num = payload.get("forks_count")
-            repo.archived = payload.get("archived")
-            repo.is_fork = payload.get("fork")
-            # `pushed_at` is the last commit; `updated_at` also moves on
-            # a star or a description edit, which says nothing about
-            # whether the code is still alive.
-            repo.last_updated = _payload_date(payload.get("pushed_at"))
-            repo.license = (payload.get("license") or {}).get("spdx_id")
-            repo.has_readme = client.has_readme(owner, name)
-            owner_data = payload.get("owner") or {}
-            repo.owner_login = owner_data.get("login")
-            repo.access_date = date.today()
-            if repo.owner_login:
-                profile_id = f"github_{repo.owner_login.lower()}"
-                known = profiles.get(profile_id)
-                if known is None:
-                    known = GitHubProfile(id=profile_id, login=repo.owner_login)
-                    profiles[profile_id] = known
-                # The nested owner object carries a login, a type and
-                # a URL, never a name or a location. Writing a fresh
-                # profile from it would drop the emails and commit
-                # names an earlier repository revealed about the same
-                # person. `or ""` and not a .get() default: the API
-                # serves explicit nulls, which .get(key, "") passes on.
-                known.html_url = owner_data.get("html_url") or known.html_url
-                known.type = (owner_data.get("type") or "").lower() or known.type
-                if known.type == "organization":
-                    pending_orgs.add(profile_id)
-            repo.processing[self.name] = ProcessingState(
-                status=ProcessingStatus.COMPLETED,
-                attempts=(state.attempts if state else 0) + 1,
-                finished_at=datetime.now(UTC),
-                result_count=1,
+        except (HttpRequestError, Timeout, TimeoutError) as error:
+            if not historical_key:
+                self._record_failed_attempt(repo, state, error)
+            status = "not_found" if isinstance(error, HttpRequestError) and error.status_code == 404 else "failed"
+            return status, redact_text(error)
+
+        github_id = payload.get("id")
+        if repo.github_id is not None and github_id is not None and repo.github_id != github_id:
+            raise RepositoryIdentityConflict(f"Repository {source_url} has a different GitHub ID")
+        if historical_key and (
+            github_id is None or (
+                repo.github_id is None and _url_repo_id(payload.get("html_url")) != current_url_id
             )
+        ):
+            raise RepositoryIdentityConflict(f"Could not verify the repository for {source_url}")
+        if verification_only:
+            self._queue_unfilled_organization(repo, profiles, pending_orgs)
             return "available", None
-        except RepositoryIdentityConflict:
-            raise
-        except Exception as exc:
-            if historical_key and not fetched:
-                raise RepositoryIdentityConflict(f"Could not check the retired key {source_url}") from exc
-            repo.processing[self.name] = ProcessingState(
-                status=ProcessingStatus.FAILED,
-                attempts=(state.attempts if state else 0) + 1,
-                finished_at=datetime.now(UTC),
-                error=redact_text(exc),
-            )
+
+        self.raw.append("github", payload, {"repository": source_url})
+        repo.url = payload.get("html_url") or source_url
+        repo.name = payload.get("name") or name
+        # Survives renames and owner transfers; dedup uses it to recognise
+        # rows created before a rename.
+        if github_id is not None:
+            repo.github_id = github_id
+        repo.description = payload.get("description")
+        repo.stars_num = payload.get("stargazers_count")
+        repo.topics = payload.get("topics") or []
+        repo.language = payload.get("language")
+        repo.forks_num = payload.get("forks_count")
+        repo.archived = payload.get("archived")
+        repo.is_fork = payload.get("fork")
+        # `pushed_at` is the last commit; `updated_at` also moves on
+        # a star or a description edit, which says nothing about
+        # whether the code is still alive.
+        repo.last_updated = _payload_date(payload.get("pushed_at"))
+        repo.license = (payload.get("license") or {}).get("spdx_id")
+        try:
+            repo.has_readme = client.has_readme(owner, name)
+        except (HttpRequestError, Timeout, TimeoutError) as error:
+            self._record_failed_attempt(repo, state, error)
             # A later README failure cannot turn a fetched repository into a 404.
-            if fetched:
-                return "available", None
-            status = "not_found" if isinstance(exc, HttpRequestError) and exc.status_code == 404 else "failed"
-            return status, redact_text(exc)
+            return "available", None
+        owner_data = payload.get("owner") or {}
+        repo.owner_login = owner_data.get("login")
+        repo.access_date = date.today()
+        if repo.owner_login:
+            profile_id = f"github_{repo.owner_login.lower()}"
+            known = profiles.get(profile_id)
+            if known is None:
+                known = GitHubProfile(id=profile_id, login=repo.owner_login)
+                profiles[profile_id] = known
+            # The nested owner object carries a login, a type and
+            # a URL, never a name or a location. Writing a fresh
+            # profile from it would drop the emails and commit
+            # names an earlier repository revealed about the same
+            # person. `or ""` and not a .get() default: the API
+            # serves explicit nulls, which .get(key, "") passes on.
+            known.html_url = owner_data.get("html_url") or known.html_url
+            known.type = (owner_data.get("type") or "").lower() or known.type
+            if known.type == "organization":
+                pending_orgs.add(profile_id)
+        repo.processing[self.name] = ProcessingState(
+            status=ProcessingStatus.COMPLETED,
+            attempts=(state.attempts if state else 0) + 1,
+            finished_at=datetime.now(UTC),
+            result_count=1,
+        )
+        return "available", None
+
+    def _record_failed_attempt(self, repo: Repository, state: ProcessingState | None, error: Exception) -> None:
+        repo.processing[self.name] = ProcessingState(
+            status=ProcessingStatus.FAILED,
+            attempts=(state.attempts if state else 0) + 1,
+            finished_at=datetime.now(UTC),
+            error=redact_text(error),
+        )
+
+    def _is_historical_lookup(self, repo: Repository, url_id: str | None) -> bool:
+        stored_url_id = _url_repo_id(repo.url)
+        return not self.needs_attempt(repo.processing.get(self.name)) or stored_url_id not in (None, url_id)
 
     @staticmethod
     def _queue_unfilled_organization(repo: Repository, profiles: dict[str, GitHubProfile],
@@ -236,8 +242,11 @@ class RepositoriesStage(EnrichmentStage):
             if len(candidates) != 1:
                 continue
             repo, = candidates
+            state = repo.processing.get(self.name)
             if (repo.github_id is not None and self.in_scope("repositories", repo.id)
-                    and not self.needs_attempt(repo.processing.get(self.name))):
+                    and state is not None and state.status not in {
+                        ProcessingStatus.NOT_STARTED, ProcessingStatus.FAILED,
+                    }):
                 retired[key] = repo
         return retired
 
@@ -359,31 +368,29 @@ class RepositoriesStage(EnrichmentStage):
                 if citation_id is not None:
                     repository_ids_by_citation.setdefault(citation_id, set()).add(repo.id)
 
-        # Refresh only claims backed by a matching discovered link. A
-        # publication_id can also come from an imported or curated repository
-        # row, so removing it from every repository mentioned by that paper
-        # would silently erase independent provenance.
-        for row in rows:
-            if not self._row_in_scope(row):
-                continue
-            for link in row.links:
-                repo_id = _url_repo_id(link.url)
-                if repo_id is None:
-                    continue
-                if selected_repository_ids is not None and repo_id not in selected_repository_ids:
-                    continue
-                for existing_id in repository_ids_by_citation.get(repo_id, ()):
-                    repo = repositories[existing_id]
-                    repo.publication_ids = [
-                        publication_id
-                        for publication_id in repo.publication_ids
-                        if publication_id != row.publication_id
-                    ]
         retired = self._completed_retired_keys(repositories)
         pending = self._pending_repository_urls(rows, repositories, unlinked, retired)
         total = len(pending)
-        client.prefetch_repositories([pair for url in pending.values() if (pair := _github_owner_name(url))])
+        pairs = [pair for url in pending.values() if (pair := _github_owner_name(url))]
+        prefetched = False
+
+        def report_batch(done: int, batches: int) -> None:
+            nonlocal prefetched
+            prefetched = True
+            if self.on_progress is not None:
+                self.on_progress("Fetching GitHub metadata (batches)", done, batches)
+
+        if self.config.github_token and self.on_progress is not None:
+            client.prefetch_repositories(pairs, on_batch=report_batch)
+        else:
+            client.prefetch_repositories(pairs)
+
+        unverified_urls: set[str] = set()
+        claims_to_refresh: dict[str, set[str]] = defaultdict(set)
+        claims_to_keep: dict[str, set[str]] = defaultdict(set)
         with self.progress_bar(total=total, unit="repository") as progress:
+            if prefetched:
+                progress.report()
             for row in rows:
                 if not self._row_in_scope(row):
                     continue
@@ -396,35 +403,45 @@ class RepositoriesStage(EnrichmentStage):
                     repo_id = f"github_{owner.lower()}_{name.lower()}"
                     if not self.in_scope("repositories", repo_id):
                         continue
-                    implements = link.is_relevant is True and not link.url_ambiguous
                     repo = repositories.get(repo_id) or retired.get(repo_id)
-                    if repo is not None:
-                        if implements and row.publication_id not in repo.publication_ids:
-                            repo.publication_ids.append(row.publication_id)
-                        if url not in repo.cited_urls:
-                            repo.cited_urls.append(url)
-                        state = repo.processing.get(self.name)
-                        if not self._needs_repository_attempt(repo_id, repo):
-                            self._queue_unfilled_organization(repo, profiles, pending_orgs)
-                            if state.status == ProcessingStatus.COMPLETED:
-                                availability[repo_id] = ("available", None)
-                            continue
-                    else:
-                        repo = Repository(
-                            id=repo_id,
-                            url=url,
-                            name=name,
-                            publication_ids=[row.publication_id] if implements else [],
-                            cited_urls=[url],
-                        )
+                    if repo is None:
+                        repo = Repository(id=repo_id, url=url, name=name)
                         repositories[repo_id] = repo
-                        state = None
-                    if pending.pop(repo_id, None) is None:
+                    state = repo.processing.get(self.name)
+                    if not self._needs_repository_attempt(repo_id, repo):
+                        self._queue_unfilled_organization(repo, profiles, pending_orgs)
+                        if state.status == ProcessingStatus.COMPLETED:
+                            availability[repo_id] = ("available", None)
+                    elif pending.pop(repo_id, None) is not None:
+                        historical_key = self._is_historical_lookup(repo, repo_id)
+                        result = self._enrich_repository(client, repo, owner, name, url, profiles, state, pending_orgs)
+                        availability[repo_id] = result
+                        if historical_key and result[0] != "available":
+                            unverified_urls.add(repo_id)
+                        progress.update()
+
+                    if repo_id in unverified_urls:
+                        claims_to_keep[repo.id].add(row.publication_id)
+                        for existing_id in repository_ids_by_citation.get(repo_id, ()):
+                            claims_to_keep[existing_id].add(row.publication_id)
                         continue
-                    availability[repo_id] = self._enrich_repository(
-                        client, repo, owner, name, url, profiles, state, pending_orgs,
-                    )
-                    progress.update()
+
+                    for existing_id in repository_ids_by_citation.get(repo_id, ()):
+                        claims_to_refresh[existing_id].add(row.publication_id)
+                    if link.is_relevant is True and not link.url_ambiguous:
+                        claims_to_keep[repo.id].add(row.publication_id)
+                        if row.publication_id not in repo.publication_ids:
+                            repo.publication_ids.append(row.publication_id)
+                    if url not in repo.cited_urls:
+                        repo.cited_urls.append(url)
+
+            # Only matching links can replace existing claims. Keep old claims
+            # when a historical URL could not be verified and retain claims
+            # backed by another relevant link from the same publication.
+            for existing_id, claimed in claims_to_refresh.items():
+                repo = repositories[existing_id]
+                stale = claimed - claims_to_keep.get(existing_id, set())
+                repo.publication_ids = [identifier for identifier in repo.publication_ids if identifier not in stale]
 
             # Second pass: rows the links never reach. The loop above discovers
             # repositories; this keeps already-known ones enriched, including
