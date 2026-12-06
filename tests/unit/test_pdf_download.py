@@ -27,7 +27,7 @@ from pauk.ingest.aggregate import build_publication
 from pauk.models import CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
-from pauk.pipeline.stages.code_links import CodeLinksStage, _extract_pdf, _PdfRequest
+from pauk.pipeline.stages.code_links import CodeLinksStage, _extract_pdf, _PdfRequest, _PdfResult
 from pauk.settings import Settings
 from pauk.sources.base import DownloadState, HttpClient, HttpRequestError
 from pauk.sources.pdf import PdfDownloader
@@ -956,31 +956,39 @@ class PdfStageTest(LocalPdfTest):
         self.assertLess(start_times[0], resume_at)
 
     def test_waiting_retries_leave_room_for_a_ready_source_on_another_host(self):
-        self.assert_ready_source_precedes_retries(cached_primary=False)
+        self.assert_ready_source_precedes_retries(primary="none")
 
     def test_waiting_retries_with_partial_results_leave_room_for_another_host(self):
-        self.assert_ready_source_precedes_retries(cached_primary=True)
+        self.assert_ready_source_precedes_retries(primary="cached")
 
-    def assert_ready_source_precedes_retries(self, *, cached_primary):
+    def test_partial_results_release_window_when_their_fallback_hosts_converge(self):
+        self.assert_ready_source_precedes_retries(primary="downloaded")
+
+    def assert_ready_source_precedes_retries(self, *, primary):
         slow_host = "https://first.test"
+        publisher_host = "https://publisher.test" if primary == "downloaded" else slow_host
         other_url = "https://second.test/ready.pdf"
         cache = PdfStore(self.db, self.config.pdf_dir)
         retry_urls = [f"{slow_host}/{i}.pdf" for i in range(1, 13)]
         records = []
+        publisher_urls = []
         for i, retry_url in enumerate(retry_urls, start=1):
             publication_id = f"W{i:02}"
-            if not cached_primary:
+            if primary == "none":
                 records.append(Publication(id=publication_id, title="Paper", pdf_urls=[retry_url]))
                 continue
-            primary = PublicationSourceRecord(source="openalex", source_id=publication_id, type="article",
-                                              pdf_urls=[f"{slow_host}/cached-{i}.pdf"])
+            primary_record = PublicationSourceRecord(source="openalex", source_id=publication_id, type="article",
+                                                     pdf_urls=[f"{publisher_host}/primary-{i}.pdf"])
             supplement = PublicationSourceRecord(source="openalex", source_id=f"W{100 + i}", type="preprint",
                                                  pdf_urls=[retry_url])
-            records.append(build_publication(publication_id, [primary, supplement]))
-            cache.save(primary.key, _pdf("cached"))
+            records.append(build_publication(publication_id, [primary_record, supplement]))
+            if primary == "cached":
+                cache.save(primary_record.key, _pdf("publisher"))
+            else:
+                publisher_urls.extend(primary_record.pdf_urls)
             cache.save(supplement.key, b"corrupt PDF")
         first = PublicationSourceRecord(source="openalex", source_id="W60", type="article",
-                                        pdf_urls=[f"{slow_host}/cached.pdf"])
+                                        pdf_urls=[f"{publisher_host}/cached.pdf"])
         second = PublicationSourceRecord(source="openalex", source_id="W61", type="preprint", pdf_urls=[other_url])
         ready = build_publication("W60", [first, second])
         self.prepared.upsert_models("publications", [*records, ready])
@@ -1000,6 +1008,8 @@ class PdfStageTest(LocalPdfTest):
             attempts[task.url] += 1
             if task.url == other_url:
                 started.append(clock.now)
+            elif task.url in publisher_urls:
+                return _pdf("publisher")
             elif task.state.attempt == 0:
                 task.state.attempt = 1
                 raise RequestDeferred(resume_at)
@@ -1019,7 +1029,13 @@ class PdfStageTest(LocalPdfTest):
 
         self.assertEqual(len(started), 1)
         self.assertLess(started[0], resume_at)
-        self.assertEqual(attempts, Counter({**dict.fromkeys(retry_urls, 2), other_url: 1}))
+        self.assertEqual(attempts, Counter({**dict.fromkeys(retry_urls, 2), **dict.fromkeys(publisher_urls, 1), other_url: 1}))
+        if primary != "none":
+            [links] = self.prepared.get_models("repo_links", ["W01"], RepoLink)
+            self.assertCountEqual([link.url for link in links.links], [
+                "https://github.com/org/publisher", "https://github.com/org/downloaded",
+            ])
+        self.assertEqual(list(self.config.pdf_dir.glob(".code-links-*")), [])
 
     def test_cached_arxiv_pdf_finishes_while_related_publication_waits_for_publisher(self):
         arxiv = "https://arxiv.org/pdf/2601.01234v1"
@@ -1051,10 +1067,21 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(observed, [True])
 
     def test_arxiv_waiter_reuses_the_pdf_after_finishing_its_own_primary_source(self):
+        self.assert_arxiv_waiter_reuses_pdf(repair_preprint=False)
+
+    def test_arxiv_waiter_checks_the_repaired_preprint_cache_before_downloading(self):
+        self.assert_arxiv_waiter_reuses_pdf(repair_preprint=True)
+
+    def assert_arxiv_waiter_reuses_pdf(self, *, repair_preprint):
         arxiv = "https://arxiv.org/pdf/2601.01234v1"
         publisher = "https://publisher.test/paper.pdf"
+        if repair_preprint:
+            first = Publication(id="W1", title="Native preprint", type="preprint", pdf_urls=[arxiv])
+            PdfStore(self.db, self.config.pdf_dir).save("W1", b"corrupt PDF", source_url=arxiv)
+        else:
+            first = Publication(id="W1", title="First", arxiv_sources=[ArxivSource(url=arxiv)])
         self.prepared.upsert_models("publications", [
-            Publication(id="W1", title="First", arxiv_sources=[ArxivSource(url=arxiv)]),
+            first,
             Publication(id="W2", title="Second", pdf_urls=[publisher], arxiv_sources=[ArxivSource(url=arxiv)]),
         ])
         config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 2}))
@@ -1080,7 +1107,7 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(observed, [True])
         [links] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
         self.assertCountEqual([occurrence.pdf_id for link in links.links for occurrence in link.occurrences],
-                              ["W2", arxiv])
+                              ["W2", "W1" if repair_preprint else arxiv])
 
     def test_ctrl_c_while_receiving_a_finished_cache_write_keeps_its_evidence(self):
         url = "https://first.test/paper.pdf"
@@ -1543,6 +1570,67 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
         self.assertEqual(self.server.counts["/pdf"], 1)
+
+    def test_cancellation_saves_checkpointed_evidence_and_resumes_the_missing_pdf(self):
+        self.assert_checkpoint_cancellation(interrupt_during_write=False)
+
+    def test_ctrl_c_after_writing_checkpoint_keeps_parsed_evidence(self):
+        self.assert_checkpoint_cancellation(interrupt_during_write=True)
+
+    def assert_checkpoint_cancellation(self, *, interrupt_during_write):
+        first_url = "https://first.test/primary.pdf"
+        second_url = "https://second.test/alternate.pdf"
+        first = PublicationSourceRecord(source="openalex", source_id="W1", type="article", pdf_urls=[first_url])
+        second = PublicationSourceRecord(source="openalex", source_id="W2", type="preprint", pdf_urls=[second_url])
+        self.prepared.upsert_models("publications", [build_publication("W1", [first, second])])
+        PdfStore(self.db, self.config.pdf_dir).save(second.key, b"corrupt PDF")
+
+        def progress(*_args):
+            if any(self.config.pdf_dir.glob(".code-links-*/*.json")):
+                raise CancelledError
+
+        checkpoint = _PdfResult.checkpoint
+
+        def write_checkpoint(result, path):
+            checkpoint(result, path)
+            if interrupt_during_write:
+                raise KeyboardInterrupt
+
+        stage = CodeLinksStage(self.prepared, self.raw, self.config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        perform = stage._perform_pdf_io
+
+        def download(task):
+            if not isinstance(task, _PdfRequest):
+                return perform(task)
+            if task.url == second_url and task.state.attempt == 0:
+                task.state.attempt = 1
+                raise RequestDeferred(time.monotonic() + 0.1)
+            return _pdf("primary")
+
+        with (patch.object(stage, "_perform_pdf_io", side_effect=download),
+              patch.object(_PdfResult, "checkpoint", write_checkpoint),
+              self.assertRaises(KeyboardInterrupt if interrupt_during_write else CancelledError)):
+            stage.run()
+
+        [links] = self.prepared.get_models("repo_links", ["W1"], RepoLink)
+        self.assertEqual([link.url for link in links.links], ["https://github.com/org/primary"])
+        self.assertEqual(list(self.config.pdf_dir.glob(".code-links-*")), [])
+
+        stage = CodeLinksStage(self.prepared, self.raw, self.config)
+        requested = []
+
+        def resume(url):
+            requested.append(url)
+            return _pdf("secondary")
+
+        with self.stub_downloads(stage, resume):
+            self.assertEqual(stage.run()["publications"], 1)
+        self.assertEqual(requested, [second_url])
+        [links] = self.prepared.get_models("repo_links", ["W1"], RepoLink)
+        self.assertCountEqual([link.url for link in links.links], [
+            "https://github.com/org/primary", "https://github.com/org/secondary",
+        ])
 
     def test_cancellation_after_first_primary_pdf_leaves_second_retryable(self):
         first = PublicationSourceRecord(source="openalex", source_id="W1", type="article",

@@ -170,8 +170,8 @@ For ordinary extraction, direct `pdf_urls` are tried in source order:
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
 processed separately, even if a primary PDF was read. They are tried before
 falling back to the crawler and use the same download queue, with arXiv paced
-at one request every 15 seconds per host. Downloads for the same arXiv PDF
-and revision recheck the cache after the current writer finishes.
+at one request every 15 seconds per host. After a shared arXiv download,
+waiters check both the verified preprint cache and the URL cache again.
 If a publication needs the crawler, has a DOI and
 `PAUK_PDF_CRAWLER_URL` is set, the stage queues `GET {url}/health`. All
 publications needing the crawler share that check. On success they queue
@@ -187,11 +187,11 @@ fully cached results even when downloads are busy. A publication waiting
 to start is queued by its next request's host and rechecks the cache when
 ready. If a crawler health check is already queued or running, publications
 that only need its result also wait outside the window.
-At most twice as many publications as workers retain in-progress PDF results.
-New work for one host can use at most half the window. The scheduler uses
-the actual next source's host, including when a publication changes sources.
-Host waits and retry delays release the worker. Retries with neither parsed
-PDFs nor a shared arXiv cache entry to fill also free a place in the window.
+The window holds at most twice as many publications as workers, with up to
+half for one host. The scheduler checks admission at each source change.
+Host waits, retries and waits for a shared download release the window slot.
+Parsed results for suspended publications go into temporary files in the PDF
+directory and are restored on resume or cancellation.
 A redirect to another host releases the source slot and queues the next
 request with the same deadline and download cookies.
 Queued redirects are ordered by deadline. Expired attempts use the usual retry
