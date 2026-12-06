@@ -686,9 +686,31 @@ class _PdfSave:
         return ""
 
 
+@dataclass(frozen=True)
+class _ArxivCacheMiss:
+    publication: Publication
+    url: str
+
+    @property
+    def key(self) -> str:
+        return _canonical_arxiv_pdf(self.url) or self.url
+
+    @property
+    def host(self) -> str:
+        return _pdf_host(self.url)
+
+
+@dataclass(frozen=True)
+class _ArxivLease:
+    waited: bool
+    release: Callable[[], None]
+
+
 _PdfTask = _PdfRequest | _PdfSave
+_PdfStep = _PdfTask | _ArxivCacheMiss
 _PdfResponse = bytes | tuple[bytes, str] | None
-_PdfWorkflow = Generator[_PdfTask, _PdfResponse, _PdfResult]
+_PdfResume = _PdfResponse | _ArxivLease
+_PdfWorkflow = Generator[_PdfStep, _PdfResume, _PdfResult]
 
 
 def _pdf_host(url: str) -> str:
@@ -720,18 +742,6 @@ def _pdf_input_keys(pub: Publication, *, primary_only: bool = False) -> dict[str
         if record.source == "openalex":
             keys[record.source_id] = key
     return keys
-
-
-def _arxiv_work_ids(pub: Publication) -> set[str]:
-    """Identify publications that could populate the same arXiv cache."""
-    urls = [*pub.pdf_urls, *(source.url for source in pub.arxiv_sources)]
-    dois = [pub.doi]
-    for record in pub.source_records:
-        urls.extend(record.pdf_urls)
-        dois.append(record.doi)
-    work_ids = {identity[0] for url in urls if (identity := arxiv_pdf_identity(url))}
-    work_ids.update(identity[0] for doi in dois if doi and (identity := arxiv_doi_identity(doi)))
-    return work_ids
 
 
 def _clear_verdict(link: CodeLink) -> bool:
@@ -1010,15 +1020,22 @@ class CodeLinksStage(EnrichmentStage):
         remaining: dict[str, list[tuple[float, int, _PdfWorkflow, _PdfTask]]] = {}
         deferred: list[tuple[float, int, _PdfWorkflow, _PdfTask]] = []
         sequence = count()
-        workflows: dict[_PdfWorkflow, set[str]] = {}
+        workflows: set[_PdfWorkflow] = set()
+        workflow_hosts: dict[_PdfWorkflow, str] = {}
+        parked_retries: dict[_PdfWorkflow, tuple[Publication, _PdfResult]] = {}
+        ready_retries: dict[str, deque[tuple[_PdfWorkflow, _PdfRequest]]] = {}
+        first_requests: set[_PdfWorkflow] = set()
         completed: deque[tuple[Publication, _PdfResult]] = deque()
         partial: dict[str, tuple[Publication, _PdfResult]] = {}
         crawler_waiters: list[tuple[Publication, _PdfWorkflow]] = []
+        waiting_for_crawler: deque[Publication] = deque()
         publications = self._group_by_primary_host(candidates)
         waiting_for_network: dict[str, deque[Publication]] = {}
         active_arxiv: set[str] = set()
-        waiting_arxiv: dict[str, list[tuple[Publication, set[str]]]] = defaultdict(list)
-        released_arxiv: deque[tuple[Publication, set[str]]] = deque()
+        waiting_arxiv: dict[str, list[Publication]] = defaultdict(list)
+        arxiv_waiters: dict[str, deque[tuple[_PdfWorkflow, _ArxivCacheMiss]]] = defaultdict(deque)
+        ready_arxiv: deque[tuple[_PdfWorkflow, _ArxivCacheMiss, bool]] = deque()
+        ready_publications: deque[Publication] = deque()
         host_ready_at: dict[str, float] = {}
         reserved = Counter()
         done_count = 0
@@ -1044,18 +1061,44 @@ class CodeLinksStage(EnrichmentStage):
         def host_can_start(host: str, now: float) -> bool:
             return not host or (reserved[host] < self.config.pdf_host_concurrency and host_ready_at.get(host, 0) <= now)
 
-        def wait_for_network(publication: Publication, task: _PdfTask) -> None:
-            waiting_for_network.setdefault(task.host, deque()).append(publication)
+        def has_workflow_space() -> bool:
+            return len(workflows) - len(parked_retries) < workflow_limit
+
+        def can_admit_host(host: str, now: float) -> bool:
+            # Keep part of the window available when one host's partial results wait for retries.
+            return host_can_start(host, now) and (
+                not host or sum(current == host for current in workflow_hosts.values()) < workers
+            )
+
+        def release_arxiv(key: str) -> None:
+            active_arxiv.remove(key)
+            ready_arxiv.extend((workflow, task, True) for workflow, task in arxiv_waiters.pop(key, ()))
+            ready_publications.extend(waiting_arxiv.pop(key, ()))
 
         def release(publication: Publication, workflow: _PdfWorkflow) -> None:
             partial.pop(publication.id, None)
-            work_ids = workflows.pop(workflow)
-            active_arxiv.difference_update(work_ids)
-            for work_id in work_ids:
-                released_arxiv.extend(waiting_arxiv.pop(work_id, ()))
+            workflows.remove(workflow)
+            workflow_hosts.pop(workflow, None)
+            parked_retries.pop(workflow, None)
+            first_requests.discard(workflow)
 
-        def advance(publication: Publication, workflow: _PdfWorkflow, *, data: _PdfResponse = None,
-                    error: Exception | None = None, starting: bool = False) -> None:
+        def queue_step(workflow: _PdfWorkflow, task: _PdfStep) -> None:
+            if not isinstance(task, _PdfSave):
+                workflow_hosts[workflow] = task.host
+            if isinstance(task, _ArxivCacheMiss):
+                if task.key in active_arxiv:
+                    arxiv_waiters[task.key].append((workflow, task))
+                else:
+                    ready_arxiv.append((workflow, task, False))
+                return
+            if isinstance(task, _PdfRequest) and task.crawler_probe:
+                crawler_waiters.append((task.publication, workflow))
+                if len(crawler_waiters) > 1:
+                    return
+            enqueue(workflow, task)
+
+        def advance(publication: Publication, workflow: _PdfWorkflow, *, data: _PdfResume = None,
+                    error: Exception | None = None) -> None:
             try:
                 if error is not None:
                     task = workflow.throw(error)
@@ -1070,28 +1113,34 @@ class CodeLinksStage(EnrichmentStage):
                 else:
                     logger.info("code_links: inputs changed for %s", publication.id)
             else:
-                if (starting and isinstance(task, _PdfRequest) and not partial[publication.id][1].parsed_ids
-                        and (len(pending) >= workers or not host_can_start(task.host, monotonic()))):
-                    # The cache probe produced no evidence. Keep only the publication until it can download.
-                    wait_for_network(publication, task)
-                    release(publication, workflow)
-                    workflow.close()
-                    return
-                if isinstance(task, _PdfRequest) and task.crawler_probe:
-                    crawler_waiters.append((publication, workflow))
-                    if len(crawler_waiters) > 1:
-                        return
-                enqueue(workflow, task)
+                queue_step(workflow, task)
 
-        def check_cache(publication: Publication) -> None:
-            """Finish a cache hit without retaining another network workflow."""
-            with closing(self._pdf_workflow(publication, previous_links.get(publication.id), {})) as probe:
-                try:
-                    task = next(probe)
-                except StopIteration as finished:
-                    completed.append((publication, finished.value))
-                else:
-                    wait_for_network(publication, task)
+        def probe_cache(publication: Publication, *, admit_network: bool) -> None:
+            """Keep a new workflow only when its first actual I/O can start."""
+            probe_results = partial if admit_network else {}
+            workflow = self._pdf_workflow(publication, previous_links.get(publication.id), probe_results)
+            try:
+                task = next(workflow)
+            except StopIteration as finished:
+                probe_results.pop(publication.id, None)
+                completed.append((publication, finished.value))
+                return
+            crawler_probe = isinstance(task, _PdfRequest) and task.crawler_probe
+            if crawler_probe and crawler_waiters:
+                waiting_for_crawler.append(publication)
+            elif isinstance(task, _ArxivCacheMiss) and task.key in active_arxiv:
+                waiting_arxiv[task.key].append(publication)
+            elif not admit_network or len(pending) >= workers or not can_admit_host(task.host, monotonic()):
+                waiting_for_network.setdefault(task.host, deque()).append(publication)
+            else:
+                workflows.add(workflow)
+                if not crawler_probe:
+                    first_requests.add(workflow)
+                queue_step(workflow, task)
+                return
+            # The probe only read the cache, so it can be repeated after admission.
+            probe_results.pop(publication.id, None)
+            workflow.close()
 
         def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
                         data: _PdfResponse = None, error: Exception | None = None) -> None:
@@ -1102,15 +1151,34 @@ class CodeLinksStage(EnrichmentStage):
                 for publication, waiter in crawler_waiters:
                     advance(publication, waiter)
                 crawler_waiters.clear()
+                ready_publications.extend(waiting_for_crawler)
+                waiting_for_crawler.clear()
             else:
                 advance(task.publication, workflow, data=data, error=error)
 
         def handle_attempt(workflow: _PdfWorkflow, task: _PdfTask, result: Callable[[], _PdfResponse]) -> None:
+            first_request = workflow in first_requests
+            first_requests.discard(workflow)
             try:
                 data = result()
             except RequestDeferred as retry:
                 if retry.host is not None:
                     host_ready_at[retry.host] = max(retry.ready_at, host_ready_at.get(retry.host, 0))
+                    if (first_request and isinstance(task, _PdfRequest) and task.state.deadline is None
+                            and task.state.attempt == 0 and task.state.prepared is None):
+                        # The shared limiter can reject the first request before it opens a connection.
+                        waiting_for_network.setdefault(retry.host, deque()).append(task.publication)
+                        release(task.publication, workflow)
+                        workflow.close()
+                        return
+                if (isinstance(task, _PdfRequest) and not _canonical_arxiv_pdf(task.url)
+                        and task.state.attempt > 0 and task.state.deadline is None
+                        and not partial[task.publication.id][1].parsed_ids):
+                    # A retry without parsed documents or a shared cache lease needs no window slot.
+                    parked_retries[workflow] = partial.pop(task.publication.id)
+                    workflow_hosts.pop(workflow, None)
+                else:
+                    workflow_hosts[workflow] = task.host
                 heappush(deferred, (retry.ready_at, next(sequence), workflow, task))
             except Exception as error:
                 finish_task(workflow, task, error=error)
@@ -1131,18 +1199,18 @@ class CodeLinksStage(EnrichmentStage):
                 raise error
             return data
 
-        def ready_host(queues: dict[str, deque[Publication]], now: float) -> str | None:
-            return next((host for host in queues if host_can_start(host, now)), None)
+        def ready_host(queues: Collection[str], now: float) -> str | None:
+            return next((host for host in queues if can_admit_host(host, now)), None)
 
-        def can_start_workflow() -> bool:
-            return bool(publications or released_arxiv) or (
-                len(workflows) < workflow_limit and len(pending) < workers
-                and ready_host(waiting_for_network, monotonic()) is not None
+        def can_check_publication() -> bool:
+            return bool(publications or ready_publications or ready_arxiv) or (
+                has_workflow_space() and len(pending) < workers
+                and ready_host(waiting_for_network.keys() | ready_retries.keys(), monotonic()) is not None
             )
 
-        def take_publication(now: float, *, admit_network: bool) -> tuple[Publication, set[str]] | None:
-            if released_arxiv:
-                return released_arxiv.popleft()
+        def take_publication(now: float, *, admit_network: bool) -> Publication | None:
+            if ready_publications:
+                return ready_publications.popleft()
             queues = publications
             host = None
             if admit_network and len(pending) < workers:
@@ -1159,15 +1227,26 @@ class CodeLinksStage(EnrichmentStage):
             publication = group.popleft()
             if group:
                 queues[host] = group
-            return publication, _arxiv_work_ids(publication)
+            return publication
 
         def fill_window() -> None:
             checked = 0
             while heartbeat():
+                while ready_arxiv:
+                    workflow, miss, waited = ready_arxiv.popleft()
+                    key = miss.key
+                    if key in active_arxiv:
+                        arxiv_waiters[key].append((workflow, miss))
+                    else:
+                        active_arxiv.add(key)
+                        advance(miss.publication, workflow, data=_ArxivLease(waited, lambda key=key: release_arxiv(key)))
                 now = monotonic()
                 while deferred and deferred[0][0] <= now:
                     _, _, workflow, task = heappop(deferred)
-                    enqueue(workflow, task)
+                    if isinstance(task, _PdfRequest) and workflow in parked_retries:
+                        ready_retries.setdefault(task.host, deque()).append((workflow, task))
+                    else:
+                        enqueue(workflow, task)
                 submitted = False
                 # Cache writes come first when a worker frees up.
                 for host in sorted(remaining, key=bool):
@@ -1189,25 +1268,25 @@ class CodeLinksStage(EnrichmentStage):
                     return
                 if submitted:
                     continue
+                admit_network = has_workflow_space()
+                if admit_network and len(pending) < workers:
+                    retry_host = ready_host(ready_retries, now)
+                    if retry_host is not None:
+                        queue = ready_retries.pop(retry_host)
+                        workflow, task = queue.popleft()
+                        if queue:
+                            ready_retries[retry_host] = queue
+                        partial[task.publication.id] = parked_retries.pop(workflow)
+                        workflow_hosts[workflow] = task.host
+                        enqueue(workflow, task)
+                        continue
                 if checked == workers:
                     return
-                admit_network = len(workflows) < workflow_limit
-                candidate = take_publication(now, admit_network=admit_network)
-                if candidate is None:
+                publication = take_publication(now, admit_network=admit_network)
+                if publication is None:
                     return
-                publication, work_ids = candidate
                 checked += 1
-                if overlap := work_ids & active_arxiv:
-                    # Recheck the cache once the related publication has saved its PDF.
-                    waiting_arxiv[min(overlap)].append((publication, work_ids))
-                    continue
-                if not admit_network:
-                    check_cache(publication)
-                    continue
-                workflow = self._pdf_workflow(publication, previous_links.get(publication.id), partial)
-                workflows[workflow] = work_ids
-                active_arxiv.update(work_ids)
-                advance(publication, workflow, starting=True)
+                probe_cache(publication, admit_network=admit_network)
 
         try:
             if not candidates:
@@ -1215,7 +1294,7 @@ class CodeLinksStage(EnrichmentStage):
             with self.progress_bar(total=len(candidates)) as bar:
                 try:
                     while (pending or remaining or deferred or completed or publications or waiting_for_network
-                           or released_arxiv) and heartbeat():
+                           or ready_publications or ready_arxiv or ready_retries) and heartbeat():
                         fill_window()
                         while completed and stopped is None:
                             persist(*completed[0])
@@ -1225,11 +1304,12 @@ class CodeLinksStage(EnrichmentStage):
                             fill_window()
                         if stopped is not None:
                             break
-                        starting_work = can_start_workflow()
+                        starting_work = can_check_publication()
                         if not pending:
                             if not starting_work:
                                 now = monotonic()
-                                wakeups = [host_ready_at[host] for host in remaining.keys() | waiting_for_network.keys()
+                                wakeups = [host_ready_at[host] for host in
+                                           remaining.keys() | waiting_for_network.keys() | ready_retries.keys()
                                            if host_ready_at.get(host, 0) > now]
                                 if deferred:
                                     wakeups.append(deferred[0][0])
@@ -1461,7 +1541,7 @@ class CodeLinksStage(EnrichmentStage):
 
     def _arxiv_pdf_pages(
         self, pub: Publication, url: str,
-    ) -> Generator[_PdfTask, _PdfResponse, ArxivPdfPages]:
+    ) -> Generator[_PdfStep, _PdfResume, ArxivPdfPages]:
         """Use a verified preprint cache or keep the targeted PDF under its own identity."""
         identity = arxiv_pdf_identity(url, pdf_only=True)
         if identity is None:
@@ -1474,16 +1554,10 @@ class CodeLinksStage(EnrichmentStage):
         compatible = [match for match in matches if match.cache_compatible]
         for candidate in compatible:
             candidate_url = url + candidate.revision if not revision and candidate.revision else url
-            try:
-                data, source = self.pdf_store.read_with_source(candidate.cache_key, inputs_key=candidate.inputs_key)
-                if _compatible_arxiv_pdf(candidate_url, source):
-                    pages, evidence = _extract_pdf(data)
-                    _tag_pdf_occurrences(evidence, candidate.cache_key)
-                    return pages, evidence, candidate.cache_key, None
-            except FileNotFoundError:
-                continue
-            except Exception as exc:
-                logger.debug("code_links: could not parse arXiv cache %s: %s", candidate.cache_key, redact_text(exc))
+            if cached := self._verified_arxiv_cache(candidate.cache_key, candidate.inputs_key, candidate_url):
+                pages, evidence = cached
+                _tag_pdf_occurrences(evidence, candidate.cache_key)
+                return pages, evidence, candidate.cache_key, None
         target = compatible[0] if len(compatible) == 1 and not self.pdf_store.exists(compatible[0].cache_key) else None
         download_url = url + target.revision if target and not revision else url
         try:
@@ -1493,24 +1567,60 @@ class CodeLinksStage(EnrichmentStage):
         except Exception as exc:
             return [], [], None, redact_text(exc) or type(exc).__name__
 
+    def _verified_arxiv_cache(self, key: str, inputs_key: str, url: str) -> tuple[list[str], PdfEvidence] | None:
+        try:
+            data, source = self.pdf_store.read_with_source(key, inputs_key=inputs_key)
+            if _compatible_arxiv_pdf(url, source):
+                return _extract_pdf(data)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            logger.debug("code_links: could not parse arXiv cache %s: %s", key, redact_text(exc))
+        return None
+
+    def _arxiv_source_pages(self, url: str) -> tuple[list[str], PdfEvidence] | None:
+        try:
+            return _extract_pdf(self.pdf_store.read_source(url))
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     def _read_or_download_arxiv(
         self, pub: Publication, url: str, target: ArxivPreprint | None,
-    ) -> Generator[_PdfTask, _PdfResponse, ArxivPdfPages]:
+    ) -> Generator[_PdfStep, _PdfResume, ArxivPdfPages]:
         """Parse cached source bytes or validate the final URL before caching a download."""
         pdf_id = url
-        try:
-            pages, evidence = _extract_pdf(self.pdf_store.read_source(url))
-        except (OSError, RuntimeError, ValueError):
-            data, provenance = yield from self._request_arxiv_pdf(pub, url, {})
-            pages, evidence = _extract_pdf(data)
-            if target and not self.pdf_store.exists(target.cache_key):
-                yield _PdfSave(pub, target.cache_key, data, source_url=provenance,
-                               inputs_key=target.inputs_key, target_publication_id=target.publication_id)
-                pdf_id = target.cache_key
-            else:
-                yield _PdfSave(pub, url, data)
+        if cached := self._arxiv_source_pages(url):
+            pages, evidence = cached
+        else:
+            pages, evidence, pdf_id = yield from self._download_arxiv(
+                pub, url, {}, cache_key=target.cache_key if target else url,
+                inputs_key=target.inputs_key if target else None,
+                target_publication_id=target.publication_id if target else None,
+            )
         _tag_pdf_occurrences(evidence, pdf_id)
         return pages, evidence, pdf_id, None
+
+    def _download_arxiv(
+        self, pub: Publication, url: str, options: dict[str, int], *, cache_key: str,
+        inputs_key: str | None, target_publication_id: str | None = None,
+    ) -> Generator[_PdfStep, _PdfResume, tuple[list[str], PdfEvidence, str]]:
+        lease = cast(_ArxivLease, (yield _ArxivCacheMiss(pub, url)))
+        try:
+            if lease.waited:
+                cached = (self._arxiv_source_pages(url) if inputs_key is None
+                          else self._verified_arxiv_cache(cache_key, inputs_key, url))
+                if cached is not None:
+                    return *cached, cache_key
+            data, provenance = yield from self._request_arxiv_pdf(pub, url, options)
+            pages, evidence = _extract_pdf(data)
+            if target_publication_id is not None and self.pdf_store.exists(cache_key):
+                yield _PdfSave(pub, url, data)
+                return pages, evidence, url
+            yield _PdfSave(pub, cache_key, data, source_url=provenance, inputs_key=inputs_key,
+                           target_publication_id=target_publication_id)
+            return pages, evidence, cache_key
+        finally:
+            lease.release()
 
     def _pdf_workflow(
         self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
@@ -1565,7 +1675,7 @@ class CodeLinksStage(EnrichmentStage):
 
     def _try_arxiv_crawler_fallback(
         self, pub: Publication, previous: RepoLink | None, result: _PdfResult, *, arxiv_readable: bool,
-    ) -> Generator[_PdfTask, _PdfResponse, None]:
+    ) -> Generator[_PdfStep, _PdfResume, None]:
         missing = self._update_primary_error(pub, previous, result, arxiv_readable=arxiv_readable)
         targets = [record for record in pub.source_records if record.doi]
         for record in targets or [None]:
@@ -1605,7 +1715,7 @@ class CodeLinksStage(EnrichmentStage):
 
     def _primary_pdf_workflow(
         self, pub: Publication, previous: RepoLink | None, result: _PdfResult,
-    ) -> Generator[_PdfTask, _PdfResponse, None]:
+    ) -> Generator[_PdfStep, _PdfResume, None]:
         """Collect source-record and cached-version evidence across queued I/O."""
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
@@ -1699,7 +1809,7 @@ class CodeLinksStage(EnrichmentStage):
 
     def _download_record(
         self, pub: Publication, record: PublicationSourceRecord | None,
-    ) -> Generator[_PdfTask, _PdfResponse, PdfPages]:
+    ) -> Generator[_PdfStep, _PdfResume, PdfPages]:
         """Try direct sources and, for publications without supplemental sources, the crawler."""
         urls = record.pdf_urls if record else pub.pdf_urls
         doi = record.doi if record else pub.doi
@@ -1724,7 +1834,7 @@ class CodeLinksStage(EnrichmentStage):
 
     def _crawler_sources(
         self, pub: Publication, doi: str | None,
-    ) -> Generator[_PdfTask, _PdfResponse, list[tuple[str, dict[str, int]]]]:
+    ) -> Generator[_PdfTask, _PdfResume, list[tuple[str, dict[str, int]]]]:
         if not doi or not self.config.pdf_crawler_url:
             return []
         if self.crawler_available is None:
@@ -1739,32 +1849,34 @@ class CodeLinksStage(EnrichmentStage):
     def _download_primary_pdf(
         self, pub: Publication, record: PublicationSourceRecord | None,
         sources: Iterable[tuple[str, dict[str, int]]],
-    ) -> Generator[_PdfTask, _PdfResponse, PdfPages]:
+    ) -> Generator[_PdfStep, _PdfResume, PdfPages]:
         key = record.key if record else pub.id
         metadata = record or pub
+        inputs_key = pdf_inputs_key(metadata.pdf_urls, metadata.doi)
         errors = []
         for source_url, options in sources:
+            data = None
             try:
-                provenance = None
                 if identity := arxiv_pdf_identity(source_url):
                     url = f"https://arxiv.org/pdf/{''.join(identity)}"
-                    data, provenance = yield from self._request_arxiv_pdf(pub, url, options)
-                else:
-                    data = cast(bytes, (yield _PdfRequest(pub, source_url, options)))
+                    pages, occurrences, _ = yield from self._download_arxiv(
+                        pub, url, options, cache_key=key, inputs_key=inputs_key,
+                    )
+                    return pages, occurrences, None
+                data = cast(bytes, (yield _PdfRequest(pub, source_url, options)))
                 pages, occurrences = _extract_pdf(data)
-            except CancelledError:
+            except (CancelledError, _PdfCacheWriteError, _PdfInputsChanged):
                 raise
             except Exception as exc:
                 errors.append(redact_text(exc) or type(exc).__name__)
                 continue
-            yield _PdfSave(pub, key, data, source_url=provenance,
-                           inputs_key=pdf_inputs_key(metadata.pdf_urls, metadata.doi))
+            yield _PdfSave(pub, key, data, inputs_key=inputs_key)
             return pages, occurrences, None
         return [], [], "; ".join(errors) or None
 
     def _request_arxiv_pdf(
         self, pub: Publication, url: str, options: dict[str, int],
-    ) -> Generator[_PdfTask, _PdfResponse, tuple[bytes, str | None]]:
+    ) -> Generator[_PdfTask, _PdfResume, tuple[bytes, str | None]]:
         data, actual_url = cast(tuple[bytes, str], (yield _PdfRequest(pub, url, options)))
         if not _compatible_arxiv_pdf(url, actual_url):
             raise ValueError("arXiv PDF response does not match the requested work or revision")

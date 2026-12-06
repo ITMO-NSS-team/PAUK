@@ -170,9 +170,9 @@ For ordinary extraction, direct `pdf_urls` are tried in source order:
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
 processed separately, even if a primary PDF was read. They are tried before
 falling back to the crawler and use the same download queue, with arXiv paced
-at one request every 15 seconds per host. Publications that share an arXiv
-work check the cache after the first one finishes, so a verified PDF can be
-reused. If a publication needs the crawler, has a DOI and
+at one request every 15 seconds per host. Downloads for the same arXiv PDF
+and revision recheck the cache after the current writer finishes.
+If a publication needs the crawler, has a DOI and
 `PAUK_PDF_CRAWLER_URL` is set, the stage queues `GET {url}/health`. All
 publications needing the crawler share that check. On success they queue
 `GET {url}/download?url=<urlencoded doi>`. Cached PDFs and direct downloads
@@ -182,21 +182,18 @@ PDF was read. Recovering one source leaves the others eligible for retry.
 
 ## Download and cache
 
-Downloads use a sliding window: each finished task frees a slot for
-the next one. Publications from hosts with an available slot enter the
-window first. The stage also checks the cache for publications from busy
-hosts. If a probe finds no usable PDF and the request has to wait, the
-publication returns to the queue. At most twice as many publications as
-workers keep an active workflow, including partial cache results.
-When that window is full, a cache check can still finish a publication
-whose PDFs are cached. If more data must be downloaded, the publication
-waits in the queue and checks the cache again when admitted.
-Host pauses and concurrency limits apply only to network requests.
-Each source URL is queued under its own host; a failed source
-releases that host before an alternative URL or the crawler is queued.
-Sources waiting in the host queue do not occupy network workers.
-Retry delays and host admission waits release the worker. A redirect to another
-host releases the source slot and queues the next request with the same deadline.
+The stage checks the cache before scheduling a publication and saves
+fully cached results even when downloads are busy. A publication waiting
+to start is queued by its next request's host and rechecks the cache when
+ready. If a crawler health check is already queued or running, publications
+that only need its result also wait outside the window.
+At most twice as many publications as workers retain in-progress PDF results.
+New work for one host can use at most half the window. The scheduler uses
+the actual next source's host, including when a publication changes sources.
+Host waits and retry delays release the worker. Retries with neither parsed
+PDFs nor a shared arXiv cache entry to fill also free a place in the window.
+A redirect to another host releases the source slot and queues the next
+request with the same deadline.
 Queued redirects are ordered by deadline. Expired attempts use the usual retry
 policy without taking a network slot.
 Each download thread has its own session. Downloads and cache writes share
@@ -236,10 +233,10 @@ Cancellation interrupts proxy CONNECT, response reads and retry/host waits.
 TCP and TLS setup use socket timeouts. OS DNS lookup has no hard deadline.
 Sessions close after workers finish.
 
-`PdfStore` reserves a MongoDB pointer after parsing. The filename includes
-the record-key hash and the PDF digest, so concurrent writes of different
-bytes use separate files. The pointer records the PDF URLs and DOI fingerprint
-and is updated conditionally. Legacy `W….pdf` files remain readable.
+`PdfStore` writes the parsed PDF to a filename with the record-key hash and
+PDF digest. It then rechecks the publication inputs and updates the MongoDB
+pointer conditionally. The pointer records the PDF URLs and DOI fingerprint.
+Legacy `W….pdf` files remain readable.
 A changed fingerprint, missing file or mismatched digest triggers a fresh
 download when the record has a source. Only downloads with verified arXiv
 provenance can be reused for a specific arXiv revision. For older entries without a fingerprint, the
