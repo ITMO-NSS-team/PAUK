@@ -3,15 +3,20 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
+from pauk.models import Publication
+
 from .atomic import atomic_write_bytes
+from .prepared import REVISIONS
 
 LegacyPdfChanged = Callable[[str, str], bool]
 
@@ -19,6 +24,40 @@ LegacyPdfChanged = Callable[[str, str], bool]
 def pdf_inputs_key(urls: Iterable[str], doi: str | None) -> str:
     """Fingerprint the source set used to look up a record's PDF."""
     return sha256(json.dumps([sorted(set(urls)), doi]).encode()).hexdigest()
+
+
+def publication_pdf_inputs(pub: Publication, *, primary_only: bool = False) -> dict[str, str]:
+    keys = {version.openalex_id: pdf_inputs_key(version.pdf_urls, version.doi) for version in pub.versions}
+    supplemental = {source.url for source in pub.arxiv_sources} if primary_only else set()
+    keys[pub.id] = pdf_inputs_key((url for url in pub.pdf_urls if url not in supplemental), pub.doi)
+    for record in pub.source_records:
+        key = pdf_inputs_key(record.pdf_urls, record.doi)
+        keys[record.key] = key
+        if record.source == "openalex":
+            keys[record.source_id] = key
+    return keys
+
+
+def legacy_pdf_source_check(db: Database, publication_id: str, inputs: dict[str, str]) -> LegacyPdfChanged:
+    """Use publication revisions to check PDFs saved before input fingerprints."""
+    history: dict[str, dict[str, str]] = {}
+
+    def legacy_changed(key: str, fetched_at: str) -> bool:
+        if fetched_at not in history:
+            # The first revision after the fetch archives the inputs that preceded it.
+            revision = db[REVISIONS].find_one(
+                {"entity_type": "publications", "entity_id": publication_id, "replaced_at": {"$gte": fetched_at}},
+                {"snapshot.full_text": 0}, sort=[("version", 1)],
+            )
+            history[fetched_at] = {}
+            if revision is not None:
+                with suppress(ValidationError):
+                    snapshot = Publication.model_validate(revision.get("snapshot"))
+                    history[fetched_at] = publication_pdf_inputs(snapshot, primary_only=True)
+        before, current = history[fetched_at].get(key), inputs.get(key)
+        return before is not None and current is not None and before != current
+
+    return legacy_changed
 
 
 class PdfCacheMismatch(ValueError):
@@ -118,6 +157,17 @@ class PdfStore:
     def read_with_source(self, record_key: str, *, inputs_key: str | None = None,
                          legacy_changed: LegacyPdfChanged | None = None) -> tuple[bytes, str | None]:
         """Return bytes and their recorded source only if the recorded digest agrees."""
+        _, data, source = self._read_cache(record_key, inputs_key, legacy_changed)
+        return data, source
+
+    def verified_cache_path(self, record_key: str, *, inputs_key: str,
+                            legacy_changed: LegacyPdfChanged | None = None) -> Path:
+        """Return the path from the same cache entry validated by the reader."""
+        path, _, _ = self._read_cache(record_key, inputs_key, legacy_changed)
+        return path
+
+    def _read_cache(self, record_key: str, inputs_key: str | None,
+                    legacy_changed: LegacyPdfChanged | None) -> tuple[Path, bytes, str | None]:
         path, resolved_key, pointer = self._location(record_key)
         if self._sources_changed(resolved_key, pointer, inputs_key, legacy_changed):
             raise PdfSourcesChanged("PDF source inputs changed")
@@ -138,8 +188,8 @@ class PdfStore:
         if saved_inputs and not matches_digest:
             raise PdfCacheMismatch("PDF bytes differ from the cache pointer")
         if isinstance(source, str) and matches_digest:
-            return data, source
-        return data, None
+            return path, data, source
+        return path, data, None
 
     def save(
         self, record_key: str, data: bytes, *, source_url: str | None = None, inputs_key: str | None = None,

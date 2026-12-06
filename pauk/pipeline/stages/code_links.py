@@ -17,7 +17,6 @@ from typing import cast
 from urllib.parse import urlencode, urlparse
 
 import pymupdf as fitz
-from pydantic import ValidationError
 from pymongo.errors import PyMongoError
 
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
@@ -27,8 +26,14 @@ from pauk.sources.base import DownloadState, HttpClient
 from pauk.sources.pdf import PdfDownloader
 from pauk.sources.rate_limit import RequestDeferred
 from pauk.storage import PdfStore
-from pauk.storage.pdf import PdfCacheMismatch, PdfSourcesChanged, pdf_inputs_key
-from pauk.storage.prepared import REVISIONS, PreparedRowMissing, PreparedWriteRejected
+from pauk.storage.pdf import (
+    PdfCacheMismatch,
+    PdfSourcesChanged,
+    legacy_pdf_source_check,
+    pdf_inputs_key,
+    publication_pdf_inputs,
+)
+from pauk.storage.prepared import PreparedRowMissing, PreparedWriteRejected
 from pauk.urls import normalize_repo_url
 
 from .arxiv_versions import ArxivPreprint, arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints
@@ -732,18 +737,6 @@ def _pdf_record_ids(pub: Publication, primary_id: str) -> dict[str, None]:
     ])
 
 
-def _pdf_input_keys(pub: Publication, *, primary_only: bool = False) -> dict[str, str]:
-    keys = {version.openalex_id: pdf_inputs_key(version.pdf_urls, version.doi) for version in pub.versions}
-    supplemental = {source.url for source in pub.arxiv_sources} if primary_only else set()
-    keys[pub.id] = pdf_inputs_key((url for url in pub.pdf_urls if url not in supplemental), pub.doi)
-    for record in pub.source_records:
-        key = pdf_inputs_key(record.pdf_urls, record.doi)
-        keys[record.key] = key
-        if record.source == "openalex":
-            keys[record.source_id] = key
-    return keys
-
-
 def _clear_verdict(link: CodeLink) -> bool:
     """Reset a link verdict to pending so relevance is re-assessed."""
     link.classification_status = ClassificationStatus.PENDING
@@ -983,7 +976,7 @@ class CodeLinksStage(EnrichmentStage):
                 target = next(self.prepared.get_models(
                     "publications", [task.target_publication_id], Publication,
                 ), None)
-                if target is None or _pdf_input_keys(target).get(task.record_key) != task.inputs_key:
+                if target is None or publication_pdf_inputs(target).get(task.record_key) != task.inputs_key:
                     raise _PdfInputsChanged
 
         for attempt in range(PDF_CACHE_WRITE_ATTEMPTS):
@@ -1720,24 +1713,9 @@ class CodeLinksStage(EnrichmentStage):
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
-        inputs = _pdf_input_keys(pub)
-        history: dict[str, dict[str, str]] = {}
-        primary_inputs = _pdf_input_keys(pub, primary_only=True) if pub.arxiv_sources else inputs
-
-        def legacy_changed(key: str, fetched_at: str) -> bool:
-            if fetched_at not in history:
-                # The first revision written after the fetch archives the inputs that preceded it.
-                revision = self.prepared.db[REVISIONS].find_one(
-                    {"entity_type": "publications", "entity_id": pub.id, "replaced_at": {"$gte": fetched_at}},
-                    {"snapshot.full_text": 0}, sort=[("version", 1)],
-                )
-                history[fetched_at] = {}
-                if revision is not None:
-                    with suppress(ValidationError):
-                        snapshot = Publication.model_validate(revision.get("snapshot"))
-                        history[fetched_at] = _pdf_input_keys(snapshot, primary_only=True)
-            before, current = history[fetched_at].get(key), primary_inputs.get(key)
-            return before is not None and current is not None and before != current
+        inputs = publication_pdf_inputs(pub)
+        primary_inputs = publication_pdf_inputs(pub, primary_only=True) if pub.arxiv_sources else inputs
+        legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, primary_inputs)
 
         result.primary.update(version_ids)
         seen_files = set()
