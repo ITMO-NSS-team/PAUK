@@ -26,6 +26,7 @@ from pauk.pipeline.enrich import Enricher
 from pauk.pipeline.normalize import OpenAlexNormalizer
 from pauk.pipeline.selectors import PeriodSelector
 from pauk.settings import Settings
+from pauk.sources.base import HttpRequestError
 from pauk.storage import PreparedStore, RawStore
 from tests.bench.mocks import (
     MockCrossrefClient,
@@ -198,6 +199,17 @@ def bench(tmp_path_factory) -> SimpleNamespace:
     )
 
 
+
+
+def test_mock_github_missing_repository_uses_http_client_error():
+    github = MockGitHubClient({"github": {}, "renamed": {}})
+
+    with pytest.raises(HttpRequestError) as error:
+        github.get_repository("GoneOrg", "vanished-repo")
+
+    assert error.value.method == "GET"
+    assert error.value.status_code == 404
+    assert error.value.url == "https://api.github.com/repos/GoneOrg/vanished-repo"
 
 
 def test_collect_is_idempotent(bench):
