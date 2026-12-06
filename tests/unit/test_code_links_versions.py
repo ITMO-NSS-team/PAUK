@@ -34,6 +34,24 @@ class CodeLinksVersionsTest(unittest.TestCase):
             http.return_value.get_bytes.assert_not_called()
         return next(self.prepared.read_models("repo_links", RepoLink))
 
+    def test_forced_extraction_preserves_only_retained_repository_identities(self):
+        self.prepared.upsert_models("publications", [Publication(id="W1", title="Paper")])
+        pdf = self.config.pdf_dir / "W1.pdf"
+        old_url = "https://github.com/org/old"
+        retained_url = "https://github.com/org/retained"
+        new_url = "https://github.com/org/new"
+        pdf.write_bytes(_make_pdf_bytes(f"Code: {old_url}\nCode: {retained_url}"))
+        row = self.run_stage()
+        for link in row.links:
+            link.repository_github_id = 1 if link.url == retained_url else 2
+        self.prepared.upsert_models("repo_links", [row])
+
+        pdf.write_bytes(_make_pdf_bytes(f"Code: {new_url}\nCode: {retained_url}"))
+        result = self.run_stage()
+
+        self.assertEqual({link.url: link.repository_github_id for link in result.links},
+                         {retained_url: 1, new_url: None})
+
     def test_cached_merged_version_is_read_without_pdf_urls_and_keeps_its_page_numbers(self):
         self.prepared.write_models("publications", [Publication(
             id="W1", title="paper", merged_ids=["W2"], versions=[{"openalex_id": "W2"}],

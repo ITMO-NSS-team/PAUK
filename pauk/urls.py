@@ -91,6 +91,11 @@ class RepositoryLookup:
         return (self._current.get(key, set()) | self._citations.get(key, set())
                 | self._ids.get(github_repo_id(key), set()))
 
+    def has_citation_conflict(self, url: str) -> bool:
+        matches = self.citation_matches(url)
+        identities = {self._github_ids[key] for key in matches}
+        return len(matches) > 1 and (len(identities) > 1 or None in identities)
+
     def claimed_github_id(self, url: str, claims: Iterable[str]) -> int | None:
         identities = {self._github_ids[key] for key in self.citation_matches(url).intersection(claims)}
         return next(iter(identities)) if len(identities) == 1 else None

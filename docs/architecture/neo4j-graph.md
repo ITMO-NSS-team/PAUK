@@ -201,8 +201,11 @@ A `repositories` row whose `repositories` stage ended as `failed` is skipped:
 the `name`/`url` stub from an unsuccessful GitHub API request is not loaded
 until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
-Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using the GitHub ID
-recorded for each citation. `promote_link_candidates_batch` moves that
+Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using each citation's
+GitHub ID. For older citations, it can recover the ID from an existing
+`MENTIONS_LINK`. If a reused address still has multiple possible identities,
+publishing and pruning preserve existing edges.
+`promote_link_candidates_batch` moves that
 publication's earlier `LinkCandidate` edge to the `Repository`, keeping its
 properties. The candidate is deleted once no edges reference it.
 When a repository takes over an existing URL, publishing updates the previous

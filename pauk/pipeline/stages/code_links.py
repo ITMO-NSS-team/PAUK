@@ -869,14 +869,17 @@ class CodeLinksStage(EnrichmentStage):
                 fresh = {archived: [LinkOccurrence(source="deposit_title")], **fresh}
             fresh = _merge_url_spellings(fresh)
 
+            previous = row.links
             if self.force:
-                row.links = [link for link in row.links if _is_manual_link(link)]
+                row.links = [link for link in previous if _is_manual_link(link)]
                 reopen = True
             else:
                 reopen = _remove_stale_evidence(
                     row, fresh, self.parsed_pdf_ids, reconcile_abstract=True, archived=archived,
                 )
             reopen |= _merge_additional_evidence(row, fresh, archived)
+            if self.force:
+                row.restore_repository_ids((link.url, link.repository_github_id) for link in previous)
             pub.full_text = before.full_text
             if pdf_pages and (not error or not before.full_text):
                 pub.full_text = "\n\n".join(pdf_pages)

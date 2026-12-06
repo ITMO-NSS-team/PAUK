@@ -183,6 +183,7 @@ class StagesTest(unittest.TestCase):
     ):
         github_client.return_value.get_repository.return_value = {
             "html_url": "https://github.com/org/repo",
+            "id": 123,
             "name": "repo",
             "owner": {"login": "org", "type": "Organization"},
         }
@@ -1109,7 +1110,7 @@ class HarvestAccountsTest(unittest.TestCase):
         with patch("pauk.pipeline.stages.repositories.GitHubClient") as client, \
                 patch("pauk.pipeline.stages.repo_people.GitHubClient", client):
             client.return_value.get_repository.side_effect = lambda owner, name: {
-                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
                 "owner": {"login": "alice", "type": "User"}}
             client.return_value.has_readme.return_value = True
             client.return_value.contributors.return_value = []
@@ -1945,7 +1946,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -1979,7 +1980,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -2002,7 +2003,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users={})
         self._client(people_client, users={})
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[

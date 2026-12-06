@@ -572,14 +572,17 @@ class RecordingNeo4jClient:
                 if rel_type == "IMPLEMENTS" and src_primary == "Repository" and src_id == repository_id),
         } for repository_id, props in self.nodes.get("Repository", {}).items()]
 
+    def fetch_node_ids(self, label: str) -> set[str]:
+        return set(self.nodes.get(label, ()))
+
     def fetch_repository_references(self) -> list[dict]:
         return [{"id": repo_id, **props} for repo_id, props in self.nodes.get("Repository", {}).items()
                 if props.get("url")]
 
-    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id"):
-        """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
+    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id", *, source_ids=None):
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
-                if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
+                if (src, rel, tgt) == (src_label, rel_type, tgt_label)
+                and (source_ids is None or src_id in source_ids)}
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

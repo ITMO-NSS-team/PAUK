@@ -1,12 +1,23 @@
+from collections import defaultdict
+from collections.abc import Collection, Iterable
 from datetime import date
 from hashlib import sha256
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pauk.urls import normalize_repo_url
+
 from .processing import ClassificationStatus, ProcessingState
 
 LINK_REPOSITORY_FIELDS = {"availability", "availability_error", "repository_github_id"}
+
+
+def is_legacy_repository_citation(availability: str | None, fields: Collection[str]) -> bool:
+    """An unbound citation may already have a published repository association."""
+    return availability == "available" or (
+        availability not in {"not_found", "failed"} and "repository_github_id" not in fields
+    )
 
 
 def relevance_title_key(title: str | None) -> str:
@@ -186,6 +197,20 @@ class Repository(BaseModel):
 class RepoLink(BaseModel):
     publication_id: str
     links: list[CodeLink] = Field(default_factory=list)
+
+    def restore_repository_ids(self, previous: Iterable[tuple[str, int | None]]) -> bool:
+        """Keep known identities for citations retained by a rebuild."""
+        known: dict[str, set[int]] = defaultdict(set)
+        for url, github_id in previous:
+            if github_id is not None:
+                known[normalize_repo_url(url)].add(github_id)
+        changed = False
+        for link in self.links:
+            identities = known.get(normalize_repo_url(link.url), ())
+            if link.repository_github_id is None and len(identities) == 1:
+                link.repository_github_id = next(iter(identities))
+                changed = True
+        return changed
 
     def relevance_snapshot(self) -> str:
         """Snapshot evidence and verdicts independently of repository availability."""

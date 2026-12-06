@@ -11,10 +11,12 @@ from pymongo.database import Database
 from pauk.aliases import MergeAliasConflict
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
-from pauk.models import Repository
+from pauk.models import RepoLink, Repository
+from pauk.models.repository import is_legacy_repository_citation
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
-from pauk.urls import normalize_repo_url
+from pauk.storage.prepared import PreparedRowMissing
+from pauk.urls import RepositoryLookup, github_repo_id, normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -98,14 +100,17 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             references = [row for row in client.fetch_repository_references() if row["id"] not in deleted]
             repositories = rows_by_file["repositories.jsonl"]
             _include_repository_moves(prepared, repositories, references)
+        prior_claims = _legacy_citation_claims(mongo_db, links)
+        manual_links = claimed_relationships(mongo_db)
+        _restore_published_citation_ids(prepared, client, links, references, prior_claims, manual_links)
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
             load_prepared_rows(client, rows_by_file, tombstoned_relationships(mongo_db),
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
-                               claimed_relationships=claimed_relationships(mongo_db),
+                               claimed_relationships=manual_links,
                                accepted_implements=lambda ids: _prepared_implements_claims(mongo_db, ids),
                                repository_references=references,
-                               prior_automatic_claims=_legacy_citation_claims(mongo_db, links))
+                               prior_automatic_claims=prior_claims)
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
@@ -161,6 +166,60 @@ def _legacy_citation_claims(db: Database, rows: list[dict]) -> dict[str, set[str
             for publication_id in publication_ids.intersection(repo["automatic_publication_ids"]):
                 claims[publication_id].add(repo["id"])
     return claims
+
+
+def _restore_published_citation_ids(
+    prepared: PreparedStore, client, rows: list[dict], references: list[dict],
+    claims: dict[str, set[str]], manual_links: set[tuple[str, str, str, str, str]],
+) -> None:
+    """Recover a legacy citation's GitHub ID from its previous graph edge."""
+    pending = {
+        row["publication_id"]: [link for link in row.get("links") or ()
+                                if link.get("url") and github_repo_id(link["url"])
+                                and link.get("repository_github_id") is None
+                                and is_legacy_repository_citation(link.get("availability"), link)]
+        for row in rows
+    }
+    source_ids = {key for key, links in pending.items() if links}
+    if not source_ids or not references:
+        return
+
+    lookup = RepositoryLookup.from_rows(references)
+    by_url = {row["url"]: row["id"] for row in references}
+    published = defaultdict(set)
+    for publication_id, url in client.fetch_relationship_pairs(
+        "Publication", "MENTIONS_LINK", "Repository", "url", source_ids=source_ids,
+    ):
+        if url in by_url and ("Publication", "MENTIONS_LINK", "Repository", publication_id, url) not in manual_links:
+            published[publication_id].add(by_url[url])
+    for publication_id, repository_ids in published.items():
+        pins = {}
+        for link in pending[publication_id]:
+            url = link["url"]
+            github_id = lookup.claimed_github_id(url, claims.get(publication_id, ()))
+            if github_id is None:
+                github_id = lookup.claimed_github_id(url, repository_ids)
+            if github_id is not None:
+                pins[normalize_repo_url(url)] = github_id
+        if not pins:
+            continue
+
+        def restore(row: RepoLink, pins=pins) -> None:
+            for link in row.links:
+                github_id = pins.get(normalize_repo_url(link.url))
+                if (github_id is not None and link.repository_github_id is None
+                        and is_legacy_repository_citation(link.availability, link.model_fields_set)):
+                    link.repository_github_id = github_id
+
+        try:
+            current = prepared.modify_model("repo_links", publication_id, RepoLink, restore, in_group=True)
+        except PreparedRowMissing:
+            continue
+        current_ids = {normalize_repo_url(link.url): link.repository_github_id for link in current.links}
+        for link in pending[publication_id]:
+            url = normalize_repo_url(link["url"])
+            if pins.get(url) is not None and pins[url] == current_ids.get(url):
+                link["repository_github_id"] = pins[url]
 
 
 def _github_context(prepared: PreparedStore, client, rows_by_file: dict[str, list[dict]]) -> dict[str, list[dict]]:

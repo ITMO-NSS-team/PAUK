@@ -228,17 +228,10 @@ def _repo_sources(db, old_urls, links):
 
 def _restore_repository_ids(prepared, links, old_links):
     for row in links:
-        known = defaultdict(set)
-        for link in old_links.get(row.publication_id, {}).get("links") or ():
-            if link.get("repository_github_id") is not None:
-                known[normalize_repo_url(link["url"])].add(link["repository_github_id"])
-        changed = False
-        for link in row.links:
-            identities = known.get(normalize_repo_url(link.url), ())
-            if link.repository_github_id is None and len(identities) == 1:
-                link.repository_github_id = next(iter(identities))
-                changed = True
-        if changed:
+        previous = old_links.get(row.publication_id, {}).get("links") or ()
+        if row.restore_repository_ids(
+            (link["url"], link.get("repository_github_id")) for link in previous if link.get("url")
+        ):
             prepared.upsert_models("repo_links", [row])
 
 

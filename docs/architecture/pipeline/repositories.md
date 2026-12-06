@@ -26,12 +26,12 @@ the metadata and claim changes to the current MongoDB row, preserving updates
 made while GitHub was responding. Repeated citations share a metadata lookup,
 including under `--force`.
 
-New citations to known GitHub addresses are checked once per address per run.
-The numeric GitHub ID is stored on each publication's `CodeLink`. If an
-address changes owner, the stage finds the former repository by ID and records
-its new URL before saving the new occupant. Both keep separate PAUK keys.
-Older citations can recover their ID from an existing automatic claim.
-Failed checks leave new citations eligible for retry.
+New citations are checked once per address per run, including when GitHub
+redirects to a known address. The numeric GitHub ID is saved on the citation.
+If an address changes owner, the stage finds the former repository by ID and
+records its new URL before saving the new occupant. Both keep separate PAUK
+keys. Older citations can recover their ID from an automatic claim or a
+previously published mention. Failed checks remain eligible for retry.
 
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage

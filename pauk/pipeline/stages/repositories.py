@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime
 
 from pauk.models import CodeLink, GitHubProfile, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.models.repository import is_legacy_repository_citation
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
@@ -65,6 +66,8 @@ def _repository_lookup(repositories: dict[str, Repository]) -> RepositoryLookup:
 
 def _fold_into(winner: Repository, loser: Repository) -> None:
     """Carry publication claims and citations into the retained row."""
+    if winner.github_id is not None and loser.github_id not in (None, winner.github_id):
+        raise PreparedWriteConflict(f"Repositories {winner.id} and {loser.id} have different GitHub IDs")
     winner.merge_publication_claims(loser)
     winner.cited_urls = list(dict.fromkeys([
         *winner.cited_urls, *loser.cited_urls,
@@ -143,17 +146,21 @@ class RepositoriesStage(EnrichmentStage):
             )
             return "available", None
         except Exception as exc:
-            repo.processing[self.name] = ProcessingState(
-                status=ProcessingStatus.FAILED,
-                attempts=(state.attempts if state else 0) + 1,
-                finished_at=datetime.now(UTC),
-                error=redact_text(exc),
-            )
+            error = redact_text(exc)
+            self._record_failure(repo, state, error)
             # A later README failure cannot turn a fetched repository into a 404.
             if fetched:
                 return "available", None
             status = "not_found" if isinstance(exc, HttpRequestError) and exc.status_code == 404 else "failed"
-            return status, redact_text(exc)
+            return status, error
+
+    def _record_failure(self, repo: Repository, state: ProcessingState | None, error: str | None) -> None:
+        repo.processing[self.name] = ProcessingState(
+            status=ProcessingStatus.FAILED,
+            attempts=(state.attempts if state else 0) + 1,
+            finished_at=datetime.now(UTC),
+            error=error,
+        )
 
     @staticmethod
     def _queue_unfilled_organization(repo: Repository, profiles: dict[str, GitHubProfile],
@@ -212,12 +219,15 @@ class RepositoriesStage(EnrichmentStage):
                 url = normalize_repo_url(link.url)
                 derived_id = github_repo_id(url)
                 matches = lookup.matches(url)
-                if derived_id is None or not matches:
+                if derived_id is None:
                     continue
                 if not any(self.in_scope("repositories", repo_id) for repo_id in matches | {derived_id}):
                     continue
-                if any(repositories[repo_id].github_id is not None for repo_id in matches) or all(
-                    normalize_repo_url(repositories[repo_id].url) != url for repo_id in matches
+                if not matches or any(
+                    repositories[repo_id].github_id is not None
+                    or self.needs_attempt(repositories[repo_id].processing.get(self.name))
+                    or normalize_repo_url(repositories[repo_id].url) != url
+                    for repo_id in matches
                 ):
                     citations.add((row.publication_id, url))
         return citations
@@ -229,6 +239,7 @@ class RepositoriesStage(EnrichmentStage):
         checked = {}
         fetched = {}
         moved = {}
+        payloads = []
         for url in sorted(citations):
             owner, name = github_owner_name(url)
             try:
@@ -246,23 +257,38 @@ class RepositoriesStage(EnrichmentStage):
             if canonical_id is None or type(github_id) is not int or github_id <= 0:
                 checked[url] = _CheckedCitation(None, "failed", "GitHub returned no repository identity")
                 continue
+            payloads.append((url, name, actual_url, canonical_id, github_id, payload))
+
+        if payloads:
+            for record in self.prepared.db.repositories.find({"$or": [
+                {"_id": {"$in": sorted({item[3] for item in payloads})}},
+                {"url": {"$in": sorted({item[2] for item in payloads})}},
+                {"github_id": {"$in": sorted({item[4] for item in payloads})}},
+            ]}):
+                repo = Repository.model_validate(record)
+                if repo.id not in repositories:
+                    original[repo.id] = repo.model_copy(deep=True)
+                    repositories[repo.id] = repo
+                    lookup.add(repo.id, repo.url, repo.cited_urls, repo.merged_ids, github_id=repo.github_id)
+
+        for url, name, actual_url, canonical_id, github_id, payload in payloads:
             same_identity = lookup.matches(url, github_id)
             occupant = repositories.get(canonical_id)
-            if occupant is None:
-                occupant = next(self.prepared.get_models("repositories", [canonical_id], Repository), None)
-                if occupant:
-                    original[occupant.id] = occupant.model_copy(deep=True)
-                    repositories[occupant.id] = occupant
             if same_identity:
                 repo_id = next(iter(same_identity))
             elif occupant and occupant.github_id not in (None, github_id):
                 repo_id = f"{GITHUB_ID_PREFIX}{github_id}"
             else:
-                repo_id = canonical_id
+                source_stub = repositories.get(github_repo_id(url))
+                if (occupant is None and source_stub is not None and source_stub.github_id is None
+                        and normalize_repo_url(source_stub.url) == url):
+                    repo_id = source_stub.id
+                else:
+                    repo_id = canonical_id
             if not self.in_scope("repositories", repo_id):
                 checked[url] = _CheckedCitation(None, "available")
                 continue
-            for other_id in sorted({canonical_id} | lookup.matches(actual_url)):
+            for other_id in sorted(lookup.citation_matches(actual_url)):
                 other = repositories.get(other_id)
                 if (other is None or other.github_id in (None, github_id)
                         or normalize_repo_url(other.url) != normalize_repo_url(actual_url)):
@@ -278,7 +304,9 @@ class RepositoriesStage(EnrichmentStage):
                     repo = next(self.prepared.get_models("repositories", [repo_id], Repository), None)
                     if repo is not None:
                         original[repo_id] = repo.model_copy(deep=True)
-                    repositories[repo_id] = repo or Repository(id=repo_id, name=name, url=actual_url, github_id=github_id)
+                    repo = repo or Repository(id=repo_id, name=name, url=actual_url, github_id=github_id)
+                    repositories[repo_id] = repo
+                    lookup.add(repo.id, repo.url, repo.cited_urls, repo.merged_ids, github_id=repo.github_id)
                 checked[url] = _CheckedCitation(repo_id, "available")
                 fetched.setdefault(repo_id, (url, payload))
         return checked, fetched, moved
@@ -335,6 +363,7 @@ class RepositoriesStage(EnrichmentStage):
     def _refresh_publication_claims(
         self, repositories: dict[str, Repository], current: list[RepoLink],
         lookup: RepositoryLookup, checked: dict[tuple[str, str], _CheckedCitation],
+        deferred_citations: set[tuple[str, str]],
     ) -> None:
         """Refresh tracked automatic claims from the latest completed verdicts."""
         rows = {row.publication_id: row for row in current}
@@ -352,7 +381,10 @@ class RepositoriesStage(EnrichmentStage):
                 and not link.url_ambiguous
                 and github_repo_id(link.url) is not None
                 and (
-                    (link.repository_github_id is None and link.availability in {"not_found", "failed"})
+                    (link.repository_github_id is None and (
+                        link.availability in {"not_found", "failed"}
+                        or (row.publication_id, normalize_repo_url(link.url)) in deferred_citations
+                    ))
                     or _resolve_repo_id(link, lookup, checked.get((row.publication_id, normalize_repo_url(link.url)))) is None
                 )
                 for link in row.links
@@ -497,7 +529,9 @@ class RepositoriesStage(EnrichmentStage):
         for row in rows:
             for link in row.links:
                 if link.repository_github_id is None:
-                    link.repository_github_id = lookup.claimed_github_id(link.url, claims.get(row.publication_id, ()))
+                    github_id = lookup.claimed_github_id(link.url, claims.get(row.publication_id, ()))
+                    if github_id is not None:
+                        link.repository_github_id = github_id
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
         original_repositories = {key: repo.model_copy(deep=True) for key, repo in repositories.items()}
         original_profiles = {key: profile.model_copy(deep=True) for key, profile in profiles.items()}
@@ -534,16 +568,35 @@ class RepositoriesStage(EnrichmentStage):
             if repo.processing[self.name].status != ProcessingStatus.COMPLETED:
                 raise PreparedWriteConflict(f"Could not update the address of {repo_id}; retry enrichment")
             repo.keep_id_on_rename = True
+            if previous_url not in repo.cited_urls:
+                repo.cited_urls.append(previous_url)
             progress.update()
             changed += 1
         resolved: dict[tuple[str, str], str] = {}
         prior_identity = {(row.publication_id, normalize_repo_url(link.url)): link.repository_github_id
                           for row in rows for link in row.links if link.repository_github_id is not None}
+        deferred_citations = {
+            (row.publication_id, normalize_repo_url(link.url)) for row in rows for link in row.links
+            if link.repository_github_id is None
+            and is_legacy_repository_citation(link.availability, link.model_fields_set)
+        }
         for row in rows:
             for link in row.links:
                 url = link.url.rstrip("/")
                 key = row.publication_id, normalize_repo_url(url)
-                repo_id = _resolve_repo_id(link, lookup, checked.get(key))
+                citation = checked.get(key)
+                repo_id = _resolve_repo_id(link, lookup, citation)
+                failed = citation is not None and citation.status != "available"
+                if repo_id is None and failed:
+                    # Keep retryable stubs for new URLs without rebinding a known repository.
+                    source_id = github_repo_id(url)
+                    stub = repositories.get(source_id)
+                    if source_id is not None and (
+                        (stub is None and not lookup.citation_matches(url))
+                        or (stub is not None and stub.github_id is None
+                            and normalize_repo_url(stub.url) == key[1])
+                    ):
+                        repo_id = source_id
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
                 resolved[key] = repo_id
@@ -577,9 +630,13 @@ class RepositoriesStage(EnrichmentStage):
                 attempted_repo_ids.add(repo_id)
                 # Record the stored URL too so the second pass can skip it.
                 attempted_repo_ids.add(github_repo_id(repo.url) or repo_id)
-                availability[repo_id] = self._enrich_repository(
-                    client, repo, owner, name, request_url, profiles, state, pending_orgs, payload=payload,
-                )
+                if failed:
+                    self._record_failure(repo, state, citation.error)
+                    availability[repo_id] = citation.status, citation.error
+                else:
+                    availability[repo_id] = self._enrich_repository(
+                        client, repo, owner, name, request_url, profiles, state, pending_orgs, payload=payload,
+                    )
                 progress.update()
                 changed += 1
 
@@ -606,9 +663,14 @@ class RepositoriesStage(EnrichmentStage):
             key = publication_id, normalize_repo_url(link.url)
             repo_id = resolved.get(key)
             repo = repositories.get(folded_ids.get(repo_id, repo_id)) if repo_id else None
+            if link.repository_github_id is None and key in deferred_citations:
+                # Publishing can recover the original identity from the graph.
+                return None, None
             if repo is not None and link.repository_github_id not in (None, repo.github_id):
                 return None, None
             if link.repository_github_id is None and (citation := checked.get(key)) is not None:
+                if citation.repository_id is None and citation.status == "available":
+                    return None, None
                 result = citation.status, citation.error
             else:
                 result = availability.get(repo_id) if repo_id else None
@@ -630,7 +692,9 @@ class RepositoriesStage(EnrichmentStage):
         )]
         for row in to_update:
             update_availability(row)
-        self._refresh_publication_claims(repositories, current, _repository_lookup(repositories), checked)
+        self._refresh_publication_claims(
+            repositories, current, _repository_lookup(repositories), checked, deferred_citations,
+        )
         # Collapse aliases to satisfy Neo4j's unique Repository.url constraint.
         canonical: dict[str, Repository] = {}
         for repo in repositories.values():
@@ -648,6 +712,12 @@ class RepositoriesStage(EnrichmentStage):
             winner.merged_ids = [
                 alias for alias in dict.fromkeys(aliases) if alias != canonical_id
             ]
+        owners = {}
+        for repo in canonical.values():
+            if repo.github_id is not None:
+                url = normalize_repo_url(repo.url)
+                if owners.setdefault(url, repo.github_id) != repo.github_id:
+                    raise PreparedWriteConflict(f"Different GitHub repositories still use {url}; retry enrichment")
         self._save_repositories(canonical, original_repositories, local_ids)
         for row in to_update:
             try:

@@ -205,8 +205,10 @@ def plan(client, mongo_db: Database) -> Plan:
     """
     rows_by_file = _drop_tombstoned(_all_rows(mongo_db), mongo_db)
     would = _WouldWrite(client, rows_by_file)
-    load_prepared_rows(would, rows_by_file, tombstoned_relationships(mongo_db),
-                       tombstoned_ids(mongo_db, "LinkCandidate"))
+    dropped_edges = tombstoned_relationships(mongo_db)
+    ambiguous_publications = load_prepared_rows(
+        would, rows_by_file, dropped_edges, tombstoned_ids(mongo_db, "LinkCandidate"),
+    )
     known = _rows_by_label(rows_by_file)
     claimed_nodes, claimed_edges = _claimed(mongo_db)
     # A fold moves edges onto the survivor, and no row asks for them there.
@@ -237,6 +239,12 @@ def plan(client, mongo_db: Database) -> Plan:
                                         aliases.get(tgt_label, {}) if match_prop == "id" else {})
         result.kept_by_hand += len(by_hand)
         stale -= by_hand
+        if rel_type in {"MENTIONS_LINK", "IMPLEMENTS"}:
+            publication_index = 0 if rel_type == "MENTIONS_LINK" else 1
+            stale = {pair for pair in stale
+                     if (*triple, *pair) in dropped_edges
+                     or aliases["Publication"].get(pair[publication_index], pair[publication_index])
+                     not in ambiguous_publications}
         if stale:
             result.edges[triple] = sorted(stale)
     return result

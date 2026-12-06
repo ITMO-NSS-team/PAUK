@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import mongomock
 from pymongo.errors import PyMongoError
 
-from pauk.graph import load
+from pauk.graph import load, prune
 from pauk.graph.dedup import dedup_graph_repositories
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
@@ -843,7 +843,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
 
         def fetch(*_args):
             curated.modify_model("repositories", repo_id, Repository, lambda repo: repo.add_curated_publication("W2"))
-            return {"html_url": URL + "repo", "name": "repo", "owner": {"login": "org"}}
+            return {"html_url": URL + "repo", "name": "repo", "id": 1, "owner": {"login": "org"}}
 
         github.return_value.get_repository.side_effect = fetch
         github.return_value.has_readme.return_value = True
@@ -999,6 +999,103 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 self.assertEqual(self.row("W1").links[0].repository_github_id, 1)
                 self.assertEqual(self.row("W2").links[0].repository_github_id, 2)
                 self.assertEqual(self.row().relevance_key("W1"), relevance_key)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_new_redirect_discovers_that_its_destination_was_reused(self, github):
+        old = Repository(id="github_org_old", name="old", url=URL + "old", github_id=1,
+                         processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+        other = PreparedStore(self.db, "second")
+        other.upsert_models("repositories", [old])
+        self.add("W1", ["redirect"], completed=True)
+        client = github.return_value
+        client.get_repository.return_value = {"id": 2, "name": "old", "html_url": URL + "old",
+                                              "owner": {"login": "org"}}
+        client.get_repository_by_id.return_value = {"id": 1, "name": "new", "html_url": URL + "new",
+                                                    "owner": {"login": "org"}}
+        client.has_readme.return_value = True
+
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+
+        self.assertEqual(self.row().links[0].repository_github_id, 2)
+        repositories = {repo.github_id: repo for repo in self.prepared.read_models("repositories", Repository)}
+        self.assertEqual({key: repo.url for key, repo in repositories.items()}, {1: URL + "new", 2: URL + "old"})
+        self.assertEqual(repositories[2].automatic_publication_ids, ["W1"])
+        self.assertEqual(repositories[1].automatic_publication_ids, [])
+        client.get_repository.assert_called_once_with("org", "redirect")
+        client.get_repository_by_id.assert_called_once_with(1)
+        graph = RecordingNeo4jClient()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(repositories[2].id, "W1")})
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "old")})
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_legacy_mention_recovers_its_identity_before_publishing_a_reused_address(self, github):
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        old_id = "github_org_old"
+        self.prepared.upsert_models("repositories", [Repository(
+            id=old_id, name="old", url=URL + "old", github_id=1, processing={"repositories": done},
+        )])
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="W1", processing={"code_links": done, STAGE: done},
+        )])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id="W1", links=[CodeLink(
+            url=URL + "old", classification_status=ClassificationStatus.CLASSIFIED, is_relevant=False,
+        )])])
+        self.db.repo_links.update_one(
+            {"_id": "W1"}, {"$unset": {"links.0.repository_github_id": "", "links.0.availability": ""}},
+        )
+        client = github.return_value
+        client.get_repository.return_value = {"id": 2, "name": "old", "html_url": URL + "old",
+                                              "owner": {"login": "org"}}
+        client.get_repository_by_id.return_value = {"id": 1, "name": "new", "html_url": URL + "new",
+                                                    "owner": {"login": "org"}}
+        client.has_readme.return_value = True
+        graph = RecordingNeo4jClient()
+        config = Settings()
+        stage = RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group), config)
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(config, self.db, self.prepared.group)
+            self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "old")})
+            self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
+            self.add("W2", ["old"], completed=True)
+            stage.run()
+            self.assertIsNone(self.row().links[0].repository_github_id)
+            self.assertEqual(self.row("W2").links[0].repository_github_id, 2)
+            for _ in range(2):
+                load.load_jsonl_group(config, self.db, self.prepared.group)
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "new"), ("W2", URL + "old")})
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("github-id:2", "W2")})
+                self.assertEqual(self.row().links[0].repository_github_id, 1)
+                stage.run()
+
+    def test_ambiguous_legacy_mentions_keep_their_edges_without_guessing_an_identity(self):
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="W1", processing={"code_links": done, STAGE: done},
+        )])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id="W1", links=[CodeLink(
+            url=URL + "old", availability="available",
+            classification_status=ClassificationStatus.CLASSIFIED, is_relevant=False,
+        )])])
+        repositories = [
+            Repository(id="github_org_old", name="new", url=URL + "new", github_id=1,
+                       cited_urls=[URL + "old"], keep_id_on_rename=True),
+            Repository(id="github-id:2", name="old", url=URL + "old", github_id=2),
+        ]
+        self.prepared.upsert_models("repositories", repositories)
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Publication", [("W1", {})])
+        graph.upsert_nodes_batch("Repository", [(repo.id, repo.model_dump(mode="json")) for repo in repositories])
+        graph.upsert_relationships_batch(
+            "Publication", "Repository", "MENTIONS_LINK",
+            [("W1", repo.url, {}) for repo in repositories], "url",
+        )
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", repo.url) for repo in repositories})
+        self.assertIsNone(self.row().links[0].repository_github_id)
+        self.assertNotIn(("Publication", "MENTIONS_LINK", "Repository"), prune.plan(graph, self.db).edges)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_discovers_a_reused_current_address_before_binding_a_new_citation(self, github):

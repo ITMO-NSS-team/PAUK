@@ -880,24 +880,30 @@ class Neo4jClient:
                 lambda tx: {record["id"] for record in tx.run(query) if record["id"] is not None})
 
     def fetch_relationship_pairs(self, src_label: str, rel_type: str, tgt_label: str,
-                                 tgt_match_prop: str = "id") -> set[tuple[str, str]]:
-        """Every edge of one triple, as the loader would name it.
+                                 tgt_match_prop: str = "id", *,
+                                 source_ids: set[str] | None = None) -> set[tuple[str, str]]:
+        """Edges of one triple, optionally limited to a set of source IDs.
 
         The far end is reported by whatever the loader matches it on (a
         url for a Repository, a login for a GitHubProfile), so the answer
         can be compared with what the prepared rows ask for without
         translating either side.
         """
+        source_query = "UNWIND $ids AS id" if source_ids is not None else ""
+        source_filter = " {id: id}" if source_ids is not None else ""
         query = cast(
             LiteralString,
             f"""
-            MATCH (src:{src_label})-[:{rel_type}]->(tgt:{tgt_label})
+            {source_query}
+            MATCH (src:{src_label}{source_filter})-[:{rel_type}]->(tgt:{tgt_label})
             RETURN src.id AS src_id, tgt.{tgt_match_prop} AS tgt_id
             """,
         )
+        batches = list(chunked(sorted(source_ids))) if source_ids is not None else ([],)
         with self.driver.session(default_access_mode="READ") as session:
             return session.execute_read(lambda tx: {
-                (record["src_id"], record["tgt_id"]) for record in tx.run(query)
+                (record["src_id"], record["tgt_id"])
+                for ids in batches for record in tx.run(query, ids=ids)
                 if record["src_id"] is not None and record["tgt_id"] is not None})
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:

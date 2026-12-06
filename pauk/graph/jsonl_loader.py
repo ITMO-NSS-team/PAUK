@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from pauk.aliases import flatten_merges
 from pauk.models import RepoLink
+from pauk.models.repository import is_legacy_repository_citation
 from pauk.urls import RepositoryLookup, normalize_repo_url
 
 from .audit import AuditedNeo4jClient
@@ -153,8 +154,12 @@ def resolve_repo_link_targets(
         if github_id is None:
             github_id = lookup.claimed_github_id(url, prior_claims)
         availability = link.get("availability")
-        if github_id is None and availability in {"not_found", "failed"}:
-            continue
+        if github_id is None:
+            if availability in {"not_found", "failed"}:
+                continue
+            if is_legacy_repository_citation(availability, link) and lookup.has_citation_conflict(url):
+                ambiguous.add(url)
+                continue
         matches = lookup.matches(url, github_id)
         citation = normalize_repo_url(url)
         unchecked = github_id is None and availability == "unchecked" and "repository_github_id" in link
@@ -291,7 +296,7 @@ def load_prepared_rows(
     accepted_implements: Callable[[dict[str, set[str] | None]], Iterable[tuple[str, str]]] | None = None,
     repository_references: Iterable[dict] = (),
     prior_automatic_claims: Mapping[str, set[str]] | None = None,
-) -> None:
+) -> set[str]:
     """Load nodes, relationships, then folds and explicit withdrawals in batches.
 
     Args:
@@ -304,6 +309,9 @@ def load_prepared_rows(
         accepted_implements: Look up cross-group claims given each assessed publication's repository IDs.
         repository_references: Already published repositories available for resolving citations.
         prior_automatic_claims: Prepared repository IDs for legacy citations without a GitHub ID.
+
+    Returns:
+        Publication IDs whose citation edges could not be reconciled unambiguously.
     """
     node_batches: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     person_nodes: list[tuple[str, dict]] = []
@@ -650,3 +658,4 @@ def load_prepared_rows(
             len(implements_rows),
             removed_implements,
         )
+    return {publication_aliases.get(key, key) for key, urls in ambiguous_urls.items() if urls}
