@@ -193,7 +193,7 @@ the actual next source's host, including when a publication changes sources.
 Host waits and retry delays release the worker. Retries with neither parsed
 PDFs nor a shared arXiv cache entry to fill also free a place in the window.
 A redirect to another host releases the source slot and queues the next
-request with the same deadline.
+request with the same deadline and download cookies.
 Queued redirects are ordered by deadline. Expired attempts use the usual retry
 policy without taking a network slot.
 Each download thread has its own session. Downloads and cache writes share

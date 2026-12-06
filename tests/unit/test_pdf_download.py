@@ -428,6 +428,42 @@ class PdfTransportTest(LocalPdfTest):
         self.assertEqual(final_url, target)
         self.assertEqual(self.server.counts["/redirect"], 1)
 
+    def test_redirect_keeps_its_cookies_when_another_worker_resumes_it(self):
+        other_host = self.url.replace("127.0.0.1", "localhost")
+        respond = _Handler.respond
+
+        def serve(handler, path, count):
+            if path == "/final-pdf" and handler.headers.get("Cookie") == "download=expected":
+                return respond(handler, path, count)
+            status, cookie, location = {
+                "/start": (302, "download=expected; Path=/", other_host + "/hop"),
+                "/other-download": (200, "download=other; Path=/", None),
+                "/hop": (302, None, self.url + "/final-pdf"),
+                "/final-pdf": (403, None, None),
+            }[path]
+            handler.send_response(status)
+            if cookie:
+                handler.send_header("Set-Cookie", cookie)
+            if location:
+                handler.send_header("Location", location)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        downloader = PdfDownloader(Settings(pdf_host_concurrency=2, pdf_retries=0), client_factory=_client)
+        self.addCleanup(downloader.close)
+        state = DownloadState()
+        start = self.url + "/start"
+        with (ThreadPoolExecutor(1) as first_worker, ThreadPoolExecutor(1) as second_worker,
+              patch.object(_Handler, "respond", serve)):
+            second_worker.submit(downloader.get_bytes, self.url + "/other-download").result(timeout=2)
+            with self.assertRaises(RequestDeferred):
+                first_worker.submit(downloader.get_bytes, start, state=state).result(timeout=2)
+            with self.assertRaises(RequestDeferred):
+                second_worker.submit(downloader.get_bytes, start, state=state).result(timeout=2)
+            result = first_worker.submit(downloader.get_bytes, start, state=state).result(timeout=2)
+
+        self.assertEqual(result, self.server.pdf)
+
     def test_final_429_preserves_shared_pause_without_waiting_an_hour(self):
         with self.assertRaises(HttpRequestError):
             self.fetch("/pause", retries=0, max_wait=1)

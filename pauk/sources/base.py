@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+from requests.cookies import RequestsCookieJar
 from urllib3.exceptions import HTTPError as UrllibError
 from urllib3.util import Timeout
 
@@ -56,6 +57,7 @@ class DownloadState:
     deadline: float | None = None
     prepared: requests.PreparedRequest | None = None
     history: list[requests.Response] = field(default_factory=list)
+    cookies: RequestsCookieJar = field(default_factory=RequestsCookieJar, repr=False)
 
 
 class HttpRequestError(requests.RequestException):
@@ -143,8 +145,22 @@ class HttpClient:
             raise ValueError("max_wait must be nonnegative and finite")
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError("retries must be a nonnegative integer")
-        return self._request("GET", url, retries=retries, timeout=timeout, deadline=deadline,
-                             max_wait=max_wait, consume=self._read_body, state=state)
+        with self._download_cookies(state):
+            return self._request("GET", url, retries=retries, timeout=timeout, deadline=deadline,
+                                 max_wait=max_wait, consume=self._read_body, state=state)
+
+    @contextmanager
+    def _download_cookies(self, state: DownloadState | None) -> Iterator[None]:
+        if state is None:
+            yield
+            return
+        # A redirect can resume in a different worker's session.
+        session_cookies = self.session.cookies
+        self.session.cookies = state.cookies
+        try:
+            yield
+        finally:
+            self.session.cookies = session_cookies
 
     def _read_body(self, response: requests.Response) -> bytes:
         chunks = []
