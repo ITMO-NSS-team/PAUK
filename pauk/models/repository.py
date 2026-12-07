@@ -1,22 +1,28 @@
 from collections import defaultdict
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date
 from hashlib import sha256
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from pauk.urls import normalize_repo_url
+from pauk.urls import github_repo_id, normalize_repo_url
 
 from .processing import ClassificationStatus, ProcessingState
 
-LINK_REPOSITORY_FIELDS = {"availability", "availability_error", "repository_github_id"}
+LINK_REPOSITORY_FIELDS = {
+    "availability", "availability_error", "repository_github_id", "repository_history_pending",
+}
 
 
-def is_legacy_repository_citation(availability: str | None, fields: Collection[str]) -> bool:
-    """An unbound citation may already have a published repository association."""
-    return availability == "available" or (
-        availability not in {"not_found", "failed"} and "repository_github_id" not in fields
+def citation_needs_repository_history(link: Mapping[str, Any]) -> bool:
+    """Recognize saved citations that may already have a published repository."""
+    url = link.get("url")
+    if link.get("repository_github_id") is not None or not isinstance(url, str) or github_repo_id(url) is None:
+        return False
+    availability = link.get("availability")
+    return bool(link.get("repository_history_pending")) or availability == "available" or (
+        availability not in {"not_found", "failed"} and "repository_github_id" not in link
     )
 
 
@@ -86,6 +92,17 @@ class CodeLink(BaseModel):
     availability: Literal["unchecked", "available", "not_found", "failed"] = "unchecked"
     availability_error: str | None = None
     repository_github_id: int | None = None
+    repository_history_pending: bool = Field(default=False, exclude_if=lambda pending: not pending)
+
+    @property
+    def needs_repository_history(self) -> bool:
+        return (self.repository_github_id is None
+                and (self.repository_history_pending or self.availability == "available")
+                and github_repo_id(self.url) is not None)
+
+    def bind_repository(self, github_id: int) -> None:
+        self.repository_github_id = github_id
+        self.repository_history_pending = False
 
     def set_verdict(
         self, status: ClassificationStatus, relevant: bool | None = None, confidence: float | None = None,
@@ -198,17 +215,38 @@ class RepoLink(BaseModel):
     publication_id: str
     links: list[CodeLink] = Field(default_factory=list)
 
-    def restore_repository_ids(self, previous: Iterable[tuple[str, int | None]]) -> bool:
-        """Keep known identities for citations retained by a rebuild."""
+    @field_validator("links", mode="before")
+    @classmethod
+    def remember_legacy_citations(cls, links: Any) -> Any:
+        """Keep legacy detection after serialization writes the default fields."""
+        if not isinstance(links, list):
+            return links
+        return [{**link, "repository_history_pending": True}
+                if isinstance(link, dict) and citation_needs_repository_history(link) else link
+                for link in links]
+
+    def restore_repository_state(self, previous: Iterable[CodeLink]) -> bool:
+        """Carry a binding or pending graph lookup across an evidence rebuild."""
         known: dict[str, set[int]] = defaultdict(set)
-        for url, github_id in previous:
-            if github_id is not None:
-                known[normalize_repo_url(url)].add(github_id)
+        pending = set()
+        for link in previous:
+            url = normalize_repo_url(link.url)
+            if link.repository_github_id is not None:
+                known[url].add(link.repository_github_id)
+            elif link.needs_repository_history:
+                pending.add(url)
+
         changed = False
         for link in self.links:
-            identities = known.get(normalize_repo_url(link.url), ())
-            if link.repository_github_id is None and len(identities) == 1:
-                link.repository_github_id = next(iter(identities))
+            if link.repository_github_id is not None:
+                continue
+            url = normalize_repo_url(link.url)
+            identities = known.get(url, ())
+            if len(identities) == 1:
+                link.bind_repository(next(iter(identities)))
+                changed = True
+            elif (url in pending or len(identities) > 1) and not link.repository_history_pending:
+                link.repository_history_pending = True
                 changed = True
         return changed
 

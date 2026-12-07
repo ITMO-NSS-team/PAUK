@@ -12,11 +12,11 @@ from pauk.aliases import MergeAliasConflict
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
 from pauk.models import RepoLink, Repository
-from pauk.models.repository import is_legacy_repository_citation
+from pauk.models.repository import citation_needs_repository_history
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
 from pauk.storage.prepared import PreparedRowMissing
-from pauk.urls import RepositoryLookup, github_repo_id, normalize_repo_url
+from pauk.urls import RepositoryLookup, normalize_repo_url
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -175,9 +175,7 @@ def _restore_published_citation_ids(
     """Recover a legacy citation's GitHub ID from its previous graph edge."""
     pending = {
         row["publication_id"]: [link for link in row.get("links") or ()
-                                if link.get("url") and github_repo_id(link["url"])
-                                and link.get("repository_github_id") is None
-                                and is_legacy_repository_citation(link.get("availability"), link)]
+                                if citation_needs_repository_history(link)]
         for row in rows
     }
     source_ids = {key for key, links in pending.items() if links}
@@ -207,9 +205,8 @@ def _restore_published_citation_ids(
         def restore(row: RepoLink, pins=pins) -> None:
             for link in row.links:
                 github_id = pins.get(normalize_repo_url(link.url))
-                if (github_id is not None and link.repository_github_id is None
-                        and is_legacy_repository_citation(link.availability, link.model_fields_set)):
-                    link.repository_github_id = github_id
+                if github_id is not None and link.needs_repository_history:
+                    link.bind_repository(github_id)
 
         try:
             current = prepared.modify_model("repo_links", publication_id, RepoLink, restore, in_group=True)

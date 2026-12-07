@@ -36,6 +36,7 @@ from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import OpenRouterClient, SubscriptionLimitError, llm_client
 from pauk.storage import PreparedStore, RawStore
 from tests.bench.mocks import RecordingNeo4jClient
+from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
 STAGE = "link_relevance"
 URL = "https://github.com/org/"
@@ -500,6 +501,52 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 self.stage().run()
                 self.assertEqual(reply.call_count, 1 if field == "journal" else 2)
             self.assertIn("corrected title", reply.call_args.args[0])
+
+    def test_relevance_waits_for_extraction_after_a_source_record_changes(self):
+        record = PublicationSourceRecord(
+            source="openalex", source_id="W1", title="Paper", abstract=f"Source code: {URL}old.",
+        )
+        self.prepared.upsert_models("publications", [build_publication("W1", [record])])
+        with tempfile.TemporaryDirectory() as temp:
+            config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+            extract = CodeLinksStage(self.prepared, RawStore(self.db, self.prepared.group), config)
+            self.reply(lambda _: ANSWER)
+            extract.run()
+            self.stage().run()
+            self.assertEqual(json.loads(self.publication().code_url), [URL + "old"])
+
+            record = record.model_copy(update={"abstract": f"Source code: {URL}new."})
+            self.prepared.upsert_models("publications", [build_publication("W1", [record], self.publication())])
+            reply = self.reply(lambda _: ANSWER)
+            for force in (False, True):
+                self.assertEqual(self.stage(force=force).run(), {"publications": 0})
+                self.assertIsNone(self.publication().code_url)
+            reply.assert_not_called()
+
+            extract.run()
+            self.stage().run()
+            self.assertEqual(json.loads(self.publication().code_url), [URL + "new"])
+            reply.assert_called_once()
+
+    def test_source_record_change_during_a_request_discards_the_old_verdict(self):
+        record = PublicationSourceRecord(
+            source="openalex", source_id="W1", title="Paper", abstract=f"Source code: {URL}old.",
+        )
+        self.prepared.upsert_models("publications", [build_publication("W1", [record])])
+        with tempfile.TemporaryDirectory() as temp:
+            config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+            extract = CodeLinksStage(self.prepared, RawStore(self.db, self.prepared.group), config)
+            extract.run()
+
+            def normalize_while_waiting(_prompt):
+                updated = record.model_copy(update={"abstract": f"Source code: {URL}new."})
+                self.prepared.upsert_models("publications", [build_publication("W1", [updated], self.publication())])
+                return ANSWER
+
+            self.reply(normalize_while_waiting)
+            self.assertEqual(self.stage().run(), {"publications": 0})
+            self.assertEqual(self.row().links[0].classification_status, ClassificationStatus.PENDING)
+            self.assertIsNone(self.publication().code_url)
 
     def test_concurrent_changes_to_unrelated_fields_survive(self):
         self.add("W1", ["repo"])
@@ -1031,6 +1078,17 @@ class LinkRelevanceParallelTest(unittest.TestCase):
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_legacy_mention_recovers_its_identity_before_publishing_a_reused_address(self, github):
+        self.assert_legacy_mention_survives_reuse(github)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_forced_extraction_preserves_a_legacy_mention_before_its_github_id_is_recovered(self, github):
+        self.assert_legacy_mention_survives_reuse(github, rewrite="code_links")
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_reassessment_preserves_a_legacy_mention_before_its_github_id_is_recovered(self, github):
+        self.assert_legacy_mention_survives_reuse(github, rewrite=STAGE)
+
+    def assert_legacy_mention_survives_reuse(self, github, *, rewrite=None):
         done = ProcessingState(status=ProcessingStatus.COMPLETED)
         old_id = "github_org_old"
         self.prepared.upsert_models("repositories", [Repository(
@@ -1052,12 +1110,24 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                                                     "owner": {"login": "org"}}
         client.has_readme.return_value = True
         graph = RecordingNeo4jClient()
-        config = Settings()
-        stage = RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group), config)
+        raw = RawStore(self.db, self.prepared.group)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config = Settings(data_dir=Path(directory.name), pdf_crawler_url="")
+        stage = RepositoriesStage(self.prepared, raw, config)
         with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
             load.load_jsonl_group(config, self.db, self.prepared.group)
             self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "old")})
             self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
+            if rewrite == "code_links":
+                config.pdf_dir.mkdir()
+                (config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Code: " + URL + "old"))
+                CodeLinksStage(self.prepared, raw, config, force=True).run()
+            elif rewrite == STAGE:
+                answer = self.reply(lambda _: {**ANSWER, "is_authors_artifact": False})
+                self.assertEqual(self.stage(force=True).run(), {"publications": 1})
+                answer.assert_called_once()
+            self.assertIsNone(self.row().links[0].repository_github_id)
             self.add("W2", ["old"], completed=True)
             stage.run()
             self.assertIsNone(self.row().links[0].repository_github_id)
@@ -1066,7 +1136,9 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 load.load_jsonl_group(config, self.db, self.prepared.group)
                 self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "new"), ("W2", URL + "old")})
                 self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("github-id:2", "W2")})
-                self.assertEqual(self.row().links[0].repository_github_id, 1)
+                [link] = self.row().links
+                self.assertEqual(link.repository_github_id, 1)
+                self.assertFalse(link.repository_history_pending)
                 stage.run()
 
     def test_ambiguous_legacy_mentions_keep_their_edges_without_guessing_an_identity(self):

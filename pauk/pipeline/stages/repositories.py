@@ -5,7 +5,6 @@ from datetime import UTC, date, datetime
 
 from pauk.models import CodeLink, GitHubProfile, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.models.repository import is_legacy_repository_citation
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
@@ -383,6 +382,7 @@ class RepositoriesStage(EnrichmentStage):
                 and (
                     (link.repository_github_id is None and (
                         link.availability in {"not_found", "failed"}
+                        or link.repository_history_pending
                         or (row.publication_id, normalize_repo_url(link.url)) in deferred_citations
                     ))
                     or _resolve_repo_id(link, lookup, checked.get((row.publication_id, normalize_repo_url(link.url)))) is None
@@ -531,7 +531,7 @@ class RepositoriesStage(EnrichmentStage):
                 if link.repository_github_id is None:
                     github_id = lookup.claimed_github_id(link.url, claims.get(row.publication_id, ()))
                     if github_id is not None:
-                        link.repository_github_id = github_id
+                        link.bind_repository(github_id)
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
         original_repositories = {key: repo.model_copy(deep=True) for key, repo in repositories.items()}
         original_profiles = {key: profile.model_copy(deep=True) for key, profile in profiles.items()}
@@ -577,8 +577,7 @@ class RepositoriesStage(EnrichmentStage):
                           for row in rows for link in row.links if link.repository_github_id is not None}
         deferred_citations = {
             (row.publication_id, normalize_repo_url(link.url)) for row in rows for link in row.links
-            if link.repository_github_id is None
-            and is_legacy_repository_citation(link.availability, link.model_fields_set)
+            if link.needs_repository_history
         }
         for row in rows:
             for link in row.links:
@@ -663,7 +662,9 @@ class RepositoriesStage(EnrichmentStage):
             key = publication_id, normalize_repo_url(link.url)
             repo_id = resolved.get(key)
             repo = repositories.get(folded_ids.get(repo_id, repo_id)) if repo_id else None
-            if link.repository_github_id is None and key in deferred_citations:
+            if link.repository_github_id is None and key not in prior_identity and (
+                key in deferred_citations or link.repository_history_pending
+            ):
                 # Publishing can recover the original identity from the graph.
                 return None, None
             if repo is not None and link.repository_github_id not in (None, repo.github_id):
@@ -685,7 +686,7 @@ class RepositoriesStage(EnrichmentStage):
                 if result is not None:
                     link.availability, link.availability_error = result
                 if github_id is not None and link.repository_github_id is None:
-                    link.repository_github_id = github_id
+                    link.bind_repository(github_id)
 
         to_update = [row for row in current if any(
             link_result(row.publication_id, link) != (None, None) for link in row.links

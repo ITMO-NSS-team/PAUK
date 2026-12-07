@@ -282,10 +282,11 @@ Overlapping `link_relevance` runs take turns per publication. Link verdicts
 are saved before the publication's result. A regular run reuses valid verdicts
 after a stop. `code_links` updates evidence on the current record and keeps
 verdicts for unchanged evidence. Before writing changed contexts, it marks
-extraction and assessment as pending. The saved title fingerprint also
-triggers reassessment after a title change. Manual links and archived deposits keep their
-verdicts under `--force`. Previously recorded GitHub IDs are kept for URLs
-that are still present after extraction.
+extraction and assessment as pending. After normalization changes a source
+record, assessment waits for refreshed links. A title change also triggers
+reassessment. Manual links and archived deposits keep their verdicts under
+`--force`. Extraction keeps a retained URL's GitHub ID or
+its pending lookup in the published graph.
 
 `repositories` withdraws tracked automatic `IMPLEMENTS` claims when a
 completed assessment drops their last confirming link. Curated and untracked

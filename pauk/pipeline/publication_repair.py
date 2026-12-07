@@ -11,9 +11,10 @@ from urllib.parse import urlsplit
 
 from bson.json_util import dumps
 
-from pauk.models import GitHubProfile, Person, Publication, RepoLink, Repository
+from pauk.models import CodeLink, GitHubProfile, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingStatus
 from pauk.models.publication import VersionAuthor
+from pauk.models.repository import citation_needs_repository_history
 from pauk.pipeline.normalize import OpenAlexNormalizer, _authorship_person_id, _fallback_person_id
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.code_links import CodeLinksStage
@@ -226,11 +227,13 @@ def _repo_sources(db, old_urls, links):
     return {row["_id"]: row for row in db.repositories.find(query)}
 
 
-def _restore_repository_ids(prepared, links, old_links):
+def _restore_repository_state(prepared, links, old_links):
     for row in links:
         previous = old_links.get(row.publication_id, {}).get("links") or ()
-        if row.restore_repository_ids(
-            (link["url"], link.get("repository_github_id")) for link in previous if link.get("url")
+        if row.restore_repository_state(
+            CodeLink(url=link["url"], repository_github_id=link.get("repository_github_id"),
+                     repository_history_pending=citation_needs_repository_history(link))
+            for link in previous if link.get("url")
         ):
             prepared.upsert_models("repo_links", [row])
 
@@ -238,7 +241,7 @@ def _restore_repository_ids(prepared, links, old_links):
 def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, aliases, *, old_links=None):
     links = list(prepared.read_models("repo_links", RepoLink))
     if old_links:
-        _restore_repository_ids(prepared, links, old_links)
+        _restore_repository_state(prepared, links, old_links)
     existing = _repo_sources(db, old_urls, links)
     lookup = RepositoryLookup.from_rows(existing.values())
     seeded = {repo_id for row in links for link in row.links if github_repo_id(link.url)

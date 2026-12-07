@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from pauk.aliases import flatten_merges
 from pauk.models import RepoLink
-from pauk.models.repository import is_legacy_repository_citation
+from pauk.models.repository import citation_needs_repository_history
 from pauk.urls import RepositoryLookup, normalize_repo_url
 
 from .audit import AuditedNeo4jClient
@@ -154,15 +154,15 @@ def resolve_repo_link_targets(
         if github_id is None:
             github_id = lookup.claimed_github_id(url, prior_claims)
         availability = link.get("availability")
-        if github_id is None:
-            if availability in {"not_found", "failed"}:
-                continue
-            if is_legacy_repository_citation(availability, link) and lookup.has_citation_conflict(url):
-                ambiguous.add(url)
-                continue
+        needs_history = github_id is None and citation_needs_repository_history(link)
+        if needs_history and lookup.has_citation_conflict(url):
+            ambiguous.add(url)
+            continue
+        if github_id is None and availability in {"not_found", "failed"} and not needs_history:
+            continue
         matches = lookup.matches(url, github_id)
         citation = normalize_repo_url(url)
-        unchecked = github_id is None and availability == "unchecked" and "repository_github_id" in link
+        unchecked = github_id is None and availability == "unchecked" and not needs_history
         if unchecked and any(references[key].get("github_id") is not None
                              and normalize_repo_url(references[key]["url"]) == citation for key in matches):
             continue

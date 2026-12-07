@@ -31,7 +31,8 @@ redirects to a known address. The numeric GitHub ID is saved on the citation.
 If an address changes owner, the stage finds the former repository by ID and
 records its new URL before saving the new occupant. Both keep separate PAUK
 keys. Older citations can recover their ID from an automatic claim or a
-previously published mention. Failed checks remain eligible for retry.
+previously published mention. Re-extraction and relevance scoring preserve the
+pending lookup. Failed checks remain eligible for retry.
 
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage

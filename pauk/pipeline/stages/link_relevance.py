@@ -242,6 +242,11 @@ class _PublicationJob:
     provider_error: str | None = None
 
 
+def _extraction_pending(pub: Publication) -> bool:
+    state = pub.processing.get("code_links")
+    return state is not None and state.status == ProcessingStatus.NOT_STARTED
+
+
 class LinkRelevanceStage(EnrichmentStage):
     """Determine which code links point to artifacts released by the authors."""
 
@@ -256,7 +261,8 @@ class LinkRelevanceStage(EnrichmentStage):
         rows = self.prepared.read_models("repo_links", RepoLink)
         candidates = deque(
             row.publication_id
-            for row in rows if (pub := publications.get(row.publication_id)) is not None and (self.force or self._eligible(pub, row))
+            for row in rows if (pub := publications.get(row.publication_id)) is not None
+            and not _extraction_pending(pub) and (self.force or self._eligible(pub, row))
         )
         if not candidates:
             return {"publications": 0}
@@ -407,7 +413,7 @@ class LinkRelevanceStage(EnrichmentStage):
     def _prepare(self, pub_id: str) -> _PublicationJob | None:
         pub = self._current_publication(pub_id)
         row = self._current_links(pub_id)
-        if pub is None or row is None:
+        if pub is None or row is None or _extraction_pending(pub):
             return None
         state = pub.processing.get(self.name)
         if not self.force and not self._eligible(pub, row):
@@ -421,7 +427,8 @@ class LinkRelevanceStage(EnrichmentStage):
         ]
 
         def begin(current: Publication) -> None:
-            if current.title != pub.title or current.processing.get(self.name) != state:
+            if (_extraction_pending(current) or current.title != pub.title
+                    or current.processing.get(self.name) != state):
                 raise _EvidenceChanged
             current.processing[self.name] = ProcessingState(
                 request_key=row.relevance_key(pub.title), attempts=state.attempts if state else 0,
@@ -461,7 +468,7 @@ class LinkRelevanceStage(EnrichmentStage):
         state = pub.processing[self.name]
 
         def check(current: Publication | None, *, allow_reset: bool = False) -> None:
-            if current is None or current.title != pub.title:
+            if current is None or current.title != pub.title or _extraction_pending(current):
                 raise _EvidenceChanged
             current_state = current.processing.get(self.name)
             reset = current_state is None or (
