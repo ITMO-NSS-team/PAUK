@@ -6,7 +6,13 @@ import mongomock
 from pauk.models import GitHubMatchResult, Person, Publication
 from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.storage import PreparedStore
-from pauk.storage.prepared import REVISIONS, PreparedWriteConflict, trim_revisions
+from pauk.storage.prepared import (
+    REVISIONS,
+    PreparedRowMissing,
+    PreparedWriteConflict,
+    PreparedWriteRejected,
+    trim_revisions,
+)
 
 
 class PreparedStoreTest(unittest.TestCase):
@@ -199,6 +205,69 @@ class PreparedStoreTest(unittest.TestCase):
         store.write_models("publications", [Publication(id="W1", title="Paper")])
         [row] = list(store.read_rows("publications"))
         self.assertNotIn("_version", row)
+
+    def test_conditional_insert_merges_with_a_concurrent_insert(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        insert = self.db.publications.insert_one
+
+        def insert_second_first(row):
+            second.upsert_models("publications", [Publication(id="W1", title="Published")])
+            return insert(row)
+
+        with mock.patch.object(self.db.publications, "insert_one", side_effect=insert_second_first):
+            pub = first.modify_model("publications", "W1", Publication,
+                                     lambda row: setattr(row, "year", 2026), create=Publication(id="W1", title="Seed"))
+        self.assertEqual(pub.title, "Published")
+        self.assertEqual(pub.year, 2026)
+        self.assertCountEqual(self.db.publications.find_one({"_id": "W1"})["groups"], ["first", "second"])
+
+    def test_conditional_group_edit_detects_membership_removed_after_read(self):
+        first = PreparedStore(self.db, "first")
+        pub = Publication(id="W1", title="Published")
+        first.upsert_models("publications", [pub])
+        PreparedStore(self.db, "second").upsert_models("publications", [pub])
+
+        def detach_then_edit(row):
+            first.write_models("publications", [])
+            row.title = "Not in scope"
+
+        with self.assertRaises(PreparedRowMissing):
+            first.modify_model("publications", "W1", Publication, detach_then_edit, in_group=True)
+        current = self.db.publications.find_one({"_id": "W1"})
+        self.assertEqual(current["title"], "Published")
+        self.assertEqual(current["groups"], ["second"])
+
+    def test_rejected_edit_restores_existing_values_and_preserves_group_claims(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        third = PreparedStore(self.db, "third")
+        pub = Publication(id="W1", title="Published")
+        second.upsert_models("publications", [pub])
+
+        def verify(written):
+            third.upsert_models("publications", [written])
+            return False
+
+        with self.assertRaises(PreparedWriteRejected):
+            first.modify_model("publications", "W1", Publication, lambda row: setattr(row, "year", 2026), confirm=verify)
+        current = self.db.publications.find_one({"_id": "W1"})
+        self.assertNotIn("year", current)
+        self.assertCountEqual(current["groups"], ["second", "third"])
+
+    def test_rejected_edit_cannot_revert_a_more_recent_edit(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        first.upsert_models("publications", [Publication(id="W1", title="Published")])
+
+        def verify(_written):
+            second.modify_model("publications", "W1", Publication, lambda row: setattr(row, "title", "New"))
+            return False
+
+        with self.assertRaisesRegex(PreparedWriteConflict, "before the edit could be reverted"):
+            first.modify_model("publications", "W1", Publication, lambda row: setattr(row, "title", "Old"), confirm=verify)
+        [current] = first.read_models("publications", Publication)
+        self.assertEqual(current.title, "New")
 
 
 class TrimRevisionsTest(unittest.TestCase):
