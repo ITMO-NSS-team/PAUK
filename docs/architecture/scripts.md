@@ -151,4 +151,5 @@ already extracted, and `papers` measures recall, which cannot be seen from the
 extracted set. In `papers` mode the links PAUK found are hidden by default:
 showing them to the annotator would turn an independent search into a
 confirmation and inflate recall. The `pdf_urls` column in `papers` mode holds
-all PDF links separated by spaces.
+all PDF links separated by spaces. `local_pdf` points to a cache file only
+after its source inputs and recorded digest have been checked.

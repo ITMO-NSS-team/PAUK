@@ -27,6 +27,10 @@ class PreparedRowMissing(PreparedWriteConflict):
     """A row was deleted or left the group before an edit."""
 
 
+class PreparedWriteRejected(PreparedWriteConflict):
+    """A dependent write was rejected and the provisional edit was reverted."""
+
+
 def trim_revisions(db: Database, before: str, apply: bool = False) -> dict[str, int]:
     """Drop archived versions older than a cutoff.
 
@@ -198,13 +202,15 @@ class PreparedStore:
             collection.delete_one({**query, "groups": {"$size": 0}})
 
     def modify_model(self, entity: str, identifier: str, model: type[M], change: Callable[[M], None],
-                     *, create: M | None = None, in_group: bool = False) -> M:
+                     *, create: M | None = None, in_group: bool = False,
+                     confirm: Callable[[M], bool] | None = None) -> M:
         """Apply an edit to the latest row and claim it for this group.
 
         Retry on a concurrent version change so cross-group edits do not
         replace unrelated enrichment with an earlier snapshot. A create seed
         lets the same edit run on a new row or on a concurrently inserted row.
         in_group requires the row to remain a member of this group.
+        A false confirmation reverts only the version written by this edit.
         """
         collection = self._collection(entity)
         key_field = self._key_field(entity)
@@ -231,14 +237,45 @@ class PreparedStore:
                     })
                 except DuplicateKeyError:
                     continue
+                version = 1
+            else:
+                version = self._upsert_row(entity, row, collection, self.db[REVISIONS],
+                                           before=before, check_version=True, in_group=in_group)
+                if version is None:
+                    continue
+            if confirm is None or confirm(current):
                 return current
-            if self._upsert_row(entity, row, collection, self.db[REVISIONS],
-                                before=before, check_version=True, in_group=in_group):
-                return current
+            self._revert_edit(entity, identifier, collection, before, row, version)
+            raise PreparedWriteRejected(f"{entity} {identifier} no longer matches its inputs")
         raise PreparedWriteConflict(f"{entity} {identifier} kept changing; retry the stage")
 
+    def _revert_edit(self, entity: str, identifier: str, collection, before: dict | None,
+                     row: dict, version: int) -> None:
+        query = {
+            "_id": identifier,
+            "_version": version,
+            **{key: {"$exists": False} if value is None else {"$eq": value} for key, value in row.items()},
+        }
+        if before is None:
+            removed = collection.delete_one({**query, "groups": [self.group]})
+            if removed.deleted_count:
+                return
+        else:
+            update: dict = {}
+            if version != before.get("_version"):
+                previous = {key: before[key] for key in row if key in before}
+                update["$set"] = {**previous, "_version": version + 1}
+                absent = {key for key, value in row.items() if key not in before and value is not None}
+                if absent:
+                    update["$unset"] = dict.fromkeys(absent, "")
+            if self.group not in before.get("groups", []):
+                update["$pull"] = {"groups": self.group}
+            if not update or collection.update_one(query, update).matched_count:
+                return
+        raise PreparedWriteConflict(f"{entity} {identifier} changed before the edit could be reverted")
+
     def _upsert_row(self, entity: str, row: dict, collection, revisions, *,
-                    before: dict | None = None, check_version: bool = False, in_group: bool = False) -> bool:
+                    before: dict | None = None, check_version: bool = False, in_group: bool = False) -> int | None:
         key_field = self._key_field(entity)
         row_id = row[key_field]
         if not check_version:
@@ -252,7 +289,8 @@ class PreparedStore:
         row_content = {k: v for k, v in row.items() if v is not None}
         content_changed = before is None or before_content != row_content
         if not content_changed and before is not None and "_version" in before:
-            return bool(collection.update_one(query, {"$addToSet": {"groups": self.group}}).matched_count)
+            matched = collection.update_one(query, {"$addToSet": {"groups": self.group}}).matched_count
+            return before["_version"] if matched else None
         new_version = (before or {}).get("_version", 0) + 1
         update: dict = {
             "$set": {**row_content, "_version": new_version},
@@ -263,7 +301,7 @@ class PreparedStore:
             update["$unset"] = dict.fromkeys(unset_fields, "")
         result = collection.update_one(query, update, upsert=not check_version)
         if check_version and not result.matched_count:
-            return False
+            return None
         if content_changed and before is not None:
             revisions.insert_one(
                 {
@@ -275,4 +313,4 @@ class PreparedStore:
                     "replaced_at": datetime.now(UTC).isoformat(),
                 }
             )
-        return True
+        return new_version

@@ -363,12 +363,15 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         second.upsert_models("repo_links", [self.row()])
         reply = self.reply(lambda prompt: ANSWER)
 
-        def while_starting_extraction():
-            self.stage().run()
-            return False
+        extract = CodeLinksStage(second, RawStore(self.db, second.group))
+        fetch_all = extract._fetch_all
 
-        with patch.object(CodeLinksStage, "_crawler_available", side_effect=while_starting_extraction):
-            result = CodeLinksStage(second, RawStore(self.db, second.group)).run()
+        def while_starting_extraction(*args):
+            self.stage().run()
+            return fetch_all(*args)
+
+        with patch.object(extract, "_fetch_all", side_effect=while_starting_extraction):
+            result = extract.run()
 
         self.assertEqual(result["publications"], 0)
         self.assertEqual(self.publication().processing[STAGE].status, ProcessingStatus.COMPLETED)
@@ -390,15 +393,16 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             second.upsert_models("repo_links", [self.row()])
             reply = self.reply(lambda prompt: ANSWER)
 
+            stage = CodeLinksStage(second, RawStore(self.db, second.group), config)
+            primary_pdf = stage._primary_pdf_workflow
+
             def during_extraction(*args):
                 self.stage().run()
                 self.prepared.modify_model("repo_links", "W1", RepoLink,
                                            lambda row: setattr(row.links[0], "availability", "available"))
-                return [], [], None
+                return primary_pdf(*args)
 
-            stage = CodeLinksStage(second, RawStore(self.db, second.group), config)
-            stage.parsed_pdf_ids = stage.failed_pdf_ids = set()
-            with patch.object(stage, "_pdf_pages", side_effect=during_extraction):
+            with patch.object(stage, "_primary_pdf_workflow", side_effect=during_extraction):
                 self.assertEqual(stage.run()["publications"], 1)
 
         self.assertTrue(self.row().links[0].is_relevant)
@@ -713,8 +717,11 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             observed = []
 
             def publish_after_links(entity, identifier, model, change, **options):
-                result = write(entity, identifier, model, change, **options)
-                if entity == "repo_links":
+                if entity != "repo_links":
+                    return write(entity, identifier, model, change, **options)
+                confirm = options["confirm"]
+
+                def publish_before_confirmation(row):
                     load.load_jsonl_group(config, self.db, self.prepared.group)
                     processing = self.publication().processing
                     observed.append((processing["code_links"].status, processing[STAGE].status, graph.edges[edge].get("is_relevant")))
@@ -725,7 +732,9 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                     mixed_rows["publications.jsonl"] = [previous]
                     load_prepared_rows(graph, mixed_rows)
                     observed.append(graph.edges[edge].get("is_relevant"))
-                return result
+                    return confirm(row)
+
+                return write(entity, identifier, model, change, **(options | {"confirm": publish_before_confirmation}))
 
             def change(pub):
                 pub.abstract = f"We used the dependency {URL}repo."
