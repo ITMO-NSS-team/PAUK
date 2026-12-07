@@ -22,8 +22,10 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from pauk.cache.graph_snapshot import latest_snapshot, read_snapshot
+from pauk.models import GitHubProfile
 from pauk.models.identity import normalize_external_value
 from pauk.pipeline.membership import ITMO_ROR_ID, normalize_ror
+from pauk.pipeline.stages.social_graph import itmo_organization_status
 from pauk.settings import settings
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.static import StaticStore
@@ -31,6 +33,19 @@ from pauk.urls import normalize_repo_url
 
 START_MARKER = "<!-- PAUK:PROJECTS:START -->"
 END_MARKER = "<!-- PAUK:PROJECTS:END -->"
+_PAPER_TYPE_LABELS = {
+    "article": "статья",
+    "conference-paper": "статья",
+    "review": "статья",
+    "data-paper": "статья",
+    "software-paper": "статья",
+    "preprint": "препринт",
+    "dataset": "датасет",
+    "software": "ПО",
+    "book": "книга",
+    "book-chapter": "глава книги",
+    "dissertation": "диссертация",
+}
 _TABLE_KEYS = {
     "persons": ("id",),
     "publications": ("id",),
@@ -45,16 +60,8 @@ _TABLE_KEYS = {
 
 
 @dataclass(frozen=True)
-class Author:
-    """A confirmed repository author's display name and optional GitHub profile."""
-
-    name: str
-    github_url: str | None = None
-
-
-@dataclass(frozen=True)
 class Project:
-    """Catalog metadata and confirmed repository authors, without private contacts."""
+    """Public catalog fields only; no person records or internal identifiers."""
 
     name: str
     url: str
@@ -63,7 +70,6 @@ class Project:
     description: str = ""
     paper_url: str | None = None
     paper_type: str = ""
-    authors: tuple[Author, ...] = ()
 
 
 def _text(value: object) -> str:
@@ -197,35 +203,35 @@ def _itmo_authorship(row: dict, person: dict) -> bool:
     return person.get("is_itmo") is True
 
 
-def _github_profile_url(value: object) -> str | None:
-    """Accept only known GitHub logins or direct profile URLs, never arbitrary links."""
-    if not isinstance(value, str):
-        return None
-    login = value.strip()
-    if "://" in login:
-        url = _safe_url(login)
-        if url is None:
-            return None
-        parsed = urlsplit(url)
-        if parsed.netloc.casefold() not in {"github.com", "www.github.com"} or parsed.query or parsed.fragment:
-            return None
-        login = parsed.path.strip("/")
-    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", login) or "--" in login:
-        return None
-    return f"https://github.com/{login}"
+def _paper_label(paper_type: str) -> str:
+    return _PAPER_TYPE_LABELS.get(paper_type, "публикация")
 
 
-def _author(person: dict) -> Author | None:
-    """Expose only a confirmed contributor's name and known public GitHub profile."""
-    github_url = _github_profile_url(person.get("github"))
-    for language in ("ru", "en"):
-        if name := _text(person.get(f"name_{language}")):
-            return Author(name, github_url)
-        parts = [_text(person.get(f"{part}_{language}")) for part in ("surname", "first_name", "second_name")]
-        if name := " ".join(part for part in parts if part):
-            return Author(name, github_url)
-    name = _text(person.get("name_raw")) or (github_url.rsplit("/", 1)[-1] if github_url else "")
-    return Author(name, github_url) if name else None
+def _is_itmo_org_owner(row: dict, itmo_orgs: frozenset[str]) -> bool:
+    """Match ITMO GitHub organizations using the same rules as SocialGraphStage."""
+    if _text(row.get("owner_type")).casefold() != "organization":
+        return False
+    owner = _text(row.get("owner"))
+    if not owner:
+        return False
+    profile = GitHubProfile(
+        id="",
+        login=owner,
+        type="organization",
+        name=_text(row.get("owner_name")) or None,
+        description=_text(row.get("owner_description")) or None,
+        company=_text(row.get("owner_company")) or None,
+    )
+    status, _ = itmo_organization_status(owner, profile, itmo_orgs)
+    return status == "confirmed"
+
+
+def _copy_file_mode(handle, mode: int) -> None:
+    """Preserve template permissions on Unix via fd, with path fallback elsewhere."""
+    if hasattr(os, "fchmod"):
+        os.fchmod(handle.fileno(), mode)
+    else:
+        os.chmod(handle.name, mode)
 
 
 def collect_projects(snapshot: dict, *, itmo_orgs: Collection[str] | None = None) -> tuple[list[Project], int]:
@@ -233,7 +239,7 @@ def collect_projects(snapshot: dict, *, itmo_orgs: Collection[str] | None = None
     _validate(snapshot)
     if itmo_orgs is None:
         itmo_orgs = StaticStore(settings.static_dir).itmo_github_orgs
-    itmo_orgs = {login.casefold() for login in itmo_orgs}
+    itmo_orgs = frozenset(login.casefold() for login in itmo_orgs)
     persons = {row["id"]: row for row in snapshot["persons"]}
     itmo_persons = {pid for pid, row in persons.items() if row.get("is_itmo") is True}
     publications = {row["id"]: row for row in snapshot["publications"]}
@@ -248,28 +254,22 @@ def collect_projects(snapshot: dict, *, itmo_orgs: Collection[str] | None = None
         if row["pid"] in publications:
             repo_papers[row["rid"]].add(row["pid"])
     eligible = {rid for rid, pids in repo_papers.items() if pids & itmo_papers}
-    repo_authors: dict[str, set[str]] = defaultdict(set)
     for row in snapshot["repo_persons"]:
-        if row["per"] in persons:
-            repo_authors[row["rid"]].add(row["per"])
-            if row["per"] in itmo_persons and row.get("role") == "owner":
-                eligible.add(row["rid"])
+        if row["per"] in itmo_persons and row.get("role") == "owner":
+            eligible.add(row["rid"])
     departments = {row["id"] for row in snapshot["departments"]}
     eligible.update(row["rid"] for row in snapshot["repo_depts"] if row["did"] in departments)
 
     groups: dict[str, list[dict]] = defaultdict(list)
     skipped_urls = 0
     for row in snapshot["repositories"]:
-        catalog_owner = (
-            _text(row.get("owner_type")).casefold() == "organization"
-            and _text(row.get("owner")).casefold() in itmo_orgs
-        )
+        org_owner = _is_itmo_org_owner(row, itmo_orgs)
         url = _safe_url(row.get("url"))
         if url is None:
-            skipped_urls += row["id"] in eligible or catalog_owner
+            skipped_urls += row["id"] in eligible or org_owner
             continue
         github = urlsplit(url).hostname.lower() in {"github.com", "www.github.com"}
-        if github and catalog_owner:
+        if github and org_owner:
             eligible.add(row["id"])
         key = normalize_repo_url(url) if github else url
         groups[key].append(row)
@@ -317,17 +317,6 @@ def collect_projects(snapshot: dict, *, itmo_orgs: Collection[str] | None = None
                 description=description,
                 paper_url=_paper_url(paper),
                 paper_type=_text(paper.get("type")).casefold(),
-                authors=tuple(
-                    sorted(
-                        {
-                            author
-                            for row in rows
-                            for pid in repo_authors[row["id"]]
-                            if (author := _author(persons[pid]))
-                        },
-                        key=lambda author: (author.name.casefold(), author.name, author.github_url or ""),
-                    )
-                ),
             )
         )
     return projects, skipped_urls
@@ -357,13 +346,7 @@ def render_overview(projects: list[Project]) -> str:
             elif project.description:
                 line += f" — {_markdown(project.description)}"
             if project.paper_url:
-                label = "препринт" if project.paper_type == "preprint" else "статья"
-                line += f", [{label}]({project.paper_url})"
-            if project.authors:
-                line += "; авторы: " + ", ".join(
-                    f"[{_markdown(author.name)}]({author.github_url})" if author.github_url else _markdown(author.name)
-                    for author in project.authors
-                )
+                line += f", [{_paper_label(project.paper_type)}]({project.paper_url})"
             lines.append(line)
         sections.append("\n".join(lines))
     return "\n\n".join(sections) + "\n"
@@ -416,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             with AtomicWriter(target) as handle:
                 handle.write(result)
                 if mode is not None:
-                    os.fchmod(handle.fileno(), mode)
+                    _copy_file_mode(handle, mode)
         print(f"Snapshot: {cache}; projects: {len(projects)}; skipped invalid URLs: {skipped_urls}", file=sys.stderr)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

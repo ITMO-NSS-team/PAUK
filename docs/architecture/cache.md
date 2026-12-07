@@ -61,7 +61,10 @@ fall back to that flag. Refresh `persons` or `publications` (both include
 `authorship`), or export a full snapshot, to add the field to existing data.
 Author departments and repository owners are relationships (`BELONGS_TO`,
 `OWNED_BY`) in the graph model, not columns, so each gets its own query with
-`OPTIONAL MATCH`.
+`OPTIONAL MATCH`. `repositories` exports the owner's public profile identity
+fields (`owner`, `owner_type`, `owner_name`, `owner_description`,
+`owner_company`) so offline consumers can apply the same ITMO organization
+recognition rules as the pipeline (`itmo_organization_status`).
 
 ## `graph_snapshot.py`
 

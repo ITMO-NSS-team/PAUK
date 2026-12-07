@@ -146,6 +146,25 @@ class LoadDbTest(unittest.TestCase):
         self.assertIn("rel.institution_rors AS institution_rors", driver.queries[0])
         self.assertEqual(result["authorship"], rows)
 
+    def test_repositories_export_owner_profile_identity_fields(self):
+        rows = [
+            {
+                "id": "R1",
+                "owner": "CTLab-ITMO",
+                "owner_type": "Organization",
+                "owner_name": "CTLab",
+                "owner_description": "ITMO University lab",
+                "owner_company": "ITMO",
+            }
+        ]
+        driver = SequentialFakeDriver([rows])
+        result = load_db(driver, {"repositories"})
+        query = driver.queries[0]
+        self.assertIn("gh.name AS owner_name", query)
+        self.assertIn("gh.description AS owner_description", query)
+        self.assertIn("gh.company AS owner_company", query)
+        self.assertEqual(result["repositories"], rows)
+
 
 class LoadDbSubsetTest(unittest.TestCase):
     def test_runs_only_the_requested_queries(self):

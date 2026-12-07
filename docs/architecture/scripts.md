@@ -161,16 +161,20 @@ replaces only the text between them, preserving the rest of the page, its line
 endings and EOF newline. Repeated runs replace the previous list; an unchanged
 page is not rewritten. Malformed input/markers fail before writing. Output uses
 an atomic replacement and cannot overwrite the input snapshot. Template updates
-copy the existing page's permission bits to the temporary file before replacement;
-they do not change a readable `0644` page into a private `0600` file.
+copy the existing page's permission bits to the temporary file before replacement
+(`os.fchmod` on Unix, falling back to `os.chmod` on platforms without it such as
+Windows); they do not change a readable `0644` page into a private `0600` file.
 
 A project qualifies through `IMPLEMENTS` to an ITMO publication, a confirmed
 ITMO `CONTRIBUTED_TO` owner, `DEVELOPED_BY` to an existing catalog department,
-or a GitHub organization owner listed in `data/static/itmo_github_orgs.json`
-(`settings.static_dir` respects `PAUK_DATA_DIR`). The organization criterion
-requires `owner_type=organization`; logins are matched case-insensitively and
-personal accounts with the same login do not qualify. It reuses `StaticStore`;
-a missing catalog adds no organization-based projects.
+or a confirmed ITMO GitHub organization owner (`owner_type=organization` on a
+GitHub URL). Organization recognition reuses `itmo_organization_status` from
+`pauk/pipeline/stages/social_graph.py`: it matches `data/static/itmo_github_orgs.json`
+(`StaticStore`, respecting `PAUK_DATA_DIR`), the organization login, and the
+exported `GitHubProfile` identity fields (`owner_name`, `owner_description`,
+`owner_company`). Personal accounts (`owner_type=user`) and weak signals
+(`possible`, e.g. city only) do not qualify. A missing static catalog does not
+fail and still allows login/profile recognition.
 
 For each publication author, an explicit `AUTHORED.institution_rors` list takes
 precedence over `Person.is_itmo`. It must contain ITMO's ROR; an empty or
@@ -195,30 +199,25 @@ entry title and bibliographic link (DOI first, then an explicitly stored source
 URL, then OpenAlex). If no addressed paper has a title, an untitled addressed
 paper can still supply the link. If no linked paper has an address, the earliest
 titled paper supplies the title without a bibliographic link. Selecting a later
-paper for its link never changes the project's year. The label is «препринт»
-for the selected paper's `type="preprint"`, otherwise «статья». With no paper
-title, the entry uses the repository name and a short existing description.
-No new descriptions or translations are generated.
-
-The optional «авторы» suffix lists names from confirmed `CONTRIBUTED_TO`
-relationships (`repo_persons`), not the paper's authors or an inferred owner.
-Names fall back to a known GitHub login; unnamed and dangling person references
-are omitted. If `Person.github` contains a known login or a direct GitHub profile
-URL, the name links to that profile; otherwise it stays plain text. Arbitrary
-external URLs and malformed logins never become author links. Author entries
-are deduplicated and sorted; different GitHub profiles with the same display
-name remain distinct. Private contacts, affiliations, internal IDs and source
-provenance are never rendered.
+paper for its link never changes the project's year. The link label is mapped
+from the selected paper's `type` (`article`/`conference-paper`/`review`/
+`data-paper`/`software-paper` → «статья», `preprint` → «препринт», `dataset` →
+«датасет», `software` → «ПО», `book` → «книга», `book-chapter` → «глава книги»,
+`dissertation` → «диссертация»), falling back to the neutral «публикация» for
+other or missing types. With no paper title, the entry uses the repository name
+and a short existing description. No new descriptions or translations are
+generated.
 
 The snapshot must contain `persons`, `publications`, `repositories`,
 `authorship`, `repo_pubs`, `repo_persons`, `repo_depts` and `departments`, even if
 some tables are empty. `pub_versions` is optional for older snapshots; when
 present it must be a valid table. The snapshot is private input: do not publish
-it alongside the page. Output contains repository metadata, bibliographic
-fields and the explicitly requested repository-author names, not person records
-or raw source provenance. The starter page is intended for
-`aimclub/open-source-ops` and covers all ITMO fields, not only AIM/AI/ML.
-Publishing the generated page is a separate manual operation.
+it alongside the page. Output contains only public repository metadata and
+bibliographic fields — `Person` records (names, GitHub profiles, contacts,
+affiliations), internal IDs and raw source provenance are never rendered. The
+starter page is intended for `aimclub/open-source-ops` and covers all ITMO
+fields, not only AIM/AI/ML. Publishing the generated page is a separate manual
+operation.
 
 ### Link labelling
 
