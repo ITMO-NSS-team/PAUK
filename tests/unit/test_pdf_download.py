@@ -1571,6 +1571,133 @@ class PdfStageTest(LocalPdfTest):
         self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
         self.assertEqual(self.server.counts["/pdf"], 1)
 
+    def test_cancellation_saves_a_partial_cache_hit_while_the_only_worker_is_busy(self):
+        slow = "https://first.test/slow.pdf"
+        arxiv = "https://arxiv.org/pdf/2601.01234"
+        self.prepared.upsert_models("publications", [
+            Publication(id="W1", title="Downloading", pdf_urls=[slow]),
+            Publication(id="W2", title="Cached primary", arxiv_sources=[ArxivSource(url=arxiv)]),
+        ])
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        cached_pdf = _pdf("cached-primary")
+        cache.save("W2", cached_pdf)
+        worker_started, probe_parsed, release = threading.Event(), threading.Event(), threading.Event()
+        requested = []
+
+        def download(url):
+            requested.append(url)
+            if url == slow:
+                worker_started.set()
+                release.wait(timeout=2)
+                raise CancelledError
+            self.fail(f"unexpected download before cancellation: {url}")
+
+        def extract(data):
+            result = _extract_pdf(data)
+            if data == cached_pdf:
+                self.assertTrue(worker_started.wait(timeout=2))
+                probe_parsed.set()
+            return result
+
+        def progress(*_args):
+            if probe_parsed.is_set():
+                release.set()
+                raise CancelledError
+
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with (self.stub_downloads(stage, download),
+              patch("pauk.pipeline.stages.code_links._extract_pdf", side_effect=extract),
+              self.assertRaises(CancelledError)):
+            stage.run()
+
+        self.assertEqual(requested, [slow])
+        [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/cached-primary"])
+        [pub] = self.prepared.get_models("publications", ["W2"], Publication)
+        self.assertEqual(pub.arxiv_sources[0].state.status, ProcessingStatus.NOT_STARTED)
+        self.assertEqual(list(self.config.pdf_dir.glob(".code-links-*")), [])
+
+        stage = CodeLinksStage(self.prepared, self.raw, config)
+        with self.stub_downloads(stage, lambda url: (_pdf("supplement"), url) if url == arxiv else _pdf()):
+            self.assertEqual(stage.run()["publications"], 2)
+        [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
+        self.assertCountEqual([link.url for link in row.links], [
+            "https://github.com/org/cached-primary", "https://github.com/org/supplement",
+        ])
+
+    def test_parked_partial_cache_hit_uses_an_arxiv_pdf_saved_while_waiting(self):
+        slow = "https://first.test/slow.pdf"
+        arxiv = "https://arxiv.org/pdf/2601.01234"
+        self.prepared.upsert_models("publications", [
+            Publication(id="W1", title="Downloading", pdf_urls=[slow]),
+            Publication(id="W2", title="Cached primary", arxiv_sources=[ArxivSource(url=arxiv)]),
+        ])
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        cache.save("W2", _pdf("cached-primary"))
+        released = threading.Event()
+        requested = []
+
+        def download(url):
+            requested.append(url)
+            self.assertEqual(url, slow)
+            self.assertTrue(released.wait(timeout=2))
+            return _pdf("downloaded")
+
+        def progress(*_args):
+            if not released.is_set() and any(self.config.pdf_dir.glob(".code-links-*/*.json")):
+                cache.save_source(arxiv, _pdf("cached-supplement"))
+                released.set()
+
+        config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 1}))
+        stage = CodeLinksStage(self.prepared, self.raw, config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with self.stub_downloads(stage, download):
+            self.assertEqual(stage.run()["publications"], 2)
+
+        self.assertEqual(requested, [slow])
+        [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
+        self.assertCountEqual([link.url for link in row.links], [
+            "https://github.com/org/cached-primary", "https://github.com/org/cached-supplement",
+        ])
+
+    def test_cancellation_saves_cached_evidence_after_the_first_request_is_deferred(self):
+        first = PublicationSourceRecord(source="openalex", source_id="W1", type="article",
+                                        pdf_urls=["https://first.test/primary.pdf"])
+        second = PublicationSourceRecord(source="openalex", source_id="W2", type="preprint",
+                                         pdf_urls=["https://second.test/alternate.pdf"])
+        self.prepared.upsert_models("publications", [build_publication("W1", [first, second])])
+        cache = PdfStore(self.db, self.config.pdf_dir)
+        cache.save(first.key, _pdf("cached-primary"))
+        cache.save(second.key, b"corrupt PDF")
+        deferred = False
+
+        def download(url):
+            self.assertEqual(url, second.pdf_urls[0])
+            raise RequestDeferred(time.monotonic() + 60, host="second.test")
+
+        def observe_wait(pending, *, timeout, return_when):
+            nonlocal deferred
+            done, waiting = wait(pending, timeout=timeout, return_when=return_when)
+            deferred |= bool(done)
+            return done, waiting
+
+        def progress(*_args):
+            if deferred:
+                raise CancelledError
+
+        stage = CodeLinksStage(self.prepared, self.raw, self.config, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with (self.stub_downloads(stage, download), self.assertRaises(CancelledError),
+              patch("pauk.pipeline.stages.code_links.wait", side_effect=observe_wait)):
+            stage.run()
+
+        [row] = self.prepared.get_models("repo_links", ["W1"], RepoLink)
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/cached-primary"])
+        [pub] = self.prepared.get_models("publications", ["W1"], Publication)
+        self.assertNotIn("code_links", pub.processing)
+
     def test_cancellation_saves_checkpointed_evidence_and_resumes_the_missing_pdf(self):
         self.assert_checkpoint_cancellation(interrupt_during_write=False)
 

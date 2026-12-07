@@ -184,14 +184,15 @@ PDF was read. Recovering one source leaves the others eligible for retry.
 
 The stage checks the cache before scheduling a publication and saves
 fully cached results even when downloads are busy. A publication waiting
-to start is queued by its next request's host and rechecks the cache when
-ready. If a crawler health check is already queued or running, publications
-that only need its result also wait outside the window.
+for its first request is queued by host. If it has no parsed result yet, it
+rechecks the cache when ready. If a crawler health check is already queued or
+running, publications that only need its result wait outside the window.
 The window holds at most twice as many publications as workers, with up to
 half for one host. The scheduler checks admission at each source change.
 Host waits, retries and waits for a shared download release the window slot.
-Parsed results for suspended publications go into temporary files in the PDF
-directory and are restored on resume or cancellation.
+The stage keeps extracted text and links in temporary files while a publication
+waits for its next request, including after a partial cache hit. It reads those
+results when work resumes or when saving progress on cancellation.
 A redirect to another host releases the source slot and queues the next
 request with the same deadline and download cookies.
 Queued redirects are ordered by deadline. Expired attempts use the usual retry

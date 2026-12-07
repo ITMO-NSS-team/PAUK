@@ -1139,7 +1139,8 @@ class CodeLinksStage(EnrichmentStage):
                     park(workflow, task.publication)
                     arxiv_waiters[task.key].append((workflow, task))
                 else:
-                    workflow_hosts[workflow] = task.host
+                    if workflow not in parked:
+                        workflow_hosts[workflow] = task.host
                     ready_arxiv.append((workflow, task, False))
                 return
             if isinstance(task, _PdfRequest) and task.crawler_probe:
@@ -1174,30 +1175,35 @@ class CodeLinksStage(EnrichmentStage):
                 queue_step(workflow, task)
 
         def probe_cache(publication: Publication, *, admit_network: bool) -> None:
-            """Keep a new workflow only when its first actual I/O can start."""
-            probe_results = partial if admit_network else {}
-            workflow = self._pdf_workflow(publication, previous_links.get(publication.id), probe_results)
+            """Keep parsed evidence when the next request cannot start."""
+            workflow = self._pdf_workflow(publication, previous_links.get(publication.id), partial)
             try:
                 task = next(workflow)
             except StopIteration as finished:
-                probe_results.pop(publication.id, None)
+                partial.pop(publication.id, None)
                 completed.append((publication, finished.value))
                 return
             crawler_probe = isinstance(task, _PdfRequest) and task.crawler_probe
-            if crawler_probe and crawler_waiters:
-                waiting_for_crawler.append(publication)
-            elif isinstance(task, _ArxivCacheMiss) and task.key in active_arxiv:
-                waiting_arxiv[task.key].append(publication)
-            elif not admit_network or len(pending) >= workers or not can_admit_host(task.host, monotonic()):
-                waiting_for_network.setdefault(task.host, deque()).append(publication)
-            else:
+            waits_for_crawler = crawler_probe and bool(crawler_waiters)
+            waits_for_arxiv = isinstance(task, _ArxivCacheMiss) and task.key in active_arxiv
+            can_start = (admit_network and len(pending) < workers and not waits_for_crawler
+                         and not waits_for_arxiv and can_admit_host(task.host, monotonic()))
+            if can_start or partial[publication.id][1].parsed_ids:
                 workflows.add(workflow)
-                if not crawler_probe:
+                if not can_start:
+                    park(workflow, publication)
+                elif not crawler_probe:
                     first_requests.add(workflow)
                 queue_step(workflow, task)
                 return
-            # The probe only read the cache, so it can be repeated after admission.
-            probe_results.pop(publication.id, None)
+
+            if waits_for_crawler:
+                waiting_for_crawler.append(publication)
+            elif waits_for_arxiv:
+                waiting_arxiv[task.key].append(publication)
+            else:
+                waiting_for_network.setdefault(task.host, deque()).append(publication)
+            partial.pop(publication.id, None)
             workflow.close()
 
         def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
@@ -1222,7 +1228,8 @@ class CodeLinksStage(EnrichmentStage):
                 if retry.host is not None:
                     host_ready_at[retry.host] = max(retry.ready_at, host_ready_at.get(retry.host, 0))
                     if (first_request and isinstance(task, _PdfRequest) and task.state.deadline is None
-                            and task.state.attempt == 0 and task.state.prepared is None):
+                            and task.state.attempt == 0 and task.state.prepared is None
+                            and not partial[task.publication.id][1].parsed_ids):
                         # The shared limiter can reject the first request before it opens a connection.
                         waiting_for_network.setdefault(retry.host, deque()).append(task.publication)
                         release(task.publication, workflow)
@@ -1254,15 +1261,23 @@ class CodeLinksStage(EnrichmentStage):
         def ready_host(queues: Collection[str], now: float) -> str | None:
             return next((host for host in queues if can_admit_host(host, now)), None)
 
-        def can_check_publication() -> bool:
-            if publications or ready_publications:
-                return True
-            if any(wf not in parked for wf, _, _ in ready_arxiv) or any(wf not in parked for _, wf in ready_crawler):
-                return True
-            return has_workflow_space() and (bool(ready_arxiv or ready_crawler) or (
-                len(pending) < workers
-                and ready_host(waiting_for_network.keys() | ready_network.keys(), monotonic()) is not None
+        def can_resume_arxiv(workflow: _PdfWorkflow, miss: _ArxivCacheMiss, waited: bool, now: float) -> bool:
+            return workflow not in parked or (has_workflow_space() and (
+                waited or (len(pending) < workers and can_admit_host(miss.host, now))
             ))
+
+        def can_check_publication() -> bool:
+            now = monotonic()
+            space = has_workflow_space()
+            if (publications or ready_publications) and (space or not checkpoint_failed):
+                return True
+            if any(can_resume_arxiv(wf, miss, waited, now) for wf, miss, waited in ready_arxiv):
+                return True
+            if any(wf not in parked or space for _, wf in ready_crawler):
+                return True
+            return space and len(pending) < workers and ready_host(
+                waiting_for_network.keys() | ready_network.keys(), now,
+            ) is not None
 
         def take_publication(now: float, *, admit_network: bool) -> Publication | None:
             if ready_publications:
@@ -1331,12 +1346,14 @@ class CodeLinksStage(EnrichmentStage):
                     if key in active_arxiv:
                         park(workflow, miss.publication)
                         arxiv_waiters[key].append((workflow, miss))
-                    elif workflow in parked and not has_workflow_space():
+                    elif not can_resume_arxiv(workflow, miss, waited, monotonic()):
                         ready_arxiv.append((workflow, miss, waited))
                     else:
+                        recheck_cache = waited or workflow in parked
                         restore(workflow)
                         active_arxiv.add(key)
-                        advance(miss.publication, workflow, data=_ArxivLease(waited, lambda key=key: release_arxiv(key)))
+                        advance(miss.publication, workflow,
+                                data=_ArxivLease(recheck_cache, lambda key=key: release_arxiv(key)))
                 now = monotonic()
                 while deferred and deferred[0][0] <= now:
                     _, _, workflow, task = heappop(deferred)
@@ -1346,9 +1363,9 @@ class CodeLinksStage(EnrichmentStage):
                     return
                 if submitted:
                     continue
-                if checked == workers:
-                    return
                 admit_network = has_workflow_space()
+                if checked == workers or (checkpoint_failed and not admit_network):
+                    return
                 publication = take_publication(now, admit_network=admit_network)
                 if publication is None:
                     return
@@ -1375,8 +1392,9 @@ class CodeLinksStage(EnrichmentStage):
                         if not pending:
                             if not starting_work:
                                 now = monotonic()
-                                wakeups = [host_ready_at[host] for host in
-                                           remaining.keys() | waiting_for_network.keys() | ready_network.keys()
+                                waiting_hosts = remaining.keys() | waiting_for_network.keys() | ready_network.keys()
+                                waiting_hosts.update(miss.host for _, miss, _ in ready_arxiv)
+                                wakeups = [host_ready_at[host] for host in waiting_hosts
                                            if host_ready_at.get(host, 0) > now]
                                 wakeups.extend(queue[0][0] for queue in ready_network.values() if queue[0][0] > now)
                                 if deferred:
