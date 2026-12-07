@@ -18,8 +18,8 @@ FIELD_GROUPS = {
     "repositories": (("id",), ("name",), ("url",)),
     "publications": (("id",), ("title",)),
     "persons": (("id",), ("name_raw", "name_ru", "name_en", "surname_ru", "surname_en")),
-    "departments": (("id",), ("name_ru", "name_en")),
-    "organizations": (("id",), ("name_ru", "name_en")),
+    "departments": (("id",), ("name_en",)),
+    "organizations": (("id",), ("name_en",)),
     "github_profiles": (("id",), ("login",)),
     "link_candidates": (("id",), ("url",)),
 }
@@ -32,9 +32,9 @@ def _text(value: Any) -> bool:
 def audit_snapshot(snapshot: dict[str, Any], *, complete_properties: bool = False) -> dict[str, Any]:
     """Report missing identity/display values without inventing replacements.
 
-    Alternative name fields form one requirement: a missing translation is
-    not a missing identity. Optional descriptions, emails and metrics are
-    intentionally excluded. A projected graph cannot establish whether an
+    Person name alternatives form one requirement. Departments and organizations
+    require name_en independently of any translation. Descriptions, emails and
+    metrics are intentionally excluded. A projected graph cannot establish whether an
     unexported field is missing in Neo4j.
     """
     findings = []

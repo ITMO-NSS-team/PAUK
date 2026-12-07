@@ -27,9 +27,45 @@ class FieldAuditTest(unittest.TestCase):
             "repositories": [{"id": "R1", "name": "repo", "url": "https://github.com/org/repo",
                               "stars_num": 0, "description": None}],
             "persons": [{"id": "P1", "name_raw": "Иван Петров", "name_en": None, "email": None}],
-            "departments": [{"id": "D1", "name_ru": "Факультет", "name_en": ""}],
+            "departments": [{"id": "D1", "name_en": "Faculty", "name_ru": None}],
+            "organizations": [{"id": "O1", "name_en": "University"}],
         })
         self.assertEqual(report["findings"], [])
+
+    def test_required_english_name_is_not_replaced_by_russian_name(self):
+        cases = (
+            ({}, "missing", "not_exported"),
+            ({"name_en": None}, "empty", "empty"),
+            ({"name_en": ""}, "empty", "empty"),
+            ({"name_en": " \t\n"}, "empty", "empty"),
+            ({"name_en": True}, "invalid_type", "invalid_type"),
+            ({"name_en": 123}, "invalid_type", "invalid_type"),
+            ({"name_en": ["University"]}, "invalid_type", "invalid_type"),
+        )
+        for table in ("departments", "organizations"):
+            for fields, full_status, projected_status in cases:
+                for complete in (False, True):
+                    with self.subTest(table=table, fields=fields, complete=complete):
+                        snapshot = {table: [{"id": "N1", "name_ru": "Название", **fields}]}
+                        before = copy.deepcopy(snapshot)
+                        report = audit_snapshot(snapshot, complete_properties=complete)
+                        self.assertEqual(len(report["findings"]), 1)
+                        finding = report["findings"][0]
+                        self.assertEqual(finding["fields"], ["name_en"])
+                        self.assertEqual(finding["status"], full_status if complete else projected_status)
+                        self.assertEqual(finding["observed"], fields)
+                        self.assertEqual(snapshot, before)
+                        self.assertEqual(report["writes"], 0)
+
+    def test_valid_english_name_needs_no_russian_translation_in_full_dump(self):
+        for table in ("departments", "organizations"):
+            for fields in ({}, {"name_ru": None}, {"name_ru": ""}):
+                with self.subTest(table=table, fields=fields):
+                    report = audit_snapshot(
+                        {table: [{"id": "N1", "name_en": "University", **fields}]},
+                        complete_properties=True,
+                    )
+                    self.assertEqual(report["findings"], [])
 
     def test_invalid_types_are_distinct_from_empty_strings(self):
         report = audit_snapshot({"publications": [{"id": "W1", "title": 0}]})

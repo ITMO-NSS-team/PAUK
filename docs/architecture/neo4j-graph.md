@@ -21,9 +21,11 @@ description of all nodes and relationships:
 for missing IDs, repository names/URLs, publication titles and usable node
 names. It emits JSON with row IDs and observed values, without database
 connections or writes. `Untitled` publication titles are reported as
-placeholders. Optional descriptions, emails and missing translations are
-not treated as missing identities. `display_findings` separately identifies
-people with no usable GUI name fields: `name_raw` alone is not rendered.
+placeholders. Departments and organizations require a nonempty string
+`name_en`, even when `name_ru` is filled. Optional descriptions, emails and
+other missing translations are not treated as missing identities.
+`display_findings` separately identifies people with no usable GUI name
+fields: `name_raw` alone is not rendered.
 The frontend falls back to the available language when a translated label
 is absent; it uses the already prepared private or masked public labels.
 
