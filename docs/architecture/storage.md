@@ -98,11 +98,11 @@ keyed by `publication_id`.
   Enrichment stages use it after an external request completes. Passing a
   subset to `write_models` would retract the group's claim on everything not
   in the subset, which is why `upsert_models` exists.
-- **`modify_model`**: rereads one existing row, applies a callback and saves it
-  only if its `_version` still matches. A conflict retries from the fresh row;
-  deletion or repeated conflicts raise `PreparedWriteConflict`. It keeps other
-  groups' claims and adds the current one. GitHub handoffs use it for both former
-  and new owners, preserving unrelated concurrent enrichment.
+- **`modify_model`**: applies a callback to the current row and retries if its
+  version changes. A `create` seed allows the callback to insert a new row.
+  Both `get_models` and `modify_model` look up records by `_id`. Pass
+  `in_group=True` to restrict reads and updates to the group's current members.
+  An optional confirmation can reject the edit and revert its written version.
 
 ### Versioning: `_version` and `revisions`
 
@@ -284,27 +284,19 @@ repair and validated closure are separate from this queue.
 
 ## PDFs: on disk, Mongo holds only a pointer (`pdf.py::PdfStore`)
 
-`pauk/pipeline/stages/code_links.py` reads and writes PDFs through
-`PdfStore(db, pdf_dir)` (`Settings.pdf_dir`, default `data/pdf/`) uses durable
-source identities, not per-group folders. Source keys and URL identities use
-`<sha256(identity)>.pdf`; legacy `W….pdf` files remain readable without renaming.
-Mongo `pdfs` holds a pointer per identity with `record_key`, `filename` and
-`fetched_at`, never PDF bytes. Lookup reads those pointers, resolves publication
-source metadata and also accepts legacy `sources/<sha256(identity)>.pdf`
-caches, including files without pointers.
+`PdfStore(db, pdf_dir)` stores PDF bytes on disk and pointers in MongoDB.
+A stage download uses `<record-key hash>-<content digest>.pdf`. The stage
+atomically writes the file, checks its inputs again and updates the pointer
+conditionally. Readers verify the input fingerprint and digest. Files stay
+on disk when a pointer changes or a concurrent write wins.
 
-Existence still requires a real file, not merely a Mongo pointer. Filename
-pointers must be basenames, and resolved paths, including symlinks, must stay
-inside the configured PDF directory. `cache_identity()` identifies the resolved
-physical file so aliases do not cause duplicate parsing. Source-specific
-fallback downloads retain their actual identity rather than replacing another
-source's bytes.
-
-New files are written atomically (`atomic_write_bytes`), and only after the
-write succeeds is the pointer upserted. A crash may therefore leave a readable
-file without a pointer, but does not announce an unwritten file. `read()` reads
-bytes without retaining an open handle; `_extract_pdf()` consumes those bytes,
-not a path.
+`PdfStore.exists(record_key)` resolves the stored filename before checking
+the disk, keeping resolved paths (including symlinks) bounded inside `pdf_dir`.
+Legacy pointers, OpenAlex `W….pdf` files, publication source-record aliases, and
+URL-keyed `sources/<sha256(identity)>.pdf` caches remain readable.
+`cache_identity()` identifies the resolved physical file so aliases do not
+cause duplicate parsing. `PdfStore.read()` closes the file before returning the
+bytes to the parser.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 
