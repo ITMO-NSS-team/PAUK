@@ -2,7 +2,8 @@ import type Graph from "graphology";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import type { GraphData } from "../src/contracts/graph";
 import type { AppState, Store } from "../src/core/state";
-import { FILTER_CONFIG } from "../src/core/config";
+import { FILTER_CONFIG, MAP_CONFIG } from "../src/core/config";
+import { darkTheme } from "../src/core/themes/dark";
 import { t } from "../src/core/i18n";
 import {
   loadSampleAuthorDetails,
@@ -41,9 +42,13 @@ class FakeEmitter {
 class FakeSigma extends FakeEmitter {
   readonly settings = new Map<string, unknown>();
   readonly refresh = vi.fn();
+  private cameraState = { x: 0.5, y: 0.5, ratio: 1 };
   readonly camera = Object.assign(new FakeEmitter(), {
-    getState: () => ({ x: 0.5, y: 0.5, ratio: 1 }),
-    animate: vi.fn(),
+    getState: () => ({ ...this.cameraState }),
+    animate: vi.fn((target: Partial<{ x: number; y: number; ratio: number }>) => {
+      this.cameraState = { ...this.cameraState, ...target };
+      this.camera.emit("updated", { ...this.cameraState });
+    }),
   });
 
   constructor(
@@ -346,6 +351,26 @@ function panelRow(label: string): string | undefined {
   );
 }
 
+function expectSelectedEdgeVisible(s: string, t: string): void {
+  const edgeKey = renderer().graph.edge(s, t) ?? renderer().graph.edge(t, s);
+  expect(edgeKey).toBeDefined();
+  expect(renderer().camera.getState().ratio).toBeLessThanOrEqual(
+    store().get().filters.edgeZoomThreshold,
+  );
+  const edgeReducer = renderer().settings.get("edgeReducer") as (
+    key: string,
+    data: Record<string, unknown>,
+  ) => Record<string, unknown>;
+  const styled = edgeReducer(edgeKey as string, {
+    size: MAP_CONFIG.edge.width,
+    color: darkTheme.map.edge,
+    hidden: false,
+  });
+  expect(styled.hidden).not.toBe(true);
+  expect(styled.color).toBe(darkTheme.map.edgeSelected);
+  expect(styled.size).toBe(MAP_CONFIG.edge.widthSelected);
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
 });
@@ -373,11 +398,13 @@ describe("entrypoint URL hydration", () => {
       expect(panelRow("Weight")).toBe(weight === 0 ? undefined : "4");
       expect(panelRow("From")).toBe(target);
       expect(panelRow("To")).toBe("P1");
-      expect(renderer().camera.animate).not.toHaveBeenCalled();
+      expect(renderer().camera.animate).toHaveBeenCalledTimes(1);
+      expectSelectedEdgeVisible("P1", target);
       const canonical = `?tab=pubs&sel=edge&s=P1&t=${target}`;
       expect(location.search).toBe(canonical);
       await first.loadDetails();
       expectApp(3, selection);
+      expectSelectedEdgeVisible("P1", target);
       expect(location.search).toBe(canonical);
       expect(first.replace).toHaveBeenCalledTimes(1);
 
@@ -386,6 +413,8 @@ describe("entrypoint URL hydration", () => {
       await refreshed.render();
       expectApp(3, selection);
       expect(renderer().graph.getEdgeAttribute("P1", target, "weight")).toBe(weight);
+      expect(renderer().camera.animate).toHaveBeenCalledTimes(1);
+      expectSelectedEdgeVisible("P1", target);
       expect(location.search).toBe(canonical);
       await refreshed.loadDetails();
       expect(location.search).toBe(canonical);

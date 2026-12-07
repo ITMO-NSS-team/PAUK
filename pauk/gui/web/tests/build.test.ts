@@ -1104,7 +1104,7 @@ describe("mountReactiveGraph", () => {
     );
   });
 
-  it("selecting an edge does not move the camera, an edge has no single point to fly to", async () => {
+  it("selecting an edge does not move the camera when already zoomed inside edgeZoomThreshold", async () => {
     const data = await loadSampleGraphData();
     const graph = new Graph();
     graph.addNode("A1", { x: 0, y: 0 });
@@ -1117,6 +1117,33 @@ describe("mountReactiveGraph", () => {
     store.set({ selection: { kind: "edge", s: "A1", t: "A2", w: 1 } });
 
     expect(cameraAnimate).not.toHaveBeenCalled();
+  });
+
+  it("selecting an edge while zoomed out above edgeZoomThreshold flies the camera so the edge is visible", async () => {
+    const data = await loadSampleGraphData();
+    const graph = new Graph();
+    graph.addNode("A1", { x: 0.1, y: 0.2 });
+    graph.addNode("A2", { x: 0.14, y: 0.26 });
+    const edgeKey = graph.addEdge("A1", "A2", { weight: 1 });
+    const store = new Store<AppState>(
+      initialState({ filters: { ...NO_FILTER, edgeZoomThreshold: 0.25 } }),
+    );
+    const { renderer, cameraAnimate, getReducer, fireCameraUpdated } = fakeRenderer(graph);
+
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    store.set({ selection: { kind: "edge", s: "A1", t: "A2", w: 1 } });
+
+    expect(cameraAnimate).toHaveBeenCalledTimes(1);
+    const target = cameraAnimate.mock.calls[0]?.[0] as { x: number; y: number; ratio: number };
+    expect(target.x).toBeCloseTo(0.12 + FRAMED_COORD_OFFSET);
+    expect(target.y).toBeCloseTo(0.23 + FRAMED_COORD_OFFSET);
+    expect(target.ratio).toBeLessThanOrEqual(0.25);
+
+    fireCameraUpdated(target.ratio);
+    const edgeReducer = getReducer("edgeReducer");
+    const styled = edgeReducer(edgeKey, EDGE_BASE) as { hidden?: boolean; color?: string };
+    expect(styled.hidden).not.toBe(true);
+    expect(styled.color).toBe(darkTheme.map.edgeSelected);
   });
 
   it("an edge selection survives a graph rebuild (lang change) regardless of the s/t order, graph.hasEdge() is direction-sensitive, the selected edge is not", async () => {

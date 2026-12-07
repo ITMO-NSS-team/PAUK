@@ -397,10 +397,28 @@ function selectionExistsIn(graph: Graph, selection: Selection): boolean {
 /**
  * Reads coordinates from `getNodeDisplayData`, not graph attributes: the
  * camera lives in Sigma's normalized space, raw layout coordinates send it
- * off screen. Edges do not move the camera.
+ * off screen. Clicking an already visible edge leaves the camera alone, but
+ * restoring an edge while zoomed out moves and zooms inside `edgeZoomThreshold`.
  */
-function flyToSelection(renderer: Sigma, selection: Selection): void {
-  if (selection === null || selection.kind === "edge" || selection.kind === "grant") return;
+function flyToSelection(renderer: Sigma, selection: Selection, edgeZoomThreshold: number): void {
+  if (selection === null || selection.kind === "grant") return;
+
+  if (selection.kind === "edge") {
+    if (renderer.getCamera().getState().ratio <= edgeZoomThreshold) return;
+    const sData = renderer.getNodeDisplayData(selection.s);
+    const tData = renderer.getNodeDisplayData(selection.t);
+    const fallback = sData ?? tData;
+    if (!fallback) return;
+    const x = sData && tData ? (sData.x + tData.x) / 2 : fallback.x;
+    const y = sData && tData ? (sData.y + tData.y) / 2 : fallback.y;
+    const span = sData && tData ? Math.max(Math.abs(sData.x - tData.x), Math.abs(sData.y - tData.y)) : 0;
+    const ratio = Math.min(edgeZoomThreshold, Math.max(MAP_CONFIG.camera.focusRatio, span * 1.4));
+    renderer.getCamera().animate(
+      { x, y, ratio },
+      { duration: MAP_CONFIG.camera.focusDuration, easing: "quadraticInOut" },
+    );
+    return;
+  }
 
   const key = selection.kind === "node" ? selection.key : deptNodeKey(selection.id);
   const nodeData = renderer.getNodeDisplayData(key);
@@ -471,7 +489,7 @@ export function mountReactiveGraph(
 
     if (state.selection !== prevSelection) {
       renderer.refresh();
-      flyToSelection(renderer, state.selection);
+      flyToSelection(renderer, state.selection, state.filters.edgeZoomThreshold);
     }
   });
 

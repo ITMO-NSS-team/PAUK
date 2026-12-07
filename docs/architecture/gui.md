@@ -186,8 +186,10 @@ ordinary state notifications; incoming values update checked/value labels
 without discarding an unrelated pending slider edit. Rebuild/unmount cancels
 old debounces. Hidden-author reveal reacts to node-selection/navigation changes,
 not explicit filter toggles, so the first checkbox click can hide the selected
-author and the existing graph logic clears that selection. Edge reveal behavior
-is unchanged.
+author and the existing graph logic clears that selection. Restoring an edge
+while zoomed out beyond `edgeZoomThreshold` focuses the camera inside that
+threshold so the selected edge is visible on the map; clicking an already
+visible edge leaves the camera in place.
 
 There are three tabs (Authors, Publications, Repositories) plus a global
 search across all kinds. There is no database health tab on the site: the
