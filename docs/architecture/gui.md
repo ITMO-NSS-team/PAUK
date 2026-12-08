@@ -173,15 +173,16 @@ loading) then `map` (graph population, department regions) then `features`
   search field selects the first result and Escape closes the search.
 - Selection opens a detail card. Longer lists and abstracts expand in place,
   with **Show less** below the expanded content. The toolbar back button
-  restores the previous tab's selection, filters and camera after a tab jump.
+  restores the previous tab's selection, filters, camera and expanded
+  neighborhoods after a tab jump.
 
 ### Graph display
 
 - **Keep branches** accumulates the neighborhoods of nodes on the same
   explored branch. Selecting a node outside the accumulated neighborhood
   starts a new branch. **Connected only** hides nodes outside the active
-  neighborhoods. Clearing the node selection, switching tabs or returning to
-  the menu turns off **Connected only**.
+  neighborhoods. Clearing the node selection or opening a new tab view turns
+  it off. Back and Forward restore it with the saved tab view.
 - **Show isolated authors** includes authors with at most one publication,
   no counted coauthors and no repository links. External coauthors count
   when **Show external authors** is enabled.

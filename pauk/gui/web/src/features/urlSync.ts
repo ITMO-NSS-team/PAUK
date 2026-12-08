@@ -4,6 +4,7 @@ import type { CameraState } from "sigma/types";
 import { t } from "../core/i18n";
 import { TAB_LABEL_KEYS } from "./tabs";
 import type { AppState, Store, TabId } from "../core/state";
+import type { BranchView } from "../map/build";
 
 /**
  * Two-way sync of `{screen, tab, selection}` with the address bar. Only a
@@ -19,9 +20,16 @@ export function mountUrlSync(
       animate(state: CameraState, options: { duration: number }): Promise<void>;
     };
     button: HTMLElement;
+    captureBranches?(): BranchView;
+    restoreBranches?(view: BranchView): void;
   },
 ): () => void {
-  const views = new Map<string, { filters: AppState["filters"]; camera: CameraState }>();
+  const views = new Map<string, {
+    filters: AppState["filters"];
+    camera: CameraState;
+    expandSelection: AppState["expandSelection"];
+    branches?: BranchView;
+  }>();
   const session = performance.timeOrigin;
   let sequence = 0;
   const newEntry = () => `${session}/${sequence++}`;
@@ -32,7 +40,12 @@ export function mountUrlSync(
 
   function remember(): void {
     if (navigation && prev.screen === "app") {
-      views.set(entry, { filters: prev.filters, camera: navigation.camera.getState() });
+      views.set(entry, {
+        filters: prev.filters,
+        camera: navigation.camera.getState(),
+        expandSelection: prev.expandSelection,
+        branches: navigation.captureBranches?.(),
+      });
     }
   }
 
@@ -52,8 +65,9 @@ export function mountUrlSync(
     try {
       store.set({
         ...parseUrlState(location.search, data),
-        ...(view && { filters: view.filters }),
+        ...(view && { filters: view.filters, expandSelection: view.expandSelection }),
       });
+      if (view?.branches) navigation?.restoreBranches?.(view.branches);
       // Supersede the selection's automatic camera animation after the graph rebuild.
       if (view) void navigation?.camera.animate(view.camera, { duration: 1 });
     } finally {

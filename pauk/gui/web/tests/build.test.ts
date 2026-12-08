@@ -6,6 +6,7 @@ import { MAP_CONFIG, NO_DEPT_COLOR } from "../src/core/config";
 import { darkTheme } from "../src/core/themes/dark";
 import { indexDetailsByKey } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
+import { mountUrlSync } from "../src/features/urlSync";
 import { loadSampleGraphData, loadSamplePubDetails } from "./fixtures";
 import {
   deptNodeKey,
@@ -670,7 +671,7 @@ describe("applyGraphStyling (via mountReactiveGraph) selection/hover and neighbo
     expect(nodeReducer("A1", NODE_BASE)).toEqual(NODE_BASE);
   });
 
-  it("the selection stays the focus when hovering ANOTHER node, AND hover highlights ITS neighbours at the same time, both focus sources work independently", async () => {
+  it("hover highlights unrelated nodes without showing their labels during a node selection", async () => {
     const data = await loadSampleGraphData();
     const graph = new Graph();
     graph.addNode("A1", { x: 0, y: 0 });
@@ -702,7 +703,7 @@ describe("applyGraphStyling (via mountReactiveGraph) selection/hover and neighbo
       forceLabel: true,
     });
     expect(edgeReducer(edgeA1A2, EDGE_BASE)).toMatchObject({ color: EDGE_BASE.color });
-    expect(nodeReducer("A4", NODE_BASE)).toMatchObject({ label: NODE_BASE.label });
+    expect(nodeReducer("A4", NODE_BASE)).toMatchObject({ label: "", color: NODE_BASE.color });
     const a3 = nodeReducer("A3", NODE_BASE);
     expect(a3).toMatchObject({ label: "" });
     expect(a3).toMatchObject({ color: NODE_BASE.color, size: NODE_BASE.size });
@@ -1060,13 +1061,75 @@ describe("background publication details", () => {
     const graph = new Graph();
     populateGraph(graph, data, "ru", 3, NO_FILTER, details);
     const { renderer } = fakeRenderer(graph);
-    const unmount = mountReactiveGraph(renderer, store, data, details);
+    const graphView = mountReactiveGraph(renderer, store, data, details);
     const detail = (await loadSamplePubDetails())[0];
     if (!detail) throw new Error("missing publication fixture");
     expect(graph.getNodeAttribute(detail.key, "label")).toBe(detail.key);
     details.set(detail.key, { ...detail, label: "Loaded title" });
     store.notify();
     expect(graph.getNodeAttribute(detail.key, "label")).toBe("Loaded title");
-    unmount();
+    graphView.unmount();
+  });
+});
+
+describe("branch history", () => {
+  it("restores expanded roots and Connected only when returning to authors", async () => {
+    const data = dataWithNoDept();
+    const [first, second] = data.authors;
+    if (!first || !second) throw new Error("missing authors");
+    data.authors.push({ ...second, key: "A3" }, { ...second, key: "A4" });
+    data.coauth_edges = [{ s: "A1", t: "A2", w: 1 }, { s: "A1", t: "A3", w: 1 }];
+    const store = new Store<AppState>(initialState({ expandSelection: true }));
+    const graph = new Graph();
+    populateGraph(graph, data, "ru", 1, NO_FILTER, NO_PUB_DETAILS);
+    const { renderer, getReducer } = fakeRenderer(graph);
+    const controls = document.createElement("div");
+    const hideButton = document.createElement("button");
+    const count = document.createElement("span");
+    hideButton.id = "hide-unrelated";
+    count.id = "expand-count";
+    controls.append(hideButton, count);
+    document.body.append(controls);
+    const back = document.createElement("button");
+    const unmountSync = mountUrlSync(store, data, {
+      camera: renderer.getCamera(),
+      button: back,
+      captureBranches: () => graphView.captureBranches(),
+      restoreBranches: (view) => graphView.restoreBranches(view),
+    });
+    const graphView = mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    function pop(action: () => void): Promise<void> {
+      return new Promise((resolve) => {
+        window.addEventListener("popstate", () => resolve(), { once: true });
+        action();
+      });
+    }
+
+    try {
+      store.set({ selection: { kind: "node", key: first.key } });
+      store.set({ selection: { kind: "node", key: second.key } });
+      hideButton.click();
+      expect(count.textContent).toBe("Раскрыто: 2");
+      store.set({ tab: 2, selection: null });
+      store.set({ expandSelection: false });
+
+      await pop(() => back.click());
+      expect(store.get().selection).toEqual({ kind: "node", key: second.key });
+      expect(store.get().expandSelection).toBe(true);
+      expect(count.textContent).toBe("Раскрыто: 2");
+      expect(hideButton.getAttribute("aria-pressed")).toBe("true");
+      const reduceNode = getReducer("nodeReducer");
+      expect(reduceNode("A3", NODE_BASE)).toMatchObject({ hidden: false });
+      expect(reduceNode("A4", NODE_BASE)).toMatchObject({ hidden: true });
+
+      await pop(() => history.forward());
+      expect(store.get().tab).toBe(2);
+      expect(store.get().expandSelection).toBe(false);
+      expect(hideButton.getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      graphView.unmount();
+      unmountSync();
+      controls.remove();
+    }
   });
 });

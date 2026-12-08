@@ -1,4 +1,4 @@
-"""Unit tests for export.py: cypher_dict, retry logic, load_db's table contract.
+"""Unit tests for snapshot export, retry logic and the table contract.
 
 Stub driver only, so these catch shape/logic regressions, not whether a query
 is valid against the real graph model.

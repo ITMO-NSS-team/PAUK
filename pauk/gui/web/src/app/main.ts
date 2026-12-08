@@ -173,11 +173,16 @@ function renderApp(data: GraphData): void {
       drawNodeLabels(context, selected.concat(hovered, forced, candidates), renderer.getSettings());
   });
 
-  // Before mountReactiveGraph, which drops a selection missing from the graph.
-  mountUrlSync(store, data, { camera: renderer.getCamera(), button: requireElement("map-back") });
+  // Capture the current view before the graph resets it on a tab change.
+  mountUrlSync(store, data, {
+    camera: renderer.getCamera(),
+    button: requireElement("map-back"),
+    captureBranches: () => graphView.captureBranches(),
+    restoreBranches: (view) => graphView.restoreBranches(view),
+  });
   mountHiddenAuthorReveal(store, data);
   const proximitySize = mountNodeProximity(renderer, store);
-  mountReactiveGraph(renderer, store, data, pubDetailsByKey, proximitySize);
+  const graphView = mountReactiveGraph(renderer, store, data, pubDetailsByKey, proximitySize);
   let mapTheme = initial.theme;
   store.subscribe((state) => {
     if (state.theme === mapTheme) return;

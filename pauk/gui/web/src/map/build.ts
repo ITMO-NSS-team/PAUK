@@ -333,7 +333,7 @@ function applyGraphStyling(
       }
     }
 
-    if (selKey !== null && !isSelected && !isNeighborOfSelection && !isHoveredNode) res.label = "";
+    if (selKey !== null && !isSelected && !isNeighborOfSelection) res.label = "";
     return res;
   });
 
@@ -433,13 +433,18 @@ function flyToSelection(renderer: Sigma, selection: Selection): void {
   });
 }
 
+export interface BranchView {
+  roots: string[];
+  hideUnrelated: boolean;
+}
+
 export function mountReactiveGraph(
   renderer: Sigma,
   store: Store<AppState>,
   data: GraphData,
   pubDetails: PubDetailsByKey,
   proximitySize: (key: string) => number | undefined = () => undefined,
-): () => void {
+) {
   const graph = renderer.getGraph();
   const roots = new Set<string>();
   const neighborhood = new Set<string>();
@@ -611,11 +616,24 @@ export function mountReactiveGraph(
     if (selectionChanged) flyToSelection(renderer, state.selection);
   });
 
-  return () => {
-    hideButton?.removeEventListener("click", toggleVisibility);
-    renderer.off("enterNode", onEnterNode);
-    renderer.off("leaveNode", onLeaveNode);
-    camera.off("updated", onCameraUpdated);
-    unsubscribe();
+  return {
+    captureBranches(): BranchView {
+      return { roots: [...roots], hideUnrelated };
+    },
+    restoreBranches(view: BranchView): void {
+      roots.clear();
+      for (const key of view.roots) roots.add(key);
+      hideUnrelated = view.hideUnrelated;
+      syncExpansion(true);
+      syncVisibility(store.get());
+      renderer.refresh();
+    },
+    unmount(): void {
+      hideButton?.removeEventListener("click", toggleVisibility);
+      renderer.off("enterNode", onEnterNode);
+      renderer.off("leaveNode", onLeaveNode);
+      camera.off("updated", onCameraUpdated);
+      unsubscribe();
+    },
   };
 }
