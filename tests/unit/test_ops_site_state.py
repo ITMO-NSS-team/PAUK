@@ -181,11 +181,11 @@ class SiteStateTest(unittest.TestCase):
         self.engine.execute("start-archive", {"id": "new", "port": 8523})
 
         with self.assertRaisesRegex(ValueError, "Укажите порт"):
-            self.engine.execute("stop-archive", {"id": "new"})
+            self.engine.execute("stop-archive", {"id": "new", "port": 8522})
         with self.assertRaisesRegex(ValueError, "больше нет выбранного релиза"):
-            self.engine.execute("stop-archive", {"id": "old", "port": 8523})
+            self.engine.execute("stop-archive", {"id": "old", "archive_port": 8523})
 
-        self.engine.execute("stop-archive", {"id": "new", "port": 8523})
+        self.engine.execute("stop-archive", {"id": "new", "archive_port": 8523})
         self.assertEqual(self.observe_site()["archiveSlots"], [{"port": 8522, "releaseId": "new"}])
         self.assertEqual((self.engine.config.site / "archive-8522/index.html").read_text(), "new")
         self.assertFalse((self.engine.config.site / "archive-8523").exists())

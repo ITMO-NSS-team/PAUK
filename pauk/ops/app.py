@@ -147,13 +147,16 @@ def build(config=None, db=None, ops_config: Config | None = None):
         if any(row["state"] in ("running", "queued") for row in store.operations()):
             raise HTTPException(409, "Дождитесь завершения текущей операции")
         title, kind = ACTIONS[body.action]
+        args = body.model_dump(exclude={"action", "confirmation"})
+        if body.action == "stop-archive":
+            args["archive_port"] = args.pop("port")
         try:
             return store.enqueue(
                 dict(
                     action=body.action,
                     title=title,
                     kind=kind,
-                    args=body.model_dump(exclude={"action", "confirmation"}),
+                    args=args,
                 ),
                 "anonymous",
             )

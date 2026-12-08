@@ -482,6 +482,20 @@ class OperationsApiTest(OperationsFixture, unittest.TestCase):
         self.assertEqual(self.store.get("archive-8522"), "saved")
         self.assertIsNone(self.store.get("archive-8523"))
 
+    def test_legacy_queued_stop_resolves_the_only_archive_instead_of_the_default_port(self):
+        self.release("saved")
+        engine = self.app.state.ops
+        with patch.object(engine, "http_check"):
+            engine.execute("start-archive", {"id": "saved", "port": 8523})
+        self.store.enqueue(
+            dict(action="stop-archive", title="Stop archive", kind="Site", args={"id": "saved", "port": 8522}),
+            "anonymous",
+        )
+
+        self.assertTrue(engine.run_once())
+        self.assertEqual(self.store.operations()[0]["state"], "done")
+        self.assertIsNone(self.store.get("archive-8523"))
+
     def test_state_and_settings_remain_available_without_mongo(self):
         database = MagicMock()
         database.client.admin.command.side_effect = ConnectionError("Mongo is down")

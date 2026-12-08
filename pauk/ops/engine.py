@@ -774,7 +774,8 @@ class Engine:
                 raise ValueError("Порт уже занят")
             self.switch_slot(f"archive-{port}", f"archive-{port}", item, port)
         elif action == "stop-archive":
-            port = args.get("port")
+            # Legacy queued commands stored a default port even when none was selected.
+            port = args.get("archive_port")
             if port is None:
                 ports = [port for port in ARCHIVE_PORTS if self.store.get(f"archive-{port}") == item]
                 if len(ports) != 1:
