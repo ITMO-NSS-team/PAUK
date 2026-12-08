@@ -82,7 +82,7 @@ NODE_LIST_FIELDS = {
 NODE_LIST_FIELDS["Publication"]["code_url"] = str
 
 
-_TEMPORAL_ADAPTERS = {date: TypeAdapter(date), datetime: TypeAdapter(datetime)}
+_DATETIME_ADAPTER = TypeAdapter(datetime)
 
 
 def _scalar_fields(model) -> dict[str, tuple[object, bool]]:
@@ -280,14 +280,14 @@ def _code_url_text(value: object) -> str | None:
 
 def _temporal_value(name: str, value: object, kind: type) -> str:
     """Validate ISO text without changing its representation in the graph."""
-    # Strict JSON datetime validation also accepts Unix timestamps as strings.
-    if isinstance(value, str) and (kind is date or value[10:11] in ("T", "t", " ")):
-        try:
-            _TEMPORAL_ADAPTERS[kind].validate_json(json.dumps(value), strict=True)
-        except ValidationError:
-            pass
-        else:
-            return value
+    if isinstance(value, str):
+        with suppress(ValueError):
+            if kind is date and date.fromisoformat(value).isoformat() == value:
+                return value
+            # Strict JSON datetime validation also accepts Unix timestamps as strings.
+            if kind is datetime and value[10:11] in ("T", "t", " "):
+                _DATETIME_ADAPTER.validate_json(json.dumps(value), strict=True)
+                return value
     expected = "дату (ГГГГ-ММ-ДД)" if kind is date else "дату и время в формате ISO 8601"
     raise MutationError(f"{name}: укажите {expected}")
 

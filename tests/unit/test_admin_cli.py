@@ -144,6 +144,15 @@ class RunTest(unittest.TestCase):
         self.assertEqual(db[COLLECTION].find_one()["fields"],
                          {"membership_status": "unknown", "enriched_at": "2026-12-08T10:00:00Z"})
 
+    def test_node_edits_reject_a_quoted_timestamp_for_a_date(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", last_updated="2026-12-08")
+        with self.assertRaisesRegex(SystemExit, "last_updated"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", 'last_updated="0"'),
+                          self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["last_updated"], "2026-12-08")
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)

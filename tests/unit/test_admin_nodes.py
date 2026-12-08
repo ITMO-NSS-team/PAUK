@@ -1670,7 +1670,7 @@ class FieldTypeTest(unittest.TestCase):
         self.assertEqual(self.db[COLLECTION].find_one()["fields"], {"name": "PAUK 2"})
 
     def test_dates_are_checked_and_saved_as_iso_text(self):
-        for value in ("42", "2026-02-31"):
+        for value in ("0", "86400", "1765152000", "42", "2026-02-31"):
             with self.subTest(value=value):
                 response = self.submit(last_updated=value)
                 self.assertEqual(response.status_code, 400)
