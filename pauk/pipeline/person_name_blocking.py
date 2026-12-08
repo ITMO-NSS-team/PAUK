@@ -291,6 +291,7 @@ def candidate_person_pairs(
     people: list[Person],
     in_scope: set[str] | None,
     staff_ids: dict[str, str] | None = None,
+    trusted_orcids: dict[str, str | None] | None = None,
 ) -> Iterator[tuple[Person, Person]]:
     """Index surname + given initial, retaining unresolved and exact-ID paths.
 
@@ -298,6 +299,7 @@ def candidate_person_pairs(
     Genuinely indistinguishable homonyms still require quadratic comparisons;
     imposing a hard cap on those would sacrifice candidate recall.
     """
+    trusted_orcids = trusted_orcids or {}
     by_id = {person.id: person for person in people}
     people = [by_id[identifier] for identifier in sorted(by_id)]
     forms = person_name_forms(people)
@@ -329,8 +331,8 @@ def candidate_person_pairs(
             yield by_id[pair[0]], by_id[pair[1]]
 
     for person in people:
-        if person.orcid:
-            orcid = person.orcid.strip().rstrip("/").rsplit("/", 1)[-1]
+        if reference := trusted_orcids.get(person.id, person.orcid):
+            orcid = reference.strip().rstrip("/").rsplit("/", 1)[-1]
             if orcid:
                 exact[("orcid", orcid)].add(person.id)
         if staff_id := (staff_ids or {}).get(person.id):
