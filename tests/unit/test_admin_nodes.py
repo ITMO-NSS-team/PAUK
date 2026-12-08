@@ -1669,6 +1669,38 @@ class FieldTypeTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes["Repository", "R1"]["has_readme"], "unknown")
         self.assertEqual(self.db[COLLECTION].find_one()["fields"], {"name": "PAUK 2"})
 
+    def test_dates_are_checked_and_saved_as_iso_text(self):
+        for value in ("42", "2026-02-31"):
+            with self.subTest(value=value):
+                response = self.submit(last_updated=value)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("last_updated", response.json()["detail"])
+        self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+        self.assertEqual(self.submit(last_updated="2026-12-08").status_code, 303)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["last_updated"], "2026-12-08")
+        self.assertEqual(self.db[COLLECTION].find_one()["fields"]["last_updated"], "2026-12-08")
+        self.assertEqual(self.submit(last_updated="").status_code, 303)
+        self.assertIsNone(self.graph.nodes["Repository", "R1"]["last_updated"])
+
+    def test_a_new_person_validates_membership_and_timestamp_before_writing(self):
+        form = RenderedForms(self.client.get("/nodes/Person/new").text).with_button("Создать")
+        data = {**form["fields"], "id": "A9", "name_en": "New", "membership_status": "supported",
+                "enriched_at": "2026-12-08T10:00:00Z"}
+        for name, value in (("membership_status", "true"), ("membership_status", "unlisted"),
+                            ("enriched_at", "1234567890"), ("enriched_at", "2026-12-08")):
+            with self.subTest(name=name, value=value):
+                response = self.client.post(form["action"], data={**data, name: value})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(name, response.json()["detail"])
+        self.assertNotIn(("Person", "A9"), self.graph.nodes)
+        self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+        self.assertEqual(self.client.post(form["action"], data=data).status_code, 303)
+        fields = self.db[COLLECTION].find_one()["fields"]
+        for name in ("membership_status", "enriched_at"):
+            self.assertEqual(self.graph.nodes["Person", "A9"][name], data[name])
+            self.assertEqual(fields[name], data[name])
+
     def test_a_new_node_parses_model_fields_before_writing(self):
         form = RenderedForms(self.client.get("/nodes/Repository/new").text).with_button("Создать")
         data = {**form["fields"], "id": "R9", "name": "2024", "stars_num": "7", "has_readme": "true"}

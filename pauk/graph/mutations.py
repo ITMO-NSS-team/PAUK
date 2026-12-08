@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import suppress
+from datetime import date, datetime
 from types import NoneType
-from typing import get_args, get_origin
+from typing import Literal, get_args, get_origin
 
-from pydantic import AnyHttpUrl, ValidationError
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from pauk.models import Department, GitHubProfile, LinkCandidate, Organization, Person, Publication, Repository
 
@@ -81,7 +82,10 @@ NODE_LIST_FIELDS = {
 NODE_LIST_FIELDS["Publication"]["code_url"] = str
 
 
-def _scalar_fields(model) -> dict[str, tuple[type, bool]]:
+_TEMPORAL_ADAPTERS = {date: TypeAdapter(date), datetime: TypeAdapter(datetime)}
+
+
+def _scalar_fields(model) -> dict[str, tuple[object, bool]]:
     """Get scalar types and nullability from the editable model fields."""
     fields = {}
     for name in NODE_FIELDS[model.__name__] - NODE_LIST_FIELDS[model.__name__].keys():
@@ -90,7 +94,9 @@ def _scalar_fields(model) -> dict[str, tuple[type, bool]]:
         nullable = NoneType in options
         if nullable and len(options) == 2:
             annotation = next(kind for kind in options if kind is not NoneType)
-        if annotation in (str, bool, int):
+        if annotation in (str, bool, int, date, datetime) or (
+            get_origin(annotation) is Literal and all(isinstance(value, str) for value in get_args(annotation))
+        ):
             fields[name] = annotation, nullable
     return fields
 
@@ -272,7 +278,21 @@ def _code_url_text(value: object) -> str | None:
     return json.dumps(urls, ensure_ascii=False)
 
 
-def _scalar_value(name: str, value: object, kind: type, nullable: bool, *, from_text: bool) -> object:
+def _temporal_value(name: str, value: object, kind: type) -> str:
+    """Validate ISO text without changing its representation in the graph."""
+    # Strict JSON datetime validation also accepts Unix timestamps as strings.
+    if isinstance(value, str) and (kind is date or value[10:11] in ("T", "t", " ")):
+        try:
+            _TEMPORAL_ADAPTERS[kind].validate_json(json.dumps(value), strict=True)
+        except ValidationError:
+            pass
+        else:
+            return value
+    expected = "дату (ГГГГ-ММ-ДД)" if kind is date else "дату и время в формате ISO 8601"
+    raise MutationError(f"{name}: укажите {expected}")
+
+
+def _scalar_value(name: str, value: object, kind: object, nullable: bool, *, from_text: bool) -> object:
     """Parse form text and enforce model types before data reaches the graph."""
     if from_text and isinstance(value, str):
         value = value.strip()
@@ -291,6 +311,13 @@ def _scalar_value(name: str, value: object, kind: type, nullable: bool, *, from_
         if nullable:
             return None
         raise MutationError(f"{name}: поле нельзя очистить")
+    if kind is date or kind is datetime:
+        return _temporal_value(name, value, kind)
+    if get_origin(kind) is Literal:
+        choices = get_args(kind)
+        if value not in choices:
+            raise MutationError(f"{name}: укажите одно из значений: {', '.join(choices)}")
+        return value
     if type(value) is kind:
         if kind is int and not -(2**63) <= value < 2**63:
             raise MutationError(f"{name}: целое число вне диапазона Neo4j")

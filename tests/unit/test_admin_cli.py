@@ -130,6 +130,20 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes["Repository", "R1"]["stars_num"], 5)
         self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
 
+    def test_node_edits_validate_dates_and_membership(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        for name, value in (("membership_status", "true"), ("enriched_at", '"42"')):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, name):
+                admin_cli.run(parse("node", "set", "Person", "A1", "--set", f"{name}={value}"),
+                              self.config, db)
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
+        admin_cli.run(parse("node", "set", "Person", "A1",
+                            "--set", "membership_status=unknown",
+                            "--set", "enriched_at=2026-12-08T10:00:00Z"), self.config, db)
+        self.assertEqual(db[COLLECTION].find_one()["fields"],
+                         {"membership_status": "unknown", "enriched_at": "2026-12-08T10:00:00Z"})
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)
