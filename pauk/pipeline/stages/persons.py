@@ -11,6 +11,7 @@ from typing import Self
 
 from pauk.models import Affiliation, Person, Publication
 from pauk.models.identity import verified_orcid
+from pauk.models.person import distinct_github_logins
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.membership import (
     apply_membership,
@@ -86,15 +87,11 @@ def _github_login(url: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _orcid_profiles(record: dict) -> dict[str, str]:
-    """Profiles the author linked from their own ORCID record.
-
-    Only the first of each kind is taken: a second GitHub link is another
-    account of theirs, and choosing between them is guesswork the person
-    did not ask for.
-    """
+def _orcid_profiles(record: dict) -> tuple[dict[str, str], list[str]]:
+    """Keep all GitHub logins and the first link for the other profile fields."""
     person = record.get("person") or {}
     found: dict[str, str] = {}
+    github_accounts = []
     for entry in (person.get("researcher-urls") or {}).get("researcher-url", []) or []:
         url = ((entry.get("url") or {}).get("value") or "").strip()
         if not url:
@@ -102,12 +99,15 @@ def _orcid_profiles(record: dict) -> dict[str, str]:
         lowered = url.lower()
         for host, field in PROFILE_HOSTS:
             if host in lowered:
-                found.setdefault(field, url)
+                if field == "github":
+                    github_accounts.append(_github_login(url))
+                else:
+                    found.setdefault(field, url)
                 break
         else:
             if not any(host in lowered for host in NOT_A_HOMEPAGE):
                 found.setdefault("homepage", url)
-    return found
+    return found, distinct_github_logins(*github_accounts)
 
 
 def _orcid_other_names(record: dict) -> set[str]:
@@ -225,6 +225,7 @@ class _OrcidProfile:
     emails: list[str]
     names: set[str]
     profiles: dict[str, str]
+    github_accounts: list[str]
     affiliations: list[Affiliation] | None
 
     @classmethod
@@ -237,7 +238,8 @@ class _OrcidProfile:
             raise ValueError("Invalid ORCID person section")
         emails = ((person or {}).get("emails") or {}).get("email") or []
         stated = [item["email"].strip().lower() for item in emails if item.get("email")]
-        return cls(stated, _orcid_other_names(payload), _orcid_profiles(payload), _orcid_affiliations(payload))
+        profiles, github_accounts = _orcid_profiles(payload)
+        return cls(stated, _orcid_other_names(payload), profiles, github_accounts, _orcid_affiliations(payload))
 
     def apply(self, person: Person, key: str, observed_at: datetime | None) -> None:
         person.emails = sorted(set(person.emails) | set(self.emails))
@@ -245,12 +247,22 @@ class _OrcidProfile:
             person.email = self.emails[0]
         person.other_names = sorted(self.names | {name.strip() for name in person.other_names if name.strip()})
         for field, url in self.profiles.items():
-            value = _github_login(url) if field == "github" else url
-            if value and not getattr(person, field):
-                setattr(person, field, value)
-            if (field == "github" and value and person.github_match
-                    and person.github and value.casefold() == person.github.casefold()):
-                person.github_match.github = None
+            if not getattr(person, field):
+                setattr(person, field, url)
+        if self.github_accounts:
+            person.github = person.github or self.github_accounts[0]
+            person.github_accounts = distinct_github_logins(
+                person.github, *person.github_accounts, *self.github_accounts
+            )
+            if person.github_match:
+                claimed = {login.casefold() for login in self.github_accounts}
+                if person.github.casefold() in claimed:
+                    person.github_match.github = None
+                    if "github" in person.github_match.cleared_fields:
+                        person.github_match.cleared_fields.remove("github")
+                person.github_match.github_accounts = [
+                    login for login in person.github_match.github_accounts if login.casefold() not in claimed
+                ]
         if self.affiliations is not None:
             refresh_orcid_membership(person, self.affiliations, orcid_source_owner(person, key), key, observed_at=observed_at)
 

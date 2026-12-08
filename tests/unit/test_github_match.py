@@ -251,6 +251,21 @@ class GitHubMatchStageTest(unittest.TestCase):
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
 
+    def test_the_personal_profile_is_primary_even_if_the_project_login_sorts_first(self):
+        project = repository("cicling2018-dhdata", "dh-dataset")
+        personal = repository("gwohlgen", "thai_word_similarity")
+        address = "author@example.edu"
+        _, people = self.run_stage(
+            [person("A1", "Gerhard Wohlgenannt", email=address)],
+            [profile("cicling2018-dhdata", emails=[address], repos=[project.url]),
+             profile("gwohlgen", name="Gerhard Wohlgenannt", emails=[address], repos=[personal.url])],
+            [project, personal],
+        )
+        author = people["A1"]
+        self.assertEqual(author.github, "gwohlgen")
+        self.assertEqual(author.github_accounts, ["gwohlgen", "cicling2018-dhdata"])
+        self.assertEqual({value.repository_id for value in author.contributed_to}, {project.id, personal.id})
+
     def test_a_shared_email_matches_without_anything_else(self):
         result, people = self.run_stage(
             [person("A1", "Ivan Petrov", email="ivan@itmo.ru")],
@@ -562,6 +577,20 @@ class GitHubReviewTest(unittest.TestCase):
         result, people = self.run_stage(*self.unsure())
         self.assertEqual(result["github_matched"], 1)
         self.assertEqual(people["A1"].github, "XieN-N")
+
+    def test_confirming_a_second_account_and_refusing_the_first_are_independent(self):
+        people, profiles = self.unsure()
+        profiles.append(profile("other", name="Stanislav Shtuka"))
+        self.run_stage(people, profiles)
+        review.record_verdict(self.db, review.GITHUB, ["A1", "XieN-N"], review.SAME)
+        self.rerun_stage()
+        review.record_verdict(self.db, review.GITHUB, ["A1", "other"], review.SAME)
+        _, people = self.rerun_stage()
+        self.assertEqual(people["A1"].github_accounts, ["other", "XieN-N"])
+
+        review.record_verdict(self.db, review.GITHUB, ["A1", "XieN-N"], review.DIFFERENT)
+        _, people = self.rerun_stage()
+        self.assertEqual(people["A1"].github_accounts, ["other"])
 
     def test_rejecting_it_keeps_the_account_off(self):
         self.run_stage(*self.unsure())

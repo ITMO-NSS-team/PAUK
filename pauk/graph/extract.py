@@ -10,6 +10,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from pauk.models.person import distinct_github_logins
 from pauk.pipeline.membership import ITMO_ROR_ID, normalize_ror, source_observed_at
 
 # Row fields holding nested maps: Neo4j has no nested-map property type, so
@@ -207,7 +208,7 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "second_name_en",
             "surname_en",
             "degree",
-            "github",
+            "github", "github_accounts",
             "google_scholar",
             "thesis",
             "scopus_id",
@@ -277,7 +278,7 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "second_name_en",
             "surname_en",
             "degree",
-            "github",
+            "github", "github_accounts",
             "google_scholar",
             "scopus_id",
             "researcher_id",
@@ -440,6 +441,13 @@ def person_spec(row: dict) -> NodeSpec:
     return NODE_REGISTRY["itmo_person" if row.get("is_itmo") else "external_person"]
 
 
+def person_github_accounts(row: dict) -> list[str]:
+    """Include older published logins and matches saved before the list existed."""
+    matches = (row.get("github_match") or {}).get("matches") or []
+    return distinct_github_logins(row.get("github"), *(row.get("github_accounts") or []),
+                                  *(match.get("login") for match in matches))
+
+
 def extract_node(row: dict, spec: NodeSpec) -> tuple[str, tuple[str, dict]]:
     """Extract a single node from a prepared-JSONL row.
 
@@ -453,6 +461,12 @@ def extract_node(row: dict, spec: NodeSpec) -> tuple[str, tuple[str, dict]]:
     """
     node_id = row[spec.id_field]
     props = {k: row[k] for k in spec.prop_fields if row.get(k) is not None}
+    if spec.labels == "Person":
+        accounts = person_github_accounts(row)
+        if accounts or (row.get("github_match") or {}).get("withdrawn_logins"):
+            props["github_accounts"] = accounts
+        else:
+            props.pop("github_accounts", None)
     if spec.labels == "Person" and "authored" in row:
         props["membership_source_coverage"] = _membership_source_coverage(row)
     for key in JSON_TEXT_FIELDS:

@@ -188,6 +188,16 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         # compare accounts on.
         self.assertEqual(result.github, "adeptvin1")
 
+    def test_orcid_keeps_all_valid_accounts_without_case_duplicates(self):
+        result = self.run_orcid(self.orcid_urls(
+            "https://github.com/org/project",
+            "https://github.com/Main",
+            "https://github.com/main",
+            "https://github.com/secondary?tab=repositories",
+        ))
+        self.assertEqual(result.github, "Main")
+        self.assertEqual(result.github_accounts, ["Main", "secondary"])
+
     def test_later_orcid_confirmation_survives_removing_the_match(self):
         person = Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1")
         apply_matches(person, [GitHubMatchResult(login="coder42", email="account@lab.test")])
@@ -198,6 +208,7 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         retract_matches(result)
 
         self.assertEqual(result.github, "coder42")
+        self.assertEqual(result.github_accounts, ["coder42"])
         self.assertEqual(result.email, "account@lab.test")
 
     def test_a_link_pasted_from_the_address_bar_still_names_the_account(self):

@@ -18,6 +18,7 @@ from typing import NamedTuple
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH
 from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Repository
+from pauk.models.person import distinct_github_logins
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches, withdraw_matches
 from pauk.pipeline.normalize import _merge_person
@@ -425,6 +426,7 @@ class GitHubMatchStage(EnrichmentStage):
         profiles = list(self.prepared.read_models("github_profiles", GitHubProfile))
         known_logins = {profile.login for profile in profiles} | {
             person.github for person in people if person.github
+        } | {login for person in people for login in person.github_accounts
         } | {match.login for person in people if person.github_match for match in person.github_match.matches} | {
             login for person in people if person.github_match for login in person.github_match.withdrawn_logins}
         answers = review.github_decisions(self.prepared.db)
@@ -432,6 +434,7 @@ class GitHubMatchStage(EnrichmentStage):
                         for member in members - known_logins}
         owners = self.prepared.db["persons"].distinct("id", {"$or": [
             {"github": {"$in": list(known_logins)}},
+            {"github_accounts": {"$in": list(known_logins)}},
             {"github_match.matches.login": {"$in": list(known_logins)}},
             {"github_match.withdrawn_logins": {"$in": list(known_logins)}},
         ]}) if known_logins else []
@@ -458,8 +461,8 @@ class GitHubMatchStage(EnrichmentStage):
             retract_matches(person)
         source_owners: dict[str, set[str]] = defaultdict(set)
         for person in independent:
-            if person.github:
-                source_owners[person.github].add(aliases.get(person.id, person.id))
+            for login in distinct_github_logins(person.github, *person.github_accounts):
+                source_owners[login.casefold()].add(aliases.get(person.id, person.id))
         matching_people: dict[str, Person] = {}
         for person in sorted(independent, key=lambda person: (person.id in aliases, person.id)):
             canonical = aliases.get(person.id, person.id)
@@ -496,7 +499,7 @@ class GitHubMatchStage(EnrichmentStage):
                 "signals": fit.signals,
                 "evidence": fit.evidence,
                 "decision": fit.decision,
-                "confidence": ("high" if fit.author_id in source_owners[login]
+                "confidence": ("high" if fit.author_id in source_owners[login.casefold()]
                                else confidence(fit.signals, fit.evidence.get("in_bridge", False))),
                 "repos": sorted(accounts[login]["repos"]),
             }
@@ -506,7 +509,7 @@ class GitHubMatchStage(EnrichmentStage):
         evaluated: set[str] = set()
         # Sorted: two runs over the same data must reach the same decisions.
         for login in sorted(accounts):
-            claims = {person_id: review.SAME for person_id in source_owners[login]}
+            claims = {person_id: review.SAME for person_id in source_owners[login.casefold()]}
             claims.update(verdicts.get(login, {}))
             unavailable = sorted(person_id for person_id, verdict in claims.items()
                                  if verdict == review.SAME and person_id not in authors)
@@ -562,8 +565,15 @@ class GitHubMatchStage(EnrichmentStage):
                     continue
                 role = "owner" if repository.owner_login == row["login"] else "contributor"
                 contributions.append(Contribution(repository_id=repository.id, role=role))
+            account = accounts[row["login"]]
+            profile_name = _norm_name(account["profile"]["name"])
+            name_matches = any(
+                len(trusted.split()) >= 2 and name_similarity(profile_name, trusted) == 1
+                for trusted in authors[person.id]["trusted"]
+            )
             results[person.id].append(GitHubMatchResult(
-                login=row["login"], email=pick_email(accounts[row["login"]]["emails"]),
+                login=row["login"], email=pick_email(account["emails"]),
+                profile_name_matches=name_matches, repository_count=len(account["repos"]),
                 contributed_to=contributions,
             ))
 
@@ -582,11 +592,13 @@ class GitHubMatchStage(EnrichmentStage):
                          or verdicts.get(login, {}).get(subject) == review.DIFFERENT}
             pending = set(person.github_match.withdrawn_logins) & action_logins if person.github_match else set()
             tracked = person.github_match.matches if person.github_match else ()
-            if (person.github not in withdrawn and not pending
+            known = {login.casefold() for login in distinct_github_logins(person.github, *person.github_accounts)}
+            removed = {login for login in withdrawn if login.casefold() in known}
+            if (not removed and not pending
                     and not any(match.login in withdrawn | invalidated for match in tracked)):
                 continue
-            affected = pending | (withdrawn & ({person.github} | {match.login for match in tracked})) | {
-                match.login for match in tracked if match.login in invalidated}
+            affected = pending | removed | {match.login for match in tracked
+                                            if match.login in withdrawn | invalidated}
 
             def remove_accounts(current: Person, withdrawn=withdrawn) -> None:
                 changed = withdraw_matches(current, withdrawn)

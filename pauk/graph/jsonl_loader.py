@@ -10,11 +10,12 @@ from collections import defaultdict
 from collections.abc import Callable
 
 from pauk.aliases import flatten_merges
+from pauk.models.person import distinct_github_logins
 from pauk.urls import normalize_repo_url
 
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, chunked
-from .extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
+from .extract import NODE_REGISTRY, extract_node, extract_relationships, person_github_accounts, person_spec
 
 __all__ = ["extract_repo_links", "load_prepared_rows", "normalize_repo_url"]
 
@@ -85,6 +86,11 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
                     props[field] = min(values, key=lambda value: value[0])[1]
                 elif any(field in (row.get("github_match") or {}).get("cleared_fields", ()) for row in sources):
                     props[field] = None
+            accounts = distinct_github_logins(
+                props.get("github"), *(login for row in sources for login in person_github_accounts(row))
+            )
+            if accounts or any((row.get("github_match") or {}).get("withdrawn_logins") for row in sources):
+                props["github_accounts"] = accounts
             if props:
                 patches.append((canonical, props))
         current = {}

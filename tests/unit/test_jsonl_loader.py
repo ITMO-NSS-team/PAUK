@@ -9,7 +9,7 @@ from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import Contribution, GitHubMatchResult, Person, Publication
-from pauk.pipeline.github_matches import apply_matches, retract_matches
+from pauk.pipeline.github_matches import apply_matches, retract_matches, withdraw_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from pauk.urls import deduplicate_repo_urls
@@ -87,6 +87,21 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         retract_matches(self.author)
         apply_matches(self.author, [])
 
+    def test_older_matches_publish_all_logins_before_the_next_match_run(self):
+        row = self.author.model_dump(mode="json", by_alias=True)
+        row.pop("github_accounts")
+        row["github_match"]["matches"].append({"login": "second"})
+        load_prepared_rows(self.graph, {"persons.jsonl": [row]})
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["coder42", "second"])
+
+    def test_withdrawing_one_account_keeps_other_accounts_in_the_graph(self):
+        apply_matches(self.author, [*retract_matches(self.author), GitHubMatchResult(login="second")])
+        load_prepared_rows(self.graph, self.rows())
+        withdraw_matches(self.author, {"coder42"})
+        load_prepared_rows(self.graph, self.rows())
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "second")
+
     def test_withdrawal_reaches_a_person_folded_only_on_the_graph(self):
         load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "homepage": "https://lab.test"}))
         merge_nodes(self.graph, "Person", "A1", "A3")
@@ -95,6 +110,7 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         for _ in range(2):
             load_prepared_rows(self.graph, self.rows())
             self.assertIsNone(self.graph.nodes["Person", "A3"].get("github"))
+            self.assertEqual(self.graph.nodes["Person", "A3"].get("github_accounts"), [])
             self.assertIsNone(self.graph.nodes["Person", "A3"].get("email"))
             self.assertEqual(self.graph.nodes["Person", "A3"]["homepage"], "https://lab.test")
             self.assertNotIn(("Person", "CONTRIBUTED_TO", "Repository", "A3", "R1"), self.graph.relationships)

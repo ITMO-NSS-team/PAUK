@@ -106,6 +106,11 @@ is created only to a repository present in the prepared `repositories`
 collection: the social graph walks uncited repositories too but does not
 store them, and a relationship cannot point at a missing node.
 
+`Person.github` is the primary login. `Person.github_accounts` stores the
+ordered logins as a list of strings. Both fields are editable through the admin
+panel. The first login in a manually edited list becomes the primary one.
+The snapshot exports both fields and the private site links the full list.
+
 `Person.email` and `Person.emails` are published to the graph. Profile fields
 `login`, `name`, `html_url`, `description`, `location`, `company` and `type`
 are published from `GitHubProfile`. Matcher evidence `GitHubProfile.emails`,

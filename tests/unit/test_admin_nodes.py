@@ -1393,6 +1393,21 @@ class FieldNormalizationTest(unittest.TestCase):
         self.assertNotIn(("Publication", "W9"), self.graph.nodes)
         self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
 
+    def test_editing_github_accounts_updates_the_primary_and_survives_publish(self):
+        self.graph.add("Person", "A1", github="project", github_accounts=["project", "personal", "other"])
+        response = self.submit("/nodes/Person/A1", github_accounts='["personal","other","PERSONAL"]')
+        self.assertEqual(response.status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        decision = self.db[COLLECTION].find_one({"target_id": "A1"})
+        expected = {"github": "personal", "github_accounts": ["personal", "other"]}
+        self.assertEqual(decision["fields"], expected)
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
+        node.update(github="project", github_accounts=["project", "personal", "other"])
+        apply_overrides(self.graph, self.db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"
         response = self.submit(code_url=url)

@@ -146,11 +146,15 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
             continue
         raw = str(form[name])
         if name in NODE_LIST_FIELDS[label]:
+            if name == "github_accounts" and current is None and not raw.strip():
+                continue
             if current is not None:
                 previous = current.get(name)
                 displayed = (str(templates.env.call_filter("tojson", previous))
                              if isinstance(previous, (list, dict)) else "" if previous is None else str(previous))
                 if raw == displayed:
+                    if name == "github_accounts":
+                        continue
                     try:
                         normalize_fields(label, {name: previous})
                     except MutationError:
@@ -168,6 +172,8 @@ def _field_hints(label: str) -> dict[str, str]:
              for name, item_type in NODE_LIST_FIELDS[label].items()}
     if "code_url" in hints:
         hints["code_url"] = "Одна ссылка или JSON-список ссылок."
+    if "github_accounts" in hints:
+        hints["github_accounts"] = "Один логин или JSON-список логинов. Первый логин считается основным."
     return hints
 
 

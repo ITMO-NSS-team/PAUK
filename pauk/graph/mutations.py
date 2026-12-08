@@ -14,6 +14,7 @@ from typing import get_args, get_origin
 from pydantic import AnyHttpUrl, ValidationError
 
 from pauk.models import Department, GitHubProfile, LinkCandidate, Organization, Person, Publication, Repository
+from pauk.models.person import distinct_github_logins
 
 from .client import Neo4jClient
 from .extract import JSON_TEXT_FIELDS, NODE_REGISTRY
@@ -263,6 +264,10 @@ def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False) ->
             fields[name] = _code_url_text(fields[name])
         elif name in NODE_LIST_FIELDS[label]:
             fields[name] = _list_value(name, fields[name], NODE_LIST_FIELDS[label][name])
+    if label == "Person" and "github_accounts" in fields:
+        accounts = distinct_github_logins(*(fields["github_accounts"] or []))
+        fields["github_accounts"] = accounts
+        fields["github"] = accounts[0] if accounts else None
     return as_stored(fields)
 
 

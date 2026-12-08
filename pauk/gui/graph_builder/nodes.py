@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+from pauk.models.person import distinct_github_logins
+
 from .authorship import Authorship
 from .departments import DepartmentAssignment, DepartmentTable
 from .grants import add_grant_keys
@@ -207,6 +209,7 @@ class AuthorNodeBuilder:
                     "name_variants": author_variants(row, label_ru, label_en),
                     "degree": row.get("degree") or "",
                     "github": row.get("github") or "",
+                    "github_accounts": distinct_github_logins(row.get("github"), *(row.get("github_accounts") or [])),
                     "orcid": row.get("orcid") or "",
                     "google_scholar": row.get("google_scholar") or "",
                     "email": row.get("email") or "",
