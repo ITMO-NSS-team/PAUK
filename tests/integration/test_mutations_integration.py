@@ -122,6 +122,68 @@ class DeleteAgainstRealGraphTest(unittest.TestCase):
         self.assertIsNone(_client.fetch_node_properties("Person", "nobody"))
 
 
+class MentionEvidenceMutationIntegrationTest(unittest.TestCase):
+    SURVIVOR_URL = "https://github.com/example/canonical"
+    WITHDRAWN = {"pdf_id": ["withdrawn"], "page_number": [1], "context": ["old context"]}
+    FIRST = {
+        "pdf_id": ["active-first"], "page_number": [7], "context": ["first context"],
+        "reference_label": ["[4]"],
+    }
+    SECOND = {
+        "pdf_id": ["active-first", "active-second"], "page_number": [7, 7],
+        "context": ["first context", "second context"],
+        "context_source": ["", "bibliography"], "reference_label": ["[4]", ""],
+    }
+
+    def setUp(self) -> None:
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("canonical", {"url": self.SURVIVOR_URL})])
+        _client.upsert_relationships_batch(
+            "Publication", "Repository", "MENTIONS_LINK", [("W1", "canonical", self.WITHDRAWN)],
+        )
+
+    def assert_surviving_evidence(self) -> None:
+        self.assertEqual(_client.revoke_mention_pdfs_batch([{
+            "publication_id": "W1", "pdf_ids": ["withdrawn"], "repository_keys": [], "candidate_ids": [],
+        }]), 1)
+        with _client.driver.session() as session:
+            rows = session.run("""
+                MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->(target)
+                RETURN target.id AS target, properties(r) AS evidence
+            """).data()
+        self.assertEqual([row["target"] for row in rows], ["canonical"])
+        props = rows[0]["evidence"]
+        self.assertCountEqual(list(zip(
+            props["pdf_id"], props["page_number"], props["context"],
+            props["context_source"], props["reference_label"], strict=True,
+        )), [
+            ("active-first", 7, "first context", "", "[4]"),
+            ("active-second", 7, "second context", "bibliography", ""),
+        ])
+
+    def test_incoming_repository_fold_combines_occurrences_from_multiple_aliases(self) -> None:
+        _client.upsert_nodes_batch("Repository", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        self.assertEqual(_client.merge_repository_nodes_batch([("first", "canonical"), ("second", "canonical")]), 2)
+
+        self.assert_surviving_evidence()
+
+    def test_candidate_promotion_combines_occurrences_from_multiple_targets(self) -> None:
+        _client.upsert_nodes_batch("LinkCandidate", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        _client.promote_link_candidates_batch([("first", self.SURVIVOR_URL), ("second", self.SURVIVOR_URL)])
+
+        self.assert_surviving_evidence()
+
+
 class GitHubMatchPublicationIntegrationTest(unittest.TestCase):
     def setUp(self):
         with _client.driver.session() as session:

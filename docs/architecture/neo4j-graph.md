@@ -246,6 +246,11 @@ error from the driver.
 all outgoing and incoming relationships from the duplicate to the canonical
 node (an existing relationship of the canonical node wins; the duplicate's
 properties only fill gaps: `SET new += properties(old); SET new += keep`).
+When two `MENTIONS_LINK` edges converge, the graph keeps the distinct
+occurrences from both edges. Each occurrence keeps its PDF ID, page, context,
+source and reference label together. Withdrawing one version's PDF therefore
+leaves the evidence from other versions on the surviving edge.
+
 Node fields go through Python logic in `_merge_duplicate_properties` (lists
 are unioned preserving order, booleans OR-ed, JSON lists unpacked, unioned and
 repacked), then the duplicate is `DETACH DELETE`d. Node properties cannot be

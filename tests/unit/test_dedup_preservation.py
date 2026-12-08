@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import mongomock
 
 from pauk.aliases import flatten_merges
-from pauk.graph.client import Neo4jClient
+from pauk.graph.client import Neo4jClient, _merge_mention_occurrences
 from pauk.graph.dedup import dedup_graph_persons
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.models import Affiliation, Authorship, Person
@@ -161,6 +161,33 @@ class PersonPreservationTest(unittest.TestCase):
         self.assertEqual(base.homepage, "https://example.org")
         self.assertEqual((base.biography, base.works_count), ("Keep this", 0))
         self.assertEqual([a.is_corresponding for a in base.authored], [True, False])
+
+
+class MentionPreservationTest(unittest.TestCase):
+    def test_merge_keeps_distinct_tuples_and_pads_optional_and_short_columns(self):
+        primary = {"pdf_id": ["A"], "page_number": [1], "context": ["same", "unknown"]}
+        secondary = {"pdf_id": ["B", "B"], "page_number": [1, 1], "context": ["same", "same"],
+                     "context_source": ["reference", "citation"], "reference_label": ["12", "12"]}
+        expected = {"pdf_id": ["A", "", "B", "B"], "page_number": [1, 0, 1, 1],
+                    "context": ["same", "unknown", "same", "same"],
+                    "context_source": ["", "", "reference", "citation"], "reference_label": ["", "", "12", "12"]}
+        self.assertEqual(_merge_mention_occurrences([primary, secondary]), expected)
+        self.assertEqual(_merge_mention_occurrences([expected, secondary, primary]), expected)
+
+    def test_malformed_legacy_evidence_survives_without_inferring_a_pdf_identity(self):
+        primary = {"pdf_id": ["A"], "context": ["current"], "llm_reason": "current verdict"}
+        old = {"pdf_id": "unverified", "context": "legacy", "llm_reason": "old verdict"}
+        self.assertEqual(_merge_mention_occurrences([primary, old]),
+                         {"pdf_id": ["A", ""], "context": ["current", "legacy"]})
+
+    def test_scalar_reference_label_does_not_discard_pdf_ids_or_attach_to_a_quote(self):
+        primary = {"pdf_id": ["A"], "page_number": [1], "context": ["first"], "reference_label": ["12"]}
+        mixed = {"pdf_id": ["B", "C"], "page_number": [2, 8], "context": ["second", "third"],
+                 "reference_label": "9"}
+        self.assertEqual(_merge_mention_occurrences([primary, mixed]), {
+            "pdf_id": ["A", "B", "C"], "page_number": [1, 2, 8], "context": ["first", "second", "third"],
+            "reference_label": ["12", "", ""],
+        })
 
 
 class CorrespondingPreservationTest(unittest.TestCase):

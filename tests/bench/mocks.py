@@ -13,6 +13,7 @@ from pauk.aliases import flatten_merges
 from pauk.graph.client import (
     MEMBERSHIP_FIELDS,
     _merge_duplicate_properties,
+    _merge_mention_occurrences,
     _person_membership_update,
     _preserve_merged_person_lists,
 )
@@ -400,7 +401,10 @@ class RecordingNeo4jClient:
                     del self.edges[key]
                     moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
-                self.edges.setdefault(key, {}).update(props)
+                existing = self.edges.setdefault(key, {})
+                occurrences = _merge_mention_occurrences([existing, props])
+                existing.update(props)
+                existing.update(occurrences)
             del self.nodes["LinkCandidate"][candidate_id]
 
     def _fold_nodes(self, label: str, merges) -> int:
@@ -431,6 +435,8 @@ class RecordingNeo4jClient:
                 del self.edges[key]
                 existing = self.edges.get(moved_key, {})
                 merged = {**props, **existing}
+                if rel_type == "MENTIONS_LINK":
+                    merged.update(_merge_mention_occurrences([existing, props]))
                 if rel_type == "AUTHORED" and any(value is not None for value in (
                     props.get("is_corresponding"), existing.get("is_corresponding")
                 )):

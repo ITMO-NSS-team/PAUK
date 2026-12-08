@@ -1,8 +1,10 @@
 import json
 import logging
+from collections.abc import Iterator
+from itertools import zip_longest
 from typing import LiteralString, cast
 
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, ManagedTransaction, Result
 
 from pauk.aliases import flatten_merges
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
@@ -211,6 +213,54 @@ def _union_values(current: list, extra: list) -> list:
         if value not in merged:
             merged.append(value)
     return merged
+
+
+_MENTION_DEFAULTS = {"pdf_id": "", "page_number": 0, "context": "", "context_source": "", "reference_label": ""}
+_MENTION_PROJECTION = ", ".join("." + key for key in _MENTION_DEFAULTS)
+_MOVE_MENTIONS_END = f"""
+    WITH new, old_edges, [keep{{{_MENTION_PROJECTION}}}] +
+         [old IN old_edges | old{{{_MENTION_PROJECTION}}}] AS sources
+    FOREACH (old IN old_edges | DELETE old)
+    WITH new, [s IN sources WHERE any(k IN keys(s) WHERE s[k] IS NOT NULL)] AS sources
+    WHERE size(sources) > 1
+    RETURN elementId(new) AS edge_id, sources
+"""
+
+
+def _mention_occurrences(source: dict, fields: list[str]) -> Iterator[tuple]:
+    """Keep array positions and preserve a scalar legacy quote as unattributed text."""
+    columns = [value if isinstance(value := source.get(key), list) else [] for key in fields]
+    defaults = [_MENTION_DEFAULTS[key] for key in fields]
+    for row in zip_longest(*columns):
+        yield tuple(cell if type(cell) is type(default) else default
+                    for cell, default in zip(row, defaults, strict=True))
+    # A scalar caption or page cannot identify one of several array positions.
+    # A scalar quote still supports a mention independently of any known PDF.
+    if not any(columns) or isinstance(source.get("context"), str):
+        scalars = [source.get(key) for key in fields]
+        if any(cell is not None and not isinstance(cell, list) for cell in scalars):
+            yield tuple(cell if key != "pdf_id" and type(cell) is type(default) else default
+                        for key, cell, default in zip(fields, scalars, defaults, strict=True))
+
+
+def _merge_mention_occurrences(sources: list[dict]) -> dict[str, list]:
+    """Union complete occurrence tuples, padding missing columns separately for each source."""
+    fields = [key for key in _MENTION_DEFAULTS if any(s.get(key) is not None for s in sources)]
+    if sum(any(s.get(key) is not None for key in fields) for s in sources) < 2:
+        return {}
+    occurrences = dict.fromkeys(row for source in sources for row in _mention_occurrences(source, fields))
+    return {key: [occurrence[i] for occurrence in occurrences] for i, key in enumerate(fields)}
+
+
+def _finish_edge_move(tx: ManagedTransaction, result: Result) -> None:
+    """Write merged arrays for colliding mentions while the move still holds its write locks."""
+    patches = [{"edge_id": row["edge_id"], "properties": _merge_mention_occurrences(row["sources"])} for row in result]
+    if patches:
+        tx.run("""
+            UNWIND $patches AS patch
+            MATCH ()-[r:MENTIONS_LINK]->() WHERE elementId(r) = patch.edge_id
+            SET r += patch.properties
+        """, patches=patches).consume()
 
 
 def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) -> dict:
@@ -479,15 +529,19 @@ class Neo4jClient:
         ]
         move_query = cast(
             LiteralString,
-            """
+            f"""
             UNWIND $batch AS row
-            MATCH (candidate:LinkCandidate {id: row.candidate_id})
-            MATCH (repository:Repository {url: row.repository_url})
+            MATCH (candidate:LinkCandidate {{id: row.candidate_id}})
+            MATCH (repository:Repository {{url: row.repository_url}})
             MATCH (publication:Publication)-[old:MENTIONS_LINK]->(candidate)
+            WITH publication, repository, old ORDER BY candidate.id, elementId(old)
+            WITH publication, repository, collect(old) AS old_edges
             MERGE (publication)-[new:MENTIONS_LINK]->(repository)
-            ON CREATE SET new += properties(old), new.created_at = coalesce(old.created_at, datetime()), new.updated_at = datetime()
-            ON MATCH SET new += properties(old), new.updated_at = datetime()
-            DELETE old
+            ON CREATE SET new.created_at = coalesce(old_edges[0].created_at, datetime())
+            WITH new, old_edges, properties(new) AS keep
+            FOREACH (old IN old_edges | SET new += properties(old))
+            SET new.updated_at = datetime()
+            {_MOVE_MENTIONS_END}
             """,
         )
         cleanup_query = cast(
@@ -501,7 +555,7 @@ class Neo4jClient:
         )
 
         def promote(tx):
-            tx.run(move_query, batch=batch).consume()
+            _finish_edge_move(tx, tx.run(move_query, batch=batch))
             tx.run(cleanup_query, batch=batch).consume()
 
         with self.driver.session() as session:
@@ -578,7 +632,7 @@ class Neo4jClient:
                 SET new += keep
                 {corresponding_merge if rel_type == "AUTHORED" else ""}
                 SET new.updated_at = datetime()
-                FOREACH (old IN old_edges | DELETE old)
+                {_MOVE_MENTIONS_END if rel_type == "MENTIONS_LINK" else "FOREACH (old IN old_edges | DELETE old)"}
                 """,
             )
             for rel_type, other_label in outgoing
@@ -599,7 +653,7 @@ class Neo4jClient:
                 SET new += keep
                 {corresponding_merge if rel_type == "AUTHORED" else ""}
                 SET new.updated_at = datetime()
-                FOREACH (old IN old_edges | DELETE old)
+                {_MOVE_MENTIONS_END if rel_type == "MENTIONS_LINK" else "FOREACH (old IN old_edges | DELETE old)"}
                 """,
             )
             for other_label, rel_type in incoming
@@ -662,7 +716,7 @@ class Neo4jClient:
             fill_rows = [{"canonical_id": canonical_id, "fill": fill}
                          for canonical_id, fill in fills.items()]
             for query in move_queries:
-                tx.run(query, batch=batch).consume()
+                _finish_edge_move(tx, tx.run(query, batch=batch))
             if fill_rows:
                 tx.run(fill_query, rows=fill_rows).consume()
             return tx.run(delete_query, batch=batch).single()["removed"]

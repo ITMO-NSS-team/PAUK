@@ -308,6 +308,39 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
 
         return store, extract, publish
 
+    def test_withdrawal_after_publication_fold_preserves_other_versions_occurrences(self):
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        url = "https://github.com/org/shared"
+        graph, _ = self._audited()
+        _raw_client.upsert_nodes_batch("Publication", [("W1", {})])
+        _raw_client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        _raw_client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "repo", {"pdf_id": ["withdrawn"], "page_number": [1], "context": ["old text"],
+                            "context_source": ["body"], "reference_label": [""]}),
+        ])
+        occurrences = [
+            {"pdf_id": "W2", "page_number": 2, "context": "method", "source": "body"},
+            {"pdf_id": "W2", "page_number": 7, "context": "citation", "source": "reference", "reference_label": "9"},
+        ]
+        rows = {
+            "publications.jsonl": [{"id": "W1", "merged_ids": ["W2"]}, {"id": "W2"}],
+            "repositories.jsonl": [{"id": "repo", "url": url}],
+            "repo_links.jsonl": [
+                {"publication_id": "W1", "links": [], "revoked_pdf_ids": ["withdrawn"]},
+                {"publication_id": "W2", "links": [{"url": url, "occurrences": occurrences}]},
+            ],
+        }
+        fields = ("pdf_id", "page_number", "context", "context_source", "reference_label")
+        for _ in range(2):
+            load_prepared_rows(graph, rows)
+            mentions = self._mentions()
+            self.assertEqual(set(mentions), {("W1", "repo")})
+            evidence = mentions["W1", "repo"]
+            self.assertCountEqual(zip(*(evidence[key] for key in fields), strict=True), [
+                ("W2", 2, "method", "body", ""), ("W2", 7, "citation", "reference", "9"),
+            ])
+
     def test_withdrawn_approved_pdf_during_another_pdf_timeout(self):
         from unittest.mock import patch
 
