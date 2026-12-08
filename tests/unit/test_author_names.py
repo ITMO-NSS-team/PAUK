@@ -345,6 +345,20 @@ class AuthorNamesStageTest(unittest.TestCase):
                 self.assertIn("disagrees with the selected catalog record", second["error"])
                 self.assertNotIn("Александрович", third["prompt"])
 
+    def test_an_exact_surname_first_display_name_takes_precedence_over_a_variant(self):
+        wrong_name = {
+            "matched_candidate": 1, "surname_ru": "Петров", "first_name_ru": "Петр",
+            "surname_en": "Petrov", "first_name_en": "Petr",
+        }
+        source_name = dict(wrong_name, matched_candidate=None, first_name_ru="Иван", first_name_en="Ivan")
+        result, people = self.run_stage(
+            [person("A1", "Петров Иван Иванович", variants=["Petr Petrov"])],
+            ["Петров Иван Иванович,Петров,Иван,Иванович,", "Петров Петр,Петров,Петр,,"],
+            replies=[wrong_name, source_name],
+        )
+        self.assertEqual(result["names_matched_candidate"], 0)
+        self.assertEqual(people["A1"].first_name_ru, "Иван")
+
     def test_an_invalid_reply_does_not_erase_a_previous_complete_split(self):
         existing = person("A1", "Pavel Zhukov")
         existing.surname_ru = "Жуков"
@@ -629,6 +643,14 @@ class CatalogCandidateTest(unittest.TestCase):
     def test_a_cyrillic_initial_keeps_its_sound_next_to_a_latin_surname(self):
         row = {"surname": "Сидоров", "name": "Сергей"}
         self.assertTrue(catalog_given_name_matches("С. А. Sidorov", [], row))
+
+    def test_an_exact_surname_first_form_does_not_offer_the_patronymic_as_a_surname(self):
+        matching = {"surname": "Петров", "name": "Иван", "patronymic": "Иванович"}
+        unrelated = {"surname": "Иванович", "name": "Михаил", "patronymic": "Андреевич"}
+        catalog = RussianNamesCatalog([matching, unrelated])
+        self.assertEqual(
+            _name_split_candidates(catalog, person("A1", "Петров Иван Иванович")), [matching],
+        )
 
 
 class ToCyrillicTest(unittest.TestCase):

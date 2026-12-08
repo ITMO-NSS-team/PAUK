@@ -68,6 +68,12 @@ class CatalogNameIssuesTest(unittest.TestCase):
         person["name_variants"] = ["Tereschenko, Ielena"]
         self.assertEqual(catalog_name_issues(person, rows), {})
 
+    def test_an_exact_surname_first_variant_counts_as_evidence(self):
+        stored_name = "Петров Иван Иванович"
+        rows = {stored_name: [{"surname": "Петров", "name": "Иван", "patronymic": "Иванович"}]}
+        person = {"name_raw": "G. S. Petrov", "name_ru": stored_name, "name_variants": [stored_name]}
+        self.assertEqual(catalog_name_issues(person, rows), {})
+
 
 class RepairGroupAssignmentTest(unittest.TestCase):
     def test_invalid_groups_are_excluded(self):

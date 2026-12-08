@@ -657,7 +657,18 @@ def _is_full_surname_first(folded_name: str, row: dict) -> bool:
     return all(parts) and folded_name == " ".join(parts)
 
 
-def catalog_given_name_matches(name_raw: str | None, variants: list[str], row: dict) -> bool:
+def _catalog_source_name_parts(name: str, candidates: list[dict]) -> tuple[str, list[str]]:
+    folded = _fold(name)
+    for row in candidates:
+        if _is_full_surname_first(folded, row):
+            return _fold(row["surname"]), row["name"].split()
+    return source_name_parts(name)
+
+
+def catalog_given_name_matches(
+    name_raw: str | None, variants: list[str], row: dict, *,
+    raw_parts: tuple[str, list[str]] | None = None,
+) -> bool:
     """Check that the spelling supports this surname and given name together."""
     surname = _fold(row.get("surname") or "")
     given_name = (row.get("name") or "").strip()
@@ -672,17 +683,12 @@ def catalog_given_name_matches(name_raw: str | None, variants: list[str], row: d
             return _fold(tokens[0]) in RussianNamesCatalog._initials(given_name, given_tokens[0])
         return [_fold(token) for token in tokens[:len(given_tokens)]] == given_tokens
 
-    raw_name = name_raw or ""
-    if _is_full_surname_first(_fold(raw_name), row):
-        return True
-    raw_surname, raw_given = source_name_parts(raw_name)
+    raw_surname, raw_given = raw_parts or _catalog_source_name_parts(name_raw or "", [row])
     if raw_surname == surname and raw_given:
         return matches(raw_given)
     for variant in variants:
-        variant_surname, variant_given = source_name_parts(variant)
-        if (variant_surname == surname and matches(variant_given)) or (
-            _is_full_surname_first(_fold(variant), row)
-        ):
+        variant_surname, variant_given = _catalog_source_name_parts(variant, [row])
+        if variant_surname == surname and matches(variant_given):
             return True
     return False
 
@@ -694,18 +700,18 @@ def _name_split_candidates(catalog: RussianNamesCatalog, person: Person) -> list
     degree): the LLM does the namesake disambiguation that match() declines.
     Uses catalog.by_surname to avoid scanning thousands of rows per person.
     """
-    surnames = {
-        source_name_parts(name)[0]
-        for name in (person.name_raw, *person.name_variants)
-        if name
-    }
+    surnames = set()
     for name in (person.name_raw, *person.name_variants):
-        folded = _fold(name or "")
+        if not name:
+            continue
+        folded = _fold(name)
         row = catalog.by_key.get(folded)
         exact_rows = (row,) if row is not None else catalog.namesakes_by_key.get(folded, ())
-        for candidate in exact_rows:
-            if _is_full_surname_first(folded, candidate):
-                surnames.add(_fold(candidate["surname"]))
+        exact_surnames = {
+            _fold(candidate["surname"]) for candidate in exact_rows
+            if _is_full_surname_first(folded, candidate)
+        }
+        surnames.update(exact_surnames or (source_name_parts(name)[0],))
     seen: set[tuple] = set()
     candidates: list[dict] = []
     # Sorted so the candidate indices matched_candidate refers to are stable
@@ -964,10 +970,11 @@ def _compatible_catalog_rows(person: Person, parsed: dict, candidates: list[dict
          _fold(parsed.get(f"first_name_{language}") or ""))
         for language in ("ru", "en")
     }
+    raw_parts = _catalog_source_name_parts(person.name_raw or "", candidates)
     compatible = []
     for index, row in enumerate(candidates):
         catalog_name = (_fold(row.get("surname") or ""), _fold(row.get("name") or ""))
-        if catalog_given_name_matches(person.name_raw, person.name_variants, row):
+        if catalog_given_name_matches(person.name_raw, person.name_variants, row, raw_parts=raw_parts):
             if index == matched and any(
                 actual and actual != expected
                 for response_name in response_names

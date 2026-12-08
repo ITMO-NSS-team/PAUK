@@ -78,10 +78,10 @@ def catalog_name_issues(person: dict, rows_by_name: dict[str, list[dict]]) -> di
     rows = rows_by_name.get(person.get("name_ru"), ())
     if not rows or not person.get("name_raw"):
         return {}
-    if any(catalog_given_name_matches(row=row, name_raw=person["name_raw"], variants=[]) for row in rows):
-        return {}
     source_initials = set()
     for spelling in (person["name_raw"], *(person.get("name_variants") or [])):
+        if any(catalog_given_name_matches(spelling, [], row) for row in rows):
+            return {}
         _, given = source_name_parts(spelling)
         if given and (initial := _fold(given[0])[:1]):
             source_initials.add(initial)
