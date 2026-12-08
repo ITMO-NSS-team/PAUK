@@ -1529,7 +1529,7 @@ class CodeLinksStage(EnrichmentStage):
         checkpoint = pub
         discovery_pending = (self.for_preprint_discovery and wants_arxiv_copy(pub)
                              and not any(page.strip() for page in pages))
-        replace = self.force and fetched.main_finalized and not pub.arxiv_sources and not discovery_pending
+        replace = self.force and fetched.main_finalized and not pub.arxiv_sources
         superseded_arxiv = self._superseded_arxiv_ids(pub, fetched)
 
         def update_links(row: RepoLink) -> None:
@@ -1542,7 +1542,17 @@ class CodeLinksStage(EnrichmentStage):
                 )
             fresh = _merge_url_spellings(fresh)
             if replace:
-                row.links = [link for link in row.links if _is_manual_link(link)]
+                # A preprint may add evidence later in this run. Keep the
+                # existing verdict when the first pass found identical evidence.
+                unchanged = {
+                    normalize_repo_url(url): {occ.model_dump_json() for occ in occurrences}
+                    for url, occurrences in fresh.items()
+                } if discovery_pending else {}
+                row.links = [
+                    link for link in row.links
+                    if _is_manual_link(link)
+                    or unchanged.get(normalize_repo_url(link.url)) == {occ.model_dump_json() for occ in link.occurrences}
+                ]
                 reopen = True
             else:
                 reopen = _remove_stale_evidence(

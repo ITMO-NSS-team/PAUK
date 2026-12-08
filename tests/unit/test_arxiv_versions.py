@@ -520,6 +520,30 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertEqual(self._links()[url], row.links[0])
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_forced_discovery_removes_stale_legacy_evidence_without_a_preprint(self, s2, http):
+        publisher = "https://publisher.example/scan.pdf"
+        stale_abstract = "https://github.com/org/stale-abstract"
+        stale_pdf = "https://github.com/org/stale-pdf"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Scan", doi="10.1/scan", pdf_urls=[publisher]),
+        ])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            CodeLink(url=stale_abstract, occurrences=[LinkOccurrence(context=f"Previous code: {stale_abstract}")],
+                     is_relevant=True),
+            CodeLink(url=stale_pdf, occurrences=[LinkOccurrence(context=f"Previous code: {stale_pdf}", page_number=1)],
+                     is_relevant=True),
+        ])])
+        http.return_value.get_bytes.return_value = _pdf("")
+        s2.return_value.papers_by_doi.return_value = [None]
+
+        self._enrich_all(force=True)
+
+        self.assertEqual(self._links(), {})
+        s2.return_value.papers_by_doi.assert_called_once_with(["10.1/scan"])
+        self._assert_downloads(http, mock.call.get_bytes(publisher))
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_valid_cached_preprint_does_not_fetch_a_pdf(self, http: mock.Mock) -> None:
         """Read cached PDF text without making an HTTP PDF request."""
         self.prepared.write_models(
