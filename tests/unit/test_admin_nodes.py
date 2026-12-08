@@ -1408,6 +1408,19 @@ class FieldNormalizationTest(unittest.TestCase):
         node = self.graph.nodes["Person", "A1"]
         self.assertEqual({name: node[name] for name in expected}, expected)
 
+        response = self.submit("/nodes/Person/A1", github="new-primary")
+        self.assertEqual(response.status_code, 303)
+        expected = {"github": "new-primary", "github_accounts": ["new-primary", "other"]}
+        self.assertEqual(self.db[COLLECTION].find_one({"target_id": "A1"})["fields"], expected)
+        self.graph.nodes["Person", "A1"].update(github="project", github_accounts=["project", "other"])
+        apply_overrides(self.graph, self.db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
+        self.assertEqual(self.submit("/nodes/Person/A1", github="").status_code, 303)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "other")
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["other"])
+
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"
         response = self.submit(code_url=url)

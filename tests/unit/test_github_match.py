@@ -592,6 +592,28 @@ class GitHubReviewTest(unittest.TestCase):
         _, people = self.rerun_stage()
         self.assertEqual(people["A1"].github_accounts, ["other"])
 
+    def test_primary_uses_refreshed_profile_evidence_instead_of_the_previous_match(self):
+        for login in ("alpha", "beta"):
+            review.record_verdict(self.db, review.GITHUB, ["A1", login], review.SAME)
+        _, people = self.run_stage(
+            [person("A1", "Ivan Petrov")], [profile("alpha", name="Ivan Petrov"), profile("beta")],
+        )
+        self.assertEqual(people["A1"].github, "alpha")
+
+        self.prepared.write_models("github_profiles", [profile("alpha"), profile("beta", name="Ivan Petrov")])
+        _, people = self.rerun_stage()
+        self.assertEqual(people["A1"].github_accounts, ["beta", "alpha"])
+        self.assertEqual(people["A1"].github, "beta")
+
+    def test_a_refusal_is_kept_when_github_changes_the_case_of_a_login(self):
+        author = person("A1", "Ivan Petrov", github="primary", email="account@lab.test")
+        author.github_accounts = ["primary", "Coder42"]
+        review.record_verdict(self.db, review.GITHUB, ["A1", "Coder42"], review.DIFFERENT)
+        _, people = self.run_stage(
+            [author], [profile("coder42", name="Ivan Petrov", emails=["account@lab.test"])],
+        )
+        self.assertEqual(people["A1"].github_accounts, ["primary"])
+
     def test_rejecting_it_keeps_the_account_off(self):
         self.run_stage(*self.unsure())
         review.record_verdict(self.db, review.GITHUB, ["A1", "XieN-N"], review.DIFFERENT,
@@ -1211,6 +1233,19 @@ class GitHubReviewTest(unittest.TestCase):
         self.assertEqual(saved, original)
         (question,) = review.questions(self.db, answered=False)
         self.assertEqual(question["members"], ["A1", "A2", "coder42"])
+
+    def test_a_secondary_source_login_in_another_group_is_found_regardless_of_case(self):
+        owner = person("A1", "Ivan Petrov", github="primary")
+        owner.github_accounts = ["primary", "Coder42"]
+        PreparedStore(self.db, "original").write_models("persons", [owner])
+
+        _, people = self.run_stage([person("A2", "Ivan Petrov", email="account@lab.test")], [
+            profile("coder42", name="Ivan Petrov", company="ITMO", emails=["account@lab.test"]),
+        ])
+
+        self.assertIsNone(people["A2"].github)
+        saved, = PreparedStore(self.db, "original").read_models("persons", Person)
+        self.assertEqual(saved.github_accounts, ["primary", "Coder42"])
 
     def test_a_live_source_row_and_its_survivor_are_one_candidate(self):
         original = person("A1", "Ivan Petrov")

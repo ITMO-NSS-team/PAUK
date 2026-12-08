@@ -102,6 +102,17 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second"])
         self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "second")
 
+    def test_withdrawing_a_login_from_a_merged_row_removes_only_that_login(self):
+        self.author.merged_ids = ["A2"]
+        apply_matches(self.author, [*retract_matches(self.author), GitHubMatchResult(login="second")])
+        load_prepared_rows(self.graph, self.rows())
+        self.graph.nodes["Person", "A1"]["github_accounts"].append("graph-only")
+        withdraw_matches(self.author, {"coder42"})
+
+        for _ in range(2):
+            load_prepared_rows(self.graph, self.rows())
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second", "graph-only"])
+
     def test_withdrawal_reaches_a_person_folded_only_on_the_graph(self):
         load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "homepage": "https://lab.test"}))
         merge_nodes(self.graph, "Person", "A1", "A3")
@@ -115,6 +126,15 @@ class GitHubMatchPublicationTest(unittest.TestCase):
             self.assertEqual(self.graph.nodes["Person", "A3"]["homepage"], "https://lab.test")
             self.assertNotIn(("Person", "CONTRIBUTED_TO", "Repository", "A3", "R1"), self.graph.relationships)
             self.assertNotIn(("Person", "A1"), self.graph.nodes)
+
+    def test_graph_only_survivor_keeps_its_primary_account_after_alias_withdrawal(self):
+        load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "github": "graph-only"}))
+        merge_nodes(self.graph, "Person", "A1", "A3")
+        self.withdraw()
+        load_prepared_rows(self.graph, self.rows())
+        survivor = self.graph.nodes["Person", "A3"]
+        self.assertEqual(survivor["github"], "graph-only")
+        self.assertEqual(survivor["github_accounts"], ["graph-only"])
 
     def test_publishing_reads_independent_sources_of_the_survivor_without_claiming_their_group(self):
         db = mongomock.MongoClient()["pauk_test"]

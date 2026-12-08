@@ -252,7 +252,8 @@ def _code_url_text(value: object) -> str | None:
     return json.dumps(urls, ensure_ascii=False)
 
 
-def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False) -> dict:
+def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False,
+                     current: dict | None = None) -> dict:
     """Validate new input; preserve stored values when restoring a snapshot."""
     if from_snapshot:
         validate_snapshot_fields(label, props)
@@ -264,10 +265,18 @@ def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False) ->
             fields[name] = _code_url_text(fields[name])
         elif name in NODE_LIST_FIELDS[label]:
             fields[name] = _list_value(name, fields[name], NODE_LIST_FIELDS[label][name])
-    if label == "Person" and "github_accounts" in fields:
-        accounts = distinct_github_logins(*(fields["github_accounts"] or []))
-        fields["github_accounts"] = accounts
-        fields["github"] = accounts[0] if accounts else None
+    if label == "Person":
+        if "github_accounts" in fields:
+            accounts = distinct_github_logins(*(fields["github_accounts"] or []))
+            fields.update(github_accounts=accounts, github=accounts[0] if accounts else None)
+        elif current is not None and "github" in fields and fields["github"] != current.get("github"):
+            first = fields["github"]
+            if first is not None and not isinstance(first, str):
+                raise MutationError("github: укажите логин")
+            old = (current.get("github") or "").casefold()
+            rest = [login for login in current.get("github_accounts") or [] if login.casefold() != old]
+            accounts = distinct_github_logins(first, *rest)
+            fields.update(github_accounts=accounts, github=accounts[0] if accounts else None)
     return as_stored(fields)
 
 

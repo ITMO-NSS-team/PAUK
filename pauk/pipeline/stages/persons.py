@@ -1,6 +1,6 @@
 import re
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass
@@ -26,8 +26,10 @@ from pauk.sources.base import HttpRequestError
 from pauk.sources.crossref import CrossrefClient
 from pauk.sources.openalex import AUTHOR_BATCH_SIZE, normalize_author_id
 from pauk.sources.orcid import OrcidAuthenticationError, OrcidClient
+from pauk.storage import review
 
 from .base import EnrichmentStage
+from .dedup import folded_ids
 
 PERSONS_POLL_SECONDS = 0.1
 
@@ -241,7 +243,8 @@ class _OrcidProfile:
         profiles, github_accounts = _orcid_profiles(payload)
         return cls(stated, _orcid_other_names(payload), profiles, github_accounts, _orcid_affiliations(payload))
 
-    def apply(self, person: Person, key: str, observed_at: datetime | None) -> None:
+    def apply(self, person: Person, key: str, observed_at: datetime | None,
+              refused_github: Collection[str] = ()) -> None:
         person.emails = sorted(set(person.emails) | set(self.emails))
         if not person.email and self.emails:
             person.email = self.emails[0]
@@ -249,13 +252,14 @@ class _OrcidProfile:
         for field, url in self.profiles.items():
             if not getattr(person, field):
                 setattr(person, field, url)
-        if self.github_accounts:
-            person.github = person.github or self.github_accounts[0]
+        accounts = [login for login in self.github_accounts if login.casefold() not in refused_github]
+        if accounts:
+            person.github = person.github or accounts[0]
             person.github_accounts = distinct_github_logins(
-                person.github, *person.github_accounts, *self.github_accounts
+                person.github, *person.github_accounts, *accounts
             )
             if person.github_match:
-                claimed = {login.casefold() for login in self.github_accounts}
+                claimed = {login.casefold() for login in accounts}
                 if person.github.casefold() in claimed:
                     person.github_match.github = None
                     if "github" in person.github_match.cleared_fields:
@@ -320,14 +324,14 @@ class PersonsStage(EnrichmentStage):
 
     def _complete_source(self, person: Person, source: str, key: str, publications: dict[str, Publication], *,
                          profile: _OpenAlexProfile | _OrcidProfile | None = None, observed_at: datetime | None = None,
-                         error: Exception | None = None) -> None:
+                         error: Exception | None = None, refused_github: Collection[str] = ()) -> None:
         state = person.processing.get(source)
         if error is None and profile is not None:
             try:
                 if isinstance(profile, _OpenAlexProfile):
                     profile.apply(person)
                 else:
-                    profile.apply(person, key, observed_at)
+                    profile.apply(person, key, observed_at, refused_github)
             except Exception as exc:
                 error = exc
         status = (ProcessingStatus.FAILED if error is not None else
@@ -427,6 +431,16 @@ class PersonsStage(EnrichmentStage):
                 if self._needs_source(person.processing.get(source), key):
                     candidates.append((person, key, None))
         groups: dict[str, list[Person]] = {}
+        github_verdicts: dict[str, dict[str, str]] = {}
+        if not openalex and candidates:
+            aliases = folded_ids(people)
+            subjects = {aliases.get(person.id, person.id) for person, key, _ in candidates if key}
+            for members, verdict in review.github_decisions(self.prepared.db, aliases).items():
+                for subject in members & subjects:
+                    for login in members - subjects:
+                        github_verdicts.setdefault(subject, {})[login.casefold()] = verdict
+        else:
+            aliases = {}
         done, reported = 0, 0.0
         label = "Authors: OpenAlex" if openalex else "Authors: ORCID"
 
@@ -439,7 +453,9 @@ class PersonsStage(EnrichmentStage):
         with self.progress_bar(total=len(candidates), label=label, unit="author") as bar:
             def complete(person, key, **kwargs):
                 nonlocal done
-                self._complete_source(person, source, key, publications, **kwargs)
+                said = github_verdicts.get(aliases.get(person.id, person.id), {})
+                refused = {login for login, verdict in said.items() if verdict == review.DIFFERENT}
+                self._complete_source(person, source, key, publications, refused_github=refused, **kwargs)
                 done += 1
                 bar.update()
                 heartbeat()

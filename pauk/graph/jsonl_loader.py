@@ -76,9 +76,9 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
         folded = any(row["id"] != canonical for row in sources)
         cleared = {contribution_pair(row["id"], item["repository_id"])
                    for row in sources for item in (row.get("github_match") or {}).get("cleared_contributions") or []}
+        props = {}
         if folded:
             # A null on a resurrected alias does not erase the survivor during the fold.
-            props = {}
             for field in ("github", "email"):
                 values = [(row.get(field) == (row.get("github_match") or {}).get(field), row[field])
                           for row in sources if row.get(field) is not None]
@@ -86,13 +86,21 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
                     props[field] = min(values, key=lambda value: value[0])[1]
                 elif any(field in (row.get("github_match") or {}).get("cleared_fields", ()) for row in sources):
                     props[field] = None
+        withdrawn = {login.casefold() for row in sources
+                     for login in ((row.get("github_match") or {}).get("withdrawn_logins") or ())}
+        if withdrawn:
+            stored = client.fetch_node_properties("Person", canonical) or {}
             accounts = distinct_github_logins(
-                props.get("github"), *(login for row in sources for login in person_github_accounts(row))
+                props.get("github") if folded else stored.get("github"),
+                *(login for row in sources for login in person_github_accounts(row)),
+                *(login for login in (stored.get("github_accounts") or ()) if login.casefold() not in withdrawn),
             )
-            if accounts or any((row.get("github_match") or {}).get("withdrawn_logins") for row in sources):
+            if accounts != stored.get("github_accounts"):
                 props["github_accounts"] = accounts
-            if props:
-                patches.append((canonical, props))
+            if props.get("github", stored.get("github")) != (accounts[0] if accounts else None):
+                props["github"] = accounts[0] if accounts else None
+        if props:
+            patches.append((canonical, props))
         current = {}
         for row in sources:
             generated = (row.get("github_match") or {}).get("contributed_to") or []

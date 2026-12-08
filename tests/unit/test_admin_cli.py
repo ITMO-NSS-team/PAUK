@@ -118,6 +118,17 @@ class RunTest(unittest.TestCase):
                       self.config, None)
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иванов")
 
+    def test_failed_account_list_decision_restores_both_person_properties(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first", "second"])
+        args = parse("node", "set", "Person", "A1", "--set", 'github_accounts=["second"]')
+        with (patch.object(admin_cli, "record_override", side_effect=AutoReconnect("before commit")),
+              self.assertRaises(AutoReconnect)):
+            admin_cli.run(args, self.config, db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second"])
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)

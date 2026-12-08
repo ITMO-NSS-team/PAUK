@@ -163,7 +163,7 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
         else:
             fields[name] = (_parse_new_value(raw) if current is None
                             else _parse_value(raw, current.get(name)))
-    return normalize_fields(label, fields)
+    return normalize_fields(label, fields, current=current)
 
 
 def _field_hints(label: str) -> dict[str, str]:
@@ -546,6 +546,8 @@ async def edit(request: Request, label: str, node_id: str, user: Editor,
         # Only what differs: an unchanged form must not stamp every field.
         changed = {name: value for name, value in fields.items()
                    if not field_values_equal(name, before.get(name), value)}
+        if "github_accounts" in changed:
+            changed["github"] = fields["github"]
         if not changed:
             return RedirectResponse(_node_url(label, node_id, "unchanged=1"),
                                     status_code=status.HTTP_303_SEE_OTHER)

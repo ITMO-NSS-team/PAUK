@@ -62,8 +62,6 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
             continue
         known = combined[key]
         known.email = known.email or match.email
-        known.profile_name_matches |= match.profile_name_matches
-        known.repository_count = max(known.repository_count, match.repository_count)
         for contribution in match.contributed_to:
             # A refreshed role must not be overwritten by its earlier value.
             if not any(previous.repository_id == contribution.repository_id for previous in known.contributed_to):
