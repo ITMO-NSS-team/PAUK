@@ -67,6 +67,7 @@ graph, not files on disk.
 | `pauk/graph/` | prepared rows to Neo4j, graph-level dedup | [neo4j-graph.md](neo4j-graph.md) |
 | `pauk/gui/` | snapshot to layout to static site | [gui.md](gui.md) |
 | `pauk/cache/` | graph snapshot to disk, which gui then reads | [cache.md](cache.md) |
+| `pauk/rag/` | RAG over the graph: index profiles in Neo4j, search, validation | [rag.md](rag.md) |
 | `pauk/reports/` | OSA PDF reports on the snapshot's repositories, for the site | [reports.md](reports.md) |
 | `pauk/cli.py` | `pauk ...` commands | [cli.md](cli.md) |
 | `pauk/admin/` | admin panel and worker | [../admin-panel.md](../admin-panel.md) |

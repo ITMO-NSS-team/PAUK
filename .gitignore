@@ -21,6 +21,8 @@ data/reports/*
 data/backups/*
 data/osa/
 
+# RAG: cached READMEs, index manifests and validation runs (pool, judgments).
+data/rag/*
 !data/cache/.gitkeep
 !data/audit/.gitkeep
 

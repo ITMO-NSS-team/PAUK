@@ -249,6 +249,13 @@ hand; `--once`
 takes at most one job and exits. `user` manages panel accounts (default
 role `editor`). `user` needs MongoDB only. See [../admin-panel.md](../admin-panel.md).
 
+## `rag`: retrieval over the graph
+
+`pauk rag readmes | index | profiles | drop | ask | pool | metrics`: indexes
+built as profiles in Neo4j (only `rag_*` properties and indexes), search in
+`dense`/`bm25`/`hybrid` modes, pooling and metrics for ablations. MongoDB is
+not needed. See [rag.md](rag.md).
+
 ## `cache export` and `cache inspect`
 
 ```
