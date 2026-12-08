@@ -51,7 +51,7 @@ class CatalogNameIssuesTest(unittest.TestCase):
         rows = {stored_name: [{"surname": "Соколов", "name": "Дмитрий"}]}
         for raw, stored, selected in (
             ("G. S. Sokolov", stored_name, True),
-            ("Danil Sokolov", stored_name, True),
+            ("Danil Sokolov", stored_name, False),
             ("D. S. Sokolov", stored_name, False),
             ("Sokolov, Dmitry", stored_name, False),
             ("G. S. Sokolov", "Соколов Г С", False),
@@ -59,6 +59,14 @@ class CatalogNameIssuesTest(unittest.TestCase):
             with self.subTest(raw=raw, stored=stored):
                 issues = catalog_name_issues({"name_raw": raw, "name_ru": stored}, rows)
                 self.assertEqual(bool(issues), selected)
+
+    def test_a_variant_or_common_transliteration_of_an_initial_counts_as_evidence(self):
+        stored_name = "Терещенко Елена"
+        rows = {stored_name: [{"surname": "Терещенко", "name": "Елена"}]}
+        person = {"name_raw": "N. Tereschenko", "name_ru": stored_name}
+        self.assertIn("name_ru", catalog_name_issues(person, rows))
+        person["name_variants"] = ["Tereschenko, Ielena"]
+        self.assertEqual(catalog_name_issues(person, rows), {})
 
 
 class RepairGroupAssignmentTest(unittest.TestCase):

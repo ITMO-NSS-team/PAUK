@@ -320,6 +320,31 @@ class AuthorNamesStageTest(unittest.TestCase):
                 self.assertNotIn("Сергеевич", second["prompt"])
                 self.assertIn("no candidates", second["prompt"])
 
+    def test_a_valid_catalog_index_cannot_authorize_different_names_in_the_reply(self):
+        source_name = {
+            "matched_candidate": None,
+            "surname_ru": "Сидоров", "first_name_ru": "Ю", "second_name_ru": "А",
+            "surname_en": "Sidorov", "first_name_en": "Yu", "second_name_en": "A",
+        }
+        for wrong_fields in ({"first_name_ru": "Андрей"}, {"first_name_en": "Andrey"}):
+            with self.subTest(wrong_fields=wrong_fields):
+                wrong = {
+                    **source_name, "matched_candidate": 0, "first_name_ru": "Юрий", "first_name_en": "Yuri",
+                    **wrong_fields,
+                }
+                result, people = self.run_stage(
+                    [person("A1", "Yu. A. Sidorov")],
+                    ["Сидоров Юрий Александрович,Сидоров,Юрий,Александрович,"],
+                    replies=[dict(source_name, first_name_en=42), wrong, source_name],
+                )
+                self.assertEqual(result["names_failed"], 0)
+                self.assertEqual(result["names_matched_candidate"], 0)
+                self.assertEqual((people["A1"].first_name_ru, people["A1"].first_name_en), ("Ю", "Yu"))
+                second = self.db.llm_logs_author_names.find_one({"context.response_attempt": 2})
+                third = self.db.llm_logs_author_names.find_one({"context.response_attempt": 3})
+                self.assertIn("disagrees with the selected catalog record", second["error"])
+                self.assertNotIn("Александрович", third["prompt"])
+
     def test_an_invalid_reply_does_not_erase_a_previous_complete_split(self):
         existing = person("A1", "Pavel Zhukov")
         existing.surname_ru = "Жуков"
@@ -567,7 +592,7 @@ class AuthorNamesStageTest(unittest.TestCase):
 class CatalogCandidateTest(unittest.TestCase):
     def test_candidates_use_surname_position_for_each_spelling(self):
         ali = {"surname": "Али", "name": "Хадиджа"}
-        sidorov = {"surname": "Сидоров", "name": "Юрий"}
+        sidorov = {"surname": "Сидоров", "name": "Юрий", "patronymic": "Александрович"}
         catalog = RussianNamesCatalog([ali, sidorov])
         for raw, expected in (
             ("Ali Haider", []),
@@ -576,6 +601,7 @@ class CatalogCandidateTest(unittest.TestCase):
             ("Ю. А. Сидоров", [sidorov]),
             ("Sidorov, Yuri", [sidorov]),
             ("Sidorov Yu.A.", [sidorov]),
+            ("Сидоров Юрий Александрович", [sidorov]),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(_name_split_candidates(catalog, person("A1", raw)), expected)
@@ -585,10 +611,11 @@ class CatalogCandidateTest(unittest.TestCase):
         )
 
     def test_catalog_given_name_uses_full_name_or_initial_in_the_given_position(self):
-        row = {"surname": "Сидоров", "name": "Юрий"}
+        row = {"surname": "Сидоров", "name": "Юрий", "patronymic": "Александрович"}
         for name, agrees in (
             ("Yuri Sidorov", True),
             ("Сидоров, Юрий", True),
+            ("Сидоров Юрий Александрович", True),
             ("Sidorov Yu.A.", True),
             ("Y. A. Sidorov", True),
             ("Ю. А. Сидоров", True),
@@ -598,6 +625,10 @@ class CatalogCandidateTest(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(catalog_given_name_matches(name, [], row), agrees)
+
+    def test_a_cyrillic_initial_keeps_its_sound_next_to_a_latin_surname(self):
+        row = {"surname": "Сидоров", "name": "Сергей"}
+        self.assertTrue(catalog_given_name_matches("С. А. Sidorov", [], row))
 
 
 class ToCyrillicTest(unittest.TestCase):

@@ -21,9 +21,11 @@ from pathlib import Path
 from pauk.pipeline.stages.author_names import (
     REQUIRED_NAME_FIELDS,
     RussianNamesCatalog,
+    _fold,
     catalog_given_name_matches,
     catalog_path,
     required_name_field_issues,
+    source_name_parts,
 )
 from pauk.settings import settings
 from pauk.storage import PreparedStore
@@ -68,17 +70,30 @@ def assign_repair_groups(people: list[dict]) -> tuple[dict[str, list[str]], list
     return assignments, unresolved
 
 
+_REPAIR_INITIAL_GROUPS = ("ie", "hkg", "fp", "vw", "ks", "ao")
+
+
 def catalog_name_issues(person: dict, rows_by_name: dict[str, list[dict]]) -> dict[str, str]:
-    """Flag exact catalog copies unless a source spelling supports the match."""
+    """Flag exact catalog copies when all source given initials disagree."""
     rows = rows_by_name.get(person.get("name_ru"), ())
     if not rows or not person.get("name_raw"):
         return {}
-    if any(
-        catalog_given_name_matches(person["name_raw"], person.get("name_variants") or [], row)
-        for row in rows
-    ):
+    if any(catalog_given_name_matches(row=row, name_raw=person["name_raw"], variants=[]) for row in rows):
         return {}
-    return {"name_ru": "matches a catalog entry without a compatible source surname and given name"}
+    source_initials = set()
+    for spelling in (person["name_raw"], *(person.get("name_variants") or [])):
+        _, given = source_name_parts(spelling)
+        if given and (initial := _fold(given[0])[:1]):
+            source_initials.add(initial)
+    if not source_initials:
+        return {}
+    for row in rows:
+        initial = _fold(row.get("name") or "")[:1]
+        if not initial or initial in source_initials:
+            return {}
+        if any(initial in group and source_initials.intersection(group) for group in _REPAIR_INITIAL_GROUPS):
+            return {}
+    return {"name_ru": "matches a catalog entry whose given initial disagrees with the source spellings"}
 
 
 def main() -> int:
@@ -122,15 +137,16 @@ def main() -> int:
             )
             if not field_issues:
                 continue
-            people.append(
-                {
-                    "id": person.get("id") or str(person["_id"]),
-                    "name_raw": person.get("name_raw"),
-                    "is_itmo": bool(person.get("is_itmo")),
-                    "groups": person.get("groups") or [],
-                    "field_issues": field_issues,
-                }
-            )
+            record = {
+                "id": person.get("id") or str(person["_id"]),
+                "name_raw": person.get("name_raw"),
+                "is_itmo": bool(person.get("is_itmo")),
+                "groups": person.get("groups") or [],
+                "field_issues": field_issues,
+            }
+            if args.catalog_contradictions:
+                record["name_ru"] = person["name_ru"]
+            people.append(record)
         host = client.address[0] if client.address else None
     finally:
         client.close()

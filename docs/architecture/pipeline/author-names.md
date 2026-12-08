@@ -27,14 +27,18 @@ itself declare a required field unreliable.
 
 The candidate lookup uses the surname position in each spelling. It uses the
 last word in given-name-first spellings, the part before a comma in forms like
-`Sokolov, Dmitry`, and the first word when followed only by initials. A catalog
+`Sokolov, Dmitry`, and the first word when followed only by initials. It also
+recognizes complete surname-first names that match an exact catalog key. A catalog
 name needs a matching full given name or initial next to that surname. A
 conflicting display name with the same surname takes precedence over variants.
-If the model selects an incompatible record or copies its surname and given
-name without an index, the stage retries using only the source spellings.
+Both returned surnames and given names must agree with the selected record.
+If the model selects an incompatible record, copies its surname and given
+name without an index, or returns different names under a valid index, the
+stage retries using only the source spellings.
 
 An incomplete semantic response gets one retry with the exact reason for the
-rejection. If the retry is also incomplete, the row is marked `failed` and the
+rejection. A catalog conflict gets a catalog-free retry even after an
+incomplete reply. If the retries are exhausted, the row is marked `failed` and the
 partial response is not copied into `Person`. A full name already stored is not
 erased by a forced run. For a new row only a safe fallback remains, the
 composite `name_ru`/`name_en`; name components are never guessed from word
@@ -83,6 +87,8 @@ uv run python scripts/plan_author_names_repair.py --catalog-contradictions \
   --out data/reports/author-names-catalog-repair
 ```
 
-Review the manifest before replay. These are potential bad matches, since
-some genuine spelling differences go beyond the fold rules. The rerun writes
-prepared people; graph publication reapplies the manual `graph_overrides`.
+Review the saved `name_ru` in the manifest before replay. The scan flags exact
+catalog copies when every source given initial differs, with allowances for
+common transliteration differences. This identifies likely conflicts while
+leaving some bad matches involving the same initial for manual review. The
+rerun writes prepared people; graph publication reapplies manual `graph_overrides`.
