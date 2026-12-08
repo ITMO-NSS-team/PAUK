@@ -13,6 +13,7 @@ from pauk.ingest.aggregate import build_publication
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
+from pauk.pipeline.enrich import Enricher
 from pauk.pipeline.normalize import OpenAlexNormalizer
 from pauk.pipeline.stages import ALL_STAGES
 from pauk.pipeline.stages.arxiv_versions import (
@@ -177,9 +178,9 @@ class ArxivVersionsStageTest(unittest.TestCase):
                 self.assertEqual(limit.max_concurrent, 1)
                 self.assertIs(client.rate_limiter, limiter)
 
-    def test_the_stage_runs_before_code_links(self):
+    def test_code_links_runs_before_discovery(self):
         names = [stage.name for stage in ALL_STAGES]
-        self.assertLess(names.index("arxiv_versions"), names.index("code_links"))
+        self.assertLess(names.index("code_links"), names.index("arxiv_versions"))
 
     def test_an_arxiv_link_is_appended_after_the_existing_ones(self):
         self.prepared.write_models("publications", [Publication(
@@ -351,6 +352,80 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.config = Settings(data_dir=Path(tmp.name) / "data", pdf_crawler_url="")
         self.prepared = PreparedStore(self.db, "sample")
         self.raw = RawStore(self.db, "sample")
+
+    def _enrich_all(self, **kwargs):
+        stages = tuple(stage for stage in ALL_STAGES if stage in (CodeLinksStage, ArxivVersionsStage))
+        with mock.patch("pauk.pipeline.enrich.ALL_STAGES", stages):
+            return Enricher(self.prepared, self.raw, self.config).run("all", **kwargs)
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_full_enrichment_only_discovers_preprints_after_reading_known_pdfs(self, s2, http):
+        publisher = "https://publisher.example/paper.pdf"
+        denied = "https://publisher.example/denied.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Readable", doi="10.1/readable", pdf_urls=[publisher]),
+            Publication(id="W2", title="No publisher URL", doi="10.1/fallback"),
+            Publication(id="W3", title="No preprint", doi="10.1/missing", pdf_urls=[denied]),
+            Publication(id="W4", title="Outside selection", doi="10.1/unselected"),
+        ])
+
+        def publisher_pdf(url, **kwargs):
+            if url == denied:
+                raise HttpRequestError("GET", url, status_code=403)
+            return _pdf("Publisher text without repository links")
+
+        def lookup(dois):
+            publisher_row = next(self.prepared.get_models("publications", ["W1"], Publication))
+            self.assertIn("Publisher text", publisher_row.full_text or "")
+            return [_record("2201.06114") if doi == "10.1/fallback" else None for doi in dois]
+
+        http.return_value.get_bytes.side_effect = publisher_pdf
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Code: https://github.com/org/fallback"), arxiv)
+        s2.return_value.papers_by_doi.side_effect = lookup
+        selection = PreparedSelection("publications", frozenset({"W1", "W2", "W3"}))
+
+        result = self._enrich_all(selection=selection, force=True)
+
+        s2.return_value.papers_by_doi.assert_called_once()
+        self.assertCountEqual(s2.return_value.papers_by_doi.call_args.args[0], ["10.1/fallback", "10.1/missing"])
+        self.assertCountEqual([call.args[0] for call in http.return_value.get_bytes.call_args_list],
+                              [publisher, denied])
+        http.return_value.get_bytes_with_url.assert_called_once()
+        self.assertEqual(http.return_value.get_bytes_with_url.call_args.args[0], arxiv)
+        rows = {pub.id: pub for pub in self.prepared.read_models("publications", Publication)}
+        self.assertEqual(rows["W1"].arxiv_sources, [])
+        self.assertEqual(rows["W2"].arxiv_sources[0].state.status, ProcessingStatus.COMPLETED)
+        self.assertIn("https://github.com/org/fallback", rows["W2"].full_text or "")
+        self.assertNotIn("code_links", rows["W4"].processing)
+        self.assertEqual(result["publications"], 3)
+        self.assertEqual(result["repo_links"], 3)
+        self.assertEqual(result["arxiv_looked_up"], 2)
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_next_full_run_reads_a_preprint_saved_before_interruption(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", doi="10.1/paper")])
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Preprint text"), arxiv)
+
+        def stop_after_discovery(label, done, total):
+            if label.startswith(ArxivVersionsStage.progress_label):
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._enrich_all(on_stage=stop_after_discovery)
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.NOT_STARTED)
+        http.return_value.get_bytes_with_url.assert_not_called()
+
+        self._enrich_all()
+
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.COMPLETED_EMPTY)
+        self.assertIn("Preprint text", self._work().full_text or "")
+        s2.return_value.papers_by_doi.assert_called_once()
+        http.return_value.get_bytes_with_url.assert_called_once()
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_valid_cached_preprint_does_not_fetch_a_pdf(self, http: mock.Mock) -> None:

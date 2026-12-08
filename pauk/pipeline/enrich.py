@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
+from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES, ArxivVersionsStage, CodeLinksStage
 from pauk.pipeline.stages.base import OnProgress, PreparedSelection
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore, RawStore
@@ -48,12 +48,28 @@ class Enricher:
             raise ValueError(f"unknown enrichment stage {stage_name!r}; choose one of: {available}, all")
         classes = ALL_STAGES if stage_name in (None, "all") else (self.stages[stage_name],)
         result: dict[str, int] = {}
+        code_links: CodeLinksStage | None = None
         with logging_redirect_tqdm():
             for done, stage_class in enumerate(classes):
                 if on_stage is not None:
                     on_stage(stage_class.name, done, len(classes))
+                on_progress = _inside(on_stage, done, len(classes))
                 stage = stage_class(self.prepared, self.raw, self.config, selection, force,
-                                    on_progress=_inside(on_stage, done, len(classes)))
+                                    on_progress=on_progress)
                 for key, value in stage.run().items():
                     result[key] = result.get(key, 0) + value
+                if isinstance(stage, CodeLinksStage):
+                    code_links = stage
+                if (isinstance(stage, ArxivVersionsStage) and code_links is not None
+                        and stage.updated_publications):
+                    # Discovery has already persisted the changed sources. A
+                    # normal, scoped pass reads them without forcing a reread.
+                    fallback = CodeLinksStage(
+                        self.prepared, self.raw, self.config,
+                        PreparedSelection("publications", frozenset(stage.updated_publications)),
+                        on_progress=on_progress,
+                    )
+                    fallback_result = fallback.run()
+                    result["publications"] = len(code_links.processed_publications | fallback.processed_publications)
+                    result["repo_links"] = fallback_result["repo_links"]
         return result

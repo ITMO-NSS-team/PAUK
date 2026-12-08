@@ -939,7 +939,10 @@ class CodeLinksStage(EnrichmentStage):
         return [Publication.model_validate(row) for row in rows]
 
     def run(self) -> dict[str, int]:
-        publications = list(self.prepared.read_models("publications", Publication))
+        if self.selection is not None and self.selection.entity == "publications":
+            publications = self.prepared.get_models("publications", self.selection.ids, Publication, in_group=True)
+        else:
+            publications = self.prepared.read_models("publications", Publication)
         links_by_publication = {
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
         }
@@ -960,20 +963,19 @@ class CodeLinksStage(EnrichmentStage):
         )
         self.crawler_available: bool | None = None
         self.http = PdfDownloader(self.config, client_factory=HttpClient)
-        changed = 0
+        self.processed_publications: set[str] = set()
 
         def persist(pub: Publication, fetched: _PdfResult) -> None:
-            nonlocal changed
             try:
                 links_by_publication[pub.id] = self._save_result(pub, fetched)
             except (_PdfInputsChanged, PreparedRowMissing, PreparedWriteRejected):
                 logger.info("code_links: inputs changed for %s", pub.id)
             else:
-                changed += 1
+                self.processed_publications.add(pub.id)
 
         with closing(self.http):
             self._fetch_all(candidates, previous_links, persist)
-        return {"publications": changed, "repo_links": len(links_by_publication)}
+        return {"publications": len(self.processed_publications), "repo_links": len(links_by_publication)}
 
     def _perform_pdf_io(self, task: _PdfTask) -> _PdfResponse:
         if isinstance(task, _PdfSave):

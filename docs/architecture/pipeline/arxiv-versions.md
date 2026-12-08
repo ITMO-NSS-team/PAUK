@@ -15,8 +15,9 @@ carries the preprint's id in `externalIds.ArXiv`.
 ## What the stage does
 
 It takes publications that have a non-arXiv DOI, no `full_text` (empty or
-only whitespace), and no recognized arXiv link in `pdf_urls`. On the first
-collect of a group nothing has text yet, so this includes open-access papers.
+only whitespace), and no recognized arXiv link in `pdf_urls`. A full enrichment
+run first gives `code_links` a chance to fill `full_text` from known sources.
+Readable publisher text prevents a lookup even if it contains no code links.
 
 The DOIs go to `POST /graph/v1/paper/batch?fields=externalIds`, 500 per
 request. For every paper that comes back with an arXiv id,
@@ -28,12 +29,18 @@ looking it up in Semantic Scholar.
 
 ## Handing the paper to `code_links`
 
-`arxiv_versions` runs before `code_links`. It records each discovered URL in
-`arxiv_sources` with its own extraction state, which survives normalize and
-publication deduplication. `code_links` reads pending sources even when the
-paper already has links or a publisher PDF. A PDF failure leaves that source
-eligible for retry without discarding text or links. If the paper has no old
-code links, discovery also reopens the ordinary extraction path.
+`arxiv_versions` records each discovered URL in `arxiv_sources` with its
+own extraction state, which survives normalize and publication deduplication.
+In a full run a second, scoped `code_links` pass handles publications with
+new URLs before link classification. A run interrupted after discovery
+can read those pending sources on its next ordinary `code_links` pass.
+Running `arxiv_versions` by name only discovers URLs, and running
+`code_links` by name only reads known sources.
+
+`code_links` reads previously recorded pending sources even when the paper
+already has links or a publisher PDF. A PDF failure leaves that source eligible
+for retry without discarding text or links. If the paper has no old code links,
+discovery also reopens the ordinary extraction path.
 
 A journal paper can borrow a cached PDF from a unique prepared preprint only
 when the cache's recorded source and byte digest verify the arXiv identity
