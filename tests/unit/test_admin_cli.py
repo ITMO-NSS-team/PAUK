@@ -118,6 +118,18 @@ class RunTest(unittest.TestCase):
                       self.config, None)
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иванов")
 
+    def test_node_edits_keep_text_and_reject_a_boolean_for_an_integer(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", stars_num=5)
+        admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "name=2026"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["name"], "2026")
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
+        with self.assertRaisesRegex(SystemExit, "stars_num"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "stars_num=true"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["stars_num"], 5)
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)
