@@ -1,6 +1,6 @@
 import logo from "../../assets/icons/pauk-frame-accent.png";
 import { themeById } from "../../core/themes";
-import { initialState, pages } from "./data";
+import { archivePorts, initialState, pages } from "./data";
 import type { Operation, OperationsState, Page } from "./data";
 import {
   button,
@@ -148,7 +148,7 @@ export function mountOperations(): void {
     await refresh();
   }
 
-  function confirm(action: string, id = ""): void {
+  function confirm(action: string, id = "", port?: number): void {
     const recovery = action === "restore-backup" && state.databaseRecovery;
     if (recovery && id !== recovery.safety) {
       throw new Error(`Сначала восстановите страховочную копию ${recovery.safety}`);
@@ -162,7 +162,9 @@ export function mountOperations(): void {
     ].includes(action);
     const phrase = action === "restore-backup" ? `ВОССТАНОВИТЬ ${state.stand}` : "ПОДТВЕРЖДАЮ";
     const titles: Record<string, string> = {
-      "restore-backup": recovery ? "Восстановить обе базы из страховочной копии?" : "Восстановить базы из выбранного дампа?",
+      "restore-backup": recovery
+        ? "Восстановить обе базы из страховочной копии?"
+        : "Восстановить базы из выбранного дампа?",
       "delete-backup": "Удалить выбранный дамп?",
       publish: "Опубликовать превью?",
       rollback: "Вернуть выбранный релиз?",
@@ -172,14 +174,15 @@ export function mountOperations(): void {
       "create-backup": "Создать полный дамп?",
     };
     const downtime = ["restore-backup", "create-backup"].includes(action);
+    const selection = port === undefined ? escape(id) : `${escape(id)} · порт ${port}`;
     show(
       titles[action] ?? "Подтвердить операцию",
-      `${id ? `<div class="ops-selection-card"><strong>${escape(id)}</strong></div>` : ""}${downtime ? `<div class="ops-notice">На время операции Neo4j, админка и воркер будут остановлены. ${recovery ? "Будет использована готовая страховочная копия без создания нового дампа." : "Восстановление начинается со страховочного дампа."}</div>` : ""}${dangerous ? `<label class="ops-field">Введите ${escape(phrase)}<input name="confirmation" required autocomplete="off"></label>` : ""}`,
+      `${id ? `<div class="ops-selection-card"><strong>${selection}</strong></div>` : ""}${downtime ? `<div class="ops-notice">На время операции Neo4j, админка и воркер будут остановлены. ${recovery ? "Будет использована готовая страховочная копия без создания нового дампа." : "Восстановление начинается со страховочного дампа."}</div>` : ""}${dangerous ? `<label class="ops-field">Введите ${escape(phrase)}<input name="confirmation" required autocomplete="off"></label>` : ""}`,
       "Продолжить",
       async (form) => {
         const confirmation = String(form.get("confirmation") ?? "");
         if (dangerous && confirmation !== phrase) throw new Error(`Введите ${phrase}`);
-        await command(action, { id, confirmation });
+        await command(action, { id, confirmation, port });
       },
     );
   }
@@ -231,14 +234,9 @@ export function mountOperations(): void {
       return;
     }
     if (
-      [
-        "restore-backup",
-        "delete-backup",
-        "rollback",
-        "discard-preview",
-        "stop-archive",
-        "publish-pages",
-      ].includes(action)
+      ["restore-backup", "delete-backup", "rollback", "discard-preview", "publish-pages"].includes(
+        action,
+      )
     ) {
       confirm(action, id);
       return;
@@ -259,16 +257,27 @@ export function mountOperations(): void {
       return;
     }
     if (action === "open-release") {
-      const release = [state.live, state.preview, ...state.archive].find((item) => item?.id === id);
-      const port = state.live?.id === id ? 8520 : state.preview?.id === id ? 8521 : release?.port;
+      const port = state.live?.id === id ? 8520 : state.preview?.id === id ? 8521 : null;
       if (port) window.open(`http://${state.host}:${port}/`, "_blank", "noopener");
       return;
     }
+    if (action === "open-archive" || action === "stop-archive") {
+      const slot = state.archiveSlots?.find(({ port }) => String(port) === id);
+      if (!slot) return;
+      if (action === "open-archive") {
+        window.open(`http://${state.host}:${slot.port}/`, "_blank", "noopener");
+      } else {
+        confirm(action, slot.releaseId, slot.port);
+      }
+      return;
+    }
     if (action === "start-archive") {
-      const occupied = new Set(state.archive.map((item) => item.port));
-      const ports = Array.from({ length: 8 }, (_, index) => 8522 + index).filter(
-        (port) => !occupied.has(port),
-      );
+      if (!state.archiveSlots) {
+        notify("Занятость архивных портов неизвестна");
+        return;
+      }
+      const occupied = new Set(state.archiveSlots.map(({ port }) => port));
+      const ports = archivePorts.filter((port) => !occupied.has(port));
       if (!ports.length) {
         notify("Нет свободных архивных портов");
         return;

@@ -1,4 +1,5 @@
 import type { Backup, Operation, OperationState, OperationsState, Release } from "./data";
+import { archivePorts } from "./data";
 import { formatBackupDate } from "./date";
 
 const paths: Record<string, string> = {
@@ -155,11 +156,26 @@ function releaseCard(release: Release | null, live: boolean, state: OperationsSt
   return `<section class="ops-section ops-release ${live ? "ops-release--live" : ""}"><div class="ops-section-head"><h2>${live ? "Основной сайт" : "Превью"}<span class="ops-port">:${live ? 8520 : 8521}</span></h2>${badge(live ? "Опубликован" : build ? "Собирается" : release ? "Готово к просмотру" : "Свободно", live ? "good" : build ? "accent" : "muted")}</div><div class="ops-release-preview">${graphPreview()}<span>PAUK <span>/</span> Карта научных связей</span></div>${release ? `<div class="ops-release-body"><div class="ops-release-title"><strong>Релиз #${release.id}</strong><span class="ops-muted">${release.created}</span></div><div class="ops-settings-rows"><div><span>Код</span><span class="ops-mono">${escape(release.commit)}</span></div><div><span>Ветка</span><span class="ops-truncate">${escape(release.branch)}</span></div><div><span>Данные</span><span class="ops-mono">${escape(release.snapshot)}</span></div></div><div class="ops-release-actions">${button(live ? "Открыть сайт" : "Открыть превью", "open-release", release.id, "", "external")}${live ? "" : button("Опубликовать", "publish", release.id, "ops-button--primary", "arrow")}${live ? "" : button("Убрать", "discard-preview", "", "ops-button--text")}</div></div>` : `<div class="ops-empty"><strong>${build ? "Подготавливаем новый релиз" : "Место для следующей версии"}</strong><span>${build ? escape(build.stages[build.step] ?? "Завершение") : "Соберите сайт, проверьте его здесь и опубликуйте."}</span>${build ? button("Ход сборки", "operation", build.id, "ops-button--text", "arrow") : button("Собрать превью", "build-site", "", "", "plus")}</div>`}</section>`;
 }
 
+function renderArchiveSlots(slots: OperationsState["archiveSlots"]): string {
+  return `<section class="ops-section ops-below">
+    <div class="ops-section-head"><h2>Архивные порты</h2><span class="ops-muted">${slots ? `${slots.length} из ${archivePorts.length} заняты` : "Занятость неизвестна"}</span></div>
+    ${
+      slots?.length
+        ? `<div class="ops-table-wrap"><table class="ops-table">
+      <thead><tr><th>Порт</th><th>Релиз</th><th></th></tr></thead>
+      <tbody>${slots.map(({ port, releaseId }) => `<tr><td>${port}</td><td><strong>#${escape(releaseId)}</strong></td><td><div class="ops-actions ops-actions--end">${button(`Открыть порт ${port}`, "open-archive", String(port), "ops-button--text")}${button(`Остановить порт ${port}`, "stop-archive", String(port), "ops-button--text")}</div></td></tr>`).join("")}</tbody>
+    </table></div>`
+        : ""
+    }
+  </section>`;
+}
+
 export function renderSite(state: OperationsState): string {
   return `${heading("ПУБЛИКАЦИЯ", "Сайт и релизы", button("Собрать превью", "build-site", "", "ops-button--primary", "plus"))}
     <div class="ops-two-columns">${releaseCard(state.live, true, state)}${releaseCard(state.preview, false, state)}</div>
     <section class="ops-section ops-below"><div class="ops-section-head"><h2>GitHub Pages</h2>${badge(state.publicRelease ? "Опубликован" : "Публичный сайт", state.publicRelease ? "good" : "muted")}</div><div class="ops-release-body"><div class="ops-settings-rows"><div><span>Адрес</span><a href="https://itmo-nss-team.github.io/PAUK/" target="_blank" rel="noopener noreferrer">itmo-nss-team.github.io/PAUK/</a></div>${state.publicRelease ? `<div><span>Публичный релиз</span><strong>${escape(state.publicRelease.source)}</strong></div><div><span>Код</span><span class="ops-mono">${escape(state.publicRelease.commit)}</span></div><div><span>Обновлён</span><span>${escape(state.publicRelease.created)}</span></div>` : ""}</div><div class="ops-release-actions">${button("Обновить GitHub Pages", "publish-pages", "", "ops-button--primary", "refresh")}</div></div></section>
-    <section class="ops-section ops-below"><div class="ops-section-head"><h2>Архив релизов</h2><span class="ops-muted">Порты 8522–8529 · ${state.archive.filter((release) => release.port).length} из 8 заняты</span></div><div class="ops-table-wrap"><table class="ops-table"><thead><tr><th>Релиз</th><th>Версия кода</th><th>Собран</th><th>Доступность</th><th></th></tr></thead><tbody>${state.archive.map((release) => `<tr><td><strong>#${release.id}</strong><div class="ops-cell-sub ops-mono">${release.snapshot}</div></td><td><span class="ops-mono">${escape(release.commit)}</span><div class="ops-cell-sub">${escape(release.branch)}</div></td><td class="ops-muted ops-nowrap">${release.created}</td><td>${badge(release.port ? `Порт ${release.port}` : "В архиве", release.port ? "good" : "muted")}</td><td><div class="ops-actions ops-actions--end">${release.port ? button("Открыть", "open-release", release.id, "ops-button--text") : ""}${button(release.port ? "Остановить" : "Запустить", release.port ? "stop-archive" : "start-archive", release.id, "ops-button--text")}${button("Вернуть", "rollback", release.id, "ops-button--text", "refresh")}</div></td></tr>`).join("")}</tbody></table></div></section>
+    ${renderArchiveSlots(state.archiveSlots)}
+    <section class="ops-section ops-below"><div class="ops-section-head"><h2>Архив релизов</h2></div><div class="ops-table-wrap"><table class="ops-table"><thead><tr><th>Релиз</th><th>Версия кода</th><th>Собран</th><th></th></tr></thead><tbody>${state.archive.map((release) => `<tr><td><strong>#${escape(release.id)}</strong><div class="ops-cell-sub ops-mono">${escape(release.snapshot)}</div></td><td><span class="ops-mono">${escape(release.commit)}</span><div class="ops-cell-sub">${escape(release.branch)}</div></td><td class="ops-muted ops-nowrap">${escape(release.created)}</td><td><div class="ops-actions ops-actions--end">${state.archiveSlots ? button("Запустить", "start-archive", release.id, "ops-button--text") : ""}${button("Вернуть", "rollback", release.id, "ops-button--text", "refresh")}</div></td></tr>`).join("")}</tbody></table></div></section>
 `;
 }
 

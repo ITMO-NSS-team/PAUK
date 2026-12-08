@@ -467,6 +467,21 @@ class OperationsApiTest(OperationsFixture, unittest.TestCase):
         )
         self.assertTrue(Store(self.config.state).get("schedule")["enabled"])
 
+    def test_stop_archive_command_keeps_its_selected_port(self):
+        self.release("saved")
+        engine = self.app.state.ops
+        with patch.object(engine, "http_check"):
+            engine.execute("start-archive", {"id": "saved", "port": 8522})
+            engine.execute("start-archive", {"id": "saved", "port": 8523})
+
+        response = self.client.post("/api/ops/commands", json={"action": "stop-archive", "id": "saved", "port": 8523})
+
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(engine.run_once())
+        self.assertEqual(self.store.operations()[0]["state"], "done")
+        self.assertEqual(self.store.get("archive-8522"), "saved")
+        self.assertIsNone(self.store.get("archive-8523"))
+
     def test_state_and_settings_remain_available_without_mongo(self):
         database = MagicMock()
         database.client.admin.command.side_effect = ConnectionError("Mongo is down")

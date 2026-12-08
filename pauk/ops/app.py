@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from pauk.ops.config import Config
-from pauk.ops.engine import ACTIONS, Engine, identifier
+from pauk.ops.engine import ACTIONS, ARCHIVE_PORTS, Engine, identifier
 from pauk.ops.status import observed
 from pauk.ops.store import Store
 from pauk.redaction import configured_secret_values, redact_text
@@ -38,7 +38,7 @@ class Command(BaseModel):
     id: str = Field(default="", max_length=120)
     name: str = Field(default="Резервная копия", min_length=1, max_length=120)
     fresh: bool = True
-    port: int = Field(default=8522, ge=8522, le=8529)
+    port: int | None = Field(default=None, ge=ARCHIVE_PORTS.start, lt=ARCHIVE_PORTS.stop)
     confirmation: str = Field(default="", max_length=160)
 
 
