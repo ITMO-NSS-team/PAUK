@@ -1,4 +1,4 @@
-"""Plan a targeted rerun for completed people with invalid split names.
+"""Plan a targeted rerun for invalid or contradictory author names.
 
 Reads MongoDB and writes a manifest plus one person-id file per selected group;
 it never changes MongoDB. Each global Person is assigned to exactly one group by
@@ -14,12 +14,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pauk.pipeline.stages.author_names import (
     REQUIRED_NAME_FIELDS,
+    RussianNamesCatalog,
+    catalog_given_name_matches,
+    catalog_path,
     required_name_field_issues,
 )
 from pauk.settings import settings
@@ -65,6 +68,19 @@ def assign_repair_groups(people: list[dict]) -> tuple[dict[str, list[str]], list
     return assignments, unresolved
 
 
+def catalog_name_issues(person: dict, rows_by_name: dict[str, list[dict]]) -> dict[str, str]:
+    """Flag exact catalog copies unless a source spelling supports the match."""
+    rows = rows_by_name.get(person.get("name_ru"), ())
+    if not rows or not person.get("name_raw"):
+        return {}
+    if any(
+        catalog_given_name_matches(person["name_raw"], person.get("name_variants") or [], row)
+        for row in rows
+    ):
+        return {}
+    return {"name_ru": "matches a catalog entry without a compatible source surname and given name"}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -73,24 +89,37 @@ def main() -> int:
         default=Path("data/reports/author-names-repair"),
         help="directory for the manifest and per-group id files",
     )
+    parser.add_argument(
+        "--catalog-contradictions",
+        action="store_true",
+        help="plan repairs for stored catalog names that disagree with the source spellings",
+    )
     args = parser.parse_args()
+
+    projection = {"id": True, "name_raw": True, "is_itmo": True, "groups": True}
+    rows_by_name = defaultdict(list)
+    if args.catalog_contradictions:
+        catalog = RussianNamesCatalog.load(catalog_path(settings))
+        for row in catalog.rows:
+            if name := (row.get("name_ru") or "").strip():
+                rows_by_name[name].append(row)
+        query = {"name_ru": {"$in": list(rows_by_name)}}
+        projection.update(name_ru=True, name_variants=True)
+    else:
+        query = {"_processing.author_names.status": "completed"}
+        projection.update(dict.fromkeys(REQUIRED_NAME_FIELDS, True))
 
     client = get_mongo_client(settings)
     try:
         db = client[settings.mongo_db]
-        projection = {
-            "id": True,
-            "name_raw": True,
-            "is_itmo": True,
-            "groups": True,
-            **dict.fromkeys(REQUIRED_NAME_FIELDS, True),
-        }
-        cursor = db[PreparedStore.COLLECTIONS["persons"]].find(
-            {"_processing.author_names.status": "completed"}, projection
-        )
+        cursor = db[PreparedStore.COLLECTIONS["persons"]].find(query, projection)
         people = []
         for person in cursor:
-            field_issues = required_name_field_issues(person)
+            field_issues = (
+                catalog_name_issues(person, rows_by_name)
+                if args.catalog_contradictions
+                else required_name_field_issues(person)
+            )
             if not field_issues:
                 continue
             people.append(
@@ -152,7 +181,8 @@ def main() -> int:
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    print(f"invalid completed people: {len(people)}")
+    label = "people with contradictory catalog names" if args.catalog_contradictions else "invalid completed people"
+    print(f"{label}: {len(people)}")
     print(f"  ITMO people:             {manifest['itmo_people']}")
     for field, count in invalid_counts.most_common():
         print(f"  invalid {field:<15} {count}")

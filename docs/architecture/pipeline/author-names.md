@@ -25,6 +25,14 @@ runs guards for an invented or misclassified second name and for broken
 transliteration. The final check comes after the guards, because a guard can
 itself declare a required field unreliable.
 
+The candidate lookup uses the surname position in each spelling. It uses the
+last word in given-name-first spellings, the part before a comma in forms like
+`Sokolov, Dmitry`, and the first word when followed only by initials. A catalog
+name needs a matching full given name or initial next to that surname. A
+conflicting display name with the same surname takes precedence over variants.
+If the model selects an incompatible record or copies its surname and given
+name without an index, the stage retries using only the source spellings.
+
 An incomplete semantic response gets one retry with the exact reason for the
 rejection. If the retry is also incomplete, the row is marked `failed` and the
 partial response is not copied into `Person`. A full name already stored is not
@@ -66,3 +74,15 @@ reference the same global `Person`.
 After the repair, rerunning the planner should report zero. Then publish the
 affected groups with `pauk publish graph --group <group>` and rebuild the
 cache and web data; fixing Mongo does not update Neo4j by itself.
+
+To find a different class of older mistakes, saved `name_ru` values copied
+from the catalog without a compatible source spelling, use the same planner:
+
+```bash
+uv run python scripts/plan_author_names_repair.py --catalog-contradictions \
+  --out data/reports/author-names-catalog-repair
+```
+
+Review the manifest before replay. These are potential bad matches, since
+some genuine spelling differences go beyond the fold rules. The rerun writes
+prepared people; graph publication reapplies the manual `graph_overrides`.

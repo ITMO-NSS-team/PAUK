@@ -3,6 +3,7 @@ import unittest
 from pauk.pipeline.stages.author_names import required_name_field_issues
 from scripts.plan_author_names_repair import (
     assign_repair_groups,
+    catalog_name_issues,
     valid_groups,
 )
 
@@ -42,6 +43,22 @@ class RequiredNameFieldIssuesTest(unittest.TestCase):
         self.assertIn("Cyrillic", issues["surname_ru"])
         self.assertIn("at least one letter", issues["first_name_ru"])
         self.assertIn("Latin", issues["surname_en"])
+
+
+class CatalogNameIssuesTest(unittest.TestCase):
+    def test_only_unsupported_catalog_copies_are_selected(self):
+        stored_name = "Соколов Дмитрий Сергеевич"
+        rows = {stored_name: [{"surname": "Соколов", "name": "Дмитрий"}]}
+        for raw, stored, selected in (
+            ("G. S. Sokolov", stored_name, True),
+            ("Danil Sokolov", stored_name, True),
+            ("D. S. Sokolov", stored_name, False),
+            ("Sokolov, Dmitry", stored_name, False),
+            ("G. S. Sokolov", "Соколов Г С", False),
+        ):
+            with self.subTest(raw=raw, stored=stored):
+                issues = catalog_name_issues({"name_raw": raw, "name_ru": stored}, rows)
+                self.assertEqual(bool(issues), selected)
 
 
 class RepairGroupAssignmentTest(unittest.TestCase):

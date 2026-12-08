@@ -9,7 +9,13 @@ import mongomock
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.pipeline.stages.author_names import AuthorNamesStage, RussianNamesCatalog, to_cyrillic
+from pauk.pipeline.stages.author_names import (
+    AuthorNamesStage,
+    RussianNamesCatalog,
+    _name_split_candidates,
+    catalog_given_name_matches,
+    to_cyrillic,
+)
 from pauk.settings import Settings
 from pauk.sources.llm import SubscriptionLimitError
 from pauk.storage import PreparedStore, RawStore
@@ -287,6 +293,33 @@ class AuthorNamesStageTest(unittest.TestCase):
         self.assertEqual(result["names_failed"], 1)
         self.assertIn("outside", people["A1"].processing["author_names"].error)
 
+    def test_a_contradictory_catalog_name_is_retried_without_the_catalog(self):
+        wrong_name = {
+            "surname_ru": "Соколов", "first_name_ru": "Дмитрий", "second_name_ru": "Сергеевич",
+            "surname_en": "Sokolov", "first_name_en": "Dmitry", "second_name_en": "Sergeevich",
+        }
+        source_name = {
+            "matched_candidate": None,
+            "surname_ru": "Соколов", "first_name_ru": "Г", "second_name_ru": "С",
+            "surname_en": "Sokolov", "first_name_en": "G", "second_name_en": "S",
+        }
+        for claimed_index in (0, None):
+            with self.subTest(claimed_index=claimed_index):
+                result, people = self.run_stage(
+                    [person("A1", "G. S. Sokolov", variants=["Dmitry Sokolov"])],
+                    ["Соколов Дмитрий Сергеевич,Соколов,Дмитрий,Сергеевич,"],
+                    replies=[dict(wrong_name, matched_candidate=claimed_index), source_name],
+                )
+                self.assertEqual(result["names_matched_candidate"], 0)
+                self.assertEqual(result["names_failed"], 0)
+                self.assertEqual(people["A1"].name_ru, "Соколов Г С")
+                self.assertEqual(people["A1"].name_en, "Sokolov G S")
+                first, second = self.db.llm_logs_author_names.find().sort("context.response_attempt")
+                self.assertIn("do not agree with the source", first["error"])
+                self.assertIn("Дмитрий", first["prompt"])
+                self.assertNotIn("Сергеевич", second["prompt"])
+                self.assertIn("no candidates", second["prompt"])
+
     def test_an_invalid_reply_does_not_erase_a_previous_complete_split(self):
         existing = person("A1", "Pavel Zhukov")
         existing.surname_ru = "Жуков"
@@ -529,6 +562,42 @@ class AuthorNamesStageTest(unittest.TestCase):
                    _FakeLlmClient.queued([])):
             again = AuthorNamesStage(self.prepared, self.raw, self.config).run()
         self.assertEqual(again["author_names"], 0)
+
+
+class CatalogCandidateTest(unittest.TestCase):
+    def test_candidates_use_surname_position_for_each_spelling(self):
+        ali = {"surname": "Али", "name": "Хадиджа"}
+        sidorov = {"surname": "Сидоров", "name": "Юрий"}
+        catalog = RussianNamesCatalog([ali, sidorov])
+        for raw, expected in (
+            ("Ali Haider", []),
+            ("Samira Ali Kyzy Musayeva", []),
+            ("Ammar Ali", [ali]),
+            ("Ю. А. Сидоров", [sidorov]),
+            ("Sidorov, Yuri", [sidorov]),
+            ("Sidorov Yu.A.", [sidorov]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(_name_split_candidates(catalog, person("A1", raw)), expected)
+        self.assertEqual(
+            _name_split_candidates(catalog, person("A1", "Yuri Sid", variants=["Sidorov, Yuri"])),
+            [sidorov],
+        )
+
+    def test_catalog_given_name_uses_full_name_or_initial_in_the_given_position(self):
+        row = {"surname": "Сидоров", "name": "Юрий"}
+        for name, agrees in (
+            ("Yuri Sidorov", True),
+            ("Сидоров, Юрий", True),
+            ("Sidorov Yu.A.", True),
+            ("Y. A. Sidorov", True),
+            ("Ю. А. Сидоров", True),
+            ("Yulia Sidorov", False),
+            ("A. Yu. Sidorov", False),
+            ("Alexey Yuri Sidorov", False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(catalog_given_name_matches(name, [], row), agrees)
 
 
 class ToCyrillicTest(unittest.TestCase):
