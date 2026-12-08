@@ -46,7 +46,8 @@ class Enricher:
         if stage_name not in (None, "all") and stage_name not in self.stages:
             available = ", ".join(self.stages)
             raise ValueError(f"unknown enrichment stage {stage_name!r}; choose one of: {available}, all")
-        classes = ALL_STAGES if stage_name in (None, "all") else (self.stages[stage_name],)
+        full_run = stage_name in (None, "all")
+        classes = ALL_STAGES if full_run else (self.stages[stage_name],)
         result: dict[str, int] = {}
         code_links: CodeLinksStage | None = None
         with logging_redirect_tqdm():
@@ -56,20 +57,24 @@ class Enricher:
                 on_progress = _inside(on_stage, done, len(classes))
                 stage = stage_class(self.prepared, self.raw, self.config, selection, force,
                                     on_progress=on_progress)
-                for key, value in stage.run().items():
-                    result[key] = result.get(key, 0) + value
-                if isinstance(stage, CodeLinksStage):
+                if isinstance(stage, CodeLinksStage) and full_run:
                     code_links = stage
-                if (isinstance(stage, ArxivVersionsStage) and code_links is not None
-                        and stage.updated_publications):
-                    # Discovery has already persisted the changed sources. A
-                    # normal, scoped pass reads them without forcing a reread.
-                    fallback = CodeLinksStage(
-                        self.prepared, self.raw, self.config,
-                        PreparedSelection("publications", frozenset(stage.updated_publications)),
-                        on_progress=on_progress,
-                    )
-                    fallback_result = fallback.run()
-                    result["publications"] = len(code_links.processed_publications | fallback.processed_publications)
-                    result["repo_links"] = fallback_result["repo_links"]
+                    counts = stage.run(for_preprint_discovery=True)
+                elif isinstance(stage, ArxivVersionsStage) and code_links is not None:
+                    counts = stage.run(seed_native=False)
+                    if stage.updated_publications:
+                        fallback = CodeLinksStage(
+                            self.prepared, self.raw, self.config,
+                            PreparedSelection("publications", frozenset(stage.updated_publications)),
+                            on_progress=on_progress,
+                        )
+                        fallback_result = fallback.run(previous_download_errors=code_links.download_errors)
+                        result["publications"] = len(
+                            code_links.processed_publications | fallback.processed_publications,
+                        )
+                        result["repo_links"] = fallback_result["repo_links"]
+                else:
+                    counts = stage.run()
+                for key, value in counts.items():
+                    result[key] = result.get(key, 0) + value
         return result

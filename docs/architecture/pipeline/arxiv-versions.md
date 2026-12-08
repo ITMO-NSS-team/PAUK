@@ -25,14 +25,17 @@ request. For every paper that comes back with an arXiv id,
 publisher's own links stay first. Each batch is written as it completes, and
 the response goes to `raw` under the source `semantic_scholar`. A native
 arXiv DOI with no PDF URL gets the canonical primary URL directly, without
-looking it up in Semantic Scholar.
+looking it up in Semantic Scholar. A full run restores these primary URLs
+before its first `code_links` pass.
 
 ## Handing the paper to `code_links`
 
 `arxiv_versions` records each discovered URL in `arxiv_sources` with its
 own extraction state, which survives normalize and publication deduplication.
 In a full run a second, scoped `code_links` pass handles publications with
-new URLs before link classification. A run interrupted after discovery
+new URLs before link classification. This pass reuses the primary PDF cache
+and carries forward failed download attempts from the first pass, without
+repeating those requests in the same run. A run interrupted after discovery
 can read those pending sources on its next ordinary `code_links` pass.
 Running `arxiv_versions` by name only discovers URLs, and running
 `code_links` by name only reads known sources.

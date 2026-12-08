@@ -174,11 +174,11 @@ class ArxivVersionsStage(EnrichmentStage):
     name = "arxiv_versions"
     progress_label = "Publications: looking up arXiv copies of papers without full text"
 
-    def run(self) -> dict[str, int]:
+    def run(self, *, seed_native: bool = True) -> dict[str, int]:
         publications = list(self.prepared.read_models("publications", Publication))
         self.with_links = {row.publication_id for row in self.prepared.read_models("repo_links", RepoLink)
                            if row.links}
-        self.updated_publications = self._seed_native_pdfs(publications)
+        self.updated_publications = self.seed_native_pdfs(publications) if seed_native else set()
         found, failed = len(self.updated_publications), 0
         candidates = [
             publication for publication in publications
@@ -207,7 +207,7 @@ class ArxivVersionsStage(EnrichmentStage):
             self.prepared.upsert_models("publications", batch)
         return {"arxiv_looked_up": len(candidates), "arxiv_found": found, "arxiv_failed": failed}
 
-    def _seed_native_pdfs(self, publications: Iterable[Publication]) -> set[str]:
+    def seed_native_pdfs(self, publications: Iterable[Publication]) -> set[str]:
         """Restore the primary candidate for native arXiv DOI records without a PDF URL."""
         changed = []
         for publication in publications:
