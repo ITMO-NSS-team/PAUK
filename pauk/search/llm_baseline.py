@@ -130,10 +130,12 @@ _SCHEMA = """ГРАФ (Neo4j). Узлы и свойства, которые вс
 - (Publication)-[:PRODUCED_BY]->(Department)     — публикация подразделения
 - (Publication)-[:MENTIONS_LINK]->(Repository|LinkCandidate) — ссылка на код в тексте; свойства is_relevant,
   availability ("available", "not_found", "unchecked")
+- (Publication)-[:IS_VERSION]->(Publication)    — от версии к связанной работе. Обе записи остаются отдельными
+  публикациями. Используй эту связь, только если вопрос явно спрашивает о версиях публикаций.
 - (Repository)-[:IMPLEMENTS]->(Publication)       — код публикации
 - (Repository)-[:OWNED_BY]->(GitHubProfile)       — владелец репозитория
 - (Department)-[:PART_OF]->(Department|Organization) — иерархия подразделений
-Других связей нет: между Person и GitHubProfile, между Department и Repository связи нет.
+Между Person и GitHubProfile прямой связи нет.
 В Neo4j нет APOC. Связей DEVELOPED_BY в графе нет. Служебные свойства (rag_*, created_at, updated_at,
 merged_ids) в запросах не используй."""
 
