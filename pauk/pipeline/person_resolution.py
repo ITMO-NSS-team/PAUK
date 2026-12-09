@@ -44,6 +44,8 @@ from pauk.graph.person_resolution_single import (
 )
 from pauk.settings import Settings
 from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
     LlmClient,
     kill_running_clis,
     llm_client,
@@ -144,6 +146,7 @@ class ResolutionModels:
         )
         self.workers = max(1, config.person_resolution_concurrency)
         self.batch_size = max(1, config.person_resolution_batch_size)
+        self._bad_request_guard = BadRequestGuard()
         self._local = threading.local()
         client = self._client()
         self.model = client.model
@@ -211,6 +214,8 @@ class ResolutionModels:
                 proxy_url=self.config.openrouter_proxy_url,
                 **self.config.cloudru_options,
             )
+            if isinstance(client, ChatCompletionsClient):
+                client.bad_request_guard = self._bad_request_guard
             self._local.client = client
         return client
 

@@ -12,6 +12,7 @@ from pauk.graph.overrides import DELETE, LINK, record_relationship_override
 from pauk.graph.version_judge import VERDICTS_COLLECTION, VersionJudge, build_prompt, parse_verdict, stored_verdicts
 from pauk.graph.version_link import edge_direction, plan_version_edges, run_version_link, run_version_pair
 from pauk.settings import Settings
+from pauk.sources.llm import CloudRuClient
 from pauk.storage import review
 from tests.bench.mocks import RecordingNeo4jClient
 
@@ -321,8 +322,15 @@ class VersionLinkTest(unittest.TestCase):
             return llm.reply
 
         llm.chat_json = chat_json
-        with patch.object(version_link, "llm_client", return_value=llm):
+        with (
+            patch.object(version_link, "llm_client", return_value=llm),
+            patch.object(CloudRuClient, "get_json", return_value={
+                "data": [{"id": self.config.cloudru_model}],
+            }) as models,
+            patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
+        ):
             self.run_link(llm=True)
+        models.assert_called_once_with(f"{self.config.cloudru_base_url.rstrip('/')}/models")
         (row,) = versions(self.graph).values()
         self.assertEqual(row["bucket"], "MEDIUM_FUZZY_RELATED")
 

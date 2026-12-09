@@ -103,6 +103,38 @@ def _strip_code_fence(content: str) -> str:
     return match.group(1) if match else content
 
 
+class BadRequestGuard:
+    """Share a consecutive-response limit across HTTP clients in one operation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streak = 0
+        self._tripped = False
+
+    def record(self, status: int) -> None:
+        with self._lock:
+            if not self._tripped:
+                self._streak = self._streak + 1 if status in (400, 422) else 0
+                self._tripped = self._streak >= _BAD_REQUEST_LIMIT
+
+    def check(self, provider: str) -> None:
+        with self._lock:
+            tripped = self._tripped
+        if tripped:
+            raise LlmConfigurationError(
+                f"{provider}: {_BAD_REQUEST_LIMIT} consecutive HTTP 400/422 responses; check request configuration"
+            )
+
+
+def _moderation_metadata(metadata: Any) -> bool:
+    """Recognize OpenRouter's structured moderation error without relying on its message."""
+    return (
+        isinstance(metadata, dict) and isinstance(metadata.get("reasons"), list)
+        and all(isinstance(reason, str) for reason in metadata["reasons"])
+        and all(isinstance(metadata.get(key), str) for key in ("flagged_input", "provider_name", "model_slug"))
+    )
+
+
 class ChatCompletionsClient(HttpClient):
     """Shared JSON chat-completions transport; credentials belong to one endpoint."""
 
@@ -141,7 +173,7 @@ class ChatCompletionsClient(HttpClient):
         # read by callers that log LLM calls in full (see LlmLogStore).
         self.last_response: Any | None = None
         self.last_error: str | None = None
-        self._bad_request_streak = 0
+        self.bad_request_guard = BadRequestGuard()
 
     def unavailable_reason(self) -> str | None:
         """Why no call can be made, or None."""
@@ -187,6 +219,7 @@ class ChatCompletionsClient(HttpClient):
 
         response = None
         for attempt in range(_TRANSIENT_RETRIES + 1):
+            self.bad_request_guard.check(self.provider)
             try:
                 response = self.session.post(
                     self.url,
@@ -206,6 +239,7 @@ class ChatCompletionsClient(HttpClient):
                 _warn.warning("request", f"{self.provider}: request to %s failed: %s", self.model, redact_text(exc, (self.api_key,)))
                 return None
 
+            self.bad_request_guard.record(response.status_code)
             delay = self._retry_delay(response, attempt)
             if delay is not None and attempt < _TRANSIENT_RETRIES:
                 self._wait(delay, self._retry_reason(response), "POST", self.url, attempt, _TRANSIENT_RETRIES)
@@ -225,10 +259,6 @@ class ChatCompletionsClient(HttpClient):
                 "_raw_text": (response.text or "")[:_RAW_TEXT_LIMIT],
             }
         self.last_response = payload
-        if response.status_code in (400, 422):
-            self._bad_request_streak += 1
-        else:
-            self._bad_request_streak = 0
         try:
             response.raise_for_status()
         except requests.HTTPError:
@@ -239,7 +269,8 @@ class ChatCompletionsClient(HttpClient):
             content_block = (
                 self.provider == "OpenRouter" and response.status_code == 403
                 and (
-                    isinstance(metadata, dict)
+                    _moderation_metadata(metadata)
+                    or isinstance(metadata, dict)
                     and metadata.get("error_type") in ("content_policy_violation", "refusal")
                     or isinstance(message, str) and any(
                         reason in message.lower() for reason in (
@@ -252,10 +283,7 @@ class ChatCompletionsClient(HttpClient):
                 raise LlmConfigurationError(
                     f"{self.provider}: HTTP {response.status_code}; check {self.key_setting}, model and base URL"
                 ) from None
-            if self._bad_request_streak >= _BAD_REQUEST_LIMIT:
-                raise LlmConfigurationError(
-                    f"{self.provider}: {_BAD_REQUEST_LIMIT} consecutive HTTP 400/422 responses; check request configuration"
-                ) from None
+            self.bad_request_guard.check(self.provider)
             _warn.warning("http", f"{self.provider}: request to %s failed with HTTP %s", self.model, response.status_code)
             return None
         if not isinstance(payload, dict):

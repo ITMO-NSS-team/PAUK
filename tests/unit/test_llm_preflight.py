@@ -141,9 +141,14 @@ class FullCollectionPreflightTest(unittest.TestCase):
         with (
             patch("pauk.pipeline.runner.held"),
             patch.object(runner, "_run", return_value={"raw_works": 1}) as collect,
+            patch.object(CloudRuClient, "get_json", return_value={
+                "data": [{"id": settings.cloudru_model}],
+            }) as models,
+            patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
             self.assertEqual(runner.run(WorkSelector("W1")), {"raw_works": 1})
         collect.assert_called_once()
+        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
 
 
 class VersionCommandPreflightTest(unittest.TestCase):

@@ -126,8 +126,12 @@ for INFO-level monitoring. File and container log formatting and redaction
 are configured by `pauk/logging.py`.
 
 HTTP 401/404 and access-related 403 raise `LlmConfigurationError` and stop the stage.
-OpenRouter content-blocked 403 is a per-record failure. Twenty consecutive
-HTTP 400/422 responses stop the stage as a likely request configuration error.
+OpenRouter content-blocked 403 is a per-record failure, including responses
+identified by structured moderation metadata. Twenty consecutive HTTP 400/422
+responses stop the stage as a likely request configuration error. Dedup shares
+this counter across workers and processing blocks within one resolver instance;
+once triggered, a late response cannot clear the stop. Independent runs do not
+share the counter.
 Cloud.ru models are checked through `/models` before an LLM run starts. Its LLM
 log keeps the response and record identifiers before the exception propagates,
 with credentials redacted. Other request failures retain the per-record retry
