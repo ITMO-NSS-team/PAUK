@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -295,13 +296,44 @@ class DedupStageTest(unittest.TestCase):
         self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 0))
         self.assertEqual(len(people), 2)
 
-    def test_same_name_with_different_emails_stays_separate(self):
+    def test_same_name_with_different_emails_still_needs_corroboration(self):
         result, people = self.run_stage([
             person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru"),
             person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru"),
         ])
-        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 0))
+        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 1))
         self.assertEqual(len(people), 2)
+
+    def test_disjoint_emails_and_shared_department_need_review(self):
+        result, people = self.run_stage([
+            person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",)),
+            person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",)),
+        ])
+        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 1))
+        self.assertEqual(len(people), 2)
+        (question,) = self.journal("held")
+        self.assertIn("distinct contact emails with only department or field corroboration", question["held_because"])
+
+    def test_shared_secondary_email_removes_weak_email_disagreement(self):
+        first = person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",))
+        second = person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",))
+        first.emails = ["one@itmo.ru", "shared@gmail.com"]
+        second.emails = ["two@itmo.ru", "SHARED@gmail.com"]
+        result, people = self.run_stage([first, second])
+        self.assertEqual(result["dedup_merged"], 1)
+        self.assertEqual(len(people), 1)
+
+    def test_email_free_bridge_cannot_merge_disjoint_contact_records(self):
+        result, people = self.run_stage([
+            person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",)),
+            person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",)),
+            person("A3", "Ivan Petrov", ["W3"], departments=("D",)),
+        ])
+
+        self.assertEqual(result["dedup_merged"], 0)
+        self.assertEqual(len(people), 3)
+        self.assertTrue(any("component has disjoint contact emails" in row.get("reason", "")
+                            for row in self.journal("held")))
 
     def test_same_name_with_external_half_is_only_a_candidate(self):
         result, _ = self.run_stage([
@@ -350,6 +382,22 @@ class DedupStageTest(unittest.TestCase):
         self.assertEqual(sorted(people["A2"].merged_ids), ["A1", "A3"])
         self.assertEqual({a.publication_id for a in people["A2"].authored},
                          {"W1", "W2", "W3", "W4"})
+
+    def test_source_owned_orcid_generates_a_candidate_across_different_surnames(self):
+        for resolver_enabled in (False, True):
+            with self.subTest(resolver_enabled=resolver_enabled):
+                db = mongomock.MongoClient().pauk
+                store, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
+                persons = []
+                for identifier, external, name in (("per_1", "A1", "Anna Brown"), ("per_2", "A2", "Anna Miles")):
+                    persons.append(Person(id=identifier, name_raw=name, is_itmo=True, email=f"{external}@example.org",
+                                          identifiers=[{"scheme": "openalex", "value": external}]))
+                    raw.append("openalex_authors", {"id": external, "orcid": "0000-0002-1825-0097"},
+                               {"author_id": external})
+                store.write_models("persons", persons)
+                config = replace(self.config, person_resolution_enabled=resolver_enabled)
+                merged, _, _ = DedupStage(store, raw, config)._dedup_persons()
+                self.assertEqual(merged, 1)
 
     def test_raw_openalex_orcid_overrides_poisoned_prepared_orcid(self):
         # The crossref backfill can stamp a namesake's ORCID onto the wrong
@@ -541,7 +589,9 @@ class PublicationDedupTest(unittest.TestCase):
         DedupStage(prepared, raw, self.config).run()
         (row,) = prepared.read_models("publications", Publication)
         ledger = {v.openalex_id: v for v in row.versions}
-        self.assertEqual([a.person_id for a in ledger["W1"].authors], ["A1"])
+        # Without that record's raw payload, the merged author union cannot
+        # establish who appeared on the surviving source record itself.
+        self.assertEqual(ledger["W1"].authors, [])
         # The folded record's own author list is rebuilt from its raw payload,
         # without the organization sitting in an author slot.
         self.assertEqual([a.person_id for a in ledger["W2"].authors], ["A1"])
@@ -980,14 +1030,29 @@ class GraphDedupTest(unittest.TestCase):
 
     def test_raw_orcids_veto_graph_merges_too(self):
         client = RecordingNeo4jClient()
+        orcid = "0000-0002-1825-0097"
         self.load_new_group(client, "q1", [publication("W1", "Paper one")],
-                            [person("X1", "Julia Borisova", ["W1"])])
+                            [person("A1", "Julia Borisova", ["W1"], orcid=orcid)])
         self.load_new_group(client, "y2026", [publication("W2", "Paper two")],
-                            [person("Y1", "Julia Borisova", ["W2"])])
-        removed, _report = dedup_graph_persons(client, {"X1": "0000-0002-1825-0097", "Y1": "0000-0001-5109-3700"})
+                            [person("A2", "Julia Borisova", ["W2"], orcid=orcid)])
+        removed, _report = dedup_graph_persons(client, {"A1": orcid, "A2": "0000-0001-5109-3700"})
         self.assertEqual(removed, 0)
-        self.assertIn("X1", client.nodes["Person"])
-        self.assertIn("Y1", client.nodes["Person"])
+        self.assertIn("A1", client.nodes["Person"])
+        self.assertIn("A2", client.nodes["Person"])
+
+    def test_graph_dedup_decodes_openalex_identifiers_from_published_people(self):
+        client = RecordingNeo4jClient()
+        people = [
+            Person(id=f"per_{i}", name_raw="Julia Borisova", is_itmo=True, identifiers=[
+                {"scheme": "openalex", "value": f"A{i}"},
+            ]) for i in (1, 2)
+        ]
+        self.load_new_group(client, "q1", [], people[:1])
+        self.load_new_group(client, "q2", [], people[1:])
+        orcid = "0000-0002-1825-0097"
+        removed, report = dedup_graph_persons(client, {"A1": orcid, "A2": orcid})
+        self.assertEqual(removed, 1)
+        self.assertEqual(report[0]["rules"], ["orcid"])
 
     def test_cross_group_publication_records_fold_in_graph(self):
         client = RecordingNeo4jClient()
@@ -1753,7 +1818,7 @@ class DisputedAnswerTest(unittest.TestCase):
 class SplitGroupEndToEndTest(unittest.TestCase):
     """A group refused by the rules, resolved by a person, applied by the rules.
 
-    Three records under one name, two addresses between them, and a bridge record carrying no address at
+    Three records under one name, two GitHub IDs between them, and a bridge record carrying no ID at
     all, which is how the group forms in the first place.
     """
 
@@ -1766,9 +1831,9 @@ class SplitGroupEndToEndTest(unittest.TestCase):
         self.raw = RawStore(self.db, "sample")
 
     def trio(self):
-        return [person("A1", "Andrey Bogdanov", ["W1"], email="ab@itmo.ru"),
+        return [person("A1", "Andrey Bogdanov", ["W1"], github="andrey-one"),
                 person("A2", "Andrey Bogdanov", ["W2"]),
-                person("A3", "Andrey Bogdanov", ["W3"], email="other@itmo.ru"),
+                person("A3", "Andrey Bogdanov", ["W3"], github="andrey-other"),
                 person("A9", "Petr Volkov", ["W1", "W2", "W3"])]
 
     def run_stage(self):

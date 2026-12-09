@@ -4,10 +4,10 @@
 per external API.
 
 **Files:** `pauk/sources/base.py`, `rate_limit.py`, `openalex.py`, `github.py`,
-`crossref.py`, `orcid.py`, `semantic_scholar.py`, `llm.py`.
+`crossref.py`, `orcid.py`, `semantic_scholar.py`, `llm.py`, `pdf.py`.
 
-Thin wrappers, each knowing only its own API. All except `SubscriptionCliClient`,
-which runs a local CLI, inherit from `base.py::HttpClient`.
+API wrappers inherit from `base.py::HttpClient`; `SubscriptionCliClient` runs
+a local CLI. `PdfDownloader` manages a separate HTTP client per download thread.
 
 ## `base.py::HttpClient`
 
@@ -26,9 +26,16 @@ which runs a local CLI, inherit from `base.py::HttpClient`.
   long, until when, the redacted request and the reason. Shorter waits stay
   silent. `OpenRouterClient` has its own retry loop and logs its waits the
   same way.
+- The optional `cancel` event interrupts waits for retries or host limits.
 - `retries` is a parameter so a caller can tune how aggressive retrying is.
   For example, the crawler health check in `code_links.py` runs with
   `retries=0`, so a dead service does not delay the whole run.
+
+With `deadline` or `max_wait`, `get_bytes` and `get_bytes_with_url` stream the
+body inside the same retry loop. Read errors retry the request; the host slot
+stays occupied until reading ends. `cancel()` stops reads and waits; `close()` also
+closes the session. PDF timeouts and cancellation limits are documented in
+[code-links.md](pipeline/code-links.md#download-and-cache).
 
 ## Request limits
 
@@ -36,9 +43,10 @@ which runs a local CLI, inherit from `base.py::HttpClient`.
 all HTTP clients in the process. It spaces requests without catch-up bursts
 and caps concurrency per host. Retries and redirects from a limited API
 request each pass through the limiter. Separate processes are not coordinated.
-
-Clients sharing a host use the stricter profile. Server headers can only
-lower its limits; raising them requires a process restart.
+PDF requests share publisher rates and the lowest cap of the active downloaders.
+Closing a downloader removes its cap. Server limits and pauses use the common
+limiter, including on redirects. Server ceilings stay in effect until restart.
+Each PDF request takes a slot only when both limiters admit it.
 
 Default profiles (`pauk/settings.py`):
 
@@ -90,17 +98,27 @@ Settings:
 | `PAUK_CROSSREF_RPS` | `10` | Crossref requests/s; capped at 5 without a contact |
 | `PAUK_CROSSREF_CONCURRENCY` | `3` | Crossref requests in flight; one without a contact |
 | `CROSSREF_MAILTO` | empty | Contact email for Crossref polite-pool access |
+| `ORCID_CLIENT_ID` / `ORCID_CLIENT_SECRET` | empty | Set both for registered Public API access, leave both empty for anonymous reads |
 | `SEMANTIC_SCHOLAR_API_KEY` | empty | Semantic Scholar key; without it the shared public pool is used |
 | `PAUK_SEMANTIC_SCHOLAR_RPS` | `1` | Optional Semantic Scholar pace override: lower it or match a higher quota assigned to the key |
+
+## GitHub limits
+
+GitHub can report GraphQL throttling in an HTTP 200 response. Both APIs reuse
+the HTTP retry budget. An exhausted primary quota waits for `X-RateLimit-Reset`
+on that API. Secondary throttling pauses REST and GraphQL in the process. It
+uses `Retry-After`, the reset time if the quota is exhausted, or exponential
+backoff starting at one minute. Successful entries from a partial GraphQL
+response survive failed retries.
 
 ## Clients
 
 | File | Class | What it provides |
 |---|---|---|
-| `openalex.py` | `OpenAlexClient` | `get_work`, `iter_works` (cursor pagination by ROR and date range), `get_author` |
-| `github.py` | `GitHubClient` | `get_repository`, `has_readme` (a separate call: the repository payload does not say whether a README exists), `contributors`, `commits`, `get_user`, `user_repositories`. It also retries rate limits sent as `403` or `429`: `Retry-After` first, then `X-RateLimit-Reset` for an exhausted primary limit, then at least 60 seconds for a secondary limit named only in the response body. The wait log line says which limit it was |
+| `openalex.py` | `OpenAlexClient` | `get_work`, `iter_works` (cursor pagination by ROR and date range), `get_author`, `get_authors` |
+| `github.py` | `GitHubClient` | `prefetch_repositories` and `get_users` batch metadata and profiles via GraphQL with a token. REST supplies individual lookups, README fallback, contributor lists, commit history and repositories of an owner. |
 | `crossref.py` | `CrossrefClient` | `get_work(doi)`, used by `PersonsStage` to backfill ORCID by surname; optional contact email selects polite-pool limits |
-| `orcid.py` | `OrcidClient` | `get_record(orcid)` |
+| `orcid.py` | `OrcidClient` | `get_record(orcid)`. Sessions with the same credentials share a `/read-public` token until expiry or HTTP 401. |
 | `semantic_scholar.py` | `SemanticScholarClient` | `papers_by_doi(dois)`: up to 500 DOIs per `POST /graph/v1/paper/batch`, one record or `None` per DOI in request order, retried up to eight times; `arxiv_id(record)` reads `externalIds.ArXiv`. Used by `ArxivVersionsStage` |
 | `llm.py` | `OpenRouterClient` | `chat_json(...)`: OpenRouter chat completions in JSON-object mode. `last_usage` and `last_response` hold the usage and raw body of the latest call. `usage()`: dollars the key has spent so far, read by `pauk reports build` before and after a run |
 | `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through a local subscription CLI: `ClaudeCli` runs `claude -p`, `CodexCli` runs `codex exec`. `llm_client(provider, ...)` picks the client from a provider setting (`openrouter`, `claude:<model>`, `codex:<model>`; a bare CLI name gets `Settings.claude_cli_model` or `Settings.codex_cli_model`), `check_providers` parses every stage's setting and looks for its CLI when `run`, `enrich` or `dedup` starts, `kill_running_clis` kills the CLIs of an interrupted stage and refuses new ones until `resume_clis`. A CLI reports a spent limit with `SubscriptionLimitError` and a lost login or 20 failures in a row with `CliUnusableError`; both stop the command |
@@ -117,7 +135,6 @@ are configured by `pauk/logging.py`.
 
 Fallback PDF download by DOI through the external
 [PDF-Crawler-Service](https://github.com/gurinboru/PDF-Crawler-Service) lives
-in `pipeline/stages/code_links.py` (`_crawler_available` and `_pdf_pages`),
-not here. It is stage-specific logic on top of the ordinary `HttpClient`, not
-a general-purpose client. See [pipeline/code-links.md](pipeline/code-links.md)
-and [deploy.md](deploy.md).
+in `pipeline/stages/code_links.py`,
+not here. `pdf.py::PdfDownloader` manages thread-local HTTP clients and shutdown.
+See [pipeline/code-links.md](pipeline/code-links.md) and [deploy.md](deploy.md).

@@ -14,7 +14,7 @@ from pauk.similarity.corpus import collect
 from pauk.similarity.documents import CLEANER_VERSION, prepare_document
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import MAX_README_BYTES, GitHubClient, Readme
-from pauk.storage.readme import cached_readme
+from pauk.storage.readme import cached_readme, store_readme
 
 
 def contents(body=b"Converts documents to text.", path=".github/README.rst"):
@@ -23,6 +23,69 @@ def contents(body=b"Converts documents to text.", path=".github/README.rst"):
 
 
 class GitHubReadmeTests(unittest.TestCase):
+    def graphql_client(self, *, has_readme=True):
+        client = GitHubClient(5, token="test")
+        self.addCleanup(client.session.close)
+        client.get_json = Mock(return_value=contents())
+        node = {"fullDatabaseId": "123", "name": "repo", "url": "https://github.com/lab/repo",
+                "owner": {"login": "lab", "url": "https://github.com/lab", "__typename": "Organization"},
+                "stargazerCount": 0, "forkCount": 0, "isArchived": False, "isFork": False,
+                "repositoryTopics": {"nodes": []}, "readme0": {"id": "blob"} if has_readme else None}
+        client.request_json = Mock(return_value={"data": {"item0": node}})
+        client.prefetch_repositories([("lab", "repo")])
+        return client
+
+    def test_graphql_enrichment_keeps_batch_fast_path_and_preserves_existing_readme_bytes(self):
+        with TemporaryDirectory() as folder:
+            settings = Settings(data_dir=Path(folder))
+            url = "https://github.com/lab/repo"
+            prior = Readme(status="available", path="docs/README.md", sha="a" * 40,
+                           body=b"This project extracts acoustic features from audio recordings.")
+            store_readme(settings.cache_dir / "readmes", url, prior)
+            client = self.graphql_client()
+            repo = Repository(id="old", name="repo", url=url)
+            stage = RepositoriesStage(Mock(), Mock(), config=settings)
+            availability, error = stage._enrich_repository(client, repo, "LAB", "REPO", url, {}, None, set())
+            self.assertEqual((availability, error), ("available", None))
+            self.assertTrue(repo.has_readme)
+            self.assertEqual(repo.processing["repositories"].status.value, "completed")
+            self.assertEqual(cached_readme(settings.cache_dir / "readmes", url), prior)
+            client.get_json.assert_not_called()
+            client.request_json.assert_called_once()
+
+    def test_corpus_backfills_text_when_graphql_only_supplied_presence(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            client = self.graphql_client()
+            callback = Mock()
+            self.assertTrue(client.has_readme("LAB", "REPO", on_result=callback))
+            callback.assert_not_called()
+            client.get_json.assert_not_called()
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"repositories": [{"id": "repo", "url": "https://github.com/lab/repo"}]}),
+                                encoding="utf-8")
+            result = collect(snapshot, root / "corpus", root / "readmes", client)
+            self.assertEqual(result["prepared"], 1)
+            client.get_json.assert_called_once_with("https://api.github.com/repos/lab/repo/readme")
+            client.request_json.assert_called_once()
+            self.assertEqual(cached_readme(root / "readmes", "https://github.com/lab/repo").body,
+                             b"Converts documents to text.")
+
+    def test_graphql_readme_miss_uses_rest_and_caches_its_actual_result(self):
+        for response in (contents(), contents(b""), HttpRequestError("GET", "readme", status_code=404)):
+            with self.subTest(response=response):
+                client = self.graphql_client(has_readme=False)
+                if isinstance(response, HttpRequestError):
+                    client.get_json.side_effect = response
+                else:
+                    client.get_json.return_value = response
+                callback = Mock()
+                self.assertEqual(client.has_readme("lab", "repo", on_result=callback), not isinstance(response, HttpRequestError))
+                callback.assert_called_once()
+                self.assertEqual(callback.call_args.args[0].status,
+                                 "missing" if isinstance(response, HttpRequestError) else "available" if response["size"] else "empty")
+                client.get_json.assert_called_once_with("https://api.github.com/repos/lab/repo/readme")
+
     def setUp(self):
         self.client = GitHubClient(5)
         self.addCleanup(self.client.session.close)

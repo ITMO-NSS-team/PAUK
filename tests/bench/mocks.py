@@ -76,12 +76,21 @@ class MockOpenAlexClient:
             raise _http_404(f"https://api.openalex.org/authors/{normalized}")
         return payload
 
+    def get_authors(self, author_ids) -> dict:
+        return {identifier: self.get_author(identifier) for identifier in author_ids if self.authors_api.get(identifier)}
+
+    def close(self) -> None:
+        pass
+
 
 class MockGitHubClient:
     def __init__(self, universe: dict) -> None:
         self.repos = universe["github"]
         self.renamed = universe["renamed"]
         self.calls: list[tuple[str, str]] = []
+
+    def prefetch_repositories(self, pairs) -> None:
+        pass
 
     def get_repository(self, owner: str, name: str) -> dict:
         self.calls.append((owner, name))
@@ -118,6 +127,9 @@ class MockGitHubClient:
     def get_user(self, login: str) -> dict:
         return {}
 
+    def get_users(self, logins) -> dict:
+        return {login: {"login": login} for login in logins}
+
 
 class MockCrossrefClient:
     def __init__(self, universe: dict) -> None:
@@ -138,6 +150,12 @@ class MockOrcidClient:
         if orcid not in self.records:
             raise _http_404(f"https://pub.orcid.org/v3.0/{orcid}/record")
         return self.records[orcid]
+
+    def authorize(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class MockOpenRouterClient:
@@ -250,7 +268,7 @@ class MockPdfHttpClient:
 
     The stage's PDF-fetch fallback, used when a publication carries a
     pdf_url but the universe models no PDF bytes for it (e.g. W020), always
-    fails here like a real 404, and code_links._pdf_pages falls back to the
+    fails here like a real 404, and the code-links stage falls back to the
     abstract. This keeps that outcome local instead of reaching example.org.
     """
 
@@ -259,6 +277,12 @@ class MockPdfHttpClient:
 
     def get_bytes(self, url: str, **kwargs) -> bytes:
         raise HttpRequestError("GET", url, status_code=404)
+
+    def cancel(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class RecordingNeo4jClient:
@@ -472,7 +496,7 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": person_id,
                 **{field: props.get(field) for field in (
-                    "openalex_id", "name_raw", "name_variants", "orcid", "email",
+                    "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
                     "github", "google_scholar", "merged_ids")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
@@ -485,6 +509,21 @@ class RecordingNeo4jClient:
                 }),
             })
         return rows
+
+    def fetch_person_publications_for_dedup(self) -> list[dict]:
+        """Mirror the graph's single bulk publication evidence read."""
+        authored_ids = {
+            target_id for (source_label, relation, _target_label, source_id, target_id) in self.edges
+            if source_label == "Person" and relation == "AUTHORED"
+            and source_id in self.nodes.get("Person", {})
+        }
+        return [
+            {"id": publication_id, **{field: props.get(field) for field in (
+                "doi", "title", "year", "merged_ids", "versions", "schema_version", "source_records", "fields",
+            )}}
+            for publication_id, props in self.nodes.get("Publication", {}).items()
+            if publication_id in authored_ids
+        ]
 
     def fetch_publication_fields(self) -> dict[str, set[str]]:
         """Mirror of Neo4jClient.fetch_publication_fields."""
@@ -516,6 +555,9 @@ class RecordingNeo4jClient:
                 "authors": authors,
             })
         return rows
+
+    def fetch_confirmed_version_pairs(self):
+        return [pair for pair, props in self.fetch_version_edges().items() if props.get("status") == "same"]
 
     def fetch_version_edges(self, members=None):
         return {(src, tgt): props.copy() for (sl, rel, tl, src, tgt), props in self.edges.items()

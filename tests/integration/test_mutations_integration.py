@@ -341,6 +341,17 @@ class MergePreservationAgainstRealGraphTest(unittest.TestCase):
         self.assertEqual(len(json.loads(survivor["affiliations"])), 3)
         self.assertEqual(survivor["biography"], "Profile 1")
 
+    def test_graph_person_dedup_reads_openalex_identifier_json(self):
+        from pauk.graph.dedup import dedup_graph_persons
+
+        rows = [Person(id=f"per_{i}", is_itmo=True, name_raw="Ivan Petrov", identifiers=[
+            {"scheme": "openalex", "value": f"A{i}"},
+        ]).model_dump(mode="json") for i in (1, 2)]
+        load_prepared_rows(_client, {"persons.jsonl": rows})
+        orcid = "0000-0002-1825-0097"
+        self.assertEqual(dedup_graph_persons(_client, {"A1": orcid, "A2": orcid})[0], 1)
+        self.assertEqual(len(json.loads(_client.fetch_node_properties("Person", "per_1")["identifiers"])), 2)
+
     def test_publication_fold_preserves_source_identity_and_provenance(self):
         _client.upsert_nodes_batch("Publication", [
             ("pub_1", {
@@ -586,6 +597,69 @@ class MergePreservationAgainstRealGraphTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertNotIn("is_corresponding", rows[0])
         self.assertEqual(rows[0]["affiliation"], "Keep this")
+
+
+class PersonResolutionContextAgainstRealGraphTest(unittest.TestCase):
+    def setUp(self):
+        with _client.driver.session() as session:
+            session.run("MATCH (node) DETACH DELETE node").consume()
+
+    def test_bulk_authorship_context_preserves_source_properties(self):
+        _client.upsert_nodes_batch("Person", [
+            ("A1", {"affiliations": '[{"name":"Lab A","source":"openalex"}]'}),
+            ("A2", {}),
+        ])
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {"doi": "10.123/test", "title": "Shared paper", "year": 2025}),
+        ])
+        _client.upsert_relationships_batch("Person", "Publication", "AUTHORED", [
+            ("A1", "W1", {"position": 2, "affiliation": "Lab A", "is_corresponding": True}),
+        ])
+
+        rows = {row["person_id"]: row for row in _client.fetch_person_authorships_for_dedup()}
+        self.assertEqual(rows["A1"]["authorships"], [{
+            "publication_id": "W1", "position": 2, "affiliation": "Lab A",
+            "affiliation_source": None, "is_corresponding": True,
+        }])
+        publications = _client.fetch_person_publications_for_dedup()
+        self.assertEqual(len(publications), 1)
+        self.assertEqual(
+            {key: publications[0][key] for key in ("id", "doi", "title", "year")},
+            {"id": "W1", "doi": "10.123/test", "title": "Shared paper", "year": 2025},
+        )
+        self.assertEqual(rows["A1"]["affiliations"], '[{"name":"Lab A","source":"openalex"}]')
+        self.assertEqual(rows["A2"]["authorships"], [])
+
+    def test_publication_versions_are_loaded_once_regardless_of_author_count(self):
+        versions = '[{"openalex_id":"W0","doi":"10.1234/old","authors":[{"person_id":"A0"}]}]'
+        _client.upsert_nodes_batch("Publication", [("W1", {
+            "doi": "10.1234/new", "merged_ids": ["W0"], "versions": versions,
+        })])
+        for count in (1, 132, 133):
+            with self.subTest(authors=count):
+                _client.upsert_nodes_batch("Person", [(f"A{i}", {}) for i in range(count)])
+                _client.upsert_relationships_batch("Person", "Publication", "AUTHORED", [
+                    (f"A{i}", "W1", {}) for i in range(count)
+                ])
+                people = _client.fetch_persons_for_dedup()
+                self.assertEqual(len(people), count)
+                self.assertTrue(all(row["publication_ids"] == ["W1"] for row in people))
+                self.assertTrue(all("publication_details" not in row for row in people))
+                works = _client.fetch_person_publications_for_dedup()
+                self.assertEqual(len(works), 1)
+                self.assertEqual(works[0]["versions"], versions)
+
+    def test_unrelated_orphan_publication_aliases_do_not_block_person_dedup(self):
+        from pauk.graph.dedup import dedup_graph_persons
+
+        _client.upsert_nodes_batch("Person", [("A", {"name_raw": "Solo Person"})])
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {}), ("unrelated1", {"merged_ids": ["orphan"]}),
+            ("unrelated2", {"merged_ids": ["orphan"]}),
+        ])
+        _client.upsert_relationships_batch("Person", "Publication", "AUTHORED", [("A", "W1", {})])
+        self.assertEqual([row["id"] for row in _client.fetch_person_publications_for_dedup()], ["W1"])
+        self.assertEqual(dedup_graph_persons(_client, {}), (0, []))
 
 
 if __name__ == "__main__":
