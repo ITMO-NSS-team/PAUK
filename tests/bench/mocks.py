@@ -255,7 +255,7 @@ class MockPdfHttpClient:
 
     The stage's PDF-fetch fallback, used when a publication carries a
     pdf_url but the universe models no PDF bytes for it (e.g. W020), always
-    fails here like a real 404, and code_links._pdf_pages falls back to the
+    fails here like a real 404, and the code-links stage falls back to the
     abstract. This keeps that outcome local instead of reaching example.org.
     """
 
@@ -264,6 +264,12 @@ class MockPdfHttpClient:
 
     def get_bytes(self, url: str, **kwargs) -> bytes:
         raise HttpRequestError("GET", url, status_code=404)
+
+    def cancel(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class RecordingNeo4jClient:
@@ -491,6 +497,21 @@ class RecordingNeo4jClient:
             })
         return rows
 
+    def fetch_person_publications_for_dedup(self) -> list[dict]:
+        """Mirror the graph's single bulk publication evidence read."""
+        authored_ids = {
+            target_id for (source_label, relation, _target_label, source_id, target_id) in self.edges
+            if source_label == "Person" and relation == "AUTHORED"
+            and source_id in self.nodes.get("Person", {})
+        }
+        return [
+            {"id": publication_id, **{field: props.get(field) for field in (
+                "doi", "title", "year", "merged_ids", "versions", "schema_version", "source_records", "fields",
+            )}}
+            for publication_id, props in self.nodes.get("Publication", {}).items()
+            if publication_id in authored_ids
+        ]
+
     def fetch_publication_fields(self) -> dict[str, set[str]]:
         """Mirror of Neo4jClient.fetch_publication_fields."""
         return {
@@ -521,6 +542,9 @@ class RecordingNeo4jClient:
                 "authors": authors,
             })
         return rows
+
+    def fetch_confirmed_version_pairs(self):
+        return [pair for pair, props in self.fetch_version_edges().items() if props.get("status") == "same"]
 
     def fetch_version_edges(self, members=None):
         return {(src, tgt): props.copy() for (sl, rel, tl, src, tgt), props in self.edges.items()
@@ -567,14 +591,6 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
                 if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
-
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id") -> int:
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.edges.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

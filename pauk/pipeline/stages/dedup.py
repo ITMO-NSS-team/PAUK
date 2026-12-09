@@ -10,7 +10,8 @@ Persons
        name variants, both are ITMO-affiliated, and they share a coauthor.
     3. Identical name plus corroboration: two ITMO-affiliated persons with
        identical full display names who also share a coauthor, a department
-       or a research field.
+       or a research field. Disjoint contact addresses make department/field
+       corroboration too weak for an automatic merge.
     4. Staff record: two ITMO-affiliated persons whose names resolve to the
        same row of the official staff catalog (one row is one employee). This
        bridges spellings the other rules cannot, e.g. "Alexey Valentinovich
@@ -20,7 +21,7 @@ Persons
     distinct Russian names and common surnames (Smirnov, Ivanov) collide
     within one university, so rule 3 requires an independent signal and a name
     given as initials is never enough alone. An explicitly different identity
-    field (ORCID, email, GitHub login, Google Scholar id, staff record) always
+    field (ORCID, GitHub login, Google Scholar id, staff record) always
     keeps a pair separate. Pairs with weaker evidence (a variant match without
     a shared coauthor, a namesake outside ITMO, a single-token name, an
     identical name with nothing corroborating it) are not merged automatically;
@@ -59,9 +60,10 @@ import json
 import logging
 import re
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime
 from itertools import combinations
+from typing import Any
 
 from pauk.aliases import flatten_merges
 from pauk.models import (
@@ -75,7 +77,6 @@ from pauk.models import (
     Repository,
     VersionAuthor,
 )
-from pauk.models.identity import normalize_external_value
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
 from pauk.pipeline.github_matches import apply_matches, retract_matches
@@ -88,6 +89,12 @@ from pauk.pipeline.normalize import (
     _short_id,
 )
 from pauk.pipeline.publication_components import publication_merge_components
+from pauk.pipeline.publication_identity import (
+    normalize_publication_doi,
+    publication_details_with_versions,
+    publication_identity_map,
+)
+from pauk.pipeline.work_authorships import WorkAuthorships
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.identity_refs import repoint_person_references
@@ -141,7 +148,7 @@ def _norm_name(name: str | None) -> str:
 
 def _norm_doi(doi: str | None) -> str | None:
     """Bare lowercase DOI, so a resolver prefix never splits one work."""
-    return normalize_external_value("doi", doi or "") or None
+    return normalize_publication_doi(doi)
 
 
 def publication_buckets(rows: Iterable, doi_of: Callable, title_of: Callable) -> list[tuple[str, list]]:
@@ -180,9 +187,8 @@ def _variant_set(person: Person) -> set[str]:
     return {_norm_name(variant) for variant in person.name_variants if _norm_name(variant)}
 
 
-# Identity fields a person can carry explicitly; two persons differing in any
-# of them are two real people no matter how similar their names are.
-PROFILE_FIELDS = ("email", "github", "google_scholar")
+# Conflicting contact addresses alone do not establish distinct identities.
+PROFILE_FIELDS = ("github", "google_scholar")
 
 
 def _profiles_conflict(first: Person, second: Person) -> bool:
@@ -190,6 +196,22 @@ def _profiles_conflict(first: Person, second: Person) -> bool:
         getattr(first, field) and getattr(second, field)
         and getattr(first, field) != getattr(second, field)
         for field in PROFILE_FIELDS
+    )
+
+
+def _disjoint_contact_emails(first: Person, second: Person) -> bool:
+    def addresses(person: Person) -> set[str]:
+        return {
+            address.strip().casefold()
+            for address in (person.email, *person.emails)
+            if isinstance(address, str) and "@" in address
+        }
+
+    first_addresses, second_addresses = addresses(first), addresses(second)
+    return bool(
+        first_addresses
+        and second_addresses
+        and first_addresses.isdisjoint(second_addresses)
     )
 
 
@@ -224,11 +246,11 @@ def _is_pooled_record(person: Person) -> bool:
 
 
 def _paired_persons(people: list[Person], in_scope: set[str] | None,
-                    staff_ids: dict[str, str] | None = None):
+                    staff_ids: dict[str, str] | None = None, trusted_orcids: dict[str, str | None] | None = None):
     """Shared candidate generation for the legacy and confidence resolvers."""
     from pauk.pipeline.person_name_blocking import candidate_person_pairs
 
-    yield from candidate_person_pairs(people, in_scope, staff_ids)
+    yield from candidate_person_pairs(people, in_scope, staff_ids, trusted_orcids)
 
 
 # Names given as initials ("I. V. Smirnov") stand for a whole range of first
@@ -257,6 +279,8 @@ def plan_person_merges(
     fields_of: dict[str, set[str]] | None = None,
     staff_ids: dict[str, str] | None = None,
     decisions: dict[frozenset[str], str] | None = None,
+    publication_details: Mapping[str, Mapping[str, Any]] | None = None,
+    confirmed_versions: Iterable[Iterable[str]] = (),
 ) -> tuple[list[tuple[Person, list[Person]]], list[dict]]:
     """Decide which persons are one author and which pairs need human eyes.
 
@@ -288,29 +312,11 @@ def plan_person_merges(
     staff_ids = staff_ids or {}
     decisions = decisions or {}
 
-    pub_authors: dict[str, set[str]] = {}
-    for person in people:
-        for authorship in person.authored:
-            pub_authors.setdefault(authorship.publication_id, set()).add(person.id)
-
-    coauthor_cache: dict[str, set[str]] = {}
-
-    def coauthors(person: Person, *, excluding: frozenset[str] = frozenset()) -> set[str]:
-        if excluding:
-            found = set()
-            for authorship in person.authored:
-                if authorship.publication_id not in excluding:
-                    found |= pub_authors.get(authorship.publication_id, set())
-            found.discard(person.id)
-            return found
-        cached = coauthor_cache.get(person.id)
-        if cached is None:
-            cached = set()
-            for authorship in person.authored:
-                cached |= pub_authors.get(authorship.publication_id, set())
-            cached.discard(person.id)
-            coauthor_cache[person.id] = cached
-        return cached
+    work_identity = publication_identity_map(
+        (entry.publication_id for person in people for entry in person.authored), publication_details,
+        confirmed_versions=confirmed_versions,
+    )
+    authorships = WorkAuthorships(people, work_identity, publication_details)
 
     def corroborating_coauthors(first: Person, second: Person) -> set[str]:
         """Coauthors the two share outside the works they wrote together.
@@ -321,11 +327,10 @@ def plan_person_merges(
         say anything about identity.
         """
         together = frozenset(
-            {authorship.publication_id for authorship in first.authored}
-            & {authorship.publication_id for authorship in second.authored}
+            authorships.families[first.id] & authorships.families[second.id]
         )
-        shared = (coauthors(first, excluding=together)
-                  & coauthors(second, excluding=together))
+        shared = (authorships.coauthors(first.id, together)
+                  & authorships.coauthors(second.id, together))
         return shared - {first.id, second.id}
 
     def research_fields(person: Person) -> set[str]:
@@ -363,8 +368,8 @@ def plan_person_merges(
 
         if not (is_multi_person_name(first.name_raw or "") or is_multi_person_name(second.name_raw or "")):
             return False
-        first_identity = _normalize_orcid(trusted_orcid.get(first.id) or first.orcid)
-        second_identity = _normalize_orcid(trusted_orcid.get(second.id) or second.orcid)
+        first_identity = _normalize_orcid(trusted_orcid.get(first.id, first.orcid))
+        second_identity = _normalize_orcid(trusted_orcid.get(second.id, second.orcid))
         if _orcid_relation(first_identity, second_identity) == "conflict":
             return True
         if staff_ids.get(first.id) and staff_ids.get(second.id) and staff_ids[first.id] != staff_ids[second.id]:
@@ -383,7 +388,7 @@ def plan_person_merges(
             report.append(row)
         return True
 
-    for first, second in _paired_persons(people, in_scope, staff_ids):
+    for first, second in _paired_persons(people, in_scope, staff_ids, trusted_orcid):
         if hold_multi_person(first, second):
             continue
         # A pooled record stands for everyone OpenAlex could not tell apart,
@@ -402,7 +407,7 @@ def plan_person_merges(
             continue
         first_orcid = trusted_orcid.get(first.id)
         second_orcid = trusted_orcid.get(second.id)
-        relation = _orcid_relation(first_orcid or first.orcid, second_orcid or second.orcid)
+        relation = _orcid_relation(trusted_orcid.get(first.id, first.orcid), trusted_orcid.get(second.id, second.orcid))
         first_staff, second_staff = staff_ids.get(first.id), staff_ids.get(second.id)
         if first_staff and second_staff and first_staff != second_staff:
             continue
@@ -417,9 +422,7 @@ def plan_person_merges(
         if first_orcid and second_orcid and first_orcid == second_orcid:
             plan_pair(first, second, "orcid")
             continue
-        # Merging asks for the trusted ORCID, refusing takes any one on
-        # record: an ORCID the crossref backfill supplied is weak evidence
-        # that two persons are one, and full evidence that they are not.
+        # A fetched source can explicitly clear a stale backfilled ORCID.
         if relation == "conflict":
             # Different ORCIDs are explicit evidence of two distinct people:
             # never merge and not worth reporting.
@@ -443,6 +446,7 @@ def plan_person_merges(
         shared = corroborating_coauthors(first, second)
         shared_departments = set(first.department_ids) & set(second.department_ids)
         shared_fields = research_fields(first) & research_fields(second)
+        weak_email_disagreement = not shared and _disjoint_contact_emails(first, second)
         # A name on its own is never enough; see the merge policy above.
         corroboration = bool(shared or shared_departments or shared_fields)
         initials_only = _is_initials_name(first.name_raw or "")
@@ -451,7 +455,14 @@ def plan_person_merges(
             plan_pair(first, second, "staff_catalog")
         elif variant_evidence and both_itmo and shared:
             plan_pair(first, second, "name_variant")
-        elif same_name and both_itmo and multi_token and not initials_only and corroboration:
+        elif (
+            same_name
+            and both_itmo
+            and multi_token
+            and not initials_only
+            and corroboration
+            and not weak_email_disagreement
+        ):
             plan_pair(first, second, "same_name")
         elif (first.is_itmo or second.is_itmo) and frozenset(
                 (first.id, second.id)) not in decisions:
@@ -467,6 +478,8 @@ def plan_person_merges(
                 reasons.append("identical name with nothing corroborating it")
             if variant_evidence and both_itmo and not shared:
                 reasons.append("no shared coauthors")
+            if same_name and corroboration and weak_email_disagreement:
+                reasons.append("distinct contact emails with only department or field corroboration")
             reason = "; ".join(reasons)
             report.append({
                 "status": "held",
@@ -537,6 +550,24 @@ def _finalize_person_merge_groups(
     accepted: list[list[str]] = []
     conflicts: list[tuple[list[str], str, set[str], list[tuple[str, str]]]] = []
 
+    def contact_ambiguity(
+        members: list[str], strong_component: dict[str, int]
+    ) -> tuple[str, str] | None:
+        contact_members = [member for member in members if by_id[member].email or by_id[member].emails]
+        if len(contact_members) < 2:
+            return None
+        return next(
+            (
+                (first, second)
+                for first, second in combinations(contact_members, 2)
+                if _disjoint_contact_emails(by_id[first], by_id[second])
+                and frozenset((first, second)) not in direct_pairs
+                and not (first in strong_component and strong_component[first] == strong_component.get(second))
+            ),
+            None,
+        )
+
+    direct_pairs = {frozenset(pair) for pair in merge_pairs}
     for members in _grouped(merge_pairs):
         manual_conflicts = [
             tuple(sorted(pair))
@@ -549,25 +580,43 @@ def _finalize_person_merge_groups(
 
         conflict = _group_conflict(members, by_id, trusted_orcid, staff_ids)
         if conflict is None:
-            accepted.append(members)
-            continue
-
-        field, values = conflict
-        component_pairs = [
-            pair for pair in merge_pairs if pair[0] in members and pair[1] in members
-        ]
-        accepted.extend(
-            subgroup
-            for subgroup in _partition_conflicted_component(
-                members,
-                component_pairs,
-                by_id,
-                trusted_orcid,
-                staff_ids,
+            subgroups = [members]
+        else:
+            field, values = conflict
+            member_set = set(members)
+            component_pairs = [
+                pair for pair in merge_pairs if pair[0] in member_set and pair[1] in member_set
+            ]
+            subgroups = _partition_conflicted_component(
+                members, component_pairs, by_id, trusted_orcid, staff_ids,
             )
-            if len(subgroup) > 1
-        )
-        conflicts.append((members, field, values, []))
+            conflicts.append((members, field, values, []))
+
+        for subgroup in subgroups:
+            if len(subgroup) < 2:
+                continue
+            subgroup_members = set(subgroup)
+            verified_pairs = [
+                pair for pair in merge_pairs
+                if pair[0] in subgroup_members and pair[1] in subgroup_members
+                and (
+                    decisions.get(frozenset(pair)) == SAME
+                    or (trusted_orcid.get(pair[0]) and trusted_orcid[pair[0]] == trusted_orcid.get(pair[1]))
+                    or (staff_ids.get(pair[0]) and staff_ids[pair[0]] == staff_ids.get(pair[1]))
+                )
+            ]
+            verified_groups = list(_grouped(verified_pairs))
+            strong_component = {
+                member: index
+                for index, group in enumerate(verified_groups)
+                for member in group
+            }
+            ambiguous_pair = contact_ambiguity(subgroup, strong_component)
+            if ambiguous_pair is None:
+                accepted.append(subgroup)
+                continue
+            accepted.extend(verified_groups)
+            conflicts.append((subgroup, "contact email ambiguity", set(ambiguous_pair), []))
 
     groups: list[tuple[Person, list[Person]]] = []
     representative: dict[str, str] = {}
@@ -644,14 +693,12 @@ def _finalize_person_merge_groups(
                 }
             )
         else:
-            logger.warning(
-                "dedup: keeping the conflicted remainder of group %s for review; "
-                "it spans %d distinct %s values",
-                sorted(members),
-                len(values),
-                field,
-            )
-            reason = f"group spans {len(values)} distinct {field} values"
+            if field == "contact email ambiguity":
+                reason = "component has disjoint contact emails without a corroborated direct pair"
+            else:
+                reason = f"group spans {len(values)} distinct {field} values"
+            logger.warning("dedup: keeping the conflicted remainder of group %s for review: %s",
+                           sorted(members), reason)
             row.update(
                 {
                     "held_because": [reason],
@@ -1184,7 +1231,8 @@ class DedupStage(EnrichmentStage):
                 work = raw_works.get(version.openalex_id)
                 if work is None:
                     # No raw payload: keep whatever the entry already carries.
-                    if not version.authors and version.openalex_id == publication.id:
+                    if (not version.authors and version.openalex_id == publication.id
+                            and not publication.merged_ids):
                         version.authors = list(version_authors.get(publication.id, ()))
                         refreshed += bool(version.authors)
                     continue
@@ -1459,11 +1507,47 @@ class DedupStage(EnrichmentStage):
 
     def _dedup_persons(self) -> tuple[int, int, int]:
         people = list(self.prepared.read_models("persons", Person))
-        fields_of = {
-            publication.id: set(publication.fields)
-            for publication in self.prepared.read_models("publications", Publication)
-            if publication.fields
+        fields_of: dict[str, set[str]] = {}
+        publication_details: dict[str, dict[str, Any]] = {}
+        publications: dict[str, Publication] = {}
+        pending = {entry.publication_id for person in people for entry in person.authored}
+        checked: set[str] = set()
+        while pending:
+            checked.update(pending)
+            discovered: set[str] = set()
+            ids = sorted(pending)
+            for offset in range(0, len(ids), 1000):
+                for publication in self.prepared.get_models(
+                    "publications", ids[offset:offset + 1000], Publication, include_merged=True,
+                ):
+                    publications[publication.id] = publication
+                    discovered.update((publication.id, *publication.merged_ids))
+            pending = discovered - checked
+        for publication in publications.values():
+            if publication.fields:
+                fields_of[publication.id] = set(publication.fields)
+            publication_details[publication.id] = {
+                "doi": publication.doi,
+                "title": publication.title,
+                "year": publication.year,
+                "merged_ids": publication.merged_ids,
+                "schema_version": publication.schema_version,
+                "versions": publication.versions,
+                "source_records": publication.source_records,
+            }
+        publication_details = publication_details_with_versions(publication_details)
+        publication_aliases = dict(flatten_merges([
+            (alias, publication.id) for publication in publications.values() for alias in publication.merged_ids
+        ], label="Publication"))
+        confirmed_versions = {
+            pair for pair, verdict in review.version_decisions(self.prepared.db, publication_aliases).items()
+            if verdict == SAME
         }
+        if confirmed_versions:
+            from pauk.graph.overrides import version_relationship_overrides
+
+            _, deleted = version_relationship_overrides(self.prepared.db, publication_aliases)
+            confirmed_versions.difference_update(deleted)
         trusted_orcids = self._trusted_orcids(people)
         staff_ids = self._staff_ids(people)
         answers = review.decisions(self.prepared.db, folded_ids(people))
@@ -1478,6 +1562,8 @@ class DedupStage(EnrichmentStage):
                 trusted_orcids,
                 in_scope=self._person_scope(people),
                 fields_of=fields_of,
+                publication_details=publication_details,
+                confirmed_versions=confirmed_versions,
                 staff_ids=staff_ids,
                 decisions=answers,
                 models=ResolutionModels(self.config, self.prepared.db, self.prepared.group),
@@ -1496,6 +1582,8 @@ class DedupStage(EnrichmentStage):
                 trusted_orcids,
                 self._person_scope(people),
                 fields_of=fields_of,
+                publication_details=publication_details,
+                confirmed_versions=confirmed_versions,
                 staff_ids=staff_ids,
                 decisions=answers,
             )
