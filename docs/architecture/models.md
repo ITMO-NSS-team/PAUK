@@ -177,9 +177,12 @@ the relation-like models.
   `is_relevant`/`llm_confidence`/`llm_reason`, and `availability`
   (`unchecked`, `available`, `not_found`, `failed`). Model verdicts also
   store `llm_title_key` in MongoDB. `repository_github_id` records which GitHub
-  repository this publication cites. Both fields are optional. The `url_ambiguous`
-  property is true when every occurrence has more than one candidate URL. See
-  [pipeline/code-links.md](pipeline/code-links.md).
+  repository this publication cites. Both fields are optional.
+  `repository_history_pending` marks a retained GitHub link whose repository ID
+  still needs to be recovered. `repository_candidate_github_id` holds a GitHub
+  lookup result awaiting confirmation against the published graph.
+  `url_ambiguous` is true when every occurrence
+  has more than one candidate URL. See [pipeline/code-links.md](pipeline/code-links.md).
 - **`RepoLink`**: a wrapper `{publication_id, links: list[CodeLink]}`, one
   document per publication in the `repo_links` collection.
 

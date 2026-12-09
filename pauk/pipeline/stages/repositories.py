@@ -402,23 +402,22 @@ class RepositoriesStage(EnrichmentStage):
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
                 repo = repositories.get(repo_id)
-                if (repo is not None and link.is_relevant is True and not link.url_ambiguous
-                        and row.publication_id not in repo.publication_ids):
-                    repo.publication_ids.append(row.publication_id)
-                    repo.automatic_publication_ids.append(row.publication_id)
+                if repo is not None and link.is_relevant is True and not link.url_ambiguous:
+                    repo.add_automatic_publication(row.publication_id)
 
     def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository],
-                           local_ids: set[str]) -> None:
+                           local_ids: set[str], cited_ids: set[str]) -> None:
         retired_ids = local_ids - repositories.keys()
         retired_rows = {row["id"]: row for row in self.prepared.get_rows(
             "repositories", retired_ids, in_group=True, include_version=True,
         )}
         for repo in sorted(repositories.values(), key=lambda row: row.id not in original):
             self._save_repository(repo, original, [retired_rows[key] for key in repo.merged_ids if key in retired_rows],
-                                  in_group=repo.id in local_ids)
+                                  in_group=repo.id in local_ids,
+                                  claim_group=repo.id in cited_ids and repo.id not in local_ids)
 
     def _save_repository(self, repo: Repository, original: dict[str, Repository], source_rows: list[dict], *,
-                         in_group: bool) -> None:
+                         in_group: bool, claim_group: bool) -> None:
         before = original.get(repo.id)
         sources = [Repository.model_validate(row) for row in source_rows]
         previously_automatic = {key for source in sources for key in original[source.id].automatic_publication_ids}
@@ -435,7 +434,8 @@ class RepositoriesStage(EnrichmentStage):
         state = repo.processing.get(self.name)
         if before is not None and state == before.processing.get(self.name):
             state = None
-        if before is not None and not (changed or removed or added or cited or aliases or sources or state):
+        has_changes = any((changed, removed, added, cited, aliases, sources, state))
+        if before is not None and not (has_changes or claim_group):
             return
 
         def update(current: Repository) -> None:
@@ -455,9 +455,7 @@ class RepositoriesStage(EnrichmentStage):
             current.merged_ids = list(dict.fromkeys([*current.merged_ids, *aliases]))
             current.drop_automatic_claims(removed)
             for key in added:
-                if key not in current.publication_ids:
-                    current.publication_ids.append(key)
-                    current.automatic_publication_ids.append(key)
+                current.add_automatic_publication(key)
 
         seed = None
         if before is None:
@@ -504,6 +502,9 @@ class RepositoriesStage(EnrichmentStage):
         legacy = {row.publication_id for row in rows if any(
             link.repository_github_id is None and github_repo_id(link.url) for link in row.links
         )}
+        history_urls = {normalize_repo_url(link.url) for row in rows for link in row.links
+                        if link.needs_repository_history}
+        urls.update(row["id"] for row in self.prepared.repository_history(history_urls))
         for repo in self.prepared.get_models("repositories", urls - repositories.keys(), Repository, include_merged=True):
             repositories.setdefault(repo.id, repo)
         if pinned or legacy:
@@ -575,10 +576,6 @@ class RepositoriesStage(EnrichmentStage):
         resolved: dict[tuple[str, str], str] = {}
         prior_identity = {(row.publication_id, normalize_repo_url(link.url)): link.repository_github_id
                           for row in rows for link in row.links if link.repository_github_id is not None}
-        deferred_citations = {
-            (row.publication_id, normalize_repo_url(link.url)) for row in rows for link in row.links
-            if link.needs_repository_history
-        }
         for row in rows:
             for link in row.links:
                 url = link.url.rstrip("/")
@@ -657,13 +654,27 @@ class RepositoriesStage(EnrichmentStage):
         current = list(self.prepared.get_models(
             "repo_links", [row.publication_id for row in rows], RepoLink, in_group=True,
         ))
+        # A GitHub lookup can reveal another identity for this address.
+        lookup = _repository_lookup(repositories)
+
+        def needs_history(key: tuple[str, str], link: CodeLink) -> bool:
+            if not link.needs_repository_history:
+                return False
+            citation = checked.get(key)
+            return (link.availability != "unchecked" or citation is None or citation.repository_id is None
+                    or lookup.has_citation_conflict(link.url))
+
+        deferred_citations = {
+            key for row in rows for link in row.links
+            if needs_history(key := (row.publication_id, normalize_repo_url(link.url)), link)
+        }
 
         def link_result(publication_id: str, link: CodeLink) -> tuple[tuple[str, str | None] | None, int | None]:
             key = publication_id, normalize_repo_url(link.url)
             repo_id = resolved.get(key)
             repo = repositories.get(folded_ids.get(repo_id, repo_id)) if repo_id else None
             if link.repository_github_id is None and key not in prior_identity and (
-                key in deferred_citations or link.repository_history_pending
+                key in deferred_citations or needs_history(key, link)
             ):
                 # Publishing can recover the original identity from the graph.
                 return None, None
@@ -682,24 +693,31 @@ class RepositoriesStage(EnrichmentStage):
 
         def update_availability(row: RepoLink) -> None:
             for link in row.links:
+                needs_history = link.needs_repository_history
                 result, github_id = link_result(row.publication_id, link)
                 if result is not None:
                     link.availability, link.availability_error = result
                 if github_id is not None and link.repository_github_id is None:
-                    link.bind_repository(github_id)
+                    key = row.publication_id, normalize_repo_url(link.url)
+                    if needs_history and key not in prior_identity:
+                        link.repository_candidate_github_id = github_id
+                    else:
+                        link.bind_repository(github_id)
 
         to_update = [row for row in current if any(
             link_result(row.publication_id, link) != (None, None) for link in row.links
         )]
         for row in to_update:
             update_availability(row)
-        self._refresh_publication_claims(
-            repositories, current, _repository_lookup(repositories), checked, deferred_citations,
-        )
+        self._refresh_publication_claims(repositories, current, lookup, checked, deferred_citations)
         # Collapse aliases to satisfy Neo4j's unique Repository.url constraint.
         canonical: dict[str, Repository] = {}
+        resolved_ids = {folded_ids.get(repo_id, repo_id) for repo_id in resolved.values()}
+        cited_ids = set()
         for repo in repositories.values():
             canonical_id = _canonical_repo_id(repo)
+            if repo.id in resolved_ids:
+                cited_ids.add(canonical_id)
             winner = canonical.get(canonical_id)
             if winner is None:
                 # Published edges may still reference the original ID.
@@ -719,7 +737,7 @@ class RepositoriesStage(EnrichmentStage):
                 url = normalize_repo_url(repo.url)
                 if owners.setdefault(url, repo.github_id) != repo.github_id:
                     raise PreparedWriteConflict(f"Different GitHub repositories still use {url}; retry enrichment")
-        self._save_repositories(canonical, original_repositories, local_ids)
+        self._save_repositories(canonical, original_repositories, local_ids, cited_ids)
         for row in to_update:
             try:
                 self.prepared.modify_model("repo_links", row.publication_id, RepoLink,

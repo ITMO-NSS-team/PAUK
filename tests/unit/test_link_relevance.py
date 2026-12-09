@@ -1366,6 +1366,157 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         self.assertEqual(self.row("W2").links[0].repository_github_id, 2)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_existing_repository_is_shared_by_groups_even_for_an_ordinary_mention(self, github):
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "repo", "name": "repo", "id": 1, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        self.add("W1", ["repo"], completed=True)
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        before = self.db.repositories.find_one({"_id": "github_org_repo"})
+
+        other = PreparedStore(self.db, "second")
+        other.upsert_models("publications", [Publication(id="W2", title="W2")])
+        other.upsert_models("repo_links", [RepoLink(publication_id="W2", links=[CodeLink(
+            url=URL + "repo", classification_status=ClassificationStatus.CLASSIFIED, is_relevant=False,
+        )])])
+        stage = RepositoriesStage(other, RawStore(self.db, other.group))
+        stage.run()
+        stage.run()
+        repositories = list(other.read_models("repositories", Repository))
+        self.assertEqual([repo.id for repo in repositories], ["github_org_repo"])
+        [repository] = repositories
+        self.assertEqual(repository.automatic_publication_ids, ["W1"])
+        self.assertEqual(self.db.repositories.find_one({"_id": repository.id})["_version"], before["_version"])
+
+        graph = RecordingNeo4jClient()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(Settings(), self.db, other.group)
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W2", URL + "repo"), graph.edges)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
+        self.assertFalse(graph.nodes.get("LinkCandidate"))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_unchecked_legacy_citation_can_create_its_first_implementation(self, github):
+        self.add("W1", ["repo", "sibling"], completed=True)
+        self.db.repo_links.update_one({"_id": "W1"}, {"$unset": {"links.0.repository_github_id": ""}})
+        self.assertTrue(self.row().links[0].needs_repository_history)
+        github.return_value.get_repository.side_effect = lambda owner, name: {
+            "html_url": URL + name, "name": name, "id": {"repo": 1, "sibling": 2}[name], "owner": {"login": owner},
+        }
+        github.return_value.has_readme.return_value = True
+
+        graph = RecordingNeo4jClient()
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("github_org_repo", "W1"), ("github_org_sibling", "W1")})
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", URL + "repo"), graph.edges)
+        link, sibling = self.row().links
+        self.assertEqual((link.availability, link.repository_github_id, link.repository_history_pending),
+                         ("available", 1, False))
+        self.assertEqual(sibling.repository_github_id, 2)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_graph_only_history_takes_precedence_over_the_current_github_address(self, github):
+        self.add("W1", ["old"], completed=True)
+        self.db.repo_links.update_one({"_id": "W1"}, {"$unset": {"links.0.repository_github_id": ""}})
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "old", "name": "old", "id": 2, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        former_id, former_url = "github_org_original", URL + "moved"
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Publication", [("W1", {"title": "W1"})])
+        graph.upsert_nodes_batch("Repository", [
+            (former_id, {"url": former_url, "github_id": 1, "cited_urls": [URL + "old"]}),
+        ])
+        # Older publications may have only the IMPLEMENTS edge.
+        graph.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [(former_id, "W1", {})])
+
+        stage = RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group))
+        stage.run()
+        stage.run()
+        self.assertIsNone(self.row().links[0].repository_github_id)
+        self.assertEqual(self.row().links[0].repository_candidate_github_id, 2)
+        self.assertFalse(any(repo.publication_ids for repo in self.prepared.read_models("repositories", Repository)))
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", former_url)})
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(former_id, "W1")})
+                self.assertEqual(self.row().links[0].repository_github_id, 1)
+                self.assertIsNone(self.row().links[0].repository_candidate_github_id)
+                plan = prune.plan(graph, self.db)
+                self.assertEqual((plan.nodes, plan.edges), ({}, {}))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_graph_only_repository_keeps_its_identity_when_the_new_occupant_reuses_its_key(self, github):
+        self.add("W1", ["old"], completed=True)
+        self.db.repo_links.update_one({"_id": "W1"}, {"$unset": {"links.0.repository_github_id": ""}})
+        url, repo_id = URL + "old", "github_org_old"
+        github.return_value.get_repository.return_value = {
+            "html_url": url, "name": "old", "id": 2, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Publication", [("W1", {"title": "W1"})])
+        graph.upsert_nodes_batch("Repository", [(repo_id, {"url": url, "github_id": 1})])
+        graph.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [("W1", url, {})], "url")
+        graph.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [(repo_id, "W1", {})])
+
+        RepositoriesStage(self.prepared, RawStore(self.db, self.prepared.group)).run()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+
+        self.assertEqual(graph.nodes["Repository"][repo_id]["github_id"], 1)
+        self.assertEqual(self.row().links[0].repository_github_id, 1)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(repo_id, "W1")})
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_unchecked_legacy_citation_keeps_reused_address_history_across_groups(self, github):
+        former = Repository(
+            id="github_org_original", name="moved", url=URL + "moved", github_id=1,
+            cited_urls=["http://www.github.com/ORG/OLD.git/"], keep_id_on_rename=True,
+            processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)},
+        )
+        self.prepared.upsert_models("repositories", [former])
+        other = PreparedStore(self.db, "second")
+        self.add("W2", ["old"], completed=True, prepared=other)
+        self.db.repo_links.update_one({"_id": "W2"}, {"$unset": {"links.0.repository_github_id": ""}})
+        github.return_value.get_repository.return_value = {
+            "html_url": URL + "old", "name": "old", "id": 2, "owner": {"login": "org"},
+        }
+        github.return_value.has_readme.return_value = True
+
+        RepositoriesStage(other, RawStore(self.db, other.group)).run()
+        self.assertIsNone(self.row("W2").links[0].repository_github_id)
+        self.assertEqual([repo.github_id for repo in other.read_models("repositories", Repository)], [2])
+
+        graph = RecordingNeo4jClient()
+        config = Settings()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            for _ in range(2):
+                load.load_jsonl_group(config, self.db, other.group)
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), set())
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
+                self.assertIsNone(self.row("W2").links[0].repository_github_id)
+            load.load_jsonl_group(config, self.db, self.prepared.group)
+            graph.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+                ("W2", former.url, {}),
+            ], "url")
+            load.load_jsonl_group(config, self.db, other.group)
+            self.assertEqual(self.row("W2").links[0].repository_github_id, 1)
+            self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
+            RepositoriesStage(other, RawStore(self.db, other.group)).run()
+            load.load_jsonl_group(config, self.db, other.group)
+
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W2", former.url)})
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(former.id, "W2")})
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_publishing_in_either_order_keeps_a_legacy_citation_in_its_group(self, github):
         self.add("W1", ["old"], completed=True)
         other = PreparedStore(self.db, "second")
@@ -1465,6 +1616,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 self.assertIs(graph.edges[mention]["is_relevant"], True)
                 self.assertIn(implementation, graph.edges)
                 self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
+                self.assertEqual(prune.plan(graph, self.db).edges, {})
 
                 self.stage().run()
                 load.load_jsonl_group(config, self.db, self.prepared.group)

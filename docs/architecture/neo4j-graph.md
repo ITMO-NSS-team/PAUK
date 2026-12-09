@@ -203,13 +203,14 @@ until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
 Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using each citation's
 GitHub ID. For older citations, it can recover the ID from an existing
-`MENTIONS_LINK`. If a reused address still has multiple possible identities,
+`MENTIONS_LINK` or `IMPLEMENTS`. If a reused address still has multiple possible identities,
 publishing and pruning preserve existing edges.
 `promote_link_candidates_batch` moves that
 publication's earlier `LinkCandidate` edge to the `Repository`, keeping its
 properties. The candidate is deleted once no edges reference it.
-When a repository takes over an existing URL, publishing updates the previous
-occupant's URL first, including across groups.
+Publishing commits moves in dependency order so each URL is free before its
+next occupant takes it, including across groups. Cycles and blocked moves
+keep their published URLs.
 `fetch_merged_id_map` runs for each label: if this publish brought
 an id that graph dedup had already folded into another node, it is folded
 again immediately, without waiting for the next `pauk dedup graph`.
@@ -414,7 +415,9 @@ Publishing normally adds and updates records. Exceptions are the
 duplicate folding and reapplication of manual deletions. Mongo cleans itself
 (a row no group claims is deleted), so `pauk admin prune` ([cli.md](cli.md))
 reconciles the rest of the display copy with the source as a separate,
-on-demand step.
+on-demand step. It preserves citation edges and their endpoints while the
+assessment is pending or the repository is ambiguous. Explicit deletions
+still apply.
 
 So a manual edit is stored as a **decision**, not only as a value in the
 graph: one document per target in the `graph_overrides` collection, and the

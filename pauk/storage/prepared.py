@@ -9,6 +9,8 @@ from pydantic import BaseModel
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from pauk.urls import github_repo_id, normalize_repo_url
+
 logger = logging.getLogger(__name__)
 
 M = TypeVar("M", bound=BaseModel)
@@ -146,6 +148,28 @@ class PreparedStore:
                    include_merged: bool = False, in_group: bool = False) -> Iterator[M]:
         for row in self.get_rows(entity, ids, include_merged=include_merged, in_group=in_group):
             yield model.model_validate(row)
+
+    def repository_history(self, urls: set[str]) -> Iterator[dict]:
+        """Find current and historical repository addresses across groups by normalized URL."""
+        if not urls:
+            return
+        ids = {key for url in urls if (key := github_repo_id(url))}
+        fields = {"_id": False, "id": True, "url": True, "cited_urls": True, "merged_ids": True, "github_id": True}
+        for row in self._collection("repositories").find({"url": {"$type": "string"}}, fields):
+            if row["id"] in ids or ids.intersection(row.get("merged_ids") or ()):
+                yield row
+                continue
+            addresses = (row["url"], *(row.get("cited_urls") or ()))
+            for address in addresses:
+                if not isinstance(address, str):
+                    continue
+                try:
+                    key = normalize_repo_url(address)
+                except ValueError:
+                    continue
+                if key in urls:
+                    yield row
+                    break
 
     def write_rows(self, entity: str, rows: Iterable[dict]) -> None:
         """Set this group's complete state for `entity` to exactly `rows`.

@@ -341,6 +341,9 @@ classified state until a successful retry.
 publications at a time (default 8). Each worker has its own client and checks
 one publication's links in order. CLI workers share the consecutive-failure
 limit. Confirmed OpenRouter budget or daily free quota exhaustion stops the stage.
+OpenRouter attempts use `PAUK_REQUEST_TIMEOUT` as a deadline for the response.
+Cancellation interrupts active reads. On quota exhaustion, in-flight responses
+can still be saved within that deadline.
 
 Overlapping `link_relevance` runs take turns per publication. Link verdicts
 are saved before the publication's result. A regular run reuses valid verdicts

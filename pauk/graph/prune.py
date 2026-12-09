@@ -21,8 +21,14 @@ from pauk.storage.prepared import PreparedStore
 
 from .client import chunked
 from .extract import GRAPH_OWNED_RELATIONSHIPS
-from .jsonl_loader import load_prepared_rows
-from .load import ENTITY_FILES, FILE_LABELS, _drop_tombstoned
+from .jsonl_loader import _repository_write_levels, load_prepared_rows
+from .load import (
+    ENTITY_FILES,
+    FILE_LABELS,
+    _drop_tombstoned,
+    _prepared_implements_claims,
+    _published_implements_claims,
+)
 from .mutations import RELATIONSHIPS
 from .overrides import DELETE, LINK, tombstoned_ids, tombstoned_relationships
 
@@ -159,9 +165,10 @@ def _all_rows(mongo_db: Database) -> dict[str, list[dict]]:
     A group-scoped comparison would mark other groups' graph data as stale.
     """
     rows: dict[str, list[dict]] = {}
-    for entity, filename in ENTITY_FILES.items():
+    # Legacy assessments have no request key, so read status after evidence.
+    for entity in sorted(ENTITY_FILES, key=lambda name: name != "repo_links"):
         collection = mongo_db[PreparedStore.COLLECTIONS[entity]]
-        rows[filename] = list(collection.find(
+        rows[ENTITY_FILES[entity]] = list(collection.find(
             {}, {"_id": False, "groups": False, "_version": False}))
     return rows
 
@@ -204,10 +211,26 @@ def plan(client, mongo_db: Database) -> Plan:
     The result also counts manual claims and pending folds excluded from removal.
     """
     rows_by_file = _drop_tombstoned(_all_rows(mongo_db), mongo_db)
-    would = _WouldWrite(client, rows_by_file)
     dropped_edges = tombstoned_relationships(mongo_db)
-    ambiguous_publications = load_prepared_rows(
-        would, rows_by_file, dropped_edges, tombstoned_ids(mongo_db, "LinkCandidate"),
+    dropped_nodes = {label: tombstoned_ids(mongo_db, label) for label in ("Publication", "Repository", "LinkCandidate")}
+    published = client.fetch_repository_references()
+    references = [row for row in published if row["id"] not in dropped_nodes["Repository"]]
+    repositories = rows_by_file["repositories.jsonl"]
+    write_levels = _repository_write_levels(repositories, published)
+    would = _WouldWrite(client, {"repositories.jsonl": [
+        *references, *(row for row in repositories if row["id"] in write_levels),
+    ]})
+
+    def accepted(confirmed):
+        existing = list(_published_implements_claims(mongo_db, client, references, confirmed))
+        would.edges[("Repository", "IMPLEMENTS", "Publication")].update(existing)
+        yield from existing
+        yield from _prepared_implements_claims(mongo_db, confirmed)
+
+    pending_publications = load_prepared_rows(
+        would, rows_by_file, dropped_edges, dropped_nodes["LinkCandidate"],
+        repository_references=references, accepted_implements=accepted,
+        repository_write_levels=write_levels,
     )
     known = _rows_by_label(rows_by_file)
     claimed_nodes, claimed_edges = _claimed(mongo_db)
@@ -216,15 +239,9 @@ def plan(client, mongo_db: Database) -> Plan:
                for label in ("Person", "Publication", "Repository")}
 
     result = Plan(folding=len(would.folding))
-    # LinkCandidate has no file of its own: only the replay knows it.
-    for label in sorted({*FILE_LABELS.values(), "LinkCandidate"}):
-        live = client.fetch_node_ids(label)
-        stale = live - known.get(label, set()) - would.nodes.get(label, set()) - would.folding
-        result.kept_by_hand += len(stale & claimed_nodes.get(label, set()))
-        stale -= claimed_nodes.get(label, set())
-        if stale:
-            result.nodes[label] = sorted(stale)
-
+    protected_nodes: dict[str, set[str]] = defaultdict(set)
+    publication_aliases = would.aliases["Publication"]
+    repository_ids_by_url = {row["url"]: row["id"] for row in published}
     for (src_label, rel_type, tgt_label), match_prop in sorted(RELATIONSHIPS.items()):
         triple = (src_label, rel_type, tgt_label)
         if triple in GRAPH_OWNED_RELATIONSHIPS:
@@ -240,13 +257,30 @@ def plan(client, mongo_db: Database) -> Plan:
         result.kept_by_hand += len(by_hand)
         stale -= by_hand
         if rel_type in {"MENTIONS_LINK", "IMPLEMENTS"}:
-            publication_index = 0 if rel_type == "MENTIONS_LINK" else 1
-            stale = {pair for pair in stale
-                     if (*triple, *pair) in dropped_edges
-                     or aliases["Publication"].get(pair[publication_index], pair[publication_index])
-                     not in ambiguous_publications}
+            for src_id, target in live:
+                publication = src_id if rel_type == "MENTIONS_LINK" else target
+                pending = publication_aliases.get(publication, publication) in pending_publications
+                if (src_id, target) in stale and not pending:
+                    continue
+                tgt_id = repository_ids_by_url.get(target) if match_prop == "url" else target
+                if ((*triple, src_id, target) in dropped_edges or src_id in dropped_nodes[src_label]
+                        or tgt_id in dropped_nodes[tgt_label]):
+                    continue
+                stale.discard((src_id, target))
+                protected_nodes[src_label].add(src_id)
+                if tgt_id is not None:
+                    protected_nodes[tgt_label].add(tgt_id)
         if stale:
             result.edges[triple] = sorted(stale)
+
+    for label in sorted({*FILE_LABELS.values(), "LinkCandidate"}):
+        live = client.fetch_node_ids(label)
+        stale = live - known.get(label, set()) - would.nodes.get(label, set()) - would.folding
+        stale -= protected_nodes.get(label, set())
+        result.kept_by_hand += len(stale & claimed_nodes.get(label, set()))
+        stale -= claimed_nodes.get(label, set())
+        if stale:
+            result.nodes[label] = sorted(stale)
     return result
 
 

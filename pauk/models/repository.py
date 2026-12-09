@@ -11,7 +11,8 @@ from pauk.urls import github_repo_id, normalize_repo_url
 from .processing import ClassificationStatus, ProcessingState
 
 LINK_REPOSITORY_FIELDS = {
-    "availability", "availability_error", "repository_github_id", "repository_history_pending",
+    "availability", "availability_error", "repository_github_id", "repository_candidate_github_id",
+    "repository_history_pending",
 }
 
 
@@ -21,8 +22,11 @@ def citation_needs_repository_history(link: Mapping[str, Any]) -> bool:
     if link.get("repository_github_id") is not None or not isinstance(url, str) or github_repo_id(url) is None:
         return False
     availability = link.get("availability")
-    return bool(link.get("repository_history_pending")) or availability == "available" or (
-        availability not in {"not_found", "failed"} and "repository_github_id" not in link
+    return (
+        bool(link.get("repository_history_pending")) or link.get("repository_candidate_github_id") is not None
+        or availability == "available" or (
+            availability not in {"not_found", "failed"} and "repository_github_id" not in link
+        )
     )
 
 
@@ -92,16 +96,19 @@ class CodeLink(BaseModel):
     availability: Literal["unchecked", "available", "not_found", "failed"] = "unchecked"
     availability_error: str | None = None
     repository_github_id: int | None = None
+    repository_candidate_github_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     repository_history_pending: bool = Field(default=False, exclude_if=lambda pending: not pending)
 
     @property
     def needs_repository_history(self) -> bool:
         return (self.repository_github_id is None
-                and (self.repository_history_pending or self.availability == "available")
+                and (self.repository_history_pending or self.repository_candidate_github_id is not None
+                     or self.availability == "available")
                 and github_repo_id(self.url) is not None)
 
     def bind_repository(self, github_id: int) -> None:
         self.repository_github_id = github_id
+        self.repository_candidate_github_id = None
         self.repository_history_pending = False
 
     def set_verdict(
@@ -180,6 +187,11 @@ class Repository(BaseModel):
             self.curated_publication_ids.append(publication_id)
         self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key != publication_id]
 
+    def add_automatic_publication(self, publication_id: str) -> None:
+        if publication_id not in self.publication_ids:
+            self.publication_ids.append(publication_id)
+            self.automatic_publication_ids.append(publication_id)
+
     def drop_automatic_claims(self, publication_ids: set[str]) -> None:
         removable = publication_ids.intersection(self.automatic_publication_ids).difference(self.curated_publication_ids)
         self.publication_ids = [key for key in self.publication_ids if key not in removable]
@@ -228,6 +240,7 @@ class RepoLink(BaseModel):
     def restore_repository_state(self, previous: Iterable[CodeLink]) -> bool:
         """Carry a binding or pending graph lookup across an evidence rebuild."""
         known: dict[str, set[int]] = defaultdict(set)
+        candidates: dict[str, set[int]] = defaultdict(set)
         pending = set()
         for link in previous:
             url = normalize_repo_url(link.url)
@@ -235,6 +248,8 @@ class RepoLink(BaseModel):
                 known[url].add(link.repository_github_id)
             elif link.needs_repository_history:
                 pending.add(url)
+                if link.repository_candidate_github_id is not None:
+                    candidates[url].add(link.repository_candidate_github_id)
 
         changed = False
         for link in self.links:
@@ -247,6 +262,9 @@ class RepoLink(BaseModel):
                 changed = True
             elif (url in pending or len(identities) > 1) and not link.repository_history_pending:
                 link.repository_history_pending = True
+                changed = True
+            if not identities and link.repository_candidate_github_id is None and len(candidates[url]) == 1:
+                link.repository_candidate_github_id = next(iter(candidates[url]))
                 changed = True
         return changed
 

@@ -23,16 +23,20 @@ After fetching metadata, the stage reads the latest assessments. A completed
 reclassification withdraws tracked automatic claims that have lost their
 confirming link. Curated and untracked claims are retained. The stage writes
 the metadata and claim changes to the current MongoDB row, preserving updates
-made while GitHub was responding. Repeated citations share a metadata lookup,
-including under `--force`.
+made while GitHub was responding. Resolved mentions add the repository to the
+current group even when its metadata is already up to date. Repeated citations
+share a metadata lookup, including under `--force`.
 
 New citations are checked once per address per run, including when GitHub
 redirects to a known address. The numeric GitHub ID is saved on the citation.
 If an address changes owner, the stage finds the former repository by ID and
 records its new URL before saving the new occupant. Both keep separate PAUK
 keys. Older citations can recover their ID from an automatic claim or a
-previously published mention. Re-extraction and relevance scoring preserve the
-pending lookup. Failed checks remain eligible for retry.
+previously published edge. For an unchecked legacy citation, `repositories`
+saves the GitHub lookup as a candidate. Publishing checks published edges
+and address history before confirming an ID and writing an implementation.
+Re-extraction and relevance scoring preserve pending lookups. Failed checks
+remain eligible for retry.
 
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage

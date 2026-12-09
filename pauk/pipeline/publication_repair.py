@@ -232,6 +232,7 @@ def _restore_repository_state(prepared, links, old_links):
         previous = old_links.get(row.publication_id, {}).get("links") or ()
         if row.restore_repository_state(
             CodeLink(url=link["url"], repository_github_id=link.get("repository_github_id"),
+                     repository_candidate_github_id=link.get("repository_candidate_github_id"),
                      repository_history_pending=citation_needs_repository_history(link))
             for link in previous if link.get("url")
         ):
@@ -262,6 +263,8 @@ def _stage_repositories(db, scratch, prepared, raw, config, old_urls, groups, al
     rebuilt_github_ids = {repo.github_id for repo in rebuilt}
     for row in rebuilt_links:
         for link in row.links:
+            if link.repository_candidate_github_id is not None:
+                raise CannotRebuild(f"{row.publication_id}: publish repository history before rebuilding {link.url}")
             github_id = link.repository_github_id
             unresolved = (github_id not in rebuilt_github_ids if github_id is not None
                           else link.availability in {"not_found", "failed"})

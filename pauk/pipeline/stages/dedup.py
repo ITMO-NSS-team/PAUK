@@ -947,6 +947,11 @@ def _merge_code_link(base: CodeLink, extra: CodeLink) -> None:
             base.bind_repository(extra.repository_github_id)
         elif base.needs_repository_history or extra.needs_repository_history:
             base.repository_history_pending = True
+            candidate = extra.repository_candidate_github_id
+            if candidate is not None:
+                base.repository_candidate_github_id = (
+                    candidate if base.repository_candidate_github_id in (None, candidate) else None
+                )
 
     base_classified = base.classification_status == ClassificationStatus.CLASSIFIED
     extra_classified = extra.classification_status == ClassificationStatus.CLASSIFIED

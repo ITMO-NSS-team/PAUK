@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import CancelledError
 from unittest import mock
 
 import mongomock
@@ -38,6 +39,83 @@ class NormalizeRepoUrlTest(unittest.TestCase):
 
     def test_non_http_schemes_are_not_rewritten(self):
         self.assertEqual(normalize_repo_url("ssh://github.com/org/repo"), "ssh://github.com/org/repo")
+
+
+class RepositoryMovePublicationTest(unittest.TestCase):
+    URL = "https://github.com/org/"
+
+    def setUp(self):
+        self.db = mongomock.MongoClient().pauk
+        self.prepared = PreparedStore(self.db, "first")
+        self.graph = RecordingNeo4jClient()
+        self.graph.upsert_nodes_batch("Repository", [
+            (key, {"url": self.URL + name, "github_id": github_id})
+            for key, name, github_id in (("A", "a", 1), ("B", "b", 2), ("C", "c", 3))
+        ])
+        self.repository_batches = []
+        write = self.graph.upsert_nodes_batch
+
+        def check_destination(labels, nodes):
+            if labels == "Repository":
+                occupied = {row["url"]: key for key, row in self.graph.nodes["Repository"].items()}
+                for key, row in nodes:
+                    self.assertIn(occupied.get(row["url"]), (None, key), row["url"])
+                self.repository_batches.append([key for key, _ in nodes])
+            write(labels, nodes)
+
+        self.graph.upsert_nodes_batch = check_destination
+
+    def repository(self, key, name, github_id):
+        return Repository(id=key, name=name, url=self.URL + name, github_id=github_id,
+                          processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+
+    def publish(self, report=None):
+        with (mock.patch.object(load, "audited_client", return_value=self.graph),
+              mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group, report=report)
+
+    def test_move_chain_is_loaded_across_groups_before_inserting_its_new_occupant(self):
+        self.prepared.upsert_models("repositories", [self.repository("A", "b", 1), self.repository("D", "a", 4)])
+        PreparedStore(self.db, "second").upsert_models("repositories", [self.repository("B", "c", 2)])
+        PreparedStore(self.db, "third").upsert_models("repositories", [self.repository("C", "d", 3)])
+
+        self.publish()
+
+        self.assertEqual(self.repository_batches, [["C"], ["B"], ["A"], ["D"]])
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "b", "B": self.URL + "c", "C": self.URL + "d", "D": self.URL + "a",
+        })
+
+    def test_a_cycle_leaves_its_addresses_intact_while_unrelated_moves_publish(self):
+        self.prepared.upsert_models("repositories", [
+            self.repository("A", "b", 1), self.repository("B", "a", 2), self.repository("C", "d", 3),
+        ])
+
+        self.publish()
+
+        self.assertEqual(self.repository_batches, [["C"]])
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "a", "B": self.URL + "b", "C": self.URL + "d",
+        })
+
+    def test_move_chain_resumes_after_a_committed_batch(self):
+        self.prepared.upsert_models("repositories", [
+            self.repository("A", "b", 1), self.repository("B", "c", 2), self.repository("C", "d", 3),
+        ])
+
+        def stop_after_first_node(step, done, _total):
+            if step == "выкладка узлов" and done == 1:
+                raise CancelledError
+
+        with self.assertRaises(CancelledError):
+            self.publish(stop_after_first_node)
+        self.assertEqual(self.repository_batches, [["C"]])
+
+        self.publish()
+
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "b", "B": self.URL + "c", "C": self.URL + "d",
+        })
 
 
 class GitHubWithdrawalPublicationTest(unittest.TestCase):
