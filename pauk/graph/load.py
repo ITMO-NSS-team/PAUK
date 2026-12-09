@@ -92,7 +92,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
                                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
                                claimed_relationships=claimed_relationships(mongo_db))
             # Manual decisions take precedence over published source values.
-            counts = apply_overrides(client, mongo_db)
+            counts = apply_overrides(client, mongo_db, published_people=rows_by_file["persons.jsonl"])
         retire_alias_conflicts(mongo_db, f"publish:{group}")
         retire_alias_conflicts(mongo_db, "dedup-graph")
     except MergeAliasConflict as conflict:

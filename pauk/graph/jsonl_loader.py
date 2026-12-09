@@ -88,10 +88,10 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
                     props[field] = None
         withdrawn = {login.casefold() for row in sources
                      for login in ((row.get("github_match") or {}).get("withdrawn_logins") or ())}
-        if withdrawn:
+        if withdrawn or "github" in props:
             stored = client.fetch_node_properties("Person", canonical) or {}
             accounts = distinct_github_logins(
-                props.get("github") if folded else stored.get("github"),
+                props.get("github", stored.get("github")),
                 *(login for row in sources for login in person_github_accounts(row)),
                 *(login for login in (stored.get("github_accounts") or ()) if login.casefold() not in withdrawn),
             )

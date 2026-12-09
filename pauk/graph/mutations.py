@@ -273,8 +273,9 @@ def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False,
             first = fields["github"]
             if first is not None and not isinstance(first, str):
                 raise MutationError("github: укажите логин")
-            old = (current.get("github") or "").casefold()
-            rest = [login for login in current.get("github_accounts") or [] if login.casefold() != old]
+            old = current.get("github")
+            rest = [login for login in distinct_github_logins(*(current.get("github_accounts") or []))
+                    if not isinstance(old, str) or login.casefold() != old.casefold()]
             accounts = distinct_github_logins(first, *rest)
             fields.update(github_accounts=accounts, github=accounts[0] if accounts else None)
     return as_stored(fields)

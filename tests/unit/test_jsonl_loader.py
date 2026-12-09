@@ -172,6 +172,22 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         self.assertEqual(self.graph.relationships["Person", "CONTRIBUTED_TO", "Repository", "A3", "R1"]["role"], "owner")
         self.assertEqual(db.persons.find_one({"id": independent.id}), before)
 
+    def test_publishing_a_fold_uses_its_independent_primary_first_in_the_list(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        source = PreparedStore(db, "independent")
+        source.write_models("persons", [Person(id="A2", is_itmo=True, github="independent")])
+        matched = PreparedStore(db, "matched")
+        matched.write_models("persons", [self.author])
+        load_prepared_rows(self.graph, self.rows({"id": "A2", "github": "independent", "is_itmo": True}))
+        merge_nodes(self.graph, "Person", "A2", "A1")
+
+        with (mock.patch.object(load, "audited_client", return_value=self.graph),
+              mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), db, "matched")
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "independent")
+        self.assertEqual(node["github_accounts"], ["independent", "coder42"])
+
     def test_repository_folds_and_manual_claims_are_respected(self):
         original = self.author.model_copy(deep=True)
         for claimed in (False, True):

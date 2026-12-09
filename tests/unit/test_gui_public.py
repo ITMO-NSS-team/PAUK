@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from pauk.cache.graph_snapshot import write_snapshot
-from pauk.gui.graph_builder.builder import write_site_data
+from pauk.gui.graph_builder.builder import GraphDataBuilder, write_site_data
 from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 
@@ -129,6 +129,14 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class MaskingTest(unittest.TestCase):
+    def test_a_legacy_non_text_github_value_does_not_break_the_card(self):
+        db = _sample_db()
+        db["persons"][0].update(github=True, github_accounts=["valid"])
+        _summary, details = GraphDataBuilder(db, seed=325).build()
+        row = next(row for row in details["authors"] if row["key"] == db["persons"][0]["id"])
+        self.assertEqual(row["github"], "valid")
+        self.assertEqual(row["github_accounts"], ["valid"])
+
     def test_free_text_keeps_the_first_word_and_initials_the_rest(self):
         self.assertEqual(mask_free_text_name("Иванов Иван Иванович"), "Ив… И. И.")
         self.assertEqual(mask_free_text_name("Ivanov Ivan"), "Iv… I.")

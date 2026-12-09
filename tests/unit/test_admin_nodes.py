@@ -13,6 +13,7 @@ from pymongo.errors import AutoReconnect
 from pauk.admin import deps, nodes
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.graph import load
 from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError
 from pauk.graph.overrides import (
     COLLECTION,
@@ -25,7 +26,9 @@ from pauk.graph.overrides import (
     record_override,
     tombstoned_relationships,
 )
+from pauk.models import Person
 from pauk.settings import Settings
+from pauk.storage import PreparedStore
 from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_mutations import FakeGraph
 
@@ -1441,6 +1444,42 @@ class FieldNormalizationTest(unittest.TestCase):
                 node = self.graph.nodes["Person", node_id]
                 self.assertEqual(node["github"], "second")
                 self.assertEqual(node["github_accounts"], ["second", "old"])
+
+    def test_undo_after_repeated_publish_does_not_keep_a_manual_github_account_on_a_fold(self):
+        prepared = PreparedStore(self.db, "sample")
+        prepared.write_models("persons", [
+            Person(id="A1", is_itmo=True, github="old", github_accounts=["old", "second"], merged_ids=["A2"]),
+        ])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, prepared.group)
+                self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["manual", "second"])
+
+            undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+            self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["old", "second"])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["old", "second"])
+
+    def test_undo_keeps_a_manual_github_account_later_confirmed_by_the_source(self):
+        prepared = PreparedStore(self.db, "sample")
+        author = Person(id="A1", is_itmo=True, github="old", github_accounts=["old"], merged_ids=["A2"])
+        prepared.write_models("persons", [author])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            author.github_accounts.append("manual")
+            prepared.write_models("persons", [author])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "old")
+        self.assertEqual(node["github_accounts"], ["old", "manual"])
 
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"

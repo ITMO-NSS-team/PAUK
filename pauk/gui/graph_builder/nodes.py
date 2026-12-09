@@ -200,6 +200,7 @@ class AuthorNodeBuilder:
                     "gy": y,
                 }
             )
+            accounts = distinct_github_logins(row.get("github"), *(row.get("github_accounts") or []))
             detail.append(
                 {
                     "key": pid_,
@@ -208,8 +209,8 @@ class AuthorNodeBuilder:
                     "name_en": row.get("name_en") or "",
                     "name_variants": author_variants(row, label_ru, label_en),
                     "degree": row.get("degree") or "",
-                    "github": row.get("github") or "",
-                    "github_accounts": distinct_github_logins(row.get("github"), *(row.get("github_accounts") or [])),
+                    "github": accounts[0] if accounts else "",
+                    "github_accounts": accounts,
                     "orcid": row.get("orcid") or "",
                     "google_scholar": row.get("google_scholar") or "",
                     "email": row.get("email") or "",

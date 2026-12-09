@@ -10,11 +10,11 @@ from .relations import Authorship, Contribution
 GitHubMatchField = Literal["github", "email"]
 
 
-def distinct_github_logins(*logins: str | None) -> list[str]:
+def distinct_github_logins(*logins: object) -> list[str]:
     """Keep the first spelling of each GitHub login in priority order."""
     known: dict[str, str] = {}
     for login in logins:
-        if login and (login := login.strip()):
+        if isinstance(login, str) and (login := login.strip()):
             known.setdefault(login.casefold(), login)
     return list(known.values())
 
