@@ -1,4 +1,4 @@
-"""The explicitly selected experimental profile; generic similarity commands remain configurable."""
+"""The selected metadata-v2 representation and map parameters."""
 
 from dataclasses import asdict, dataclass
 

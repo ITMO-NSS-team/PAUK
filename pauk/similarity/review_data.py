@@ -10,8 +10,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .index import _corpus_root, _json, _read_corpus, _variant_texts
+from .index import _corpus_root, _json, _metadata_texts, _read_corpus
 from .neighbors import _load_index
+from .profile import SELECTED_PROFILE
 
 
 def baseline_pairs(edges: list[dict], graph_ids: set[str]) -> set[tuple[str, str]]:
@@ -68,15 +69,21 @@ class ReviewCorpus:
 
     def verified_index(self, path: Path) -> tuple[dict, np.ndarray, str, Path]:
         """Check every vector row against reconstructed variant text, never just matching IDs."""
+        if self.provenance["cleaner_version"] < SELECTED_PROFILE.minimum_cleaner_version:
+            raise ValueError("selected profile requires cleaner version 2 or later")
         manifest, matrix, digest, root = _load_index(path)
+        expected = SELECTED_PROFILE.as_dict()
+        for field in ("model", "revision", "dimensions", "max_tokens", "text_variant"):
+            if manifest["encoder"].get(field) != expected[field]:
+                raise ValueError(f"index {field} does not match selected profile {SELECTED_PROFILE.name}")
         if any(manifest[key] != self.provenance[key] for key in ("snapshot_sha256", "corpus_sha256")):
             raise ValueError("comparison corpus and index do not match")
         if manifest.get("cleaner_version", self.provenance["cleaner_version"]) != self.provenance["cleaner_version"]:
             raise ValueError("comparison cleaner versions do not match")
-        provenance, documents, texts, _ = _read_corpus(self.source)
+        provenance, documents, _, _ = _read_corpus(self.source)
         if provenance != self.provenance:
             raise ValueError("corpus changed while preparing comparison")
-        documents, _ = _variant_texts(self.source, documents, texts, manifest["encoder"].get("text_variant", "cleaned"))
+        documents, _ = _metadata_texts(self.source, documents)
         expected = {doc.id: doc.text_sha256 for doc in documents}
         if {row["id"]: row["text_sha256"] for row in manifest["rows"]} != expected:
             raise ValueError("comparison index rows do not match prepared variant texts")

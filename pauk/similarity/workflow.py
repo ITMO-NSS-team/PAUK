@@ -38,11 +38,6 @@ def _verify_corpus(source: Path, snapshot_digest: str, repository_ids: set[str])
 
 def _verify_index(corpus: ReviewCorpus, source: Path) -> tuple[dict, str]:
     manifest, _, digest, _ = corpus.verified_index(source)
-    encoder = manifest["encoder"]
-    expected = SELECTED_PROFILE.as_dict()
-    for field in ("model", "revision", "dimensions", "max_tokens", "text_variant"):
-        if encoder.get(field) != expected[field]:
-            raise ValueError(f"index {field} does not match selected profile {SELECTED_PROFILE.name}")
     return manifest, digest
 
 
@@ -91,8 +86,7 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
     if index_source is None:
         index_source = out / "index"
         logger.info("similarity build: encoding %s texts", SELECTED_PROFILE.text_variant)
-        build_index(corpus_source, index_source, batch_size=batch_size, max_tokens=SELECTED_PROFILE.max_tokens,
-                    text_variant=SELECTED_PROFILE.text_variant)
+        build_index(corpus_source, index_source, batch_size=batch_size, max_tokens=SELECTED_PROFILE.max_tokens)
         verified_index = _verify_index(display, index_source)
     index_manifest, index_digest = verified_index
     neighbors_root = out / "neighbors"

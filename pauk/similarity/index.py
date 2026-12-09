@@ -132,34 +132,6 @@ def _vectors(texts: dict[str, str], directory: Path, batch_size: int, max_tokens
     return vectors, len(missing)
 
 
-def _fork_texts(source: Path, documents: list[Document]) -> tuple[list[Document], dict[str, str]]:
-    """Construct the fork's name/description/topics/first 4000 README characters."""
-    root = _corpus_root(source)
-    rows = {row["id"]: row for row in json.loads(source.read_bytes())["repositories"]}
-    transformed = []
-    texts = {}
-    for doc in documents:
-        row = rows[doc.id]
-        readme = row.get("readme") or {}
-        blob = readme.get("blob")
-        content = ""
-        if blob:
-            if not isinstance(blob, str) or not re.fullmatch(r"blobs/[0-9a-f]{64}", blob):
-                raise ValueError(f"invalid README blob for {doc.id}")
-            body = (root / blob).read_bytes()
-            if sha256(body).hexdigest() != blob.removeprefix("blobs/"):
-                raise ValueError(f"README blob digest mismatch for {doc.id}")
-            content = body.decode("utf-8", errors="replace")[:4000]
-        parts = [row.get("name") or "", row.get("description") or "", " ".join(row.get("topics") or []), content]
-        text = ". ".join(part.strip() for part in parts if part and part.strip())
-        if not text:
-            raise ValueError(f"empty fork-style text for {doc.id}")
-        digest = sha256(text.encode()).hexdigest()
-        transformed.append(Document(doc.id, digest))
-        texts[digest] = text
-    return transformed, texts
-
-
 def _metadata_texts(source: Path, documents: list[Document]) -> tuple[list[Document], dict[str, str]]:
     """Add name and topics to verified cleaned fragments, without duplicating description."""
     rows = {row["id"]: row for row in json.loads(source.read_bytes())["repositories"]}
@@ -194,37 +166,22 @@ def _metadata_texts(source: Path, documents: list[Document]) -> tuple[list[Docum
     return transformed, texts
 
 
-def _variant_texts(source: Path, documents: list[Document], texts: dict[str, str],
-                   variant: str) -> tuple[list[Document], dict[str, str]]:
-    """Reconstruct exactly the input used by indexing, also when verifying evaluation inputs."""
-    if variant == "cleaned":
-        return documents, texts
-    if variant == "fork":
-        return _fork_texts(source, documents)
-    if variant == "metadata-cleaned":
-        return _metadata_texts(source, documents)
-    raise ValueError(f"unknown text variant: {variant}")
-
-
-def build_index(corpus: Path, out: Path, *, batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS,
-                text_variant: str = "cleaned") -> dict:
+def build_index(corpus: Path, out: Path, *, batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
     """Commit a manifest only after all rows are available, in canonical repository ID order."""
     if type(batch_size) is not int or batch_size < 1 or type(max_tokens) is not int or not 3 <= max_tokens <= 8192:
         raise ValueError("batch-size must be positive and max-tokens must be in [3, 8192]")
-    if text_variant not in {"cleaned", "fork", "metadata-cleaned"}:
-        raise ValueError("unknown text variant")
     source = corpus / "manifest.json" if corpus.is_dir() else corpus
     corpus_root, output_root = _corpus_root(source), out.resolve()
     if output_root.is_relative_to(corpus_root) or corpus_root.is_relative_to(output_root):
         raise ValueError("index output must be separate from the corpus")
     provenance, documents, texts, skipped = _read_corpus(source)
-    documents, texts = _variant_texts(source, documents, texts, text_variant)
+    documents, texts = _metadata_texts(source, documents)
     try:
         runtime = {name: package_version(name) for name in ("sentence-transformers", "transformers", "torch")}
     except PackageNotFoundError:
         runtime = {"sentence-transformers": "uninstalled", "transformers": "uninstalled", "torch": "uninstalled"}
     encoder = {"model": MODEL, "revision": REVISION, "max_tokens": max_tokens, "runtime": runtime,
-               "text_variant": text_variant,
+               "text_variant": "metadata-cleaned",
                "dimensions": DIMENSIONS, "dtype": "float32", "normalization": "l2"}
     cache_key = sha256(_json({"encoder": encoder, "cleaner_version": provenance["cleaner_version"]})).hexdigest()
     vectors, encoded = _vectors(texts, out / "cache" / cache_key, batch_size, max_tokens)

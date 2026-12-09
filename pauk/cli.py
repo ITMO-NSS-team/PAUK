@@ -217,28 +217,17 @@ def _build_parser() -> argparse.ArgumentParser:
     index.add_argument("--out", type=Path, required=True, help="index output directory")
     index.add_argument("--batch-size", type=int, default=8)
     index.add_argument("--max-tokens", type=int, default=512)
-    index.add_argument("--text-variant", choices=("cleaned", "fork", "metadata-cleaned"), default="cleaned")
     neighbors = similarity.add_parser("neighbors", help="rank similar repositories from an embedding index")
     neighbors.add_argument("--index", type=Path, required=True)
     neighbors.add_argument("--out", type=Path, required=True)
     neighbors.add_argument("--top-k", type=int, required=True)
     neighbors.add_argument("--min-score", type=float, default=-1.0)
     neighbors.add_argument("--mutual", action="store_true", help="require each repository in the other's top-k")
-    pool = similarity.add_parser("pool", help="create a blinded comparison of dense and TF-IDF neighbors")
+    pool = similarity.add_parser("pool", help="prepare all new selected-profile pairs for blinded review")
     pool.add_argument("--corpus", type=Path, required=True)
     pool.add_argument("--index", type=Path, required=True)
     pool.add_argument("--graph", type=Path, required=True)
     pool.add_argument("--out", type=Path, required=True)
-    pool.add_argument("--sample-size", type=int, default=60)
-    pool.add_argument("--top-k", type=int, default=3)
-    pool.add_argument("--seed", type=int, default=42)
-    pool.add_argument("--fork-index", type=Path, help="optional index with fork-style inputs")
-    pool.add_argument("--comparison-index", nargs=3, action="append", default=[],
-                      metavar=("NAME", "CORPUS", "INDEX"), help="add a verified representation to a stratified pool")
-    pool.add_argument("--sampling", choices=("balanced", "stratified"), default="balanced")
-    pool.add_argument("--controls-per-stratum", type=int, default=0,
-                      help="diagnostic pairs per stratum, kept separate from retrieval metrics")
-    pool.add_argument("--snapshot", type=Path, help="optional exact source snapshot for known fork flags")
     score = similarity.add_parser("score", help="summarize a manually judged similarity pool")
     score.add_argument("--pool", type=Path, required=True)
     score.add_argument("--review", type=Path, required=True)
@@ -508,13 +497,7 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         from pauk.similarity.evaluation import create_pool
 
         try:
-            result = create_pool(args.corpus, args.index, args.graph, args.out,
-                                 sample_size=args.sample_size, top_k=args.top_k, seed=args.seed,
-                                 fork_index=args.fork_index,
-                                 comparisons=tuple((name, Path(corpus), Path(index))
-                                                   for name, corpus, index in args.comparison_index),
-                                 controls_per_stratum=args.controls_per_stratum, snapshot=args.snapshot,
-                                 stratified=args.sampling == "stratified")
+            result = create_pool(args.corpus, args.index, args.graph, args.out)
         except (ValueError, OSError, RuntimeError) as exc:
             parser.error(str(exc))
         _log_result("similarity pool", None, result)
@@ -531,8 +514,7 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         from pauk.similarity.index import build_index
 
         try:
-            result = build_index(args.corpus, args.out, batch_size=args.batch_size, max_tokens=args.max_tokens,
-                                 text_variant=args.text_variant)
+            result = build_index(args.corpus, args.out, batch_size=args.batch_size, max_tokens=args.max_tokens)
         except (ValueError, OSError, RuntimeError) as exc:
             parser.error(str(exc))
         _log_result("similarity index", None, result)

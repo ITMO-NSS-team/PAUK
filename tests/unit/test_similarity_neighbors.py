@@ -9,6 +9,7 @@ import numpy as np
 
 from pauk.cli import _build_parser, _dispatch
 from pauk.similarity.neighbors import build_neighbors
+from tests.unit.similarity_fixtures import write_index
 
 
 class NeighborsTests(unittest.TestCase):
@@ -30,18 +31,7 @@ class NeighborsTests(unittest.TestCase):
     def make_index(self, vectors):
         rows = [{"id": rid, "text_sha256": sha256(rid.encode()).hexdigest()} for rid, _ in vectors]
         matrix = np.array([vector for _, vector in vectors], dtype=np.float32).reshape((-1, 2))
-        stream = io.BytesIO()
-        np.save(stream, matrix)
-        data = stream.getvalue()
-        digest = sha256(data).hexdigest()
-        path = self.index / "matrices" / f"{digest}.npy"
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(data)
-        manifest = {"schema_version": 1, "corpus_sha256": "a" * 64, "snapshot_sha256": "b" * 64,
-                    "matrix_sha256": digest, "matrix": f"matrices/{digest}.npy", "rows": rows,
-                    "encoder": {"dimensions": 2, "dtype": "float32", "normalization": "l2"}}
-        (self.index / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        return path, manifest
+        return write_index(self.index, rows, matrix, corpus_sha256="a" * 64, snapshot_sha256="b" * 64)
 
     def load(self):
         return json.loads((self.out / "manifest.json").read_bytes())
