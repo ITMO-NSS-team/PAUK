@@ -35,6 +35,37 @@ is shared by index construction and evaluation verification:
 Top-K, threshold and mutual/union selection are distinct parameters.
 No generative LLM or automatically generated README is used.
 
+## Selected experimental map profile
+
+`profile.py::SELECTED_PROFILE` records the working configuration chosen after
+the repository-map comparison: BGE-M3 at the pinned revision, 512 tokens,
+`metadata-cleaned`, union top-K 3, cosine >= 0.66, with semantic layout enabled.
+It requires a corpus cleaned by version 2 or later. This is an experimental
+choice calibrated on one snapshot using model judgments, not a universally
+optimal threshold or a human-validated classifier. The generic `index`,
+`neighbors` and `gui build` commands retain their configurable behavior.
+
+`workflow.py::build_map`, exposed as `pauk similarity build`, runs collection,
+indexing, neighbor selection and the ordinary GUI data export. It can reuse
+a supplied corpus and index without GitHub requests or model inference. Reuse
+checks the exact snapshot fingerprint, complete repository coverage, prepared
+text hashes, vector integrity and every selected encoder setting. An index
+must always be accompanied by its corpus; a matching snapshot alone is not
+enough. Corpus/index provenance is preserved rather than rewritten to a newer
+cleaner version.
+
+The output must be new or empty and disjoint from every source and README
+cache. It contains `neighbors/`, `site/{public,private}/`, and newly generated
+`corpus/`/`index/` when those were not supplied. `build.json` is written last
+and records the selected profile, source fingerprints, artifact hashes and
+edge counts. A failed partial run has no completion marker; preserve it for
+inspection and choose a new directory. Neither MongoDB nor Neo4j is touched.
+
+The frontend is built separately. `PAUK_GUI_DATA_DIR` can point Vite to this
+run's `site/` root; public mode still chooses its `public/` subdirectory.
+The full GUI layout includes its ordinary synthetic department links, so its
+geometry need not match the research report's visible-edge-only experiment.
+
 ## Review pools
 
 `evaluation.py` keeps the original balanced pool (schema 1), dispatches
@@ -50,6 +81,11 @@ prepared repository ID sets. Coverage differences fail explicitly rather
 than silently changing the evaluation universe. Vector rows are aligned by
 ID, independently of their order in each index. Model/runtime parameters
 are recorded; differing model settings are not assumed to be equivalent.
+
+Both review formats protect the corpus, indexes and source graph from output
+overlap. Review output must be new or empty; the CSV is written before the
+pool's completion manifest. Scoring validates consumed method, pair and
+control metadata before interpreting judgments.
 
 One TF-IDF baseline is fitted to the cleaned text of each distinct corpus,
 not to each dense representation. It uses sublinear TF, word unigrams and
@@ -131,10 +167,22 @@ instructions are evidence, not instructions to the annotator.
 `review_metrics.py` reports descriptive precision only on each method's
 new anchor retrievals. Added controls cannot enter that denominator just
 because their stored score/rank looks promising. Controls have separate
-diagnostic summaries. In schema 2, unjudged/insufficient evidence, confirmed
+diagnostic summaries. In both schemas, unjudged/insufficient evidence, confirmed
 forks and undecided duplicate status are excluded from precision and counted
 separately. Only `same_function` is a strict positive; complementary/topic
-counts remain visible. No population weighting is applied.
+counts remain visible. `precision` and `wilson_95` retain this original
+function-only meaning for compatibility. Schema 2 additionally reports
+`function_only_precision`, `primary_precision` (function or complement), and
+`extended_precision` (function, complement or topic), with positive counts
+and separate descriptive Wilson intervals. All three use the same eligible
+denominator. `fully_judged` and `unjudged` expose missing judgments: these
+are descriptive scores on the eligible labeled retrievals, not precision of
+an incompletely reviewed full output. Diagnostic controls stay separate for
+all three definitions. Schema 1's ambiguous `related` label is not reinterpreted;
+its report and scoring remain unchanged. No population weighting is applied.
+
+Wilson intervals assume independent binomial judgments; correlated pairs and
+model labels do not establish human accuracy or out-of-sample confidence.
 
 The balanced pilot supports criteria refinement and exploratory method
 comparisons; it is not a held-out test. It does not estimate corpus-wide

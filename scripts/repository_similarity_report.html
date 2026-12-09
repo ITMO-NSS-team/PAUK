@@ -8,8 +8,8 @@ table{border-collapse:collapse;background:white;width:100%;font-size:13px}td,th{
 @media(max-width:900px){.maps{grid-template-columns:minmax(0,1fr)}body{padding:0 16px}}
 </style>
 <h1>Сравнение методов и порогов</h1>
-<p>Один корпус, три метода, 216 комбинаций. Порог сравним внутри метода. Точность не измерена, поскольку пары не размечены.</p>
-<p>Раскладка репозиториев рассчитана одинаковым ForceAtlas2 с seed 42, по видимым связям, без служебных рёбер подразделений. Серый — исходные рёбра, оранжевый — выбранные семантические пары. Красный узел — изолирован в текущем графе.</p>
+<p id="experiment-summary"></p>
+<p>Раскладка репозиториев рассчитана одинаковым ForceAtlas2 с seed <span id="layout-seed"></span>, по видимым связям, без служебных рёбер подразделений. Серый — исходные рёбра, оранжевый — выбранные семантические пары. Красный узел — изолирован в текущем графе.</p>
 <label>Метод <select id="method"><option value="">Все</option><option>bge_cleaned</option><option>bge_fork</option><option>tfidf</option></select></label>
 <label>Режим <select id="mode"><option value="">Все</option><option>mutual</option><option>union</option></select></label>
 <label>Top-K <select id="k"><option value="">Все</option><option>1</option><option>3</option><option>5</option></select></label>
@@ -20,6 +20,8 @@ table{border-collapse:collapse;background:white;width:100%;font-size:13px}td,th{
 <div class="table"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
 <script>
 const D=__DATA__;
+document.getElementById("experiment-summary").textContent="Один корпус, методов: "+new Set(D.rows.map(r=>r.method)).size+", комбинаций: "+D.rows.length+". Порог сравним внутри метода. Точность не измерена, поскольку пары не размечены.";
+document.getElementById("layout-seed").textContent=String(D.seed);
 const fields=[["run","Вариант"],["threshold","Порог"],["semantic_pairs","Сем. пар"],["new_pairs","Новых"],["rescued_isolates","Связаны изол."],["isolated","Изолированных"],["largest_component","Крупнейшая"],["components","Компонент"],["max_degree","Макс. степень"],["same_owner_pairs","Один владелец"],["same_known_language_pairs","Один язык"],["identical_cleaned_text_pairs","Одинаковый текст"]];
 let current=D.rows.find(r=>r.method==="bge_cleaned"&&r.mode==="mutual"&&r.top_k===3&&r.threshold===.65)||D.rows[0],sort="run",direction=1;
 const baseKeys=new Set(D.baseEdges.map(e=>e.join(":")));

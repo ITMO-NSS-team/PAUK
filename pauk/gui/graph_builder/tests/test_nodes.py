@@ -3,8 +3,43 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
-from pauk.gui.graph_builder.nodes import _parse_json_list, author_label, author_variants, dense_rank
+from pauk.gui.graph_builder.nodes import RepoNodeBuilder, _parse_json_list, author_label, author_variants, dense_rank
+
+
+class RepoNodeLabelTest(unittest.TestCase):
+    def test_missing_names_use_url_then_key_without_changing_other_fields(self):
+        cases = [
+            (None, "https://github.com/ITMO-NSS-team/FEDOT.MAS", "FEDOT.MAS"),
+            ("", "https://github.com/ITMO-NSS-team/AutoJudge/", "AutoJudge"),
+            ("  ", "https://github.com/team/long_repo.git?ref=main#readme", "long_repo"),
+            (None, "https://gitlab.com/group/subgroup/repo", "repo"),
+            (None, "https://github.com/team/My%20Repo", "My Repo"),
+            (" real-name ", "https://github.com/team/old-name", "real-name"),
+            ("x" * 100, None, "x" * 100),
+            (None, None, "opaque_id_with_underscores"),
+            (None, "https://[invalid", "opaque_id_with_underscores"),
+            (None, "https://github.com/team", "opaque_id_with_underscores"),
+            (None, "javascript:alert(1)", "opaque_id_with_underscores"),
+        ]
+        for name, url, expected in cases:
+            with self.subTest(name=name, url=url):
+                key = "opaque_id_with_underscores"
+                row = dict(id=key, name=name, url=url, stars_num=7, description=None, has_readme=None)
+                builder = RepoNodeBuilder(
+                    {"repositories": [row]},
+                    SimpleNamespace(repo_dept={key: "dept"}),
+                    SimpleNamespace(g=lambda _: 3),
+                    {key: 4},
+                    {key: (1.5, 2.5)},
+                )
+                summary, details = builder.build()
+                self.assertEqual(summary[0]["label"], expected)
+                self.assertEqual((summary[0]["gx"], summary[0]["gy"]), (1.5, 2.5))
+                self.assertEqual(summary[0]["key"], key)
+                self.assertEqual(details[0]["url"], url or "")
+                self.assertEqual(row["name"], name)
 
 
 class ParseJsonListTest(unittest.TestCase):

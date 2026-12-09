@@ -30,6 +30,16 @@ describe("loadSampleGraphData", () => {
 });
 
 describe("indexByKey and nodeLabel", () => {
+  it("keeps long repository names and uses keys for legacy empty labels in both languages", async () => {
+    const data = await loadSampleGraphData();
+    const repo = data.repos[0];
+    if (!repo) throw new Error("missing repository fixture");
+    for (const lang of ["ru", "en"] as const) {
+      expect(nodeLabel({ ...repo, label: " " }, lang)).toBe(repo.key);
+      expect(nodeLabel({ ...repo, label: "x".repeat(100) }, lang)).toBe("x".repeat(100));
+    }
+  });
+
   it("indexByKey finds any node (author, repository, publication) by its key", async () => {
     const data = await loadSampleGraphData();
     const index = indexByKey(data);
@@ -44,7 +54,8 @@ describe("indexByKey and nodeLabel", () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
     const pub = data.pubs[0];
-    if (!author || !pub) throw new Error("the fixture must contain at least one author and one publication");
+    if (!author || !pub)
+      throw new Error("the fixture must contain at least one author and one publication");
 
     expect(nodeLabel(author, "ru")).toBe(author.label);
     expect(nodeLabel(pub, "ru")).toBe(pub.key);
@@ -78,7 +89,15 @@ describe("loadSampleAuthorDetails / loadSampleRepoDetails / indexDetailsByKey", 
 });
 
 function repoDetailStub(key: string, description: string): RepoDetail {
-  return { key, description, url: "", has_readme: false, license: "", contributors: [], owner_type: "" };
+  return {
+    key,
+    description,
+    url: "",
+    has_readme: false,
+    license: "",
+    contributors: [],
+    owner_type: "",
+  };
 }
 
 describe("mergeDetailsInto", () => {
@@ -94,7 +113,9 @@ describe("mergeDetailsInto", () => {
   });
 
   it("leaves entries absent from the input list untouched (merges instead of replacing the whole map)", () => {
-    const target = new Map<string, RepoDetail>([["custom", repoDetailStub("custom", "уже был до мержа")]]);
+    const target = new Map<string, RepoDetail>([
+      ["custom", repoDetailStub("custom", "уже был до мержа")],
+    ]);
 
     mergeDetailsInto(target, [repoDetailStub("R1", "новый")]);
 
@@ -128,7 +149,11 @@ describe("grantIndex", () => {
   it("groups publications by grant_key, the name and funder are the most frequent spellings", async () => {
     const [detail] = await loadSamplePubDetails();
     if (!detail) throw new Error("the fixture has no publication details");
-    const rsf = (grantId: string, key: string | null) => ({ funder: "RSF", grant_id: grantId, grant_key: key });
+    const rsf = (grantId: string, key: string | null) => ({
+      funder: "RSF",
+      grant_id: grantId,
+      grant_key: key,
+    });
     const pubDetails = indexDetailsByKey([
       { ...detail, key: "P1", funding: [rsf("18-19-00627", "18-19-00627")] },
       { ...detail, key: "P2", funding: [rsf("18-19-00627", "18-19-00627"), rsf("18-19-", null)] },
@@ -136,7 +161,12 @@ describe("grantIndex", () => {
     ]);
 
     const grant = grantIndex(pubDetails).get("18-19-00627");
-    expect(grant).toEqual({ key: "18-19-00627", name: "18-19-00627", funder: "RSF", pubs: ["P1", "P2", "P3"] });
+    expect(grant).toEqual({
+      key: "18-19-00627",
+      name: "18-19-00627",
+      funder: "RSF",
+      pubs: ["P1", "P2", "P3"],
+    });
     expect(grantIndex(pubDetails).size).toBe(1); // a cut-short number without a key is not a grant
   });
 
@@ -146,7 +176,10 @@ describe("grantIndex", () => {
     const pubDetails = new Map<string, typeof detail>();
     expect(grantIndex(pubDetails).size).toBe(0);
     mergeDetailsInto(pubDetails, [
-      { ...detail, funding: [{ funder: "RSF", grant_id: "17-71-30029", grant_key: "17-71-30029" }] },
+      {
+        ...detail,
+        funding: [{ funder: "RSF", grant_id: "17-71-30029", grant_key: "17-71-30029" }],
+      },
     ]);
     expect(grantIndex(pubDetails).get("17-71-30029")?.pubs).toEqual([detail.key]);
   });
@@ -154,6 +187,11 @@ describe("grantIndex", () => {
 
 describe("toCsv", () => {
   it("Excel BOM, quotes and commas are escaped per RFC 4180", () => {
-    expect(toCsv([["a", "b"], ['x,"y"', "z"]])).toBe('\uFEFFa,b\r\n"x,""y""",z');
+    expect(
+      toCsv([
+        ["a", "b"],
+        ['x,"y"', "z"],
+      ]),
+    ).toBe('\uFEFFa,b\r\n"x,""y""",z');
   });
 });

@@ -31,7 +31,7 @@ describe("repository edge reasons", () => {
   it("explains all reasons, including disabled ones, and preserves the cosine", () => {
     const text = describeRepoEdge(pair, "ru");
     expect(text).toContain("Общая публикация");
-    expect(text).toContain("Сходство описаний (эксперимент) (фильтр выключен)");
+    expect(text).toContain("Сходство описаний (фильтр выключен)");
     expect(text).toContain("cosine 0.712");
     expect(describeRepoEdge({ s: "a", t: "b", w: 1 }, "en")).toBe("Connection reason unavailable");
   });

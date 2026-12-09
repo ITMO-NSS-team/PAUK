@@ -12,6 +12,13 @@ from pauk.similarity.neighbors import build_neighbors
 
 
 class NeighborsTests(unittest.TestCase):
+    def test_invalid_selection_parameters_fail_before_reading_inputs(self):
+        for kwargs in ({"top_k": True}, {"top_k": 1.5}, {"top_k": 0},
+                       {"top_k": 1, "min_score": True}, {"top_k": 1, "min_score": "0.66"},
+                       {"top_k": 1, "min_score": float("nan")}, {"top_k": 1, "mutual": "false"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                build_neighbors(Path("nonexistent-index"), Path("nonexistent-output"), **kwargs)
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -88,6 +95,16 @@ class NeighborsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate"):
             build_neighbors(self.index, self.index, top_k=1)
 
+    def test_overlapping_output_does_not_change_index_or_create_results(self):
+        self.make_index([("a", (1, 0)), ("b", (0, 1))])
+        before = {p.relative_to(self.index): p.read_bytes() for p in self.index.rglob("*") if p.is_file()}
+        for out in (self.index.parent, self.index / "neighbors", self.index / "versions"):
+            with self.subTest(out=out), self.assertRaisesRegex(ValueError, "separate"):
+                build_neighbors(self.index, out, top_k=1)
+        after = {p.relative_to(self.index): p.read_bytes() for p in self.index.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+        self.assertFalse((self.index / "neighbors").exists())
+
     def test_cli(self):
         self.make_index([("b", (1, 0)), ("a", (0, 1))])
         parser = _build_parser()
@@ -117,3 +134,12 @@ class NeighborsTests(unittest.TestCase):
             version_path.write_text(json.dumps(manifest), encoding="utf8")
             with self.subTest(array=array), self.assertRaises(ValueError):
                 build_neighbors(version_path, self.out, top_k=1)
+
+    def test_current_manifest_in_index_directory_named_versions(self):
+        self.index = self.root / "versions"
+        self.index.mkdir()
+        self.make_index([("a", (1, 0)), ("b", (0, 1))])
+        for source in (self.index, self.index / "manifest.json"):
+            with self.subTest(source=source):
+                build_neighbors(source, self.out, top_k=1)
+                self.assertEqual([(p["a"], p["b"]) for p in self.load()["pairs"]], [("a", "b")])

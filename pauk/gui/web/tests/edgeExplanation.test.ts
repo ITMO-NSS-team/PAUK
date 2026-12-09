@@ -4,10 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import { Store, type AppState } from "../src/core/state";
 import { mountEdgeExplanation } from "../src/features/edgeExplanation";
 
-function fixture() {
+function fixture(sourceLabel = "<img src=x onerror=alert(1)>", targetLabel = "Other") {
   const graph = new Graph();
-  graph.addNode("a", { label: "<img src=x onerror=alert(1)>" });
-  graph.addNode("b", { label: "Other" });
+  graph.addNode("a", { label: sourceLabel });
+  graph.addNode("b", { label: targetLabel });
   const edge = graph.addEdge("a", "b", {
     weight: 1,
     via: ["pub", "semantic"],
@@ -69,6 +69,30 @@ function fixture() {
 }
 
 describe("repository edge hover", () => {
+  it("keeps long endpoint labels in the tooltip", () => {
+    const source = "repository_".repeat(12);
+    const target = "another_".repeat(12);
+    const f = fixture(source, target);
+    try {
+      f.enter();
+      expect(f.tooltip.hidden).toBe(false);
+      expect(f.tooltip.textContent).toContain(`${source} ↔ ${target}`);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("shows endpoint keys when legacy graph labels are empty", () => {
+    const f = fixture("", "  ");
+    try {
+      f.enter();
+      expect(f.tooltip.textContent).toContain("a ↔ b\n");
+      expect(f.tooltip.textContent).toContain("cosine 0.750");
+    } finally {
+      f.cleanup();
+    }
+  });
+
   it("shows all reasons and cosine as safe text, then clears on leave and unmount", () => {
     const f = fixture();
     try {
@@ -96,6 +120,8 @@ describe("repository edge hover", () => {
       f.move();
       expect(f.tooltip.hidden).toBe(false);
       f.store.set({ lang: "en" });
+      expect(f.tooltip.hidden).toBe(true);
+      f.move();
       expect(f.tooltip.hidden).toBe(true);
       f.enter();
       expect(f.tooltip.textContent).toContain("Shared publication");

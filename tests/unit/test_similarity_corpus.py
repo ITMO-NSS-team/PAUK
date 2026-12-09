@@ -137,6 +137,23 @@ class DocumentTests(unittest.TestCase):
 
 
 class CorpusTests(unittest.TestCase):
+    def test_overlapping_output_preserves_snapshot_and_readme_cache_before_network(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            snapshot = root / "manifest.json"
+            snapshot.write_text('{"repositories": []}', encoding="utf-8")
+            cache = root / "readmes"
+            cache.mkdir()
+            (cache / "sentinel.json").write_bytes(b"keep cache")
+            before = {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+            client = Mock()
+            for out in (root, snapshot, cache, cache / "corpus"):
+                with self.subTest(out=out), self.assertRaisesRegex(ValueError, "separate"):
+                    collect(snapshot, out, cache, client)
+                self.assertEqual(before, {p.relative_to(root): p.read_bytes() if p.is_file() else None
+                                          for p in root.rglob("*")})
+            client.get_readme.assert_not_called()
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -151,6 +168,23 @@ class CorpusTests(unittest.TestCase):
 
     def build(self, **kwargs):
         return collect(self.snapshot, self.out, self.cache, self.client, **kwargs)
+
+    def test_collect_keeps_description_after_commented_fence_eligible_for_index(self):
+        from pauk.similarity.index import _read_corpus
+
+        self.snapshot_rows([{"id": "graphs", "url": "https://github.com/org/graphs"}])
+        body = b"<!--\n```\n-->\nThis tool analyzes generated graphs."
+        self.client.get_readme.return_value = Readme(status="available", path="README.md", body=body)
+        self.assertEqual(self.build()["prepared"], 1)
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        row = manifest["repositories"][0]
+        self.assertEqual(row["fragments"], [{"source": "readme", "text": "This tool analyzes generated graphs.", "line": 4}])
+        self.assertIsNone(row["skip_reason"])
+        self.assertEqual((self.out / row["readme"]["blob"]).read_bytes(), body)
+        _, documents, texts, skipped = _read_corpus(self.out / "manifest.json")
+        self.assertEqual(skipped, 0)
+        self.assertEqual([(doc.id, texts[doc.text_sha256]) for doc in documents],
+                         [("graphs", "This tool analyzes generated graphs.")])
 
     def test_cli_old_snapshot_uses_body_despite_stale_flag_and_round_trips_bytes(self):
         self.snapshot_rows([{"id": "../opaque", "url": "https://github.com/Org/App.git", "has_readme": False}])
@@ -185,6 +219,17 @@ class CorpusTests(unittest.TestCase):
         self.client.get_readme.side_effect = [missing, Readme(status="available", body=b"Extracts text from PDFs")]
         self.assertNotEqual(version, self.build(refresh=True)["version"])
         self.assertEqual(saved.read_bytes(), first)
+
+    def test_repeat_collection_repairs_corrupt_content_addressed_blob(self):
+        self.snapshot_rows([{"id": "graphs", "url": "https://github.com/org/graphs"}])
+        body = b"This tool analyzes generated graphs."
+        self.client.get_readme.return_value = Readme(status="available", path="README.md", body=body)
+        first = self.build()
+        path = self.out / "blobs" / sha256(body).hexdigest()
+        path.write_bytes(b"corrupt cached content")
+        self.assertEqual(self.build(), first)
+        self.assertEqual(path.read_bytes(), body)
+        self.client.get_readme.assert_called_once()
 
     def test_transient_failure_retried_and_missing_url_uses_description(self):
         self.snapshot_rows([{"id": "a", "url": "https://github.com/org/a"},

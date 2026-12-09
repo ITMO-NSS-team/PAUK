@@ -102,7 +102,7 @@ describe("mountFilters", () => {
       expect(container.hidden).toBe(false);
       expect(container.querySelectorAll("input[type='range']")).toHaveLength(3);
       expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(6);
-      const semantic = checkboxByLabel("Сходство описаний (эксперимент)");
+      const semantic = checkboxByLabel("Сходство описаний");
       expect(semantic?.checked).toBe(false);
       if (!semantic) throw new Error("missing semantic filter");
       semantic.checked = true;

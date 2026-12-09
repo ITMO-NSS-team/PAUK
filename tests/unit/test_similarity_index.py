@@ -11,6 +11,12 @@ from pauk.similarity.index import DIMENSIONS, build_index
 
 
 class IndexTests(unittest.TestCase):
+    def test_invalid_encoding_limits_fail_before_loading_inputs_or_model(self):
+        for kwargs in ({"batch_size": True}, {"batch_size": 1.5}, {"batch_size": 0},
+                       {"max_tokens": True}, {"max_tokens": 512.5}, {"max_tokens": 8193}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                build_index(Path("nonexistent-corpus"), Path("nonexistent-output"), **kwargs)
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

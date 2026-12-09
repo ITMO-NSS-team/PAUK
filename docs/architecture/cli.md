@@ -266,6 +266,66 @@ tables from Neo4j, taking the rest from the newest snapshot.
 rows from it. The snapshot defaults to the newest in `cache_dir`. See
 [cache.md](cache.md).
 
+## `similarity build`
+
+```powershell
+uv sync --frozen --extra similarity
+uv run --frozen --extra similarity pauk similarity build --snapshot <graph_snapshot.json> --out <new-run-directory>
+```
+
+Builds GUI data with the selected experimental profile: pinned BGE-M3,
+`metadata-cleaned`, 512 tokens, union top-K 3, cosine >= 0.66, semantic
+layout enabled. Generic command defaults are unchanged. This profile was
+chosen on one snapshot with model judgments; its threshold is provisional
+for new corpora.
+
+To reuse an existing corpus/index from the exact snapshot, no encoder or
+GitHub request is needed:
+
+```powershell
+uv run pauk similarity build --snapshot <graph_snapshot.json> --corpus <corpus-directory-or-version.json> --index <metadata-index-directory-or-version.json> --out <new-run-directory>
+```
+
+`--index` requires `--corpus`. Both must match the snapshot, each other and
+the profile's text representation, model, revision, dimensions and token
+limit. `--corpus` alone skips collection but encodes a new index. `--refresh`
+is valid only when collecting a new corpus. `--batch-size` defaults to 8
+and `--seed` to 42. A corpus cleaned before version 2 is rejected.
+
+Output must be new or empty, with no ancestor/descendant overlap with inputs
+or the README cache. It contains `neighbors/manifest.json`, ordinary
+`site/public/` and `site/private/` GUI data, and generated corpus/index
+directories when needed. `build.json` is the completion marker and records
+source hashes, profile settings, site artifact hashes and semantic edge counts.
+Preserve failed partial runs and retry in a new directory. No database writes
+or site publication occur.
+
+Build the frontend against the selected run's data without replacing
+`data/gui/` (run from the repository root):
+
+```powershell
+$env:PAUK_GUI_DATA_DIR = (Resolve-Path <new-run-directory>/site).Path
+npm.cmd --prefix pauk/gui/web run build:public -- --outDir <absolute-new-frontend-directory>
+```
+
+On Linux, from the repository root:
+
+```bash
+export PAUK_GUI_DATA_DIR="$(realpath path/to/run/site)"
+npm --prefix pauk/gui/web run build:public -- --outDir /absolute/path/to/new-frontend
+```
+
+The variable names the root containing `public/` and `private/`; public mode
+always selects `public/`. Omit it for the ordinary `data/gui/` root. The full
+GUI uses its usual department links in the layout, unlike the research
+report's visible-edge-only comparison.
+The ordinary server image installs core dependencies. Reusing a verified
+corpus and index works without the neural encoder; generating new vectors
+requires the `similarity` extra and a machine supported by its PyTorch build.
+The weights are downloaded separately and are not stored in Git. Ordinary
+`gui build`, Docker rebuilds and site publishing do not automatically select
+this profile: run `similarity build` and explicitly use its `site/` output.
+
 ## `similarity collect`
 
 ```
@@ -290,6 +350,10 @@ when a description yielded usable text. Use a private output directory:
 original READMEs can include personal information. Markdown, RST, AsciiDoc
 and plain UTF-8 prose are handled by a line-based cleaner. Other encodings
 and binary input are flagged and the description remains available.
+The corpus output must be disjoint from the snapshot and README cache paths,
+including their ancestors and aliases; this is checked before fetching or
+writing any data. Separate repeated collection into versioned corpora when
+comparing different cleaner versions.
 
 Cleaner version 2 masks multiline Markdown images/badges, HTML images and
 closed script/style/navigation blocks before line extraction. Anchor-only
@@ -303,6 +367,11 @@ original prepared text and are not silently re-cleaned by `similarity index`.
 Cleaner version 3 additionally masks fenced code examples before matching
 HTML blocks. Example tags in separate code blocks cannot remove intervening
 descriptive text; source line numbers remain unchanged.
+Cleaner version 4 also masks HTML comments while detecting code blocks: fences
+inside comments and comment delimiters inside code examples cannot hide later
+prose. RST directive bodies are also masked before HTML matching. Comment
+removal precedes HTML and navigation matching. Both CRLF and CR
+line endings retain their source line numbers.
 
 ## `similarity index`
 
@@ -456,6 +525,13 @@ descriptive interval rather than a definitive confidence guarantee.
 For schema 2, `insufficient` is counted separately and excluded from precision,
 as are confirmed duplicates/forks and unknown duplicate status. Controls have
 separate diagnostic summaries and never enter a method's retrieval precision.
+Schema 2 adds `primary_precision` (function or complement) and
+`extended_precision` (function, complement or topic), their positive counts
+and descriptive Wilson intervals. `precision` remains function-only, also
+available as `function_only_precision`. All definitions share the eligible
+denominator. `fully_judged` and `unjudged` describe coverage; partial review
+does not establish full-output precision. Schema 1 remains unchanged because
+its old `related` judgment cannot be split automatically.
 No population weighting is applied to the deliberately balanced anchor sample;
 these are descriptive pilot metrics, not corpus-wide recall or held-out quality.
 

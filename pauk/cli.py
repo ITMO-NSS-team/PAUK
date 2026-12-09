@@ -243,6 +243,14 @@ def _build_parser() -> argparse.ArgumentParser:
     score.add_argument("--pool", type=Path, required=True)
     score.add_argument("--review", type=Path, required=True)
     score.add_argument("--out", type=Path, required=True)
+    build = similarity.add_parser("build", help="build a map with the selected experimental metadata-v2 profile")
+    build.add_argument("--snapshot", type=Path, required=True)
+    build.add_argument("--out", type=Path, required=True, help="new directory for neighbors, site data and build manifest")
+    build.add_argument("--corpus", type=Path, help="reuse a verified corpus for this exact snapshot")
+    build.add_argument("--index", type=Path, help="reuse a matching metadata-cleaned BGE-M3 index; requires --corpus")
+    build.add_argument("--batch-size", type=int, default=8)
+    build.add_argument("--seed", type=int, default=42)
+    build.add_argument("--refresh", action="store_true", help="refresh README responses when collecting a new corpus")
     _add_gui_parsers(sub)
     _add_versions_parsers(sub)
     _add_reports_parsers(sub)
@@ -473,6 +481,21 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         _cmd_dedup()
     elif args.command == "cache":
         _cmd_cache(args, parser)
+    elif args.command == "similarity" and args.similarity_command == "build":
+        from pauk.similarity.workflow import build_map
+        from pauk.sources.github import GitHubClient
+
+        client = GitHubClient(settings.request_timeout, settings.github_token) if args.corpus is None else None
+        try:
+            result = build_map(args.snapshot, args.out, corpus=args.corpus, index=args.index,
+                               readme_cache=settings.cache_dir / "readmes", client=client,
+                               batch_size=args.batch_size, seed=args.seed, refresh=args.refresh)
+        except (ValueError, OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+        finally:
+            if client is not None:
+                client.session.close()
+        _log_result("similarity build", None, result)
     elif args.command == "similarity" and args.similarity_command == "score":
         from pauk.similarity.evaluation import score_pool
 
