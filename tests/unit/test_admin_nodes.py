@@ -26,7 +26,8 @@ from pauk.graph.overrides import (
     record_override,
     tombstoned_relationships,
 )
-from pauk.models import Person
+from pauk.models import GitHubMatchResult, Person
+from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from tests.unit.admin_forms import RenderedForms
@@ -1480,6 +1481,26 @@ class FieldNormalizationTest(unittest.TestCase):
         node = self.graph.nodes["Person", "A1"]
         self.assertEqual(node["github"], "old")
         self.assertEqual(node["github_accounts"], ["old", "manual"])
+
+    def test_undo_keeps_the_published_source_when_it_now_matches_the_manual_account(self):
+        prepared = PreparedStore(self.db, "sample")
+        author = Person(id="A1", is_itmo=True, merged_ids=["A2"])
+        apply_matches(author, [GitHubMatchResult(login="old")])
+        prepared.write_models("persons", [author])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            withdraw_matches(author, {"old"})
+            apply_matches(author, [GitHubMatchResult(login="manual")])
+            prepared.write_models("persons", [author])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "manual")
+        self.assertEqual(node["github_accounts"], ["manual"])
 
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"
