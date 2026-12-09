@@ -174,6 +174,65 @@ class ApplyRetiresSupersededRowsTest(unittest.TestCase):
         self.assertEqual(survivor["merged_ids"], ["github_nccr-itmo_fedot"])
         self.assertEqual(survivor["url"], "https://github.com/aimclub/FEDOT")
 
+    def test_import_of_reused_address_updates_only_its_current_github_id(self):
+        former, current = "github_lab_tool", "github-id:2"
+        self.collection.insert_many([
+            {**stored(former, "https://github.com/lab/moved", github_id=1, keep_id_on_rename=True),
+             "_id": former, "publication_ids": ["W1"], "automatic_publication_ids": ["W1"]},
+            {**stored(current, "https://github.com/lab/tool", github_id=2), "_id": current},
+        ])
+        before = self.collection.find_one(former)
+        selected = selected_row("lab", "tool", "W2")
+        documents, failures = import_curated_repos.build_documents(
+            self.db, [selected], {former: payload_for("lab", "tool", repo_id=2)},
+        )
+        self.assertEqual(failures, [])
+        self.apply(documents)
+        self.assertEqual(self.collection.find_one(former), before)
+        self.assertEqual(self.collection.find_one(current)["curated_publication_ids"], ["W2"])
+
+    def test_apply_refuses_a_plan_if_the_key_now_belongs_to_a_different_github_id(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        documents, _ = import_curated_repos.build_documents(
+            self.db, [selected], {key: payload_for("lab", "tool")},
+        )
+        self.collection.insert_one({**stored(key, "https://github.com/lab/tool", github_id=2), "_id": key})
+        before = self.collection.find_one(key)
+
+        with self.assertRaisesRegex(ValueError, "GitHub ID changed"):
+            self.apply(documents)
+
+        self.assertEqual(self.collection.find_one(key), before)
+
+    def test_reapplying_a_plan_keeps_claims_added_after_it_was_built(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        self.collection.insert_one({**stored(key, "https://github.com/lab/tool", github_id=1), "_id": key})
+        documents, _ = import_curated_repos.build_documents(self.db, [selected], {key: payload_for("lab", "tool")})
+        self.collection.update_one({"_id": key}, {"$set": {
+            "publication_ids": ["W2"], "automatic_publication_ids": ["W2"], "contributors": ["alice"],
+        }})
+        self.apply(documents)
+        self.apply(documents)
+        row = self.collection.find_one(key)
+        self.assertCountEqual(row["publication_ids"], ["W1", "W2"])
+        self.assertEqual(row["automatic_publication_ids"], ["W2"])
+        self.assertEqual(row["curated_publication_ids"], ["W1"])
+        self.assertEqual(row["contributors"], ["alice"])
+
+    def test_apply_refuses_to_duplicate_an_identity_that_now_has_another_key(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        documents, _ = import_curated_repos.build_documents(self.db, [selected], {key: payload_for("lab", "tool")})
+        moved = "github_lab_moved"
+        self.collection.insert_one({**stored(moved, "https://github.com/lab/moved", github_id=1), "_id": moved})
+
+        with self.assertRaisesRegex(ValueError, "GitHub ID is stored under another key"):
+            self.apply(documents)
+
+        self.assertIsNone(self.collection.find_one(key))
+
     def test_a_plan_that_supersedes_nothing_deletes_nothing(self):
         self.collection.insert_one(
             {"_id": "github_aimclub_fedot", "id": "github_aimclub_fedot",

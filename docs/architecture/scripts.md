@@ -103,13 +103,12 @@ membership evidence. The refusal leaves both stores unchanged.
 `import_curated_repos.py`: a verifier that shares logic with its subject
 cannot catch a bug in that logic.
 
-A repository row is keyed by the canonical id from the GitHub response, not
-by the cited link. If a row was found only under an old id (the repository was
-renamed), `plan` marks it `superseded_id`, puts the old id into the winner's
-`merged_ids`, and `apply` deletes the original document after writing.
-Without the deletion there would be two rows for one url, exactly the
-duplicate that canonical keying exists to prevent and that the graph rejects
-through its uniqueness constraint.
+The import matches existing rows by GitHub ID. When a reused address still
+belongs to another repository in prepared data, refresh its address in
+`repositories` before importing. If the stored identity or address changes
+after planning, `apply` rejects the stale plan. For a legacy rename that
+changes the PAUK key, `apply` transfers group memberships before retiring
+the superseded row.
 
 Order for a curated list: `plan`, review the report, `apply`,
 `harvest_orphan_repos.py`, `pauk publish graph`, `verify_curated_repos.py`.
@@ -118,8 +117,8 @@ When a reviewed plan was applied before curated claim tracking existed, run
 `uv run python scripts/import_curated_repos.py backfill --plan <path>`.
 Use the plan's original apply group (`--group` if it was overridden).
 The command marks existing selected pairs in that group, including pairs
-already present before import. It resolves stored aliases and reports pairs
-that are missing or ambiguous.
+already present before import. It resolves GitHub IDs and unverified legacy
+aliases, and reports pairs that need a fresh plan.
 
 The list itself is not in the repository: it is kept by whoever maintains
 it, and its path is passed with `--csv`. The flag's default
