@@ -20,6 +20,7 @@ from pauk.storage.atomic import atomic_write_bytes
 
 from .documents import CLEANER_VERSION, fragments
 from .index import _json
+from .paths import separate_output
 from .review_data import ReviewCorpus, review_csv, review_graph
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,7 @@ def create_comparison_pool(corpus_path: Path, index: Path, graph: Path, out: Pat
         details[name] = info
         corpus_inputs.setdefault(corpus.provenance["corpus_sha256"], (name, corpus))
     output_root = out.resolve()
+    separate_output(out, [*input_roots, graph, *([snapshot] if snapshot is not None else [])], label="review")
     if any(output_root.is_relative_to(root) or root.is_relative_to(output_root) for root in input_roots):
         raise ValueError("review output must be separate from corpus and index trees")
     for name, corpus in corpus_inputs.values():

@@ -47,7 +47,7 @@ export function mountEdgeExplanation(renderer: Sigma, store: Store<AppState>): (
     const [s, target] = graph.extremities(edge);
     const attrs = graph.getEdgeAttributes(edge);
     tooltip.textContent =
-      `${graph.getNodeAttribute(s, "label")} ↔ ${graph.getNodeAttribute(target, "label")}\n` +
+      `${graph.getNodeAttribute(s, "label")?.trim() || s} ↔ ${graph.getNodeAttribute(target, "label")?.trim() || target}\n` +
       describeRepoEdge(
         { s, t: target, w: attrs.weight, via: attrs.via, semantic_score: attrs.semantic_score },
         state.lang,
@@ -82,7 +82,10 @@ export function mountEdgeExplanation(renderer: Sigma, store: Store<AppState>): (
 
   let previous = store.get();
   const unsubscribe = store.subscribe((state) => {
-    if (state !== previous) hide();
+    if (state !== previous) {
+      hovered = null;
+      hide();
+    }
     previous = state;
   });
   const camera = renderer.getCamera();

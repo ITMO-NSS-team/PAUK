@@ -24,6 +24,17 @@ The input graph must contain original repository weights. Semantic-only or
 mixed semantic edges are rejected with a rebuild hint: subtracting their
 rounded contribution cannot reliably restore the original top-K graph.
 See the script's `--help` for required paths. No database access is used.
+Before writing, resolved output paths must be disjoint from corpus and index
+trees, snapshot/graph inputs and the archived `pauk/` source tree. This also
+rejects aliases through symlinks and prevents recursive self-copying.
+Outputs must be new or empty. The completion manifest is written only after
+the report and checksum inventory. An empty TF-IDF vocabulary disables that
+method with a recorded reason while the dense grid remains available.
+The bundle includes the source snapshot and graph, verified current corpus
+blobs, both indexes, source code without local environments/build outputs,
+`pyproject.toml`, `uv.lock`, and `REPRODUCE.txt` with relative commands. It is
+private working data; it is not a public site release. Unreferenced corpus
+files and old partial experiment directories are not copied.
 
 ## Server operations
 

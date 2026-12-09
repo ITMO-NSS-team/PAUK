@@ -53,7 +53,10 @@ export function indexDetailsByKey<T extends { key: string }>(details: T[]): Map<
  * Merges into the existing map in place: features already hold this map and
  * only need `store.notify()` afterwards.
  */
-export function mergeDetailsInto<T extends { key: string }>(target: Map<string, T>, details: T[]): void {
+export function mergeDetailsInto<T extends { key: string }>(
+  target: Map<string, T>,
+  details: T[],
+): void {
   for (const detail of details) target.set(detail.key, detail);
 }
 
@@ -83,7 +86,10 @@ export function assertGraphData(data: unknown): asserts data is GraphData {
   }
 
   const firstAuthor = (graph.authors as unknown[])[0] as Record<string, unknown> | undefined;
-  if (firstAuthor && (typeof firstAuthor.label_en !== "string" || typeof firstAuthor.key !== "string")) {
+  if (
+    firstAuthor &&
+    (typeof firstAuthor.label_en !== "string" || typeof firstAuthor.key !== "string")
+  ) {
     throw new Error(
       "assertGraphData: AuthorNode no longer matches the contract (missing key/label_en); check builder.py",
     );
@@ -176,7 +182,10 @@ export function buildRepoAuthorIndex(data: GraphData): Map<string, RepoAuthorEdg
   return index;
 }
 
-export function buildRepoPubIndex(data: GraphData): { repoPubs: Map<string, string[]>; pubRepos: Map<string, string[]> } {
+export function buildRepoPubIndex(data: GraphData): {
+  repoPubs: Map<string, string[]>;
+  pubRepos: Map<string, string[]>;
+} {
   const repoPubs = new Map<string, string[]>();
   const pubRepos = new Map<string, string[]>();
 
@@ -205,7 +214,12 @@ export function githubProfileUrl(username: string): string {
 }
 
 /** PubNode has no label: the title comes from `pubDetails`, falling back to the key. */
-export function nodeLabel(node: GraphNode, lang: Lang, pubDetails?: Map<string, PubDetail>): string {
+export function nodeLabel(
+  node: GraphNode,
+  lang: Lang,
+  pubDetails?: Map<string, PubDetail>,
+): string {
+  if (node.kind === "repo") return node.label.trim() || node.key;
   if (!("label" in node)) return pubDetails?.get(node.key)?.label ?? node.key;
   const labelEn = "label_en" in node ? node.label_en : undefined;
   return localize(node.label, labelEn, lang);

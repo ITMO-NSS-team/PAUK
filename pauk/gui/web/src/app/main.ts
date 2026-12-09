@@ -141,6 +141,8 @@ function renderApp(data: GraphData): void {
   populateGraph(graph, data, initial.lang, initial.tab, initial.filters, pubDetailsByKey);
 
   const renderer = new Sigma(graph, container, {
+    // Hidden browser panes can temporarily report zero size; ResizeObserver restores the canvas.
+    allowInvalidContainer: true,
     stagePadding: MAP_CONFIG.fitPadding,
     enableEdgeEvents: true,
     renderEdgeLabels: true,

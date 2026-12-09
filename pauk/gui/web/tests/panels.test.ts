@@ -1307,7 +1307,7 @@ describe("mountPanel", () => {
       selection: { kind: "edge", s: "R2", t: "R1", w: 0.35 },
     });
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
-    expect(panel.textContent).toContain("сходство описаний (эксперимент)");
+    expect(panel.textContent).toContain("сходство описаний");
     expect(panel.textContent).toContain("0.701");
   });
 

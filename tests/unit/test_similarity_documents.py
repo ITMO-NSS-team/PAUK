@@ -4,6 +4,51 @@ from pauk.similarity.documents import fragments, prepare_document
 
 
 class DocumentMarkupTests(unittest.TestCase):
+    def test_commented_fences_preserve_following_description_and_line(self):
+        for path, fence in (("README.md", "```"), ("README.md", "~~~~"),
+                            ("README.adoc", "----"), ("README.rst", "```")):
+            with self.subTest(path=path, fence=fence):
+                text = f"<!--\n{fence}\n-->\nThis tool analyzes generated graphs."
+                self.assertEqual([(p.text, p.line) for p in fragments(path, text)],
+                                 [("This tool analyzes generated graphs.", 4)])
+
+    def test_masking_preserves_crlf_and_cr_source_lines(self):
+        for newline in ("\r\n", "\r"):
+            with self.subTest(newline=repr(newline)):
+                text = newline.join(("<!--", "```", "-->", "This tool analyzes generated graphs."))
+                self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                                 [("This tool analyzes generated graphs.", 4)])
+
+    def test_rst_directive_examples_cannot_pair_html_across_description(self):
+        text = (".. code-block:: html\n\n   <nav>\n\nThis tool analyzes generated graphs.\n\n"
+                ".. code-block:: html\n\n   </nav>\n\nExports graph statistics.")
+        self.assertEqual([(p.text, p.line) for p in fragments("README.rst", text)],
+                         [("This tool analyzes generated graphs.", 5), ("Exports graph statistics.", 11)])
+
+    def test_rst_commented_fences_do_not_hide_later_prose(self):
+        text = ".. hidden comment\n\n   ```\n\nThis tool analyzes generated graphs."
+        self.assertEqual([(p.text, p.line) for p in fragments("README.rst", text)],
+                         [("This tool analyzes generated graphs.", 5)])
+
+    def test_comments_inside_code_do_not_hide_following_description(self):
+        for opening in ("```html", "```html <!--", "~~~~html"):
+            with self.subTest(opening=opening):
+                closing = "~~~~" if opening.startswith("~") else "```"
+                text = f"{opening}\n<!--\n{closing}\nThis tool analyzes generated graphs."
+                self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                                 [("This tool analyzes generated graphs.", 4)])
+
+    def test_comments_are_removed_before_matching_html_and_navigation(self):
+        text = ("<!-- <nav>\n```\n-->\nThis tool analyzes generated graphs.\n"
+                "<!-- </nav> -->\nExports <!-- first --> graph <!-- second --> statistics.")
+        self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                         [("This tool analyzes generated graphs.", 4), ("Exports graph statistics.", 6)])
+
+    def test_comment_boundaries_keep_visible_text_on_same_line(self):
+        text = "Extracts <!-- hidden\n```\n--> audio features. <!-- hidden -->\nExports graph statistics.<!-- unclosed"
+        self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                         [("audio features.", 3), ("Exports graph statistics.", 4)])
+
     def test_html_examples_in_separate_code_blocks_keep_intervening_description_and_line(self):
         for path, opening, closing in (("README.md", "```html", "```"),
                                        ("README.md", "~~~~html", "~~~~~"),

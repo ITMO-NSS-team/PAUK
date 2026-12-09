@@ -597,10 +597,11 @@ class GraphLayoutBuilder:
                 repo_edge_w[pair] += w
                 repo_edge_via[pair].append(kind)
         repo_edge_w = top_k_edges(repo_edge_w, REPO_EDGES.top_k)
+        repo_edge_via = {pair: repo_edge_via[pair] for pair in repo_edge_w}
         repo_layout_w = dict(repo_edge_w)
         for pair, score in self.similarity.items():
             repo_edge_w[pair] = repo_edge_w.get(pair, 0) + 0.5 * score
-            repo_edge_via[pair].append("semantic")
+            repo_edge_via.setdefault(pair, []).append("semantic")
 
         if self.similarity_layout:
             repo_layout_w = dict(repo_edge_w)

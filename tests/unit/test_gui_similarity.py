@@ -1,5 +1,6 @@
 import json
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,28 @@ from pauk.gui.graph_builder.tests import test_graph_builder
 
 
 class GuiSimilarityTest(unittest.TestCase):
+    def test_semantic_pair_below_ordinary_top_k_does_not_inherit_discarded_reasons(self):
+        from pauk.gui.graph_builder.config import REPO_EDGES
+
+        db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        original = db["repositories"][0]
+        db["repositories"] = [{**original, "id": rid, "name": rid, "url": f"https://github.com/owner/{rid}"}
+                                for rid in ("R1", "R2", "R3", "R4")]
+        db["repo_pubs"] = []
+        db["repo_persons"] = []
+        with patch("pauk.gui.graph_builder.layout.REPO_EDGES", replace(REPO_EDGES, top_k=1)):
+            baseline, _ = GraphDataBuilder(db, 42).build()
+            semantic, _ = GraphDataBuilder(db, 42, {("R3", "R4"): .8, ("R1", "R3"): .8},
+                                            similarity_layout=False).build()
+        prior = {(e["s"], e["t"]): e for e in baseline["repo_edges"]}
+        edges = {(e["s"], e["t"]): e for e in semantic["repo_edges"]}
+        self.assertNotIn(("R3", "R4"), prior)
+        self.assertEqual(edges[("R3", "R4")]["via"], ["semantic"])
+        self.assertEqual(edges[("R3", "R4")]["w"], .4)
+        self.assertEqual(edges[("R1", "R3")]["via"], ["owner", "semantic"])
+        self.assertAlmostEqual(edges[("R1", "R3")]["w"], prior[("R1", "R3")]["w"] + .4, places=2)
+        self.assertEqual({pair for pair, edge in edges.items() if edge["via"] != ["semantic"]}, set(prior))
+
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

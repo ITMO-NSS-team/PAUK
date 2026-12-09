@@ -13,17 +13,12 @@ import numpy as np
 
 from pauk.storage.atomic import atomic_write_bytes
 
-from .index import _corpus_root, _fork_texts, _json, _read_corpus
+from .index import _corpus_root, _fork_texts, _json, _read_corpus, _variant_texts
 from .neighbors import _load_index
-from .review_data import ReviewCorpus, csv_text, review_csv
-from .review_data import baseline_pairs as _baseline_pairs
+from .paths import separate_output
+from .review_data import ReviewCorpus, review_csv, review_graph
 
 logger = logging.getLogger(__name__)
-
-
-def _csv_text(value: str) -> str:
-    """Keep repository-controlled strings from becoming spreadsheet formulas."""
-    return csv_text(value)
 
 
 def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_size: int = 60,
@@ -39,7 +34,7 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
         return create_comparison_pool(corpus, index, graph, out, sample_size=sample_size, top_k=top_k,
                                       seed=seed, comparisons=comparisons, controls_per_stratum=controls_per_stratum,
                                       snapshot=snapshot)
-    if sample_size < 1 or top_k < 1:
+    if any(type(value) is not int or value < 1 for value in (sample_size, top_k)) or type(seed) is not int:
         raise ValueError("sample-size and top-k must be positive")
     if (out / "review.csv").exists():
         raise ValueError("review.csv already exists; choose a new output directory to preserve judgments")
@@ -47,22 +42,26 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
     corpus_root = _corpus_root(corpus_file)
     provenance, documents, texts, _ = _read_corpus(corpus_file)
     idx, vectors, index_digest, index_root = _load_index(index)
-    if out.resolve() in {index_root.resolve(), corpus_file.parent.resolve(), corpus_root}:
+    fork_loaded = _load_index(fork_index) if fork_index else None
+    input_roots = [index_root.resolve(), corpus_root]
+    if fork_loaded is not None:
+        input_roots.append(fork_loaded[3].resolve())
+    separate_output(out, [*input_roots, graph], label="evaluation", new_or_empty=True)
+    output_root = out.resolve()
+    if any(output_root.is_relative_to(root) or root.is_relative_to(output_root) for root in input_roots):
         raise ValueError("evaluation output must be separate from corpus and index")
     if idx["corpus_sha256"] != provenance["corpus_sha256"] or idx["snapshot_sha256"] != provenance["snapshot_sha256"]:
         raise ValueError("corpus and index do not match")
     by_id = {doc.id: doc for doc in documents}
     rows = idx["rows"]
-    if {r["id"]: r["text_sha256"] for r in rows} != {d.id: d.text_sha256 for d in documents}:
+    variant_docs, _ = _variant_texts(corpus_file, documents, texts, idx["encoder"].get("text_variant", "cleaned"))
+    if {r["id"]: r["text_sha256"] for r in rows} != {d.id: d.text_sha256 for d in variant_docs}:
         raise ValueError("index rows do not match corpus")
     corpus_data = json.loads(corpus_file.read_bytes())
     repo_data = {r["id"]: r for r in corpus_data["repositories"]}
     graph_bytes = graph.read_bytes()
     graph_data = json.loads(graph_bytes)
-    graph_ids = {r["key"] for r in graph_data["repos"]}
-    if graph_ids != set(repo_data):
-        raise ValueError("graph repository IDs differ from the corpus")
-    linked = _baseline_pairs(graph_data["repo_edges"], graph_ids)
+    linked = review_graph(graph_data, set(repo_data))
     ids = [r["id"] for r in rows]
     if len(ids) < 2:
         raise ValueError("at least two prepared repositories are required")
@@ -95,8 +94,8 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
     else:
         methods.append(("tfidf", (lexical @ lexical.T).toarray()))
     fork_digest = None
-    if fork_index:
-        fork, fork_vectors, fork_digest, _ = _load_index(fork_index)
+    if fork_loaded is not None:
+        fork, fork_vectors, fork_digest, _ = fork_loaded
         if fork["corpus_sha256"] != provenance["corpus_sha256"] or fork["snapshot_sha256"] != provenance["snapshot_sha256"]:
             raise ValueError("fork index and corpus do not match")
         comparable = ("model", "revision", "max_tokens", "dimensions", "dtype", "normalization", "runtime")
@@ -134,8 +133,8 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path, *, sample_siz
             "seed": seed, "top_k": top_k, "sample": selected, "isolated_sample": n_isolated,
             "fork_index_sha256": fork_digest, "methods": [name for name, _ in methods],
             "tfidf": tfidf_info, "pairs": metadata}
-    atomic_write_bytes(out / "pool.json", _json(data))
     atomic_write_bytes(out / "review.csv", review_csv(pairs, repo_data, display.texts, raw_readmes))
+    atomic_write_bytes(out / "pool.json", _json(data))
     return {"sample": len(selected), "isolated": n_isolated, "pairs": len(pairs),
             "tfidf_available": tfidf_info["available"]}
 
@@ -145,8 +144,31 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
     if output.exists():
         raise ValueError("output already exists; choose a new path")
     metadata = json.loads(pool.read_bytes())
-    if not isinstance(metadata, dict) or metadata.get("schema_version") not in (1, 2) or not isinstance(metadata.get("pairs"), list):
+    if (not isinstance(metadata, dict) or type(metadata.get("schema_version")) is not int
+            or metadata["schema_version"] not in (1, 2) or not isinstance(metadata.get("pairs"), list)):
         raise ValueError("invalid pool metadata")
+    methods = metadata.get("methods", ["dense", "tfidf"] if metadata["schema_version"] == 1 else None)
+    if (not isinstance(methods, list) or not methods or any(not isinstance(method, str) or not method for method in methods)
+            or len(set(methods)) != len(methods)):
+        raise ValueError("invalid pool methods")
+    for pair in metadata["pairs"]:
+        if (not isinstance(pair, dict) or not isinstance(pair.get("pair_id"), str) or not pair["pair_id"]
+                or type(pair.get("already_linked")) is not bool or not isinstance(pair.get("sources"), list)
+                or any(not isinstance(source, dict) or source.get("method") not in methods for source in pair["sources"])):
+            raise ValueError("invalid pool pair or retrieval sources")
+    if metadata["schema_version"] == 2:
+        sampling = metadata.get("sampling")
+        controls = sampling.get("control_order") if isinstance(sampling, dict) else None
+        if (not isinstance(controls, list) or any(not isinstance(name, str) or not name for name in controls)
+                or len(set(controls)) != len(controls)):
+            raise ValueError("invalid pool control strata")
+        for pair in metadata["pairs"]:
+            sources = pair.get("selection_sources")
+            if not isinstance(sources, list) or any(
+                    not isinstance(source, dict) or not isinstance(source.get("kind"), str)
+                    or source["kind"] not in {"retrieval", "control"}
+                    or source["kind"] == "control" and source.get("stratum") not in controls for source in sources):
+                raise ValueError("invalid pool selection sources")
     with review.open(encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames or not {"pair_id", "judgment", "duplicate_or_fork"}.issubset(reader.fieldnames):
@@ -179,17 +201,23 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
                   "diagnostics": diagnostics, "scope": "descriptive_labeled_pool_only",
                   "notes": ["Diagnostic controls are excluded from retrieval precision.",
                             "Insufficient evidence and undecided duplicate status are excluded from precision.",
+                            "precision and function_only_precision count only same_function as positive.",
+                            "primary_precision counts same_function and complementary as positive.",
+                            "extended_precision also counts same_topic as positive.",
+                            "Scores describe eligible judgments; inspect unjudged and fully_judged for coverage.",
+                            "Wilson intervals assume independent binomial observations; related pairs may violate this assumption.",
                             "This pool does not measure corpus-wide recall or held-out quality.",
                             "No population weighting is applied; anchor strata are deliberately balanced."]}
         atomic_write_bytes(output, _json(report))
         return metrics
     metrics = {}
-    for method in metadata.get("methods", ["dense", "tfidf"]):
+    for method in methods:
         retrieved = [pair for pair in pairs if not pair["already_linked"]
                      and any(source["method"] == method for source in pair["sources"])]
         judged = [pair for pair in retrieved if labels[pair["pair_id"]][0]]
         unknown_duplicate = sum(labels[p["pair_id"]][1] == "" for p in judged)
-        eligible = [pair for pair in judged if labels[pair["pair_id"]][1] == "no"]
+        eligible = [pair for pair in judged if labels[pair["pair_id"]][1] == "no"
+                    and labels[pair["pair_id"]][0] != "insufficient"]
         positive = sum(labels[pair["pair_id"]][0] == "same_function" for pair in eligible)
         total = len(eligible)
         interval = None
@@ -202,6 +230,7 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
             interval = [max(0.0, center - margin), min(1.0, center + margin)]
         metrics[method] = {"new_retrieved": len(retrieved), "judged": len(judged),
                            "awaiting_duplicate_decision": unknown_duplicate, "eligible": total,
+                           "insufficient": sum(labels[p["pair_id"]][0] == "insufficient" for p in judged),
                            "same_function": positive, "precision": positive / total if total else None,
                            "wilson_95": interval}
     report = {"schema_version": 1, "pool_sha256": sha256(pool.read_bytes()).hexdigest(),

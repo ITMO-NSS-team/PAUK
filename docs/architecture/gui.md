@@ -38,6 +38,12 @@ files. `scripts/publish_pages.sh` validates and uploads the public data for
 GitHub Pages. The layout stages are `authorship.py`, `departments.py`,
 `layout.py`, `nodes.py` and `edges.py`.
 
+For an isolated data build, `PAUK_GUI_DATA_DIR` overrides the frontend's
+`data/gui/` root. Vite selects `public/` or `private/` below that root by
+build mode; it does not copy the other scope. `pauk similarity build` writes
+its selected-profile data to `<run>/site/`, which can be used directly as
+this root without replacing the ordinary map data. See [cli.md](cli.md).
+
 An optional `pauk gui build --similarity <neighbors.json>` adds candidate
 neighbors to repository detail cards. The input snapshot fingerprint must
 match exactly; malformed pairs and missing IDs abort the build. The public
@@ -64,10 +70,21 @@ recalculating weights or moving nodes. A selected edge is cleared if hidden.
 Semantic-only edges are dashed and use the theme accent; mixed edges are
 solid. Hover shows all reasons (including disabled ones) and the original
 cosine; only a selected repository edge has a persistent map label.
+Reasons from ordinary pairs discarded by the baseline top-K do not carry
+over to a semantic-only addition. Disabling semantic similarity therefore
+restores the exported baseline pairs, including when a dense ordinary group
+had weaker connections before its top-K cut.
 The repository edge programs keep a wider picking area for thin lines;
 `SemanticEdgeProgram` uses screen-space WebGL dashes and continuous picking,
 so the gaps remain clickable. The hover explanation uses safe DOM
 text and is cleared on navigation, camera and view-setting changes.
+Repositories without an enriched name use the final repository URL path
+segment as their label, then their opaque key if no usable URL is available.
+Older exports with empty labels also fall back to keys in the frontend and
+edge tooltips. Map labels over 28 characters are shortened with an ellipsis;
+their length does not remove the endpoint names from the tooltip.
+Sigma allows transient zero-size containers while a browser pane is hidden;
+its resize observer restores canvas dimensions when the pane becomes visible.
 
 For a controlled comparison, build the same snapshot with the same seed
 into separate output directories, first without similarity and then with

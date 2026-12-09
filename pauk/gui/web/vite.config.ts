@@ -1,11 +1,13 @@
+import { loadEnv } from "vite";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig(({ mode }) => {
   const publicBuild = mode === "public";
+  const dataRoot = loadEnv(mode, ".", "PAUK_GUI_DATA_DIR").PAUK_GUI_DATA_DIR ?? "../../../data/gui";
   return {
     root: ".",
     base: publicBuild ? "./" : "/",
-    publicDir: publicBuild ? "../../../data/gui/public" : "../../../data/gui/private",
+    publicDir: `${dataRoot}/${publicBuild ? "public" : "private"}`,
     build: {
       outDir: publicBuild ? "dist-public" : "dist",
       rolldownOptions: {

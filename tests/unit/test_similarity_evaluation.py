@@ -6,14 +6,76 @@ from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
-from pauk.similarity.evaluation import _baseline_pairs, _csv_text, create_pool, score_pool
+from pauk.similarity.evaluation import create_pool, score_pool
+from pauk.similarity.review_data import baseline_pairs as _baseline_pairs
+from pauk.similarity.review_data import csv_text as _csv_text
+
+
+class ScorePoolValidationTests(unittest.TestCase):
+    def test_malformed_pool_metadata_fails_without_writing_a_score(self):
+        valid = {"schema_version": 2, "methods": ["dense"], "sampling": {"control_order": ["outside_topk"]},
+                 "pairs": [{"pair_id": "p", "already_linked": False, "sources": [{"method": "dense"}],
+                            "selection_sources": []}]}
+        changes = [{"schema_version": True}, {"methods": ["dense", "dense"]}, {"methods": []},
+                   {"pairs": ["invalid"]},
+                   {"pairs": [{**valid["pairs"][0], "already_linked": "false"}]},
+                   {"pairs": [{**valid["pairs"][0], "sources": [{"method": "unknown"}]}]},
+                   {"pairs": [{**valid["pairs"][0], "selection_sources": [{"kind": []}]}]},
+                   {"pairs": [{**valid["pairs"][0], "selection_sources": [{"kind": "control", "stratum": "unknown"}]}]},
+                   {"sampling": {"control_order": ["outside_topk", "outside_topk"]}}]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            pool = root / "pool.json"
+            for change in changes:
+                pool.write_text(json.dumps({**valid, **change}), encoding="utf-8")
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "invalid pool"):
+                    score_pool(pool, root / "not-read.csv", root / "scores.json")
+                self.assertFalse((root / "scores.json").exists())
 
 
 @unittest.skipUnless(find_spec("sklearn"), "similarity extra not installed")
 class EvaluationTests(unittest.TestCase):
+    def test_failed_csv_write_has_no_completion_marker_and_partial_output_is_preserved(self):
+        from pauk.storage.atomic import atomic_write_bytes
+
+        def fail_csv(path, data):
+            if path.name == "review.csv":
+                raise OSError("disk full")
+            atomic_write_bytes(path, data)
+
+        original = self.out
+        with (patch("pauk.similarity.evaluation.atomic_write_bytes", side_effect=fail_csv),
+              self.assertRaisesRegex(OSError, "disk full")):
+            create_pool(self.corpus, self.index, self.graph, original)
+        self.assertFalse((original / "pool.json").exists())
+        original.mkdir(exist_ok=True)
+        (original / "notes.txt").write_text("preserve my review", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "new or empty"):
+            create_pool(self.corpus, self.index, self.graph, original)
+        self.assertEqual((original / "notes.txt").read_text(encoding="utf-8"), "preserve my review")
+
+    def test_graph_input_cannot_be_overwritten_by_review_output(self):
+        graph_dir = self.root / "graph-input"
+        graph_dir.mkdir()
+        graph = graph_dir / "pool.json"
+        graph.write_bytes(self.graph.read_bytes())
+        before = graph.read_bytes()
+        with self.assertRaisesRegex(ValueError, "separate"):
+            create_pool(self.corpus, self.index, graph, graph_dir)
+        self.assertEqual(graph.read_bytes(), before)
+
+    def test_duplicate_graph_repository_ids_are_rejected(self):
+        graph = json.loads(self.graph.read_bytes())
+        graph["repos"].append(graph["repos"][0])
+        self.graph.write_text(json.dumps(graph), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "repository IDs differ"):
+            create_pool(self.corpus, self.index, self.graph, self.out)
+        self.assertFalse(self.out.exists())
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -62,6 +124,56 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue(any(s["method"] == "tfidf" for p in pool["pairs"] for s in p["sources"]))
         with self.assertRaisesRegex(ValueError, "already exists"):
             create_pool(self.corpus, self.index, self.graph, self.out)
+
+    def test_balanced_pool_accepts_verified_metadata_variant(self):
+        path = self.corpus / "manifest.json"
+        corpus = json.loads(path.read_bytes())
+        for row in corpus["repositories"]:
+            row.update(name="Example", topics=["science"],
+                       fragments=[{"source": "description", "text": row["text"]}])
+        payload = json.dumps(corpus).encode()
+        path.write_bytes(payload)
+        index = json.loads((self.index / "manifest.json").read_bytes())
+        index["corpus_sha256"] = sha256(payload).hexdigest()
+        index["encoder"]["text_variant"] = "metadata-cleaned"
+        for target, row in zip(index["rows"], corpus["repositories"], strict=True):
+            target["text_sha256"] = sha256(f"Example\n{row['text']}\nscience".encode()).hexdigest()
+        (self.index / "manifest.json").write_text(json.dumps(index), encoding="utf8")
+        self.assertGreater(create_pool(self.corpus, self.index, self.graph, self.out)["pairs"], 0)
+        index["rows"][0]["text_sha256"] = "0" * 64
+        (self.index / "manifest.json").write_text(json.dumps(index), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "index rows do not match corpus"):
+            create_pool(self.corpus, self.index, self.graph, self.root / "bad")
+
+    def test_balanced_pool_rejects_output_inside_or_above_inputs(self):
+        for out in (self.root, self.corpus / "review", self.index / "review"):
+            with self.subTest(out=out), self.assertRaisesRegex(ValueError, "output must be separate"):
+                create_pool(self.corpus, self.index, self.graph, out)
+        self.assertFalse((self.corpus / "review").exists())
+        self.assertFalse((self.index / "review").exists())
+
+    def test_insufficient_evidence_is_excluded_from_legacy_precision(self):
+        pool = self.root / "pool.json"
+        review = self.root / "review.csv"
+        judgments = [("same_function", "no"), ("insufficient", "no"), ("unrelated", "no"),
+                     ("same_function", "yes"), ("same_function", ""), ("", "")]
+        pairs = [{"pair_id": str(i), "already_linked": False, "sources": [{"method": "dense"}]}
+                 for i in range(len(judgments))]
+        pairs.append({"pair_id": "linked", "already_linked": True, "sources": [{"method": "dense"}]})
+        pool.write_text(json.dumps({"schema_version": 1, "methods": ["dense"], "pairs": pairs}))
+        with review.open("w", newline="", encoding="utf8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["pair_id", "judgment", "duplicate_or_fork"])
+            writer.writerows((str(i), *judgment) for i, judgment in enumerate(judgments))
+            writer.writerow(["linked", "unrelated", "no"])
+        result = score_pool(pool, review, self.root / "metrics.json")["dense"]
+        self.assertEqual(result["new_retrieved"], 6)
+        self.assertEqual(result["judged"], 5)
+        self.assertEqual(result["eligible"], 2)
+        self.assertEqual(result["insufficient"], 1)
+        self.assertEqual(result["awaiting_duplicate_decision"], 1)
+        self.assertEqual(result["precision"], .5)
+
 
     def test_spreadsheet_formula_prefix_is_escaped(self):
         self.assertEqual(_csv_text("  =HYPERLINK(1)"), "'  =HYPERLINK(1)")

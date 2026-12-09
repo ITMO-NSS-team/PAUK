@@ -209,7 +209,7 @@ def _variant_texts(source: Path, documents: list[Document], texts: dict[str, str
 def build_index(corpus: Path, out: Path, *, batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS,
                 text_variant: str = "cleaned") -> dict:
     """Commit a manifest only after all rows are available, in canonical repository ID order."""
-    if batch_size < 1 or not 3 <= max_tokens <= 8192:
+    if type(batch_size) is not int or batch_size < 1 or type(max_tokens) is not int or not 3 <= max_tokens <= 8192:
         raise ValueError("batch-size must be positive and max-tokens must be in [3, 8192]")
     if text_variant not in {"cleaned", "fork", "metadata-cleaned"}:
         raise ValueError("unknown text variant")

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from html import unescape
 from pathlib import PurePosixPath
 
-CLEANER_VERSION = 3
+CLEANER_VERSION = 4
 
 _SKIP_SECTION = re.compile(
     r"^(?:cit(?:ation|ing)|how to cite|references|licen[cs]e|authors?|contributors?|"
@@ -39,7 +39,7 @@ class Fragment:
 
 def _blank(text: str) -> str:
     """Mask markup without changing offsets or one-based source line numbers."""
-    return "".join("\n" if char == "\n" else " " for char in text)
+    return "".join(char if char in "\r\n" else " " for char in text)
 
 
 def _balanced_end(text: str, start: int, opening: str, closing: str) -> tuple[int, bool]:
@@ -150,10 +150,12 @@ def _without_visual_markup(text: str) -> str:
     return _without_images(text)
 
 
-def _without_code_blocks(text: str, *, adoc: bool, rst: bool) -> str:
-    """Hide delimited examples before HTML matching can pair tags across code blocks."""
+def _without_code_and_comments(text: str, *, adoc: bool, rst: bool) -> str:
+    """Mask comments and delimited examples without interpreting markup inside either."""
     lines = []
     fence = ""
+    comment = False
+    directive = False
     for original in text.splitlines(keepends=True):
         line = original.strip()
         if fence:
@@ -161,14 +163,43 @@ def _without_code_blocks(text: str, *, adoc: bool, rst: bool) -> str:
             if line == fence or (fence[0] in "\x60~" and len(line) >= len(fence)
                                  and set(line) == {fence[0]}):
                 fence = ""
-        elif (match := _FENCE.match(line)) and not (rst and line.startswith("~")):
+            continue
+        if directive and (not line or original[:1].isspace()):
+            lines.append(_blank(original))
+            continue
+        directive = False
+        chunks = []
+        start = 0
+        while start < len(original):
+            if comment:
+                closing = original.find("-->", start)
+                end = len(original) if closing < 0 else closing + 3
+                chunks.append(_blank(original[start:end]))
+                comment = closing < 0
+                start = end
+            else:
+                opening = original.find("<!--", start)
+                if opening < 0:
+                    chunks.append(original[start:])
+                    break
+                chunks.append(original[start:opening])
+                start, comment = opening, True
+        masked = "".join(chunks)
+        line = masked.strip()
+        if (match := _FENCE.match(line)) and not (rst and line.startswith("~")):
             fence = match[1]
+            comment = False
             lines.append(_blank(original))
         elif adoc and line in {"----", "....", "++++", "////"}:
             fence = line
+            comment = False
+            lines.append(_blank(original))
+        elif rst and line.startswith(".. "):
+            directive = True
+            comment = False
             lines.append(_blank(original))
         else:
-            lines.append(original)
+            lines.append(masked)
     return "".join(lines)
 
 
@@ -193,16 +224,13 @@ def fragments(path: str, text: str) -> list[Fragment]:
     suffix = PurePosixPath(path).suffix.lower()
     rst = suffix in {".rst", ".rest"}
     adoc = suffix in {".adoc", ".asciidoc", ".asc"}
-    text = _without_code_blocks(text.lstrip("\ufeff"), adoc=adoc, rst=rst)
+    text = _without_code_and_comments(text.lstrip("\ufeff"), adoc=adoc, rst=rst)
     lines = _without_navigation(_without_visual_markup(text)).splitlines()
     kept = []
-    fence = ""
     skip_level = 0
     underline = -1
-    directive = False
     bib_depth = 0
     citation_paragraph = False
-    comment = False
     rst_levels: dict[str, int] = {}
     navigation = False
     for i, original in enumerate(lines):
@@ -212,33 +240,8 @@ def fragments(path: str, text: str) -> list[Fragment]:
             continue
         if i == underline:
             continue
-        if fence:
-            if line == fence or (fence[0] in "\x60~" and line.startswith(fence) and len(set(line)) == 1):
-                fence = ""
-            continue
-        if comment:
-            _, end, line = line.partition("-->")
-            if not end:
-                continue
-            comment = False
-        if "<!--" in line:
-            line = re.sub(r"<!--.*?-->", "", line)
-            line, start, _ = line.partition("<!--")
-            comment = bool(start)
         if len(line) > 16_384:
             # Embedded images and minified assets can occupy an entire README line.
-            continue
-        if match := _FENCE.match(line):
-            fence = match[1]
-            continue
-        if adoc and line in {"----", "....", "++++", "////"}:
-            fence = line
-            continue
-        if directive and original[:1].isspace():
-            continue
-        directive = False
-        if rst and line.startswith(".. "):
-            directive = True
             continue
         if rst:
             line = re.sub(r"\|[\w.-]+\|", "", line)

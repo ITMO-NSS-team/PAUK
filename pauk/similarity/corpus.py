@@ -15,6 +15,7 @@ from pauk.storage.readme import cached_readme, store_readme
 from pauk.urls import normalize_repo_url
 
 from .documents import CLEANER_VERSION, prepare_document
+from .paths import separate_output
 
 
 def _repositories(snapshot: dict) -> list[dict]:
@@ -68,6 +69,7 @@ def _fetch(client: GitHubClient, cache: Path, url: str, refresh: bool) -> tuple[
 
 
 def collect(snapshot: Path, out: Path, cache: Path, client: GitHubClient, *, refresh: bool = False) -> dict:
+    separate_output(out, [snapshot, cache], label="corpus")
     payload = snapshot.read_bytes()
     snapshot_sha = sha256(payload).hexdigest()
     rows = _repositories(json.loads(payload))
@@ -83,7 +85,7 @@ def collect(snapshot: Path, out: Path, cache: Path, client: GitHubClient, *, ref
         source = None
         if status in {"available", "empty"}:
             source = f"blobs/{sha256(body).hexdigest()}"
-            if not (out / source).exists():
+            if not (out / source).exists() or (out / source).read_bytes() != body:
                 atomic_write_bytes(out / source, body)
         description = row.get("description") or ""
         parts, warning = prepare_document(description, path, body)

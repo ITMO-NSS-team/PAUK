@@ -16,7 +16,9 @@ from .index import _json
 
 def _load_index(index: Path) -> tuple[dict, np.ndarray, str, Path]:
     manifest_path = index / "manifest.json" if index.is_dir() else index
-    root = manifest_path.parent.parent if manifest_path.parent.name == "versions" else manifest_path.parent
+    root = (manifest_path.parent.parent
+            if manifest_path.parent.name == "versions" and manifest_path.name != "manifest.json"
+            else manifest_path.parent)
     payload = manifest_path.read_bytes()
     manifest = json.loads(payload)
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
@@ -62,12 +64,15 @@ def _load_index(index: Path) -> tuple[dict, np.ndarray, str, Path]:
 def build_neighbors(index: Path, out: Path, *, top_k: int, min_score: float = -1.0,
                     mutual: bool = False) -> dict:
     """Keep directed top-K candidates, and select undirected pairs using a threshold."""
-    if top_k < 1:
+    if type(top_k) is not int or top_k < 1:
         raise ValueError("top-k must be positive")
-    if not math.isfinite(min_score) or not -1 <= min_score <= 1:
+    if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not math.isfinite(min_score) or not -1 <= min_score <= 1:
         raise ValueError("min-score must be finite and in [-1, 1]")
+    if type(mutual) is not bool:
+        raise ValueError("mutual must be a boolean")
     manifest, matrix, index_digest, root = _load_index(index)
-    if out.resolve() == root.resolve():
+    output_root, index_root = out.resolve(), root.resolve()
+    if output_root.is_relative_to(index_root) or index_root.is_relative_to(output_root):
         raise ValueError("neighbors output must be separate from the index")
     rows = manifest["rows"]
     ids = [row["id"] for row in rows]
