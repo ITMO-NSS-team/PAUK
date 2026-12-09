@@ -112,6 +112,8 @@ the superseded row.
 
 Order for a curated list: `plan`, review the report, `apply`,
 `harvest_orphan_repos.py`, `pauk publish graph`, `verify_curated_repos.py`.
+The verifier flags reused addresses with multiple matches because the CSV
+only carries a URL.
 
 When a reviewed plan was applied before curated claim tracking existed, run
 `uv run python scripts/import_curated_repos.py backfill --plan <path>`.
