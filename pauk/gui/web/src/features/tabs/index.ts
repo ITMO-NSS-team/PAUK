@@ -1,5 +1,5 @@
 import type Sigma from "sigma";
-import type { GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
 import { t, type Lang, type LocaleKey } from "../../core/i18n";
 import type { AppState, Store, TabId } from "../../core/state";
 import { authorsTab } from "./authors";
@@ -27,6 +27,7 @@ export function mountTabs(
   data: GraphData,
   pubDetails: Map<string, PubDetail>,
   repoDetails: Map<string, RepoDetail>,
+  authorDetails?: ReadonlyMap<string, AuthorDetail>,
 ): () => void {
   const buttons = tabButtonsEl.querySelectorAll<HTMLButtonElement>("button[data-tab]");
 
@@ -46,6 +47,7 @@ export function mountTabs(
       data,
       pubDetails,
       repoDetails,
+      authorDetails,
     );
 
     for (const button of buttons) {

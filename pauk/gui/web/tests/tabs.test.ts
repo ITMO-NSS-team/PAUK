@@ -1,6 +1,6 @@
 import type Sigma from "sigma";
 import { describe, expect, it } from "vitest";
-import type { GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
 import { indexDetailsByKey } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
 import { mountTabs } from "../src/features/tabs";
@@ -71,6 +71,62 @@ function manyAuthorsData(count: number): GraphData {
 }
 
 describe("authorsTab", () => {
+  it("finds full names and aliases after loading details while displaying initials", () => {
+    const data = manyAuthorsData(1);
+    const author = data.authors[0];
+    if (!author) throw new Error("missing author fixture");
+    author.label = "Морозов А.";
+    author.label_en = "Morozov A.";
+    const store = new Store<AppState>(initialState({ lang: "en" }));
+    const buttons = document.createElement("div");
+    const container = document.createElement("div");
+    const authorDetails = new Map<string, AuthorDetail>();
+
+    const unmount = mountTabs(
+      buttons,
+      container,
+      store,
+      fakeRenderer(),
+      data,
+      NO_PUB_DETAILS,
+      NO_REPO_DETAILS,
+      authorDetails,
+    );
+    try {
+      const input = container.querySelector<HTMLInputElement>("input[type=search]");
+      if (!input) throw new Error("missing search box");
+      const search = (value: string) => {
+        input.value = value;
+        input.dispatchEvent(new Event("input"));
+      };
+      const labels = () =>
+        listItems(container).map(
+          (item) => item.querySelector(".tab-list-item__label")?.textContent,
+        );
+
+      search("морозов а.");
+      expect(labels()).toEqual(["Morozov A."]);
+      search("Morozov Alexey");
+      expect(labels()).toEqual([]);
+      authorDetails.set(author.key, {
+        key: author.key,
+        name_ru: "Морозов Алексей",
+        name_en: "Morozov Alexey",
+        name_variants: { openalex: ["Aleksei Morozov"], orcid: [] },
+      });
+      store.notify();
+      expect(labels()).toEqual(["Morozov A."]);
+      search("Алексей");
+      expect(labels()).toEqual(["Morozov A."]);
+      search("Aleksei Morozov");
+      expect(labels()).toEqual(["Morozov A."]);
+      store.set({ filters: { ...store.get().filters, showIsolatedAuthors: false } });
+      expect(labels()).toEqual([]);
+    } finally {
+      unmount();
+    }
+  });
+
   it("renders authors by descending pubs_count and highlights the selected one", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());

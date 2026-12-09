@@ -1,4 +1,4 @@
-import type { GraphData, PubDetail } from "../../contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail } from "../../contracts/graph";
 import { TAB_LIST_CONFIG } from "../../core/config";
 import { t } from "../../core/i18n";
 import { renderList, renderListItem } from "../../core/render";
@@ -16,12 +16,13 @@ interface NodeListTabConfig<T extends NodeLike> {
   visible?(item: T, state: AppState, data: GraphData): boolean;
   compare(a: T, b: T): number;
   label(item: T, state: AppState, pubDetails: Map<string, PubDetail>): string;
+  searchTerms?(item: T, authorDetail?: AuthorDetail): string;
   meta(item: T, state: AppState): string | undefined;
 }
 
 export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<T>): TabModule {
   return {
-    mount(container, store, _renderer, data, pubDetails) {
+    mount(container, store, _renderer, data, pubDetails, _repoDetails, authorDetails) {
       const sorted = [...config.items(data)].sort(config.compare);
 
       container.replaceChildren();
@@ -91,7 +92,12 @@ export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<
           ? sorted.filter((item) => config.visible?.(item, state, data))
           : sorted;
         const visible = q
-          ? shown.filter((item) => config.label(item, state, pubDetails).toLowerCase().includes(q))
+          ? shown.filter((item) => {
+              const terms =
+                config.searchTerms?.(item, authorDetails?.get(item.key)) ??
+                config.label(item, state, pubDetails).toLowerCase();
+              return terms.includes(q);
+            })
           : shown;
 
         if (visible.length === 0) {

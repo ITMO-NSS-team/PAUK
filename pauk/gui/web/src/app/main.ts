@@ -206,6 +206,7 @@ function renderApp(data: GraphData): void {
     data,
     pubDetailsByKey,
     repoDetailsByKey,
+    authorDetailsByKey,
   );
   mountFilters(store);
   mountZoomControls(renderer.getCamera(), store);
