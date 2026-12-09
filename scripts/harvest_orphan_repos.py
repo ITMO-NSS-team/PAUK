@@ -28,7 +28,7 @@ from pauk.settings import settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.mongo import get_mongo_client
-from pauk.urls import github_owner_name, github_repo_id
+from pauk.urls import RepositoryLookup, github_owner_name
 
 logger = logging.getLogger("harvest_orphan_repos")
 
@@ -39,12 +39,16 @@ def reachable_ids(db) -> set[str]:
     Group-wide because a repository reached while running a different group is
     not an orphan, only harvested later.
     """
+    repositories = db[PreparedStore.COLLECTIONS["repositories"]]
+    lookup = RepositoryLookup.from_rows(
+        repositories.find({"url": {"$type": "string"}}, {"url": 1, "cited_urls": 1, "merged_ids": 1, "github_id": 1}),
+    )
     found: set[str] = set()
     for row in db[PreparedStore.COLLECTIONS["repo_links"]].find({}, {"links": 1}):
         for link in row.get("links") or []:
-            repo_id = github_repo_id(link.get("url"))
-            if repo_id:
-                found.add(repo_id)
+            if url := link.get("url"):
+                identity = link.get("repository_github_id")
+                found.update(lookup.matches(url, identity) if identity is not None else lookup.citation_matches(url))
     return found
 
 
