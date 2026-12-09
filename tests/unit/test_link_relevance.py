@@ -2,8 +2,9 @@ import json
 import tempfile
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -37,11 +38,40 @@ from pauk.sources.llm import OpenRouterClient, SubscriptionLimitError, llm_clien
 from pauk.storage import PreparedStore, RawStore
 from tests.bench.mocks import RecordingNeo4jClient
 from tests.unit.test_code_links_pdf import _make_pdf_bytes
+from tests.unit.test_pdf_download import _LocalSession
 
 STAGE = "link_relevance"
 URL = "https://github.com/org/"
 ANSWER = {"is_authors_artifact": True, "confidence": 0.95, "reason": "released by authors"}
 TIMEOUT = 3
+
+
+@contextmanager
+def _local_openrouter(respond):
+    def session():
+        client = _LocalSession()
+        client.trust_env = False
+        return client
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            with suppress(BrokenPipeError, ConnectionResetError):
+                respond(self)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            with (patch("pauk.sources.llm.OPENROUTER_URL", f"http://127.0.0.1:{server.server_port}/"),
+                  patch("pauk.sources.base.requests.Session", side_effect=session)):
+                yield
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class LinkRelevanceParallelTest(unittest.TestCase):
@@ -78,6 +108,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         stage = LinkRelevanceStage(
             store, RawStore(self.db, store.group), Settings(
                 link_relevance_concurrency=workers, link_relevance_provider=provider, openrouter_api_key="test",
+                openrouter_proxy_url="",
             ), on_progress=on_progress, force=force,
         )
         stage.REPORT_SECONDS = 0.01
@@ -311,6 +342,66 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         failure = self.db.llm_logs_link_relevance.find_one({"context.publication_id": "W2"})
         self.assertIn("spending limit", failure["error"])
         self.assertEqual(failure["raw_response"]["error"]["metadata"]["limit_source"], "openrouter_key_limit")
+
+    def test_user_cancellation_releases_a_worker_reading_openrouter_headers_or_body(self):
+        for read in ("headers", "body"):
+            with self.subTest(read=read):
+                pub_id = f"work-{read}"
+                self.add(pub_id, [read])
+                started = threading.Event()
+                release = threading.Event()
+
+                def respond(handler, *, read=read, started=started, release=release):
+                    if read == "body":
+                        handler.send_response(200)
+                        handler.send_header("Content-Length", "100")
+                        handler.end_headers()
+                        handler.wfile.write(b" ")
+                    started.set()
+                    release.wait(TIMEOUT * 2)
+
+                def progress(*args, started=started):
+                    if started.is_set():
+                        raise CancelledError
+
+                self.factory.side_effect = llm_client
+                stage = self.stage(on_progress=progress, workers=1)
+                with _local_openrouter(respond), ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(stage.run)
+                    try:
+                        self.assertTrue(started.wait(TIMEOUT))
+                        with self.assertRaises(CancelledError):
+                            future.result(timeout=TIMEOUT)
+                    finally:
+                        release.set()
+                self.assertEqual(self.row(pub_id).links[0].classification_status, ClassificationStatus.PENDING)
+                self.assertEqual(self.db.job_locks.count_documents({}), 0)
+                self.prepared.write_rows("publications", [])
+                self.prepared.write_rows("repo_links", [])
+
+    def test_openrouter_request_has_a_deadline_even_while_bytes_are_arriving(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def respond(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", "10000")
+            handler.end_headers()
+            handler.wfile.write(b" ")
+            started.set()
+            while not release.wait(0.02):
+                handler.wfile.write(b" ")
+
+        with (_local_openrouter(respond), patch("pauk.sources.llm._TRANSIENT_RETRIES", 0),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            client = OpenRouterClient(timeout=0.5, api_key="local-test", model="test")
+            self.addCleanup(client.close)
+            future = pool.submit(client.chat_json, "test")
+            try:
+                self.assertTrue(started.wait(TIMEOUT))
+                self.assertIsNone(future.result(timeout=TIMEOUT))
+            finally:
+                release.set()
 
     def test_manual_verdict_survives_title_edit_and_force(self):
         self.add("W1", ["automatic"])

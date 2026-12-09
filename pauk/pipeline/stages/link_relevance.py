@@ -369,6 +369,9 @@ class LinkRelevanceStage(EnrichmentStage):
                     heartbeat()
             except BaseException as error:
                 failure = failure or error
+                stop.set()
+                for client in tuple(http_clients):
+                    client.cancel()
             finally:
                 stop.set()
                 if is_cli and any(not future.done() for future in pending):

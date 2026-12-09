@@ -14,9 +14,11 @@ import threading
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Never, Protocol
 
 import requests
+from urllib3.util import Timeout
 
 from pauk.logging import Throttled
 
@@ -145,8 +147,9 @@ class OpenRouterClient(HttpClient):
               and response.headers.get("X-RateLimit-Remaining") == "0"
               and response.headers.get("X-RateLimit-Reset")):
             try:
-                key = self.get_json(OPENROUTER_KEY_URL, retries=0)
-                remaining = key["data"]["free_model_daily_requests"]["remaining"]
+                key = self._request("GET", OPENROUTER_KEY_URL, retries=0, deadline=self.timeout,
+                                    consume=self._read_body)
+                remaining = key.json()["data"]["free_model_daily_requests"]["remaining"]
                 if type(remaining) is int and remaining == 0:
                     self._stop_for_quota(self._response_payload(response), "OpenRouter daily quota for free models reached")
             except (HttpRequestError, ValueError, KeyError, TypeError):
@@ -180,7 +183,7 @@ class OpenRouterClient(HttpClient):
 
         Raises:
             SubscriptionLimitError: Quota exhaustion was confirmed with stop_on_quota enabled.
-            CancelledError: The caller cancelled before a request or during a retry wait.
+            CancelledError: The call was cancelled.
         """
         self.last_usage = None
         self.last_response = None
@@ -207,13 +210,15 @@ class OpenRouterClient(HttpClient):
             if self._cancel is not None and self._cancel.is_set():
                 raise CancelledError
             try:
-                response = self.session.post(
-                    OPENROUTER_URL,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json=body,
-                    timeout=self.timeout,
-                    proxies=self.proxies,
-                )
+                with self._watch_response(monotonic() + self.timeout) as hooks:
+                    response = self.session.post(
+                        OPENROUTER_URL,
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json=body,
+                        timeout=Timeout(total=self.timeout),
+                        proxies=self.proxies,
+                        hooks=hooks,
+                    )
             except requests.RequestException as exc:
                 if attempt < _TRANSIENT_RETRIES:
                     self._wait(

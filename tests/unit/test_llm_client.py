@@ -174,15 +174,16 @@ class OpenRouterClientLastResponseTest(unittest.TestCase):
         client.session.post = MagicMock(side_effect=[
             rate_limited, self.response(200, {"choices": [{"message": {"content": '{"ok": true}'}}]}),
         ])
-        with patch.object(client, "get_json", return_value={"data": {"free_model_daily_requests": {"remaining": 3}}}):
+        available = self.response(200, {"data": {"free_model_daily_requests": {"remaining": 3}}})
+        with patch.object(client, "_request", return_value=available):
             self.assertEqual(client.chat_json("some prompt"), {"ok": True})
         sleep.assert_called_once_with(1.0)
         for model in ("test-model:free", "openrouter/free"):
             with self.subTest(model=model):
                 client.model = model
                 client.session.post = MagicMock(return_value=rate_limited)
-                quota = {"data": {"free_model_daily_requests": {"remaining": 0}}}
-                with (patch.object(client, "get_json", return_value=quota),
+                quota = self.response(200, {"data": {"free_model_daily_requests": {"remaining": 0}}})
+                with (patch.object(client, "_request", return_value=quota),
                       self.assertRaisesRegex(SubscriptionLimitError, "daily quota")):
                     client.chat_json("some prompt")
                 client.session.post.assert_called_once()
