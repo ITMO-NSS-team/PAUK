@@ -3,6 +3,8 @@
 import math
 from collections import Counter
 
+JUDGMENTS = {"same_function", "complementary", "same_topic", "unrelated", "insufficient"}
+
 
 def _wilson_interval(positive: int, count: int) -> list[float] | None:
     """Return the descriptive binomial interval, without implying independent judgments."""

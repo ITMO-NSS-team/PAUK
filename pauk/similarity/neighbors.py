@@ -12,6 +12,7 @@ import numpy as np
 from pauk.storage.atomic import atomic_write_bytes
 
 from .index import _json
+from .ranking import neighbor_ranks, select_pairs
 
 
 def _load_index(index: Path) -> tuple[dict, np.ndarray, str, Path]:
@@ -77,26 +78,15 @@ def build_neighbors(index: Path, out: Path, *, top_k: int, min_score: float = -1
     rows = manifest["rows"]
     ids = [row["id"] for row in rows]
     by_id = {row["id"]: row["text_sha256"] for row in rows}
-    # Compute in float64 to avoid losing precision when comparing close candidates.
-    scores = matrix.astype(np.float64) @ matrix.astype(np.float64).T
-    scores = np.clip(scores, -1.0, 1.0)
+    scores = np.clip(matrix.astype(np.float64) @ matrix.astype(np.float64).T, -1.0, 1.0)
+    ranks = neighbor_ranks(ids, scores)
     directed = {}
     for i, rid in enumerate(ids):
-        ordered = sorted((j for j in range(len(ids)) if j != i), key=lambda j: (-scores[i, j], ids[j]))
-        directed[rid] = [{"id": ids[j], "score": float(scores[i, j]), "rank": rank}
-                         for rank, j in enumerate(ordered[:top_k], start=1)]
-    ranks = {(rid, item["id"]): item["rank"] for rid, items in directed.items() for item in items}
-    pairs = []
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            a, b = sorted((ids[i], ids[j]))
-            score = float(scores[i, j])
-            ab, ba = ranks.get((a, b)), ranks.get((b, a))
-            selected = (ab is not None and ba is not None) if mutual else (ab is not None or ba is not None)
-            if score >= min_score and selected:
-                pairs.append({"a": a, "b": b, "score": score, "rank_a": ab, "rank_b": ba,
-                              "text_sha256_a": by_id[a], "text_sha256_b": by_id[b]})
-    pairs.sort(key=lambda row: (-row["score"], row["a"], row["b"]))
+        ordered = sorted(np.flatnonzero((ranks[i] > 0) & (ranks[i] <= top_k)), key=lambda j: ranks[i, j])
+        directed[rid] = [{"id": ids[j], "score": float(scores[i, j]), "rank": int(ranks[i, j])} for j in ordered]
+    pairs = select_pairs(ids, scores, ranks, top_k=top_k, min_score=min_score, mutual=mutual)
+    for pair in pairs:
+        pair.update(text_sha256_a=by_id[pair["a"]], text_sha256_b=by_id[pair["b"]])
     result = {"schema_version": 1, "index_sha256": index_digest, "corpus_sha256": manifest["corpus_sha256"],
               "snapshot_sha256": manifest["snapshot_sha256"], "top_k": top_k, "min_score": min_score,
               "mutual": mutual, "candidates": {rid: directed[rid] for rid in sorted(ids)}, "pairs": pairs}

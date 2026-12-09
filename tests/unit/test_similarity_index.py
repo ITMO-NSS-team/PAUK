@@ -29,7 +29,8 @@ class IndexTests(unittest.TestCase):
 
     def write_corpus(self, texts):
         rows = [{"id": key, "text": text, "text_sha256": sha256(text.encode()).hexdigest() if text else None,
-                 "skip_reason": None if text else "no_descriptive_text"} for key, text in texts]
+                 "skip_reason": None if text else "no_descriptive_text",
+                 "fragments": [{"source": "readme", "text": text}] if text else []} for key, text in texts]
         data = {"schema_version": 1, "snapshot_sha256": "a" * 64, "cleaner_version": 1, "repositories": rows}
         (self.corpus / "manifest.json").write_text(json.dumps(data), encoding="utf8")
 
@@ -125,24 +126,17 @@ class IndexTests(unittest.TestCase):
         self.assertFalse((self.corpus / "nested").exists())
         self.assertFalse((self.root / "cache").exists())
 
-    def test_versioned_corpus_can_build_external_index_and_find_raw_blobs(self):
+    def test_versioned_corpus_builds_external_index_without_rewriting_sources(self):
         self.write_corpus([("a", "cleaned")])
         manifest = self.corpus / "manifest.json"
-        data = json.loads(manifest.read_bytes())
-        body = b"raw README"
-        digest = sha256(body).hexdigest()
-        (self.corpus / "blobs").mkdir()
-        (self.corpus / "blobs" / digest).write_bytes(body)
-        data["repositories"][0]["readme"] = {"blob": f"blobs/{digest}"}
-        manifest.write_text(json.dumps(data), encoding="utf8")
         original = manifest.read_bytes()
         version = self.corpus / "versions" / f"{sha256(original).hexdigest()}.json"
         version.parent.mkdir()
         version.write_bytes(original)
         with patch("pauk.similarity.index._load_encoder", return_value=self.model):
-            result = build_index(version, self.out, text_variant="fork")
+            result = build_index(version, self.out)
         self.assertEqual(result["rows"], 1)
-        self.assertEqual(self.model.encode.call_args.args[0], ["raw README"])
+        self.assertEqual(self.model.encode.call_args.args[0], ["cleaned"])
         self.assertEqual(manifest.read_bytes(), original)
         self.assertEqual(version.read_bytes(), original)
 
@@ -156,26 +150,6 @@ class IndexTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate from the corpus"):
             build_index(self.corpus, alias)
 
-    def test_fork_variant_uses_verified_raw_text_and_distinct_cache(self):
-        self.write_corpus([("a", "cleaned content")])
-        path = self.corpus / "manifest.json"
-        data = json.loads(path.read_bytes())
-        body = b"raw README content"
-        digest = sha256(body).hexdigest()
-        (self.corpus / "blobs").mkdir()
-        blob = self.corpus / "blobs" / digest
-        blob.write_bytes(body)
-        data["repositories"][0].update({"name": "project", "description": "sample", "topics": ["topic"],
-                                       "readme": {"blob": "blobs/" + digest}})
-        path.write_text(json.dumps(data), encoding="utf8")
-        self.build()
-        result, _ = self.build(text_variant="fork")
-        self.assertEqual(result["encoded_texts"], 1)
-        self.assertEqual(self.model.encode.call_args.args[0], ["project. sample. topic. raw README content"])
-        blob.write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "digest mismatch"):
-            self.build(text_variant="fork")
-
     def test_metadata_variant_orders_fields_and_uses_cleaned_readme_once(self):
         self.write_corpus([("a", "Extracts audio features.\nUses neural networks."), ("skip", "")])
         path = self.corpus / "manifest.json"
@@ -187,14 +161,14 @@ class IndexTests(unittest.TestCase):
                           {"source": "readme", "text": "Uses neural networks."}],
         })
         path.write_text(json.dumps(data), encoding="utf8")
-        result, _ = self.build(text_variant="metadata-cleaned")
+        result, _ = self.build()
         self.assertEqual(result["skipped"], 1)
         self.assertEqual(self.model.encode.call_args.args[0], [
             "AudioTool\nExtracts audio features.\naudio machine-learning\nUses neural networks."])
         manifest = json.loads((self.out / "manifest.json").read_bytes())
         self.assertEqual(manifest["encoder"]["text_variant"], "metadata-cleaned")
         self.assertEqual(manifest["rows"][0]["text_sha256"], sha256(self.model.encode.call_args.args[0][0].encode()).hexdigest())
-        result, loader = self.build(text_variant="metadata-cleaned")
+        result, loader = self.build()
         loader.assert_not_called()
         self.assertEqual(result["cached_texts"], 1)
 
@@ -205,7 +179,7 @@ class IndexTests(unittest.TestCase):
         row = data["repositories"][0]
         row["fragments"] = [{"source": "readme", "text": row["text"]}]
         path.write_text(json.dumps(data), encoding="utf8")
-        self.build(text_variant="metadata-cleaned")
+        self.build()
         self.assertEqual(self.model.encode.call_args.args[0], [row["text"]])
         for invalid in ({"name": 42}, {"topics": "python"}, {"topics": [None]},
                         {"fragments": []}, {"fragments": [{"source": "readme", "text": "Other text"}]},
@@ -214,7 +188,7 @@ class IndexTests(unittest.TestCase):
                 bad = {**row, **invalid}
                 path.write_text(json.dumps({**data, "repositories": [bad]}), encoding="utf8")
                 with self.assertRaises(ValueError):
-                    self.build(text_variant="metadata-cleaned")
+                    self.build()
 
     def test_metadata_variant_rejects_description_after_readme_and_handles_empty_corpus(self):
         text = "Extracts audio features.\nSupports speech analysis."
@@ -226,8 +200,8 @@ class IndexTests(unittest.TestCase):
             {"source": "description", "text": "Supports speech analysis."}]
         path.write_text(json.dumps(data), encoding="utf8")
         with self.assertRaisesRegex(ValueError, "description must precede"):
-            self.build(text_variant="metadata-cleaned")
+            self.build()
         self.write_corpus([])
-        result, loader = self.build(text_variant="metadata-cleaned")
+        result, loader = self.build()
         loader.assert_not_called()
         self.assertEqual(result["rows"], 0)

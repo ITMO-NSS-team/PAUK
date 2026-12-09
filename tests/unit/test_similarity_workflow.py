@@ -47,7 +47,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
         self.encoder = Mock()
         self.encoder.encode.side_effect = lambda texts, **kwargs: np.ones((len(texts), DIMENSIONS), dtype=np.float32)
         with patch("pauk.similarity.index._load_encoder", return_value=self.encoder):
-            build_index(self.corpus, self.index, text_variant="metadata-cleaned")
+            build_index(self.corpus, self.index)
 
     def build(self, **kwargs):
         return build_map(self.snapshot, self.out, **{"corpus": self.corpus, "index": self.index, **kwargs})
