@@ -655,7 +655,11 @@ class GitHubMatchStage(EnrichmentStage):
         questions.extend(row for row in reports if row["status"] == "disputed"
                          and row["person"] in review_scopes.get(row["login"], set()))
         review.record_held(self.prepared.db, questions, source=review.STAGE)
-        review.record_disputed(self.prepared.db, questions, aliases=aliases,
+        login_aliases = {
+            member: login_spellings[member.casefold()]
+            for members in answers for member in members if member.casefold() in login_spellings
+        }
+        review.record_disputed(self.prepared.db, questions, aliases={**aliases, **login_aliases},
                                github_scope=review_scopes)
         # A committed handoff must not widen the scope of another account's questions.
         settled = {login: chosen.get(login) for login in evaluated

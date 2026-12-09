@@ -113,6 +113,20 @@ class GitHubMatchPublicationTest(unittest.TestCase):
             load_prepared_rows(self.graph, self.rows())
             self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second", "graph-only"])
 
+    def test_publishing_a_new_primary_reorders_the_list_on_a_merged_row(self):
+        self.author.merged_ids = ["A2"]
+        second = GitHubMatchResult(login="second")
+        previous = retract_matches(self.author)
+        apply_matches(self.author, [*previous, second])
+        load_prepared_rows(self.graph, self.rows())
+        self.graph.nodes["Person", "A1"]["github_accounts"].append("graph-only")
+
+        apply_matches(self.author, [second.model_copy(update={"profile_name_matches": True}),
+                                    *retract_matches(self.author)])
+        load_prepared_rows(self.graph, self.rows())
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "second")
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second", "coder42", "graph-only"])
+
     def test_withdrawal_reaches_a_person_folded_only_on_the_graph(self):
         load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "homepage": "https://lab.test"}))
         merge_nodes(self.graph, "Person", "A1", "A3")

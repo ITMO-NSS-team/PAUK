@@ -613,6 +613,9 @@ class GitHubReviewTest(unittest.TestCase):
             [author], [profile("coder42", name="Ivan Petrov", emails=["account@lab.test"])],
         )
         self.assertEqual(people["A1"].github_accounts, ["primary"])
+        question, = review.questions(self.db, answered=True)
+        self.assertIn("disputed_at", question)
+        self.assertEqual(question["login"], "Coder42")
 
     def test_rejecting_it_keeps_the_account_off(self):
         self.run_stage(*self.unsure())

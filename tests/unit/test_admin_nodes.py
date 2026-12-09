@@ -1421,6 +1421,27 @@ class FieldNormalizationTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "other")
         self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["other"])
 
+    def test_scalar_only_github_decisions_preserve_new_accounts_and_can_be_undone(self):
+        for index, replacement in enumerate((None, "replacement")):
+            with self.subTest(replacement=replacement):
+                node_id = f"A{index}"
+                self.graph.add("Person", node_id, github="second", github_accounts=["second", "old"])
+                record_override(self.db, "Person", node_id, SET, {"github": replacement},
+                                auto_value={"github": "old"})
+                expected = [replacement, "second"] if replacement else ["second"]
+
+                for _ in range(2):
+                    apply_overrides(self.graph, self.db)
+                    node = self.graph.nodes["Person", node_id]
+                    self.assertEqual(node["github"], expected[0])
+                    self.assertEqual(node["github_accounts"], expected)
+
+                undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+                self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+                node = self.graph.nodes["Person", node_id]
+                self.assertEqual(node["github"], "second")
+                self.assertEqual(node["github_accounts"], ["second", "old"])
+
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"
         response = self.submit(code_url=url)

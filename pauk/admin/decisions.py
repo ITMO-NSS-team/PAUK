@@ -264,7 +264,11 @@ def source_of_truth(db: Database, label: str, node_id: str) -> dict:
     if row is None:
         return {}
     stated, before = row.get("source_value") or {}, row.get("auto_value") or {}
+    fields = list(row.get("fields") or ())
+    # Reapplying a scalar-only GitHub edit also adjusts the list on newer nodes.
+    if label == "Person" and "github" in fields and "github_accounts" not in fields and "github_accounts" in stated:
+        fields.append("github_accounts")
     # Only fields the source has spoken about: None would erase, not restore.
     return {name: stated.get(name, before.get(name))
-            for name in (row.get("fields") or {})
+            for name in fields
             if name in stated or name in before}

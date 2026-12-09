@@ -318,6 +318,11 @@ def _preserve_merged_person_lists(stored: dict, incoming: dict) -> dict:
     for field in LIST_MERGE_FIELDS["Person"] | JSON_LIST_MERGE_FIELDS["Person"]:
         if field in combined:
             props[field] = combined[field]
+    if "github_accounts" in incoming:
+        props["github_accounts"] = distinct_github_logins(
+            incoming.get("github", stored.get("github")), *incoming["github_accounts"],
+            *(props.get("github_accounts") or []),
+        )
     return props
 
 

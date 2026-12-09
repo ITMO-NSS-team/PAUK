@@ -501,11 +501,18 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None) -> 
                     fields.update(normalize_fields(label, {name: value}))
                 except MutationError:
                     fields.update(normalize_fields(label, {name: value}, from_snapshot=True))
+            if label == "Person" and "github" in fields and "github_accounts" not in fields:
+                # Old edits only knew the primary. Keep new secondary accounts live.
+                original = (override.get("auto_value") or {}).get("github", current.get("github"))
+                fields.update(normalize_fields(label, {"github": fields["github"]},
+                                               current={**current, "github": original}))
             covered = {name: current.get(name) for name, value in fields.items()
                        if not field_values_equal(name, current.get(name), value)}
             if not covered:
                 unchanged += 1
                 continue
+            if covered.keys() & {"github", "github_accounts"} and "github_accounts" in fields:
+                covered.update(github=current.get("github"), github_accounts=current.get("github_accounts"))
             db[COLLECTION].update_one(
                 {"_id": override["_id"]},
                 {"$set": {f"source_value.{name}": value for name, value in covered.items()}})
