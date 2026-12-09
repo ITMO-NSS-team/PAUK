@@ -202,7 +202,8 @@ the `name`/`url` stub from an unsuccessful GitHub API request is not loaded
 until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
 Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using each citation's
-GitHub ID. For older citations, it can recover the ID from an existing
+GitHub ID. Folded publication versions can cite the same address with
+different GitHub IDs and retain both links. For older citations, publishing can recover the ID from an existing
 `MENTIONS_LINK` or `IMPLEMENTS`. If a reused address still has multiple possible identities,
 publishing and pruning preserve existing edges.
 `promote_link_candidates_batch` moves that

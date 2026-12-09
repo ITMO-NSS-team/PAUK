@@ -433,6 +433,22 @@ class CodeLinksVersionsTest(unittest.TestCase):
         _merge_code_link(first, second)
         self.assertEqual([o.pdf_id for o in first.occurrences], ["W1", "W2"])
 
+    def test_forced_extraction_restores_repository_ids_from_each_pdf_version(self):
+        url = "https://github.com/org/repo"
+        self.prepared.write_models("publications", [Publication(id="W1", title="paper", merged_ids=["W2"])])
+        for pdf_id in ("W1", "W2"):
+            (self.config.pdf_dir / f"{pdf_id}.pdf").write_bytes(_make_pdf_bytes(url))
+        [extracted] = self.run_stage().links
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            extracted.model_copy(update={"repository_github_id": identity, "occurrences": [occurrence]})
+            for identity, occurrence in enumerate(extracted.occurrences, start=1)
+        ])])
+
+        saved = self.run_stage()
+
+        self.assertEqual({link.repository_github_id: [occ.pdf_id for occ in link.occurrences] for link in saved.links},
+                         {1: ["W1"], 2: ["W2"]})
+
     def test_merging_occurrences_keeps_a_pending_repository_lookup_until_bound(self):
         url = "https://github.com/org/repo"
         first = CodeLink(url=url, repository_github_id=None)

@@ -17,7 +17,7 @@ from pauk.models.repository import citation_needs_repository_history
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore
 from pauk.storage.prepared import PreparedRowMissing
-from pauk.urls import RepositoryLookup, normalize_repo_url
+from pauk.urls import RepositoryLookup, normalize_repo_url, repository_citation
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -263,9 +263,13 @@ def _restore_published_citation_ids(
         candidates = {}
         new_bindings = set()
         repository_ids = published.get(aliases.get(publication_id, publication_id), set())
+        pinned_urls = {normalize_repo_url(link["url"]) for link in links_by_publication[publication_id]
+                       if link.get("url") and link.get("repository_github_id") is not None}
         for link in pending[publication_id]:
             url = link["url"]
             key = normalize_repo_url(url)
+            if key in pinned_urls and history_lookup.has_citation_conflict(url):
+                continue
             candidate = link.get("repository_candidate_github_id")
             related = graph_lookup.citation_matches(url).intersection(repository_ids)
             github_id = graph_lookup.claimed_github_id(url, related)
@@ -285,7 +289,7 @@ def _restore_published_citation_ids(
             if not (url := link.get("url")):
                 continue
             key = normalize_repo_url(url)
-            approved = key in confirmed.get(publication_id, ()) or (
+            approved = repository_citation(url, link.get("repository_github_id")) in confirmed.get(publication_id, ()) or (
                 publication_id in legacy and link.get("is_relevant") is True
                 and not CodeLink.model_validate(link).url_ambiguous
             )
@@ -306,10 +310,10 @@ def _restore_published_citation_ids(
             current = prepared.modify_model("repo_links", publication_id, RepoLink, restore, in_group=True)
         except PreparedRowMissing:
             continue
-        current_ids = {normalize_repo_url(link.url): link.repository_github_id for link in current.links}
+        current_ids = {link.repository_citation for link in current.links}
         for link in pending[publication_id]:
             url = normalize_repo_url(link["url"])
-            if pins.get(url) is not None and pins[url] == current_ids.get(url):
+            if pins.get(url) is not None and (url, pins[url]) in current_ids:
                 link["repository_github_id"] = pins[url]
                 link.pop("repository_candidate_github_id", None)
                 link.pop("repository_history_pending", None)

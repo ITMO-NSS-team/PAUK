@@ -934,6 +934,8 @@ def _occurrence_key(occurrence: LinkOccurrence) -> tuple:
 
 def _merge_code_link(base: CodeLink, extra: CodeLink) -> None:
     """Keep every occurrence and reconcile judgments made before the merge."""
+    if base.repository_github_id is not None and extra.repository_github_id not in (None, base.repository_github_id):
+        raise ValueError(f"Cannot merge different GitHub identities for {base.url}")
     base_keys = {_occurrence_key(occurrence) for occurrence in base.occurrences}
     extra_keys = {_occurrence_key(occurrence) for occurrence in extra.occurrences}
     seen = set(base_keys)
@@ -942,16 +944,15 @@ def _merge_code_link(base: CodeLink, extra: CodeLink) -> None:
             seen.add(key)
             base.occurrences.append(occurrence)
     base.host = base.host or extra.host
-    if base.repository_github_id is None:
-        if extra.repository_github_id is not None:
-            base.bind_repository(extra.repository_github_id)
-        elif base.needs_repository_history or extra.needs_repository_history:
-            base.repository_history_pending = True
-            candidate = extra.repository_candidate_github_id
-            if candidate is not None:
-                base.repository_candidate_github_id = (
-                    candidate if base.repository_candidate_github_id in (None, candidate) else None
-                )
+    if base.repository_github_id is None and extra.repository_github_id is not None:
+        base.bind_repository(extra.repository_github_id)
+    elif base.repository_github_id is None and (base.needs_repository_history or extra.needs_repository_history):
+        base.repository_history_pending = True
+        candidate = extra.repository_candidate_github_id
+        if candidate is not None:
+            base.repository_candidate_github_id = (
+                candidate if base.repository_candidate_github_id in (None, candidate) else None
+            )
 
     base_classified = base.classification_status == ClassificationStatus.CLASSIFIED
     extra_classified = extra.classification_status == ClassificationStatus.CLASSIFIED
@@ -1353,9 +1354,9 @@ class DedupStage(EnrichmentStage):
             if existing is None:
                 merged_links[row.publication_id] = row
                 continue
-            known = {normalize_repo_url(link.url): link for link in existing.links}
+            known = {link.repository_citation: link for link in existing.links}
             for link in row.links:
-                key = normalize_repo_url(link.url)
+                key = link.repository_citation
                 if key in known:
                     _merge_code_link(known[key], link)
                 else:

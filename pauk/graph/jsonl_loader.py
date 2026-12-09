@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from pauk.aliases import flatten_merges
 from pauk.models import RepoLink
 from pauk.models.repository import citation_needs_repository_history
-from pauk.urls import RepositoryLookup, normalize_repo_url
+from pauk.urls import RepositoryCitation, RepositoryLookup, normalize_repo_url, repository_citation
 
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, chunked
@@ -57,11 +57,11 @@ def _stage_succeeded(row: dict, stage: str) -> bool:
 
 def _relevance_scopes(
     publications: list[dict], repo_links: list[dict],
-) -> tuple[set[str], set[str], dict[str, set[str]]]:
+) -> tuple[set[str], set[str], dict[str, set[RepositoryCitation]]]:
     """Choose publications whose assessed links match the rows being published."""
     links_by_publication = {row["publication_id"]: row for row in repo_links}
     complete, incomplete = set(), set()
-    confirmed: dict[str, set[str]] = {}
+    confirmed: dict[str, set[RepositoryCitation]] = {}
     for pub in publications:
         state = (pub.get("_processing") or {}).get("link_relevance") or {}
         status = state.get("status")
@@ -81,7 +81,7 @@ def _relevance_scopes(
                                   for link in row.get("links") or [])
             (complete if matches else incomplete).add(pub["id"])
             if matches and assessment is not None:
-                confirmed[pub["id"]] = {normalize_repo_url(link.url) for link in assessment.links
+                confirmed[pub["id"]] = {link.repository_citation for link in assessment.links
                                         if link.is_relevant is True and not link.url_ambiguous}
     return complete, incomplete, confirmed
 
@@ -145,16 +145,21 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
 def resolve_repo_link_targets(
     row: dict, lookup: RepositoryLookup, references: Mapping[str, dict], prior_claims: Iterable[str] = (),
     *, history_lookup: RepositoryLookup | None = None,
-) -> tuple[dict[str, str], set[str]]:
+) -> tuple[dict[RepositoryCitation, str], set[str]]:
     """Resolve one publication's citations to repository IDs."""
     resolved = {}
     ambiguous = set()
-    for link in row.get("links") or []:
+    links = row.get("links") or ()
+    pinned_urls = {normalize_repo_url(link["url"]) for link in links
+                   if link.get("url") and link.get("repository_github_id") is not None}
+    for link in links:
         if not (url := link.get("url")):
             continue
-        github_id = link.get("repository_github_id")
+        key = repository_citation(url, link.get("repository_github_id"))
+        url_key, github_id = key
         if github_id is None:
-            if link.get("repository_candidate_github_id") is not None:
+            if (link.get("repository_candidate_github_id") is not None
+                    or (url_key in pinned_urls and (history_lookup or lookup).has_citation_conflict(url))):
                 ambiguous.add(url)
                 continue
             github_id = lookup.claimed_github_id(url, prior_claims)
@@ -166,13 +171,12 @@ def resolve_repo_link_targets(
         if github_id is None and availability in {"not_found", "failed"} and not needs_history:
             continue
         matches = lookup.matches(url, github_id)
-        citation = normalize_repo_url(url)
         unchecked = github_id is None and availability == "unchecked" and not needs_history
         if unchecked and any(references[key].get("github_id") is not None
-                             and normalize_repo_url(references[key]["url"]) == citation for key in matches):
+                             and normalize_repo_url(references[key]["url"]) == url_key for key in matches):
             continue
         if len(matches) == 1:
-            resolved[citation] = next(iter(matches))
+            resolved[key] = next(iter(matches))
         elif len(matches) > 1:
             ambiguous.add(url)
     return resolved, ambiguous
@@ -180,7 +184,7 @@ def resolve_repo_link_targets(
 
 def extract_repo_links(
     pub_links_row: dict,
-    known_repository_urls: dict[str, str],
+    known_repository_urls: Mapping[RepositoryCitation, str],
     *,
     dropped_candidates: frozenset[str] | set[str] = frozenset(),
     synchronize_relevance: bool | None = None,
@@ -196,7 +200,7 @@ def extract_repo_links(
     LinkCandidate ids. Candidate promotions redirect edges from earlier loads.
 
     Args:
-        known_repository_urls: Normalized URL to the URL stored on the node.
+        known_repository_urls: Citation keys to the URLs stored on the nodes.
         dropped_candidates: Manually deleted candidates, which have no prepared
             rows for the loader's tombstone filter to exclude.
         synchronize_relevance: True replaces verdicts, including nulls;
@@ -211,7 +215,9 @@ def extract_repo_links(
     candidate_nodes: list[tuple[str, dict]] = []
     repo_edges: list[tuple[str, str, dict]] = []
     candidate_edges: list[tuple[str, str, dict]] = []
-    candidate_promotions: list[tuple[str, str]] = []
+    promotion_targets: dict[str, set[str]] = defaultdict(set)
+    promotable_urls = {}
+    unresolved_candidates = set()
 
     for link in pub_links_row.get("links") or []:
         url = link.get("url")
@@ -253,14 +259,23 @@ def extract_repo_links(
                 props["context_source"] = [o.get("source") or "" for o in occurrences]
             if any(o.get("reference_label") for o in occurrences):
                 props["reference_label"] = [o.get("reference_label") or "" for o in occurrences]
-        stored_url = known_repository_urls.get(normalize_repo_url(url))
+        key = repository_citation(url, link.get("repository_github_id"))
+        stored_url = known_repository_urls.get(key)
         if stored_url is not None:
             repo_edges.append((publication_id, stored_url, props))
-            candidate_promotions.append((url, stored_url))
-        elif url not in dropped_candidates:
-            candidate_nodes.append((url, {"url": url, "host": link.get("host")}))
-            candidate_edges.append((publication_id, url, props))
+            promotion_targets[key[0]].add(stored_url)
+            if url not in dropped_candidates:
+                promotable_urls[url] = key[0]
+        else:
+            unresolved_candidates.add(key[0])
+            if url not in dropped_candidates:
+                candidate_nodes.append((url, {"url": url, "host": link.get("host")}))
+                candidate_edges.append((publication_id, url, props))
 
+    candidate_promotions = [
+        (url, next(iter(promotion_targets[key]))) for url, key in promotable_urls.items()
+        if key not in unresolved_candidates and len(promotion_targets[key]) == 1
+    ]
     return candidate_nodes, repo_edges, candidate_edges, candidate_promotions
 
 
@@ -397,7 +412,7 @@ def load_prepared_rows(
     for repository in repository_rows:
         for publication_id in repository.get("automatic_publication_ids") or ():
             legacy_claims[publication_id].add(repository["id"])
-    repositories_by_citation: dict[str, dict[str, str]] = defaultdict(dict)
+    repositories_by_citation: dict[str, dict[RepositoryCitation, str]] = defaultdict(dict)
     ambiguous_urls: dict[str, set[str]] = defaultdict(set)
     for row in repo_links_rows:
         publication_id = row["publication_id"]
@@ -507,7 +522,7 @@ def load_prepared_rows(
             )
             candidate_nodes, repo_edges, candidate_edges, promotions = extract_repo_links(
                 row,
-                {url: references[repo_id]["url"] for url, repo_id in repositories_by_citation[publication_id].items()},
+                {key: references[repo_id]["url"] for key, repo_id in repositories_by_citation[publication_id].items()},
                 dropped_candidates=(dropped_candidates or set()) | ambiguous_urls[publication_id],
                 synchronize_relevance=relevance_sync,
             )
@@ -546,8 +561,8 @@ def load_prepared_rows(
             identities[canonical].add(alias)
         for key, links in confirmed_links.items():
             approved = confirmed_by_publication[publication_aliases.get(key, key)]
-            for url in links:
-                if repo_id := repositories_by_citation[key].get(url):
+            for citation in links:
+                if repo_id := repositories_by_citation[key].get(citation):
                     canonical = repository_aliases.get(repo_id, repo_id)
                     approved.add(canonical)
                     approved.update(identities[canonical])

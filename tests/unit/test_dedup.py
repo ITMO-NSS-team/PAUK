@@ -14,7 +14,7 @@ from pauk.graph.dedup import (
     dedup_graph_repositories,
 )
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
+from pauk.graph.load import ENTITY_FILES, load_jsonl_group
 from pauk.graph.person_resolution import ModelVerdict
 from pauk.models import (
     Affiliation,
@@ -427,6 +427,34 @@ class PublicationDedupTest(unittest.TestCase):
         result = DedupStage(self.prepared, self.raw, self.config).run()
         rows = {p.id: p for p in self.prepared.read_models("publications", Publication)}
         return result, rows
+
+    def test_publishing_folded_versions_keeps_both_repositories_at_a_reused_url(self):
+        cited, moved = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        publications = [
+            Publication(id=work, title="A study", doi="10.1/x", journal="Journal",
+                        processing={"link_relevance": done, "code_links": done})
+            for work in ("W1", "W2")
+        ]
+        repos = [
+            Repository(id=key, name=key, url=url, github_id=identity, cited_urls=[cited],
+                       publication_ids=[work], automatic_publication_ids=[work],
+                       processing={"repositories": done})
+            for key, url, identity, work in (("former", moved, 1, "W1"), ("occupant", cited, 2, "W2"))
+        ]
+        links = [RepoLink(publication_id=work, links=[
+            CodeLink(url=cited, repository_github_id=identity, is_relevant=True, classification_status="classified"),
+        ]) for work, identity in (("W1", 1), ("W2", 2))]
+        self.run_stage(publications, repositories=repos, repo_links=links)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertCountEqual([link.repository_github_id for link in row.links], [1, 2])
+
+        graph = RecordingNeo4jClient()
+        with patch("pauk.graph.load.audited_client", return_value=graph), patch("pauk.graph.load.create_constraints"):
+            load_jsonl_group(self.config, self.db, self.prepared.group)
+            load_jsonl_group(self.config, self.db, self.prepared.group)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("former", "W1"), ("occupant", "W1")})
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", moved), ("W1", cited)})
 
     def test_same_doi_under_two_work_ids_is_one_publication(self):
         # OpenAlex re-indexing leaves a second record for one DOI, often

@@ -6,6 +6,9 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from urllib.parse import urlparse, urlunparse
 
+type RepositoryCitation = tuple[str, int | None]
+GITHUB_ID_PREFIX = "github-id:"
+
 
 def normalize_repo_url(url: str) -> str:
     """Comparison key for repository URLs.
@@ -23,6 +26,11 @@ def normalize_repo_url(url: str) -> str:
     if parsed.netloc == "www.github.com":
         parsed = parsed._replace(netloc="github.com")
     return urlunparse(parsed)
+
+
+def repository_citation(url: str, github_id: int | None = None) -> RepositoryCitation:
+    """Distinguish confirmed repositories that have shared a cited address."""
+    return normalize_repo_url(url), github_id
 
 
 def github_owner_name(url: str | None) -> tuple[str, str] | None:
@@ -70,7 +78,8 @@ class RepositoryLookup:
     def from_rows(cls, rows: Iterable[dict]) -> RepositoryLookup:
         lookup = cls()
         for row in rows:
-            lookup.add(row["id"], row["url"], row.get("cited_urls") or (), row.get("merged_ids") or (),
+            repo_id = row["id"] if "id" in row else row["_id"]
+            lookup.add(repo_id, row["url"], row.get("cited_urls") or (), row.get("merged_ids") or (),
                        github_id=row.get("github_id"))
         return lookup
 

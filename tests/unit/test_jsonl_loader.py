@@ -374,7 +374,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         self.assertEqual(edges[0][2]["page_number"], [0, 2])
 
     def test_known_repository_matched_case_insensitively_by_stored_url(self):
-        known = {normalize_repo_url("https://github.com/Org/Repo"): "https://github.com/Org/Repo"}
+        known = {(normalize_repo_url("https://github.com/Org/Repo"), None): "https://github.com/Org/Repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "occurrences": [
@@ -418,7 +418,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         self.assertEqual(extract_repo_links(row, {}), ([], [], [], []))
 
     def test_successful_uncertain_verdict_explicitly_clears_old_boolean(self):
-        known = {normalize_repo_url("https://github.com/org/repo"): "https://github.com/org/repo"}
+        known = {(normalize_repo_url("https://github.com/org/repo"), None): "https://github.com/org/repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "classification_status": "classified",
@@ -445,7 +445,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         )])
 
     def test_pending_status_is_not_mixed_with_a_previous_graph_verdict(self):
-        known = {normalize_repo_url("https://github.com/org/repo"): "https://github.com/org/repo"}
+        known = {(normalize_repo_url("https://github.com/org/repo"), None): "https://github.com/org/repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "classification_status": "pending",
@@ -468,7 +468,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         }]}
 
         _, repo_edges, _, _ = extract_repo_links(
-            row, {normalize_repo_url(url): url}, synchronize_relevance=False,
+            row, {(normalize_repo_url(url), None): url}, synchronize_relevance=False,
         )
 
         self.assertTrue(repo_edges[0][2]["url_ambiguous"])
@@ -511,6 +511,33 @@ class ImplementsSynchronizationTest(unittest.TestCase):
             ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1"),
             client.edges,
         )
+
+    def test_reassessment_with_shared_url_withdraws_only_the_rejected_repository(self):
+        db = mongomock.MongoClient().pauk
+        prepared = PreparedStore(db, "papers")
+        graph = RecordingNeo4jClient()
+        cited, moved = "https://github.com/org/repo", "https://github.com/org/moved"
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        prepared.write_models("repositories", [
+            Repository(id=key, name=key, url=url, github_id=identity, cited_urls=[cited],
+                       publication_ids=["W1"], automatic_publication_ids=["W1"])
+            for key, url, identity in (("former", moved, 1), ("occupant", cited, 2))
+        ])
+        row = RepoLink(publication_id="W1", links=[
+            CodeLink(url=cited, repository_github_id=identity, is_relevant=True, classification_status="classified")
+            for identity in (1, 2)
+        ])
+        pub = Publication(id="W1", title="paper", processing={"code_links": done})
+        with mock.patch.object(load, "audited_client", return_value=graph), mock.patch.object(load, "create_constraints"):
+            for relevant in (True, False):
+                row.links[1].is_relevant = relevant
+                pub.processing["link_relevance"] = done.model_copy(update={"request_key": row.relevance_key(pub.title)})
+                prepared.upsert_models("repo_links", [row])
+                prepared.upsert_models("publications", [pub])
+                load.load_jsonl_group(Settings(), db, prepared.group)
+                expected = {("former", "W1"), ("occupant", "W1")} if relevant else {("former", "W1")}
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), expected)
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", moved), ("W1", cited)})
 
     def test_failed_reclassification_does_not_delete_the_last_known_edge(self):
         client = RecordingNeo4jClient()

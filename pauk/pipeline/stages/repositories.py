@@ -9,7 +9,14 @@ from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.storage.prepared import PreparedRowMissing, PreparedWriteConflict
-from pauk.urls import RepositoryLookup, github_owner_name, github_repo_id, normalize_repo_url
+from pauk.urls import (
+    GITHUB_ID_PREFIX,
+    RepositoryCitation,
+    RepositoryLookup,
+    github_owner_name,
+    github_repo_id,
+    normalize_repo_url,
+)
 
 from .base import EnrichmentStage
 
@@ -21,7 +28,6 @@ REPOSITORY_METADATA_FIELDS = (
     "owner_login", "access_date", "keep_id_on_rename",
 )
 OWNER_PROFILE_FIELDS = ("html_url", "type", "name", "description", "location", "company", "profile_fetched")
-GITHUB_ID_PREFIX = "github-id:"
 
 
 def _payload_date(value: str | None) -> date | None:
@@ -527,11 +533,15 @@ class RepositoriesStage(EnrichmentStage):
         for repo in repositories.values():
             for publication_id in repo.automatic_publication_ids:
                 claims[publication_id].add(repo.id)
+        prior_identity = {}
         for row in rows:
+            pinned = {link.repository_citation[0] for link in row.links if link.repository_github_id is not None}
             for link in row.links:
-                if link.repository_github_id is None:
+                url, github_id = link.repository_citation
+                if github_id is None and url not in pinned:
                     github_id = lookup.claimed_github_id(link.url, claims.get(row.publication_id, ()))
                     if github_id is not None:
+                        prior_identity[row.publication_id, url] = github_id
                         link.bind_repository(github_id)
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
         original_repositories = {key: repo.model_copy(deep=True) for key, repo in repositories.items()}
@@ -573,9 +583,7 @@ class RepositoriesStage(EnrichmentStage):
                 repo.cited_urls.append(previous_url)
             progress.update()
             changed += 1
-        resolved: dict[tuple[str, str], str] = {}
-        prior_identity = {(row.publication_id, normalize_repo_url(link.url)): link.repository_github_id
-                          for row in rows for link in row.links if link.repository_github_id is not None}
+        resolved: dict[tuple[str, RepositoryCitation], str] = {}
         for row in rows:
             for link in row.links:
                 url = link.url.rstrip("/")
@@ -595,7 +603,7 @@ class RepositoriesStage(EnrichmentStage):
                         repo_id = source_id
                 if repo_id is None or not self.in_scope("repositories", repo_id):
                     continue
-                resolved[key] = repo_id
+                resolved[row.publication_id, link.repository_citation] = repo_id
                 request_url, payload = fetched.get(repo_id, (pending.get(repo_id, url), None))
                 owner, name = github_owner_name(request_url)
                 repo = repositories.get(repo_id)
@@ -670,8 +678,10 @@ class RepositoriesStage(EnrichmentStage):
         }
 
         def link_result(publication_id: str, link: CodeLink) -> tuple[tuple[str, str | None] | None, int | None]:
-            key = publication_id, normalize_repo_url(link.url)
-            repo_id = resolved.get(key)
+            url, saved_id = link.repository_citation
+            key = publication_id, url
+            github_id = saved_id if saved_id is not None else prior_identity.get(key)
+            repo_id = resolved.get((publication_id, (url, github_id)))
             repo = repositories.get(folded_ids.get(repo_id, repo_id)) if repo_id else None
             if link.repository_github_id is None and key not in prior_identity and (
                 key in deferred_citations or needs_history(key, link)
@@ -680,13 +690,13 @@ class RepositoriesStage(EnrichmentStage):
                 return None, None
             if repo is not None and link.repository_github_id not in (None, repo.github_id):
                 return None, None
-            if link.repository_github_id is None and (citation := checked.get(key)) is not None:
+            if github_id is None and (citation := checked.get(key)) is not None:
                 if citation.repository_id is None and citation.status == "available":
                     return None, None
                 result = citation.status, citation.error
             else:
                 result = availability.get(repo_id) if repo_id else None
-            github_id = prior_identity.get(key) if repo_id else None
+            github_id = github_id if repo_id else None
             if github_id is None and repo is not None and result and result[0] == "available":
                 github_id = repo.github_id
             return result, github_id

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from pauk.urls import github_repo_id, normalize_repo_url
+from pauk.urls import RepositoryCitation, github_repo_id, normalize_repo_url, repository_citation
 
 from .processing import ClassificationStatus, ProcessingState
 
@@ -98,6 +98,10 @@ class CodeLink(BaseModel):
     repository_github_id: int | None = None
     repository_candidate_github_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     repository_history_pending: bool = Field(default=False, exclude_if=lambda pending: not pending)
+
+    @property
+    def repository_citation(self) -> RepositoryCitation:
+        return repository_citation(self.url, self.repository_github_id)
 
     @property
     def needs_repository_history(self) -> bool:
@@ -239,33 +243,69 @@ class RepoLink(BaseModel):
 
     def restore_repository_state(self, previous: Iterable[CodeLink]) -> bool:
         """Carry a binding or pending graph lookup across an evidence rebuild."""
-        known: dict[str, set[int]] = defaultdict(set)
+        known: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
         candidates: dict[str, set[int]] = defaultdict(set)
         pending = set()
+
+        def occurrence_key(occurrence: LinkOccurrence) -> str:
+            return occurrence.model_dump_json(exclude={"text_start", "text_end"})
+
         for link in previous:
             url = normalize_repo_url(link.url)
             if link.repository_github_id is not None:
-                known[url].add(link.repository_github_id)
+                known[url][link.repository_github_id].update(map(occurrence_key, link.occurrences))
             elif link.needs_repository_history:
                 pending.add(url)
                 if link.repository_candidate_github_id is not None:
                     candidates[url].add(link.repository_candidate_github_id)
 
         changed = False
+        restored = []
+        current_bindings = {link.repository_citation for link in self.links if link.repository_github_id is not None}
         for link in self.links:
             if link.repository_github_id is not None:
+                restored.append(link)
                 continue
             url = normalize_repo_url(link.url)
-            identities = known.get(url, ())
-            if len(identities) == 1:
+            identities = known[url]
+            if len(identities) == 1 and (url, next(iter(identities))) not in current_bindings:
                 link.bind_repository(next(iter(identities)))
+                restored.append(link)
                 changed = True
-            elif (url in pending or len(identities) > 1) and not link.repository_history_pending:
+                continue
+            if len(identities) > 1:
+                by_occurrence = defaultdict(set)
+                for github_id, previous_evidence in identities.items():
+                    for key in previous_evidence:
+                        by_occurrence[key].add(github_id)
+                matched = defaultdict(list)
+                unresolved = []
+                for occurrence in link.occurrences:
+                    github_ids = by_occurrence[occurrence_key(occurrence)]
+                    newly_bound = {github_id for github_id in github_ids if (url, github_id) not in current_bindings}
+                    if newly_bound:
+                        for github_id in sorted(newly_bound):
+                            matched[github_id].append(occurrence)
+                    else:
+                        unresolved.append(occurrence)
+                for github_id, occurrences in matched.items():
+                    bound = link.model_copy(update={"occurrences": occurrences})
+                    bound.bind_repository(github_id)
+                    restored.append(bound)
+                if matched:
+                    link.occurrences = unresolved
+                    changed = True
+                    if not link.occurrences:
+                        continue
+            if (url in pending or len(identities) > 1) and not link.repository_history_pending:
                 link.repository_history_pending = True
                 changed = True
             if not identities and link.repository_candidate_github_id is None and len(candidates[url]) == 1:
                 link.repository_candidate_github_id = next(iter(candidates[url]))
                 changed = True
+            restored.append(link)
+        if changed:
+            self.links = restored
         return changed
 
     def relevance_snapshot(self) -> str:
