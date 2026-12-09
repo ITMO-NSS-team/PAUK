@@ -19,11 +19,24 @@ unresolved line-wrap alternative; the graph builds `IMPLEMENTS` from that
 field. A third-party mention stays in `repo_links` and later becomes only
 `MENTIONS_LINK`.
 
-Before the pass, the stage removes the publications being processed from
-`publication_ids` and adds back only the confirmed pairs. So a reclassification
-`true -> false/null` drops the old authorship link without touching
-publications from other groups. `attempted_repo_ids` keeps repeated citations
-from triggering separate metadata lookups, including under `--force`.
+After fetching metadata, the stage reads the latest assessments. A completed
+reclassification withdraws tracked automatic claims that have lost their
+confirming link. Curated and untracked claims are retained. The stage writes
+the metadata and claim changes to the current MongoDB row, preserving updates
+made while GitHub was responding. Resolved mentions add the repository to the
+current group even when its metadata is already up to date. Repeated citations
+share a metadata lookup, including under `--force`.
+
+New citations are checked once per address per run, including when GitHub
+redirects to a known address. The numeric GitHub ID is saved on the citation.
+If an address changes owner, the stage finds the former repository by ID and
+records its new URL before saving the new occupant. Both keep separate PAUK
+keys. Older citations can recover their ID from an automatic claim or a
+previously published edge. For an unchecked legacy citation, `repositories`
+saves the GitHub lookup as a candidate. Publishing checks published edges
+and address history before confirming an ID and writing an implementation.
+Re-extraction and relevance scoring preserve pending lookups. Failed checks
+remain eligible for retry.
 
 With a GitHub token, the stage fetches metadata and checks common README paths
 in batches of 25 repositories. If GraphQL does not find a README, the stage
@@ -72,8 +85,9 @@ Incomplete profiles are retried even if repository metadata is complete.
 The work list is the union of two sets:
 
 1. **`repo_links` rows**: this is how repositories are *found*. The id
-   `github_{owner}_{name}` is derived from the link, and a row is created if it
-   does not exist;
+   `github_{owner}_{name}` is derived from the link if there is no existing
+   match. Without a recorded GitHub ID, the current URL takes precedence over
+   `cited_urls` and `merged_ids`;
 2. **existing `repositories` rows of the group**: this is how they are
    *enriched* further.
 
@@ -86,8 +100,7 @@ The second pass is keyed by the id derived from the **row's own URL**, not by
 without a shared key `--force` would take such a row twice, once by the cited
 link and once in the second pass.
 
-The second-pass set is taken **before the first request** (`_url_repo_id`
-computes the keys once, at the start of `run()`). A successful request rewrites
+The second-pass set is taken **before the first request**. A successful request rewrites
 `repo.url` to the canonical URL GitHub redirects to; recomputing keys after the
 first pass would give the same row a new key, miss it in `attempted_repo_ids`
 and fetch it again. For the same reason the first pass claims not only the key
@@ -114,9 +127,9 @@ stays visible in the graph as a `LinkCandidate` until a retry succeeds.
 
 After the main loop, a separate pass (`_canonical_repo_id`) moves rows that were
 created under the cited URL to `github_{owner}_{name}` built from the payload
-**returned by the API** (not from the original URL). A repository renamed on
-GitHub, or cited in a different letter case, must not split into two graph
-nodes that share one `Repository.url` constraint.
+returned by the API. When an address is reused, the previous repository keeps
+its PAUK key so its existing relationships follow the URL change. The new
+occupant uses `github-id:<numeric GitHub ID>` if the name-based key is taken.
 
 Re-keying is also a merge, so the id a row was stored under goes into
 `merged_ids` rather than being overwritten: already published edges may point
@@ -124,3 +137,7 @@ to it, and the graph loader resolves them through that list. The same holds for
 a losing row: its own id and everything it had already absorbed move into the
 winner's `merged_ids`. The canonical id itself is excluded, so a row is never
 listed as merged into itself.
+
+The stage copies claims from the current source rows before removing their
+group membership. A source edited after that read remains in the group so
+the next run can transfer the newer changes.

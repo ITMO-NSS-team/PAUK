@@ -199,7 +199,7 @@ class SourceNeutralIngestTest(unittest.TestCase):
         changed = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(changed.title, "New title")
         self.assertFalse(changed.has_code)
-        self.assertEqual(changed.processing, {})
+        self.assertEqual(changed.processing, {"code_links": ProcessingState()})
 
     def test_v2_openalex_record_keeps_w_id_external(self):
         raw = RawStore(self.db, "openalex-sample")

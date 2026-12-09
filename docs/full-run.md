@@ -43,9 +43,9 @@ uv run python -c "from pauk.sources.llm import OpenRouterClient; from pauk.setti
 ```
 
 Set the LLM stage threads in advance: `PAUK_PERSON_RESOLUTION_CONCURRENCY`
-(dedup; 8 by default, about 30 pairs per second at 32) and
+(dedup; 8 by default, about 30 pairs per second at 32),
 `PAUK_AUTHOR_NAMES_CONCURRENCY` (names; at 16 it takes an hour instead of
-sixteen).
+sixteen), and `PAUK_LINK_RELEVANCE_CONCURRENCY` (link assessment; default 8).
 
 ### LLM provider: OpenRouter or a subscription CLI
 

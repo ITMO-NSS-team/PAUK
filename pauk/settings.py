@@ -37,6 +37,7 @@ PDF_HOST_RPS = {
     "www.vestnik-vsuet.ru": 1.0,
 }
 PERSONS_CONCURRENCY = 8
+LINK_RELEVANCE_CONCURRENCY = 8
 SEMANTIC_SCHOLAR_RPS = 1
 ARXIV_RPS = 1 / 15
 
@@ -73,6 +74,7 @@ class Settings:
     claude_cli_model: str = os.getenv("PAUK_CLAUDE_CLI_MODEL") or "claude-haiku-5-5"
     codex_cli_model: str = os.getenv("PAUK_CODEX_CLI_MODEL", "")
     llm_provider: str = os.getenv("PAUK_LLM_PROVIDER", "openrouter")
+    link_relevance_concurrency: int = int(os.getenv("PAUK_LINK_RELEVANCE_CONCURRENCY") or LINK_RELEVANCE_CONCURRENCY)
     link_relevance_provider: str = os.getenv("PAUK_LINK_RELEVANCE_PROVIDER", "")
     author_names_provider: str = os.getenv("PAUK_AUTHOR_NAMES_PROVIDER", "")
     person_resolution_provider: str = os.getenv("PAUK_PERSON_RESOLUTION_PROVIDER", "")
@@ -127,8 +129,10 @@ class Settings:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0 or (name != "pdf_max_retry_wait" and value == 0):
                 raise ValueError(f"invalid {name}")
-        if isinstance(self.persons_concurrency, bool) or not isinstance(self.persons_concurrency, int) or self.persons_concurrency < 1:
-            raise ValueError("persons_concurrency must be a positive integer")
+        for name in ("persons_concurrency", "link_relevance_concurrency"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
 
     def provider_for(self, stage: str) -> str:
         """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER; dedup only by its own.
