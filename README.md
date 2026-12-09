@@ -133,6 +133,11 @@ cd pauk/gui/web && npm install && npm run dev
   the base folder). `--seed` sets the layout seed (default 42). The public variant
   masks author names, remaps author IDs and contains only whitelisted fields;
   personal author fields stay in the private variant.
+- `pauk similarity build --snapshot <snapshot.json> --out <new-run-directory>`
+  builds map data with the selected experimental BGE-M3 metadata profile
+  (union top-K 3, cosine >= 0.66, semantic layout). Existing verified corpora
+  and indexes can be reused. See [the CLI recipe](docs/architecture/cli.md#similarity-build)
+  for dependencies, provenance checks and building the frontend from the result.
 - `pauk reports build [<repo id> ...]` runs [OSA](https://github.com/aimclub/OSA)
   on every repository of the newest snapshot that has no report yet, except
   repositories only cited as third-party code, and writes

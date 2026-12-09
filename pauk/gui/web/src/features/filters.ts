@@ -4,6 +4,7 @@ import { isolatedAuthors } from "../map/build";
 import { requireElement } from "../core/dom";
 import { t, type Lang } from "../core/i18n";
 import type { AppState, Store } from "../core/state";
+import { DEFAULT_REPO_SIGNALS, REPO_EDGE_SIGNALS } from "../core/repoEdges";
 
 interface FilterRowOptions {
   label: string;
@@ -136,6 +137,26 @@ export function mountFilters(store: Store<AppState>): () => void {
           onChange: (checked) => setFilter({ showIsolatedAuthors: checked }),
         }),
       );
+    } else if (state.tab === 2) {
+      for (const reason of REPO_EDGE_SIGNALS) {
+        rows.push(
+          buildCheckboxRow({
+            label: t(`filter.repo.${reason}`, lang),
+            checked: (filters.repoSignals ?? DEFAULT_REPO_SIGNALS)[reason],
+            onChange: (checked) =>
+              setFilter({
+                repoSignals: {
+                  ...(store.get().filters.repoSignals ?? DEFAULT_REPO_SIGNALS),
+                  [reason]: checked,
+                },
+              }),
+          }),
+        );
+      }
+      const hint = document.createElement("p");
+      hint.className = "filter-hint";
+      hint.textContent = t("filter.repoHint", lang);
+      rows.push(hint);
     } else if (state.tab === 3) {
       rows.push(
         buildFilterRow({

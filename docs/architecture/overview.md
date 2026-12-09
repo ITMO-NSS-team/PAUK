@@ -66,6 +66,7 @@ graph, not files on disk.
 | `pauk/pipeline/` | collect, normalize, enrich, dedup | [pipeline/overview.md](pipeline/overview.md) |
 | `pauk/graph/` | prepared rows to Neo4j, graph-level dedup | [neo4j-graph.md](neo4j-graph.md) |
 | `pauk/gui/` | snapshot to layout to static site | [gui.md](gui.md) |
+| `pauk/similarity/` | offline README/text embeddings, neighbors and blinded manual evaluation | [similarity.md](similarity.md) |
 | `pauk/cache/` | graph snapshot to disk, which gui then reads | [cache.md](cache.md) |
 | `pauk/reports/` | OSA PDF reports on the snapshot's repositories, for the site | [reports.md](reports.md) |
 | `pauk/cli.py` | `pauk ...` commands | [cli.md](cli.md) |

@@ -1,6 +1,7 @@
 __pycache__/
 .pytest_cache
 .ruff_cache
+tmp/
 .playwright-cli/
 *.py[cod]
 *$py.class

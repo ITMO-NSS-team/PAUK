@@ -266,6 +266,216 @@ tables from Neo4j, taking the rest from the newest snapshot.
 rows from it. The snapshot defaults to the newest in `cache_dir`. See
 [cache.md](cache.md).
 
+## `similarity build`
+
+```powershell
+uv sync --frozen --extra similarity
+uv run --frozen --extra similarity pauk similarity build --snapshot <graph_snapshot.json> --out <new-run-directory>
+```
+
+Builds GUI data with the selected experimental profile: pinned BGE-M3,
+`metadata-cleaned`, 512 tokens, union top-K 3, cosine >= 0.66, semantic
+layout enabled. Generic command defaults are unchanged. This profile was
+chosen on one snapshot with model judgments; its threshold is provisional
+for new corpora.
+
+To reuse an existing corpus/index from the exact snapshot, no encoder or
+GitHub request is needed:
+
+```powershell
+uv run pauk similarity build --snapshot <graph_snapshot.json> --corpus <corpus-directory-or-version.json> --index <metadata-index-directory-or-version.json> --out <new-run-directory>
+```
+
+`--index` requires `--corpus`. Both must match the snapshot, each other and
+the profile's text representation, model, revision, dimensions and token
+limit. `--corpus` alone skips collection but encodes a new index. `--refresh`
+is valid only when collecting a new corpus. `--batch-size` defaults to 8
+and `--seed` to 42. A corpus cleaned before version 2 is rejected.
+
+Output must be new or empty, with no ancestor/descendant overlap with inputs
+or the README cache. It contains `neighbors/manifest.json`, ordinary
+`site/public/` and `site/private/` GUI data, and generated corpus/index
+directories when needed. `build.json` is the completion marker and records
+source hashes, profile settings, site artifact hashes and semantic edge counts.
+Preserve failed partial runs and retry in a new directory. No database writes
+or site publication occur.
+
+Build the frontend against the selected run's data without replacing
+`data/gui/` (run from the repository root):
+
+```powershell
+$env:PAUK_GUI_DATA_DIR = (Resolve-Path <new-run-directory>/site).Path
+npm.cmd --prefix pauk/gui/web run build:public -- --outDir <absolute-new-frontend-directory>
+```
+
+On Linux, from the repository root:
+
+```bash
+export PAUK_GUI_DATA_DIR="$(realpath path/to/run/site)"
+npm --prefix pauk/gui/web run build:public -- --outDir /absolute/path/to/new-frontend
+```
+
+The variable names the root containing `public/` and `private/`; public mode
+always selects `public/`. Omit it for the ordinary `data/gui/` root. The full
+GUI uses its usual department links in the layout, unlike the research
+report's visible-edge-only comparison.
+The ordinary server image installs core dependencies. Reusing a verified
+corpus and index works without the neural encoder; generating new vectors
+requires the `similarity` extra and a machine supported by its PyTorch build.
+The weights are downloaded separately and are not stored in Git. Ordinary
+`gui build`, Docker rebuilds and site publishing do not automatically select
+this profile: run `similarity build` and explicitly use its `site/` output.
+
+## `similarity collect`
+
+```
+pauk similarity collect --snapshot <graph_snapshot.json> --out <corpus-dir> [--refresh]
+```
+
+Builds a standalone corpus for repository similarity. The input supplies
+canonical repository IDs, URLs and metadata. Collection uses the README
+response cache populated by repository enrichment and backfills missing
+entries through GitHub. The snapshot's historical `has_readme` value is
+informational. A 404 is cached until refresh or a later enrichment.
+Transient failures and unusable payloads are retried on the next run.
+Backfill may request a Git blob by SHA for files whose inline bytes are
+omitted and whose declared size is within the 2 MiB limit.
+
+The output contains `blobs/<sha256>` with the original bytes, immutable
+`versions/<sha256>.json` manifests and the latest complete
+`manifest.json`. Each record contains its acquisition status, source path
+and SHA, prepared text, text digest, source fragments (README line numbers
+are one-based) and any skip reason. Counts include failed fetches even
+when a description yielded usable text. Use a private output directory:
+original READMEs can include personal information. Markdown, RST, AsciiDoc
+and plain UTF-8 prose are handled by a line-based cleaner. Other encodings
+and binary input are flagged and the description remains available.
+The corpus output must be disjoint from the snapshot and README cache paths,
+including their ancestors and aliases; this is checked before fetching or
+writing any data. Separate repeated collection into versioned corpora when
+comparing different cleaner versions.
+
+Cleaner version 2 masks multiline Markdown images/badges, HTML images and
+closed script/style/navigation blocks before line extraction. Anchor-only
+table-of-contents entries are discarded, as are Markdown/RST link-only rows
+under an explicit contents heading. Links in descriptive sentences and links
+to other documentation outside a contents block keep their text. Masking preserves original
+line numbers. The corpus records `cleaner_version`, which also participates
+in the embedding cache identity. Recollect into a separate output to compare
+versions; existing corpus manifests and indexes remain valid for their
+original prepared text and are not silently re-cleaned by `similarity index`.
+Cleaner version 3 additionally masks fenced code examples before matching
+HTML blocks. Example tags in separate code blocks cannot remove intervening
+descriptive text; source line numbers remain unchanged.
+Cleaner version 4 also masks HTML comments while detecting code blocks: fences
+inside comments and comment delimiters inside code examples cannot hide later
+prose. RST directive bodies are also masked before HTML matching. Comment
+removal precedes HTML and navigation matching. Both CRLF and CR
+line endings retain their source line numbers.
+
+## `similarity index`
+
+```
+uv sync --extra similarity
+pauk similarity index --corpus <corpus-dir-or-version.json> --out <index-dir> [--batch-size 8] [--max-tokens 512]
+```
+
+The command encodes prepared corpus texts with the pinned BGE-M3 revision
+`5617a9f61b028005a4858fdac845db406aefb181`, with 512 input tokens by
+default. The first use downloads the model. `--max-tokens` accepts 3–8192
+and changes the cache identity; longer inputs increase memory requirements.
+The model and optional dependencies must run on the chosen machine.
+
+The manifest records the corpus and snapshot fingerprints, model revision,
+runtime versions, row IDs and text hashes. The matrix is a normalized
+float32 NumPy array under `matrices/`, with immutable version manifests in
+`versions/`. Per-text checkpoints in `cache/` resume interrupted builds.
+The latest manifest is replaced atomically only after the matrix and version
+manifest are written. Empty or skipped corpus records have no vector.
+The corpus and index directory trees must be disjoint: neither may contain
+the other. This check resolves path aliases before any index writes and also
+applies when the input is a saved `corpus/versions/<sha256>.json` manifest.
+This command does not calculate repository pairs or change the map.
+The only representation is `metadata-cleaned`: name, cleaned description,
+topics and cleaned README fragments, separated by newlines. Description is not
+duplicated. Fragment text must reconstruct the verified prepared corpus text;
+description fragments precede README fragments. Missing name or topics is
+allowed. Older cleaned-only/fork representations are not supported by this
+encoder command; reproduce historical comparisons using their frozen sources.
+
+## `similarity neighbors`
+
+```
+pauk similarity neighbors --index <index-dir-or-version.json> --out <neighbors-dir> --top-k 3 [--min-score 0.5] [--mutual]
+```
+
+Checks the index manifest, matrix digest, dimensions, numeric values and
+normalization before comparing every pair with a float64 dot product.
+The output `manifest.json` and immutable `versions/<sha256>.json` contain
+the index, corpus and snapshot digests. For each indexed repository,
+`candidates` retains its directed top-K with scores and ranks before the
+threshold. A pair passes the threshold inclusively and is emitted once when
+it occurs in either directed list, or both with `--mutual`. Pair records
+include the rank in each direction (null if outside that list) and both text
+digests, which identify the source records in the corpus manifest. Ties
+are resolved by repository ID. A top-K union can give a repository more
+than K undirected neighbors. An empty index yields an empty result. The
+default threshold is -1. Choose a display threshold after evaluation.
+This command does not modify the graph.
+
+## `similarity pool`
+
+```
+pauk similarity pool --corpus <corpus-dir> --index <index-dir> --graph <graph-data.json> --out <new-dir>
+```
+
+Prepares all previously unlinked pairs from the selected metadata-v2 profile:
+BGE-M3, metadata-cleaned, union top-K 3, cosine >= 0.66. It uses the same
+selection as `similarity build`, without sampling or alternative methods.
+Corpus, selected encoder settings, text hashes and graph repository coverage
+are verified. Semantic-only preview edges do not count as existing baseline
+links; mixed and legacy edges do. Use the graph built from the same snapshot.
+
+The new output directory contains a blinded `review.csv`, `instructions.md`
+and private schema-2 `pool.json` with profile, scores/ranks and source hashes.
+Keep the metadata separate during blind annotation. Original README excerpts
+and prepared text are capped and flagged at 32,000 characters per CSV cell;
+the source corpus retains full evidence. Mark `same_function`, `complementary`,
+`same_topic`, `unrelated` or `insufficient`; assess duplicate/fork status
+separately. Existing reviews are never overwritten. See [similarity.md](similarity.md).
+
+This command reuses vectors: it needs neither the neural encoder nor model
+downloads, scikit-learn or database services. Historical comparison/sampling
+flags have been removed. Earlier experiment bundles contain their frozen tools.
+
+## `similarity score`
+
+```
+pauk similarity score --pool <pool.json> --review <review.csv> --out <new-report.json>
+```
+
+Reports precision and Wilson 95% intervals for each method over judged
+new pairs whose duplicate/fork status is explicitly `no`. Empty judgments
+and undecided duplicate status are counted separately. `insufficient` is
+judged but does not count as a match. Reports also retain hashes of the
+pool and review file. This is precision on the labeled pool, not recall
+over all possible repository pairs. The Wilson interval treats judgments
+as independent, although pairs can share repositories; use it as a rough
+descriptive interval rather than a definitive confidence guarantee.
+
+For schema 2, `insufficient` is counted separately and excluded from precision,
+as are confirmed duplicates/forks and unknown duplicate status. Controls have
+separate diagnostic summaries and never enter a method's retrieval precision.
+Schema 2 adds `primary_precision` (function or complement) and
+`extended_precision` (function, complement or topic), their positive counts
+and descriptive Wilson intervals. `precision` remains function-only, also
+available as `function_only_precision`. All definitions share the eligible
+denominator. `fully_judged` and `unjudged` describe coverage; partial review
+does not establish full-output precision. Schema 1 remains unchanged because
+its old `related` judgment cannot be split automatically.
+No population weighting is applied; these are descriptive labeled-output metrics,
+not corpus-wide recall or held-out quality.
+
 ## `reports build`
 
 ```
@@ -284,7 +494,7 @@ See [reports.md](reports.md).
 ## `gui build`
 
 ```
-pauk gui build [--cache <snapshot>] [--out-dir <folder>] [--seed 42]
+pauk gui build [--cache <snapshot>] [--out-dir <folder>] [--seed 42] [--similarity <neighbors.json>] [--similarity-edges] [--similarity-layout]
 ```
 
 Snapshot to layout to JSON for the `pauk/gui/web` site
@@ -293,3 +503,12 @@ the newest snapshot from `cache_dir` and writes to `gui_dir`
 (`data/gui/{public,private}`): `private/` for the lab server, `public/`
 (masked names, no personal or service fields) for GitHub Pages. See
 [gui.md](gui.md).
+
+`--similarity PATH` adds candidate neighbors to repository cards only.
+`--similarity-edges` additionally exports semantic edges while preserving
+the baseline coordinates exactly. `--similarity-layout` exports those edges
+and also includes their weight in ForceAtlas2. Both flags require
+`--similarity`; map edges require positive scores. The repository tab can
+toggle each reason independently, using OR for mixed edges. Semantic
+visibility starts off; toggling it never moves points. To compare the signal
+itself, use `--similarity-edges` and the same snapshot/seed as the baseline.

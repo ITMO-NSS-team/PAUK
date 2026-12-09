@@ -303,6 +303,30 @@
         flex-shrink: 0;
         color: var(--muted);
       }
+      .filter-hint {
+        font-size: 12px;
+        line-height: 1.45;
+        opacity: 0.75;
+      }
+      .filter-row input[type="checkbox"] + .filter-row__label {
+        flex-shrink: 1;
+        min-width: 0;
+      }
+      .edge-tooltip {
+        position: absolute;
+        z-index: 15;
+        pointer-events: none;
+        max-width: min(440px, calc(100% - 16px));
+        white-space: pre-line;
+        overflow-wrap: anywhere;
+        padding: 10px 12px;
+        border-radius: 8px;
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 12px;
+        line-height: 1.5;
+      }
       /* Without min-width: 0 the slider pushes the row out of the sidebar. */
       .filter-row input[type="range"] {
         flex: 1;
