@@ -4,12 +4,13 @@ from collections import defaultdict
 
 from pauk.graph.client import chunked, resolve_folded_id
 from pauk.graph.extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
-from pauk.graph.jsonl_loader import extract_repo_links, resolve_repo_link_targets
+from pauk.graph.jsonl_loader import _repository_write_levels, extract_repo_links, resolve_repo_link_targets
 from pauk.graph.mutations import RELATIONSHIPS, as_stored
 from pauk.graph.overrides import DELETE, LINK, override_id, tombstoned_ids
 from pauk.graph.version_link import REL_TYPE, reconcile_version_pair
+from pauk.models import Repository
 from pauk.storage import review
-from pauk.urls import RepositoryLookup
+from pauk.urls import RepositoryLookup, repository_citation
 
 _REBUILT_RELATIONS = {"AUTHORED", "PRODUCED_BY", "MENTIONS_LINK", "IMPLEMENTS"}
 _MENTION_FIELDS = (
@@ -65,7 +66,48 @@ def _manual_relationships(db, ids):
     })
 
 
-def _repair_nodes(client, db, rows):
+def _repository_repairs(client, db, rows):
+    """Resolve graph identities and schedule URL moves before writing any nodes."""
+    if not rows:
+        return []
+    published = client.fetch_repository_references()
+    repairs = []
+    writes = {}
+    for row in rows:
+        key, github_id = row["id"], row.get("github_id")
+        before = client.fetch_node_properties("Repository", key)
+        if before is None:
+            canonical = resolve_folded_id(client, "Repository", key)
+            if canonical != key:
+                survivor = client.fetch_node_properties("Repository", canonical)
+                if github_id is None or not survivor or survivor.get("github_id") in (None, github_id):
+                    key, before = canonical, survivor
+        manual = db.graph_overrides.find_one({"_id": override_id("Repository", key), "active": True}) or {}
+        repairs.append((row, (key, before, manual)))
+        if manual.get("op") == DELETE:
+            continue
+        if github_id is not None and before and before.get("github_id") not in (None, github_id):
+            raise ValueError(f"Repository {key} has a different GitHub ID in Neo4j")
+        fields = as_stored(manual.get("fields") or {})
+        url = fields.get("url", row["url"])
+        if before is None or (row.get("keep_id_on_rename") and github_id is not None
+                              and url is not None and before.get("url") != url):
+            if not url or (key in writes and writes[key]["url"] != url):
+                raise ValueError(f"Invalid URL move for repository {key}")
+            writes[key] = {"id": key, "url": url, "github_id": github_id}
+    levels = _repository_write_levels(writes.values(), published)
+    if blocked := writes.keys() - levels.keys():
+        raise ValueError(f"Blocked repository URL moves: {', '.join(sorted(blocked))}")
+    return sorted(repairs, key=lambda repair: levels.get(repair[1][0], -1))
+
+
+def plan_repository_repairs(client, db, scratch):
+    """Check that the staged repository addresses can be written to the live graph."""
+    rows = [change["row"] for change in scratch.changes.find({"entity": "repositories"}).sort("_id", 1)]
+    return _repository_repairs(client, db, rows)
+
+
+def _repair_nodes(client, db, rows, repository_repairs=()):
     references = {}
     persons = {}
     repositories = {}
@@ -74,31 +116,22 @@ def _repair_nodes(client, db, rows):
     for entity, spec_name in (("organizations", "organization"), ("departments", "department"),
                               ("persons", "itmo_person"), ("github_profiles", "github_profile"),
                               ("repositories", "repository"), ("publications", "publication")):
-        entity_rows = rows.get(entity, ())
-        if entity == "repositories":
-            # Release reused URLs before creating nodes for their new occupants.
-            entity_rows = sorted(entity_rows, key=lambda row: not row.get("keep_id_on_rename"))
-        for row in entity_rows:
+        entries = repository_repairs if entity == "repositories" else ((row, None) for row in rows.get(entity, ()))
+        for row, repair in entries:
             spec = person_spec(row) if entity == "persons" else NODE_REGISTRY[spec_name]
             label, (work_id, props) = extract_node(row, spec)
             if label == "Person":
                 work_id = resolve_folded_id(client, label, work_id)
-            before = client.fetch_node_properties(label, work_id)
             github_id = row.get("github_id")
-            if label == "Repository" and before is None:
-                canonical_id = resolve_folded_id(client, label, work_id)
-                if canonical_id != work_id:
-                    canonical = client.fetch_node_properties(label, canonical_id)
-                    if github_id is None or not canonical or canonical.get("github_id") in (None, github_id):
-                        work_id, before = canonical_id, canonical
-            manual = db.graph_overrides.find_one({"_id": override_id(label, work_id), "active": True}) or {}
+            if repair is not None:
+                work_id, before, manual = repair
+            else:
+                before = client.fetch_node_properties(label, work_id)
+                manual = db.graph_overrides.find_one({"_id": override_id(label, work_id), "active": True}) or {}
             manual_fields = as_stored(manual.get("fields") or {})
             if manual.get("op") == DELETE:
                 skipped.add((label, work_id))
                 continue
-            if (label == "Repository" and before is not None and github_id is not None
-                    and before.get("github_id") not in (None, github_id)):
-                raise ValueError(f"Repository {work_id} has a different GitHub ID in Neo4j")
             if label == "Publication":
                 props = {**dict.fromkeys(spec.prop_fields), **props, **manual_fields}
                 if before is None or any(before.get(key) != value for key, value in props.items()):
@@ -164,15 +197,23 @@ def _prepared_edges(client, db, rows, targets, persons, repositories, lookup, re
         if row["id"] in repositories:
             for work in row.get("automatic_publication_ids") or ():
                 automatic_claims[work].add(repositories[row["id"]])
-            for work in set(row.get("publication_ids") or []) & targets:
-                desired["Repository", "IMPLEMENTS", "Publication", repositories[row["id"]], work] = {}
+    approved, pending = {}, set()
     deleted_candidates = tombstoned_ids(db, "LinkCandidate")
     for row in rows["repo_links"]:
-        targets_by_url, _ = resolve_repo_link_targets(row, lookup, references, automatic_claims[row["publication_id"]])
+        work = row["publication_id"]
+        citations, unresolved = resolve_repo_link_targets(row, lookup, references, automatic_claims[work])
         nodes, repos, candidates, _ = extract_repo_links(
-            row, {url: references[repo_id]["url"] for url, repo_id in targets_by_url.items()},
-            dropped_candidates=deleted_candidates, synchronize_relevance=True,
+            row, {key: references[repo_id]["url"] for key, repo_id in citations.items()},
+            dropped_candidates=deleted_candidates | unresolved, synchronize_relevance=True,
         )
+        approved[work] = {repo_id for _, url, props in repos if props.get("is_relevant") is True
+                          for repo_id in lookup.matches(url)}
+        if unresolved or any(
+            link.get("repository_github_id") is not None and link.get("is_relevant") is True
+            and repository_citation(link["url"], link["repository_github_id"]) not in citations
+            for link in row.get("links") or ()
+        ):
+            pending.add(work)
         for node_id, props in nodes:
             before = client.fetch_node_properties("LinkCandidate", node_id)
             if before is None:
@@ -182,7 +223,16 @@ def _prepared_edges(client, db, rows, targets, persons, repositories, lookup, re
                 desired["Publication", "MENTIONS_LINK", target, src, tgt] = {
                     **dict.fromkeys(_MENTION_FIELDS), **props,
                 }
-    return desired
+    for row in rows["repositories"]:
+        if row["id"] not in repositories:
+            continue
+        repo = Repository.model_validate(row)
+        repo_id = repositories[repo.id]
+        protected = repo.protected_publication_claims()
+        for work in set(repo.publication_ids) & targets:
+            if work in protected or (work not in pending and repo_id in approved.get(work, ())):
+                desired["Repository", "IMPLEMENTS", "Publication", repo_id, work] = {}
+    return desired, pending
 
 
 def _sync_edges(client, current, desired):
@@ -209,13 +259,16 @@ def _sync_edges(client, current, desired):
                     raise RuntimeError(f"Could only write {matched}/{len(chunk)} {rel} edges")
 
 
-def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, version_pairs, history):
+def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, version_pairs, history, *,
+                       repository_repairs=None):
     rows = defaultdict(list)
     for change in scratch.changes.find().sort("_id", 1):
         if change["entity"] in {"publications", "repo_links"} and change["key"] not in targets:
             continue
         rows[change["entity"]].append(change["row"])
-    persons, repositories, references, skipped = _repair_nodes(client, db, rows)
+    if repository_repairs is None:
+        repository_repairs = _repository_repairs(client, db, rows.get("repositories"))
+    persons, repositories, references, skipped = _repair_nodes(client, db, rows, repository_repairs)
     lookup = RepositoryLookup.from_rows(references.values())
     # A fold may have existed only in prepared data when the repair started.
     live_aliases = [(alias, survivor) for alias, survivor in aliases.items()
@@ -224,7 +277,11 @@ def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, ve
         client.merge_publication_nodes_batch(live_aliases)
         _repair_nodes(client, db, {"publications": rows["publications"]})
     current = {key: props for key, props in _incident(client, targets).items() if key[1] in _REBUILT_RELATIONS}
-    desired = _prepared_edges(client, db, rows, targets, persons, repositories, lookup, references, skipped)
+    desired, pending = _prepared_edges(client, db, rows, targets, persons, repositories, lookup, references, skipped)
+    for key, props in current.items():
+        _, rel, _, src, tgt = key
+        if (rel == "MENTIONS_LINK" and src in pending) or (rel == "IMPLEMENTS" and tgt in pending):
+            desired[key] = props
     old_parents = {work_id: survivor for survivor, work_id in original_pairs}
     prior_aliases = {**aliases, **old_parents}
     deleted = set()

@@ -229,6 +229,50 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(split._repair(self.mongo, self.db, self.graph, self.report, self.report_path), 0)
         self.assertEqual(self.db.publications.find_one("W2")["_version"], before)
 
+    def test_graph_repair_releases_urls_in_dependency_order_and_can_repeat(self):
+        scratch = self.mongo.scratch
+        self.graph.upsert_nodes_batch("Repository", [
+            ("A", {"url": self.preprint, "github_id": 1}),
+            ("B", {"url": self.article, "github_id": 2}),
+        ])
+        for key, url, identity in (("A", self.article, 1), ("B", self.shared, 2)):
+            _save_change(scratch, "repositories", {
+                "id": key, "name": key, "url": url, "github_id": identity, "keep_id_on_rename": True,
+            }, None, {self.prepared.group})
+        write = self.graph.upsert_nodes_batch
+
+        def check_unique(labels, nodes):
+            if labels == "Repository":
+                for key, props in nodes:
+                    self.assertFalse(any(row["url"] == props["url"] for other, row
+                                         in self.graph.nodes["Repository"].items() if other != key))
+            write(labels, nodes)
+
+        self.graph.upsert_nodes_batch = check_unique
+        apply_graph_repair(self.graph, self.db, scratch, set(), {}, (), (), {})
+        apply_graph_repair(self.graph, self.db, scratch, set(), {}, (), (), {})
+        self.assertEqual(self.graph.nodes["Repository"]["A"]["url"], self.article)
+        self.assertEqual(self.graph.nodes["Repository"]["B"]["url"], self.shared)
+
+    def test_blocked_url_move_refuses_to_write_any_graph_nodes(self):
+        scratch = self.mongo.scratch
+        self.graph.upsert_nodes_batch("Repository", [
+            ("A", {"url": self.preprint, "github_id": 1}),
+            ("B", {"url": self.article, "github_id": 2}),
+        ])
+        for key, url, identity in (("A", self.article, 1), ("B", self.preprint, 2)):
+            _save_change(scratch, "repositories", {
+                "id": key, "name": key, "url": url, "github_id": identity, "keep_id_on_rename": True,
+            }, None, {self.prepared.group})
+        _save_change(scratch, "publications", {"id": "W1", "title": "Article"}, None, {self.prepared.group})
+
+        with self.assertRaisesRegex(ValueError, "Blocked repository URL moves: A, B"):
+            apply_graph_repair(self.graph, self.db, scratch, {"W1"}, {}, (), (), {})
+
+        self.assertEqual(self.graph.nodes["Repository"]["A"]["url"], self.preprint)
+        self.assertEqual(self.graph.nodes["Repository"]["B"]["url"], self.article)
+        self.assertNotIn("W1", self.graph.nodes["Publication"])
+
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_repairs_each_citation_to_the_github_id_recorded_for_its_publication(self, github):
         cited, moved = self.article, self.preprint

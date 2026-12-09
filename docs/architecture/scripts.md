@@ -137,7 +137,8 @@ to the checkout.
 | `split_publication_versions.py` | Rebuilds publications folded under different DOIs from their own sources and reconciles their prepared rows and incident graph edges. Dry run by default. `--apply` writes. `--from-report PATH` repairs a legacy split or resumes from a saved checkpoint. | Mongo, Neo4j |
 
 Publication repair preserves the GitHub ID recorded for each citation when
-rebuilding `IMPLEMENTS` and `MENTIONS_LINK` after an address is reused.
+rebuilding `IMPLEMENTS` and `MENTIONS_LINK`. Repository moves use the same
+dependency order as ordinary publishing.
 
 ## Catalogs and quality measurement
 

@@ -231,9 +231,7 @@ def _restore_repository_state(prepared, links, old_links):
     for row in links:
         previous = old_links.get(row.publication_id, {}).get("links") or ()
         if row.restore_repository_state(
-            CodeLink(url=link["url"], repository_github_id=link.get("repository_github_id"),
-                     repository_candidate_github_id=link.get("repository_candidate_github_id"),
-                     repository_history_pending=citation_needs_repository_history(link))
+            CodeLink.model_validate({**link, "repository_history_pending": citation_needs_repository_history(link)})
             for link in previous if link.get("url")
         ):
             prepared.upsert_models("repo_links", [row])
