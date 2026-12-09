@@ -125,10 +125,17 @@ the rest remain visible with `--verbose`. Use stage summaries and progress
 for INFO-level monitoring. File and container log formatting and redaction
 are configured by `pauk/logging.py`.
 
-HTTP 401/403/404 raise `LlmConfigurationError` and stop the stage. Its LLM
+HTTP 401/404 and access-related 403 raise `LlmConfigurationError` and stop the stage.
+OpenRouter content-blocked 403 is a per-record failure. Twenty consecutive
+HTTP 400/422 responses stop the stage as a likely request configuration error.
+Cloud.ru models are checked through `/models` before an LLM run starts. Its LLM
 log keeps the response and record identifiers before the exception propagates,
 with credentials redacted. Other request failures retain the per-record retry
 and failure handling.
+Cloud.ru sends explicit output limits as `max_completion_tokens`, including
+reasoning; OpenRouter uses `max_tokens`. Responses with `finish_reason=length`
+are rejected before JSON parsing, with the raw response and usage retained
+for diagnostics. Calls without an explicit limit keep the provider default.
 
 ## PDF-Crawler-Service is not in this package
 

@@ -280,13 +280,32 @@ class LinkRelevanceStage(EnrichmentStage):
         for row, pub, pending in self.progress(candidates, total=len(candidates), unit="publication"):
             state = pub.processing.get(self.name)
             error = None
+            processed = 0
             for link in pending:
                 prompt = _build_prompt(pub.title, link.url, link.occurrences)
-                with llm_log.capture_failure(
-                    client, group=self.prepared.group, prompt=prompt,
-                    context={"publication_id": pub.id, "url": link.url},
-                ):
-                    result = client.chat_json(prompt)
+                try:
+                    with llm_log.capture_failure(
+                        client, group=self.prepared.group, prompt=prompt,
+                        context={"publication_id": pub.id, "url": link.url},
+                    ):
+                        result = client.chat_json(prompt)
+                except BaseException:
+                    if processed or self.force:
+                        for remaining in pending[processed:]:
+                            remaining.classification_status = ClassificationStatus.PENDING
+                            remaining.is_relevant = None
+                            remaining.llm_confidence = None
+                            remaining.llm_reason = None
+                        pub.processing[self.name] = ProcessingState(
+                            status=ProcessingStatus.FAILED,
+                            attempts=(state.attempts if state else 0) + 1,
+                            finished_at=datetime.now(UTC),
+                            result_count=sum(
+                                item.classification_status == ClassificationStatus.CLASSIFIED for item in row.links
+                            ),
+                            error="interrupted",
+                        )
+                    raise
                 llm_error = None
                 if result is None:
                     llm_error = client.last_error if isinstance(client.last_error, str) else "no response"
@@ -318,11 +337,13 @@ class LinkRelevanceStage(EnrichmentStage):
                         llm_error,
                         client.model,
                     )
+                    processed += 1
                     continue
                 link.classification_status = ClassificationStatus.CLASSIFIED
                 link.is_relevant = verdict
                 link.llm_confidence = confidence
                 link.llm_reason = reason
+                processed += 1
                 logger.info(
                     "link_relevance: %s -> %s: %s (confidence=%.2f) %s",
                     pub.id,

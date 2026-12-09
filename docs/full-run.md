@@ -36,9 +36,14 @@ and about 1.5 GB of LLM call logs in Mongo. Before a full run, verify the
 selected model and the provider's account limits with a small request.
 
 Set the LLM stage threads in advance: `PAUK_PERSON_RESOLUTION_CONCURRENCY`
-(dedup; 8 by default, about 30 pairs per second at 32) and
+(dedup; 8 by default) and
 `PAUK_AUTHOR_NAMES_CONCURRENCY` (names; at 16 it takes an hour instead of
 sixteen).
+Cloud.ru allows at most 20 concurrent requests across the entire organization,
+not per API key or PAUK instance. Keep each concurrency setting between 1 and
+20, including `pauk reports build --workers` (6 by default), and lower it when
+other jobs or users share the organization. The two enrichment stages run one
+after the other in a full pipeline, but separate PAUK runs can overlap.
 
 ### LLM provider
 
@@ -69,8 +74,12 @@ accounts, and Antigravity's terms do not support calling `agy` from third-party
 applications on consumer plans. Gemini models are available through OpenRouter.
 `run`, `enrich`, `dedup` and `versions link --llm` check the providers needed
 by the selected stages before work starts: malformed selectors, missing HTTP
-keys and CLIs missing from `PATH` stop the command. HTTP 401/403/404 also stop
-processing rather than producing failed records or manual-review entries.
+keys and CLIs missing from `PATH` stop the command. Cloud.ru model access is
+checked through `/models` before processing. HTTP 401/404 and access-related
+403 stop processing rather than producing failed records or manual-review
+entries. OpenRouter content-blocked 403 remains a per-record failure. Twenty
+consecutive HTTP 400/422 responses also stop the run, since they may indicate
+a broken request configuration.
 The failed response is saved in the stage's LLM log with credentials redacted.
 Deterministic stages and version linking without `--llm` need no LLM key.
 Whether a subscription CLI is signed in is not checked at start. Interrupting

@@ -22,7 +22,7 @@ import requests
 from pauk.logging import Throttled
 from pauk.redaction import redact_text
 
-from .base import HttpClient
+from .base import HttpClient, HttpRequestError
 
 if TYPE_CHECKING:
     from pauk.settings import Settings
@@ -32,6 +32,7 @@ OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 _CODE_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 _RAW_TEXT_LIMIT = 64 * 1024
 _TRANSIENT_RETRIES = 2
+_BAD_REQUEST_LIMIT = 20
 _JSON_ONLY = "Reply with exactly one JSON object and nothing else."
 _CLAUDE_DROPPED_VARS = (
     "ANTHROPIC_API_KEY",
@@ -105,6 +106,8 @@ def _strip_code_fence(content: str) -> str:
 class ChatCompletionsClient(HttpClient):
     """Shared JSON chat-completions transport; credentials belong to one endpoint."""
 
+    _token_limit_parameter = "max_tokens"
+
     def __init__(
         self, timeout: int, api_key: str, model: str, *, base_url: str,
         provider: str, key_setting: str, proxy_url: str = "",
@@ -138,6 +141,7 @@ class ChatCompletionsClient(HttpClient):
         # read by callers that log LLM calls in full (see LlmLogStore).
         self.last_response: Any | None = None
         self.last_error: str | None = None
+        self._bad_request_streak = 0
 
     def unavailable_reason(self) -> str | None:
         """Why no call can be made, or None."""
@@ -154,12 +158,12 @@ class ChatCompletionsClient(HttpClient):
 
         None on: no API key, exhausted network/transient-HTTP retries,
         other non-retryable status, empty content (reasoning models sometimes do
-        this) or invalid JSON - the caller treats all of these as one failed
+        this), a length-truncated reply or invalid JSON - the caller treats all of these as one failed
         classification, not a crash. Every final failure is logged with the
         reason: the first of each kind and every hundredth as a warning, the
         rest at debug, so a batch run shows what went wrong without one line
-        per request. HTTP 401/403/404 raise LlmConfigurationError: credentials,
-        model access or the configured endpoint need fixing before more calls.
+        per request. HTTP 401/404 and access-related 403 raise
+        LlmConfigurationError; content blocks remain per-record failures.
         """
         self.last_usage = None
         self.last_response = None
@@ -179,7 +183,7 @@ class ChatCompletionsClient(HttpClient):
             "temperature": 0,
         }
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            body[self._token_limit_parameter] = max_tokens
 
         response = None
         for attempt in range(_TRANSIENT_RETRIES + 1):
@@ -221,13 +225,36 @@ class ChatCompletionsClient(HttpClient):
                 "_raw_text": (response.text or "")[:_RAW_TEXT_LIMIT],
             }
         self.last_response = payload
+        if response.status_code in (400, 422):
+            self._bad_request_streak += 1
+        else:
+            self._bad_request_streak = 0
         try:
             response.raise_for_status()
         except requests.HTTPError:
             self.last_error = f"HTTP {response.status_code}"
-            if response.status_code in (401, 403, 404):
+            error = payload.get("error") if isinstance(payload, dict) else None
+            metadata = error.get("metadata") if isinstance(error, dict) else None
+            message = error.get("message", "") if isinstance(error, dict) else ""
+            content_block = (
+                self.provider == "OpenRouter" and response.status_code == 403
+                and (
+                    isinstance(metadata, dict)
+                    and metadata.get("error_type") in ("content_policy_violation", "refusal")
+                    or isinstance(message, str) and any(
+                        reason in message.lower() for reason in (
+                            "content filter", "prompt injection", "moderation", "policy violation", "sensitive info"
+                        )
+                    )
+                )
+            )
+            if response.status_code in (401, 404) or (response.status_code == 403 and not content_block):
                 raise LlmConfigurationError(
                     f"{self.provider}: HTTP {response.status_code}; check {self.key_setting}, model and base URL"
+                ) from None
+            if self._bad_request_streak >= _BAD_REQUEST_LIMIT:
+                raise LlmConfigurationError(
+                    f"{self.provider}: {_BAD_REQUEST_LIMIT} consecutive HTTP 400/422 responses; check request configuration"
                 ) from None
             _warn.warning("http", f"{self.provider}: request to %s failed with HTTP %s", self.model, response.status_code)
             return None
@@ -253,7 +280,12 @@ class ChatCompletionsClient(HttpClient):
             _warn.warning("error-body", f"{self.provider}: %s returned an error body: %s", self.model, message)
             return None
         try:
-            content = payload["choices"][0]["message"].get("content")
+            choice = payload["choices"][0]
+            if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+                self.last_error = "model response truncated (finish_reason=length)"
+                _warn.warning("length", f"{self.provider}: %s exhausted its output token budget", self.model)
+                return None
+            content = choice["message"].get("content")
             if not content:
                 self.last_error = "empty model response"
                 _warn.warning("empty", f"{self.provider}: %s returned an empty response body", self.model)
@@ -293,10 +325,18 @@ class OpenRouterClient(ChatCompletionsClient):
 class CloudRuClient(ChatCompletionsClient):
     """Cloud.ru Foundation Models through its OpenAI-compatible API."""
 
+    _token_limit_parameter = "max_completion_tokens"
+
     def __init__(self, timeout: int, api_key: str, model: str,
                  base_url: str = "https://foundation-models.api.cloud.ru/v1") -> None:
         super().__init__(timeout, api_key, model, base_url=base_url,
                          provider="Cloud.ru", key_setting="CLOUDRU_API_KEY")
+
+    def available_models(self) -> set[str]:
+        payload = self.get_json(f"{self.base_url}/models")
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ValueError("Cloud.ru returned an invalid models response")
+        return {row["id"] for row in payload["data"] if isinstance(row, dict) and isinstance(row.get("id"), str)}
 
 
 class LlmClient(Protocol):
@@ -741,17 +781,30 @@ def check_providers(
         if stage == "person_resolution" and not config.person_resolution_enabled:
             continue
         try:
-            name, _ = parse_provider(config.provider_for(stage))
+            name, model = parse_provider(config.provider_for(stage))
         except ValueError as exc:
             raise ValueError(f"{stage}: {exc}") from None
         if name in _CLIS and not shutil.which(_CLIS[name].executable):
             raise ValueError(f"{stage}: {_CLIS[name].executable} CLI not found")
-        providers.append((stage, name))
+        providers.append((stage, name, model))
     if require_keys:
-        for stage, name in providers:
+        for stage, name, _ in providers:
             key_setting = {"cloudru": "cloudru_api_key", "openrouter": "openrouter_api_key"}.get(name)
             if key_setting and not getattr(config, key_setting).strip():
                 raise LlmConfigurationError(f"{stage}: {key_setting.upper()} not set")
+        cloud_models = {model or config.cloudru_model for _, name, model in providers if name == "cloudru"}
+        if cloud_models:
+            client = CloudRuClient(5, config.cloudru_api_key, config.cloudru_model, config.cloudru_base_url)
+            try:
+                try:
+                    available = client.available_models()
+                except (HttpRequestError, ValueError) as error:
+                    raise LlmConfigurationError(f"Cloud.ru model check failed: {error}") from None
+                missing = cloud_models - available
+                if missing:
+                    raise LlmConfigurationError(f"Cloud.ru model is unavailable: {', '.join(sorted(missing))}")
+            finally:
+                client.close()
 
 
 def llm_client(

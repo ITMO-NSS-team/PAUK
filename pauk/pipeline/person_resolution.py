@@ -43,7 +43,14 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.settings import Settings
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, require_http_credentials, resume_clis
+from pauk.sources.llm import (
+    LlmClient,
+    kill_running_clis,
+    llm_client,
+    parse_provider,
+    require_http_credentials,
+    resume_clis,
+)
 from pauk.storage import LlmLogStore
 
 logger = logging.getLogger(__name__)
@@ -125,6 +132,13 @@ class ResolutionModels:
         self.db = db
         self.group = group
         self.cache_only = cache_only
+        provider, _ = parse_provider(config.provider_for("person_resolution"))
+        self._cloudru_max_tokens = None
+        if provider == "cloudru":
+            limit = config.cloudru_person_resolution_max_tokens
+            if type(limit) is not int or limit < 1:
+                raise ValueError("cloudru_person_resolution_max_tokens must be a positive integer")
+            self._cloudru_max_tokens = limit
         self.logreg_model = load_logistic_model(
             config.person_resolution_logreg_model_path, expected_features=MODEL_FEATURES
         )
@@ -140,12 +154,15 @@ class ResolutionModels:
         self._cache = db[CACHE_COLLECTION]
         self._log = LlmLogStore(db, LOG_COLLECTION)
 
+    def _request_tokens(self, legacy_limit: int) -> int:
+        return self._cloudru_max_tokens if self._cloudru_max_tokens is not None else legacy_limit
+
     def single_many(self, items: list[tuple[SecondStageContext, PairEvidence]]) -> dict[int, SingleVerdict | None]:
         return self._run(
             [
                 _Request(
                     context.pair_id, SINGLE_STAGE, SYSTEM_PROMPT,
-                    full_payload(context, evidence, self.logreg_model), 260, parse_response
+                    full_payload(context, evidence, self.logreg_model), self._request_tokens(260), parse_response
                 )
                 for context, evidence in items
             ],
@@ -159,7 +176,7 @@ class ResolutionModels:
                 stage=FIRST_STAGE,
                 system_prompt=FIRST_STAGE_SYSTEM_PROMPT,
                 payload=first_stage_payload(pair_id, evidence, self.logreg_model),
-                max_tokens=160,
+                max_tokens=self._request_tokens(160),
                 parser=parse_first_stage_response,
             )
             for pair_id, evidence in items
@@ -173,7 +190,7 @@ class ResolutionModels:
                 stage=SECOND_STAGE,
                 system_prompt=SECOND_STAGE_SYSTEM_PROMPT,
                 payload=context.as_judge_payload(),
-                max_tokens=220,
+                max_tokens=self._request_tokens(220),
                 parser=parse_second_stage_response,
             )
             for context in contexts
@@ -183,9 +200,12 @@ class ResolutionModels:
     def _client(self) -> LlmClient:
         client = getattr(self._local, "client", None)
         if client is None:
+            timeout = self.config.request_timeout
+            if self._cloudru_max_tokens is not None:
+                timeout = max(timeout, 180)
             client = llm_client(
                 self.config.provider_for("person_resolution"),
-                timeout=self.config.request_timeout * self.batch_size,
+                timeout=timeout * self.batch_size,
                 api_key=self.config.openrouter_api_key,
                 openrouter_model=self.config.person_resolution_model,
                 proxy_url=self.config.openrouter_proxy_url,
@@ -212,6 +232,11 @@ class ResolutionModels:
     def _cached(self, request: _Request) -> _Result | None:
         cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
         if not cached or not isinstance(cached.get("parsed"), dict):
+            return None
+        raw_response = cached.get("raw_response")
+        choices = raw_response.get("choices") if isinstance(raw_response, Mapping) else None
+        if (isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                and choices[0].get("finish_reason") == "length"):
             return None
         parsed = _renumbered(request.stage, cached["parsed"], request.pair_id)
         try:

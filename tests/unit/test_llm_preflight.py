@@ -19,7 +19,7 @@ from pauk.pipeline.selectors import WorkSelector
 from pauk.pipeline.stages.author_names import AuthorNamesStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
-from pauk.sources.llm import CloudRuClient, LlmConfigurationError, check_providers
+from pauk.sources.llm import CloudRuClient, LlmConfigurationError, OpenRouterClient, check_providers
 from pauk.storage import PreparedStore, RawStore
 
 
@@ -57,6 +57,19 @@ class ProviderSelectionTest(unittest.TestCase):
 
 
 class CredentialPreflightTest(unittest.TestCase):
+    def test_cloud_models_are_checked_once_before_processing(self):
+        settings = configured(cloudru_api_key="cloud-test", versions_provider="cloudru:GigaChat/other")
+        with patch.object(CloudRuClient, "get_json", return_value={"data": [
+            {"id": settings.cloudru_model}, {"id": "GigaChat/other"},
+        ]}) as get:
+            check_providers(settings, require_keys=True)
+        get.assert_called_once()
+        with (
+            patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}),
+            self.assertRaisesRegex(LlmConfigurationError, "GigaChat/other"),
+        ):
+            check_providers(settings, require_keys=True)
+
     def test_missing_or_whitespace_cloud_key_is_rejected(self):
         for key in ("", " \t"):
             with self.subTest(key_present=bool(key)), self.assertRaisesRegex(ValueError, "CLOUDRU_API_KEY"):
@@ -72,13 +85,16 @@ class CredentialPreflightTest(unittest.TestCase):
             configured(cloudru_api_key="cloud-test"),
             configured(llm_provider="openrouter", openrouter_api_key="or-test"),
         ):
-            with self.subTest(provider=settings.llm_provider), patch("requests.sessions.Session.request") as request:
+            with self.subTest(provider=settings.llm_provider), (
+                patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]})
+            ), patch("requests.sessions.Session.request") as request:
                 check_providers(settings, require_keys=True)
                 request.assert_not_called()
 
     def test_unselected_stage_does_not_require_its_key(self):
         settings = configured(cloudru_api_key="cloud-test", versions_provider="openrouter")
-        check_providers(settings, stages=("link_relevance", "author_names"), require_keys=True)
+        with patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}):
+            check_providers(settings, stages=("link_relevance", "author_names"), require_keys=True)
         with self.assertRaisesRegex(ValueError, "OPENROUTER_API_KEY"):
             check_providers(settings, stages=("versions",), require_keys=True)
 
@@ -316,6 +332,45 @@ class DirectStageCredentialTest(unittest.TestCase):
 
 
 class HttpAuthenticationFailureTest(unittest.TestCase):
+    def test_openrouter_content_block_is_a_record_failure(self):
+        for error in (
+            {"code": 403, "message": "Request blocked by content filter"},
+            {"code": 403, "message": "Provider rejected request", "metadata": {"error_type": "refusal"}},
+            {"code": 403, "message": "Provider rejected request", "metadata": {"error_type": "content_policy_violation"}},
+        ):
+            with self.subTest(error=error):
+                client = OpenRouterClient(5, "router-secret", "test/model")
+                blocked = MagicMock(status_code=403, headers={})
+                blocked.json.return_value = {"error": error}
+                blocked.raise_for_status.side_effect = requests.HTTPError(response=blocked)
+                allowed = MagicMock(status_code=200, headers={})
+                allowed.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+                with patch.object(client.session, "post", side_effect=[blocked, allowed]) as post:
+                    self.assertIsNone(client.chat_json("blocked prompt"))
+                    self.assertEqual(client.last_error, "HTTP 403")
+                    self.assertEqual(client.chat_json("safe prompt"), {"ok": True})
+                self.assertEqual(post.call_count, 2)
+
+    def test_openrouter_access_denied_stops_run(self):
+        client = OpenRouterClient(5, "router-secret", "test/model")
+        denied = MagicMock(status_code=403, headers={})
+        denied.json.return_value = {"error": {"code": 403, "message": "Request blocked: spending limit reached"}}
+        denied.raise_for_status.side_effect = requests.HTTPError(response=denied)
+        with patch.object(client.session, "post", return_value=denied), self.assertRaises(LlmConfigurationError):
+            client.chat_json("prompt")
+
+    def test_repeated_bad_requests_stop_after_threshold(self):
+        client = CloudRuClient(5, "cloud-secret", "GigaChat/test")
+        bad = MagicMock(status_code=422, headers={})
+        bad.json.return_value = {"error": {"message": "invalid request"}}
+        bad.raise_for_status.side_effect = requests.HTTPError(response=bad)
+        with patch.object(client.session, "post", return_value=bad) as post:
+            for _ in range(19):
+                self.assertIsNone(client.chat_json("prompt"))
+            with self.assertRaisesRegex(LlmConfigurationError, "20 consecutive"):
+                client.chat_json("prompt")
+        self.assertEqual(post.call_count, 20)
+
     def test_rejected_credentials_stop_after_one_request_without_disclosing_key(self):
         for status in (401, 403):
             with self.subTest(status=status):

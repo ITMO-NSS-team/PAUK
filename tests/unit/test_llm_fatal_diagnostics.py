@@ -10,7 +10,8 @@ import requests
 
 from pauk.graph.person_resolution import PairEvidence, ResearcherContext, SecondStageContext
 from pauk.graph.version_judge import VERDICTS_COLLECTION, VersionJudge
-from pauk.models import CodeLink, Person, Publication, RepoLink
+from pauk.models import ClassificationStatus, CodeLink, Person, Publication, RepoLink
+from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.person_resolution import CACHE_COLLECTION, ResolutionModels
 from pauk.pipeline.stages.author_names import AuthorNamesStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
@@ -216,6 +217,37 @@ class FatalDiagnosticsTest(unittest.TestCase):
         self.assertNotIn("link_relevance", pubs["W2"].processing)
         self.assertEqual(links["W2"].links[0].classification_status, "pending")
         self.assertEqual(self.db.llm_logs_link_relevance.count_documents({}), 2)
+
+    def test_force_interrupted_between_links_can_be_retried_without_force(self):
+        self.reset_store()
+        publication = Publication(id="W1", title="Work", has_code=True,
+                                  code_url='["https://github.com/lab/first"]')
+        publication.processing["link_relevance"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+        self.prepared.write_models("publications", [publication])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            CodeLink(url="https://github.com/lab/first", classification_status=ClassificationStatus.CLASSIFIED,
+                     is_relevant=True, llm_reason="old verdict"),
+            CodeLink(url="https://github.com/lab/second", classification_status=ClassificationStatus.CLASSIFIED,
+                     is_relevant=True, llm_reason="old verdict"),
+        ])])
+        bad = success({"is_authors_artifact": False, "confidence": 0.9, "reason": "other tool"})
+        good = success({"is_authors_artifact": True, "confidence": 0.9, "reason": "own repository"})
+        with (
+            patch("requests.Session.post", side_effect=[bad, response(401)]),
+            self.assertRaises(LlmConfigurationError),
+        ):
+            LinkRelevanceStage(self.prepared, self.raw, config=self.config, force=True).run()
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["link_relevance"].status, ProcessingStatus.FAILED)
+        self.assertTrue(saved.has_code)
+        [links] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(links.links[1].classification_status, ClassificationStatus.PENDING)
+        with patch("requests.Session.post", return_value=good) as post:
+            LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
+        post.assert_called_once()
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.processing["link_relevance"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(saved.code_url, '["https://github.com/lab/second"]')
 
     def test_bad_input_remains_a_row_failure_and_does_not_stop_later_links(self):
         self.reset_store()

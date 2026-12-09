@@ -50,6 +50,9 @@ class Settings:
     cloudru_api_key: str = field(default=os.getenv("CLOUDRU_API_KEY", ""), repr=False)
     cloudru_base_url: str = os.getenv("PAUK_CLOUDRU_BASE_URL") or "https://foundation-models.api.cloud.ru/v1"
     cloudru_model: str = os.getenv("PAUK_CLOUDRU_MODEL") or "GigaChat/GigaChat-4-708B-A41"
+    cloudru_person_resolution_max_tokens: int = int(
+        os.getenv("PAUK_CLOUDRU_PERSON_RESOLUTION_MAX_TOKENS") or "8192"
+    )
     llm_model: str = os.getenv("PAUK_LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
     person_resolution_model: str = (
         os.getenv("PAUK_PERSON_RESOLUTION_MODEL") or "qwen/qwen3-next-80b-a3b-instruct"

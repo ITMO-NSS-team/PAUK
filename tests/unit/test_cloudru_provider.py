@@ -53,11 +53,52 @@ class CloudRuProviderTest(TestCase):
         self.assertEqual(call.args[0], "https://foundation-models.api.cloud.ru/v1/chat/completions")
         self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer cloud-secret")
         self.assertEqual(call.kwargs["json"]["model"], "GigaChat/test")
-        self.assertEqual(call.kwargs["json"]["max_tokens"], 260)
+        self.assertEqual(call.kwargs["json"]["max_completion_tokens"], 260)
+        self.assertNotIn("max_tokens", call.kwargs["json"])
         self.assertIsNone(call.kwargs["proxies"])
         self.assertNotIn("or-secret", repr(call))
         self.assertEqual(client.last_usage, {"total_tokens": 9})
         self.assertFalse(hasattr(client, "usage"))
+
+    def test_completion_limit_keeps_the_exact_value_and_provider_parameter(self):
+        for provider, parameter, unused in (
+            ("cloudru", "max_completion_tokens", "max_tokens"),
+            ("openrouter", "max_tokens", "max_completion_tokens"),
+        ):
+            for limit in (None, 1, 260, 4096):
+                with self.subTest(provider=provider, limit=limit):
+                    client = self.factory(provider)
+                    client.session.post = MagicMock(return_value=self.reply())
+                    self.assertEqual(client.chat_json("prompt", max_tokens=limit), {"ok": True})
+                    body = client.session.post.call_args.kwargs["json"]
+                    self.assertNotIn(unused, body)
+                    if limit is None:
+                        self.assertNotIn(parameter, body)
+                    else:
+                        self.assertEqual(body[parameter], limit)
+
+    def test_length_truncated_response_is_rejected_even_when_json_is_valid(self):
+        for provider in ("cloudru", "openrouter"):
+            for content in (None, '{"decision":', '{"decision":"merge"}'):
+                with self.subTest(provider=provider, content=content):
+                    client = self.factory(provider)
+                    response = self.reply(content)
+                    payload = response.json.return_value
+                    payload["choices"][0]["finish_reason"] = "length"
+                    payload["choices"][0]["message"]["reasoning"] = "Unfinished reasoning"
+                    payload["usage"] = {"prompt_tokens": 100, "completion_tokens": 260, "total_tokens": 360}
+                    client.session.post = MagicMock(return_value=response)
+
+                    self.assertIsNone(client.chat_json("prompt", max_tokens=260))
+                    self.assertEqual(client.last_error, "model response truncated (finish_reason=length)")
+                    self.assertEqual(client.last_response, payload)
+                    self.assertEqual(client.last_usage, payload["usage"])
+                    self.assertEqual(client.session.post.call_count, 1)
+
+                    client.session.post = MagicMock(return_value=self.reply())
+                    self.assertEqual(client.chat_json("prompt", max_tokens=4096), {"ok": True})
+                    self.assertIsNone(client.last_error)
+                    self.assertEqual(client.last_usage, {"total_tokens": 9})
 
     def test_explicit_cloud_model_and_endpoint(self):
         client = self.factory("cloudru:GigaChat/small", cloudru_base_url="https://example.test/v1/")

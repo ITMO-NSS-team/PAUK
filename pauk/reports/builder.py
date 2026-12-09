@@ -191,11 +191,10 @@ class ReportsBuilder:
         try:
             if isinstance(self.llm, OpenRouterClient):
                 return self.llm.usage()
-            payload = self.llm.get_json(f"{self.llm.base_url}/models")
-            if self.llm.model not in {row.get("id") for row in payload.get("data", []) if isinstance(row, dict)}:
+            if self.llm.model not in self.llm.available_models():
                 raise RuntimeError(f"Cloud.ru model is unavailable: {self.llm.model}")
             return None
-        except HttpRequestError as error:
+        except (HttpRequestError, ValueError) as error:
             raise RuntimeError(f"{self.llm.provider} is not reachable with this key: {error}") from None
 
     def _spent_since(self, before: float) -> float | None:
