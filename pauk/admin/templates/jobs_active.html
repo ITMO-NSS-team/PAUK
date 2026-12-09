@@ -5,7 +5,7 @@
     <tr><th>что</th><th>кто запросил</th><th>начата</th><th>последний сигнал</th><th>где сейчас</th>
       {% if user.can_run %}<th></th>{% endif %}</tr>
     {% for job in under_way %}
-    <tr>
+    <tr data-job-id="{{ job.id }}">
       <td><b>{{ job.kind }}</b>
         {% if job.payload %}
         {% for line in job.payload %}<br><span class="muted">{{ line }}</span>{% endfor %}

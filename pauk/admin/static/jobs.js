@@ -47,6 +47,41 @@
       }
     }
 
+    function replaceActive(current, incoming) {
+      const selector = "tr[data-job-id]";
+      const rows = [...current.querySelectorAll(selector)];
+      const updates = [...incoming.querySelectorAll(selector)];
+      if (!rows.length || !updates.length) {
+        current.replaceChildren(...incoming.childNodes);
+        return;
+      }
+
+      const focused = doc.activeElement;
+      const focusedId = current.contains(focused) ? focused.closest(selector)?.dataset.jobId : undefined;
+      const focusedAction = focusedId ? focused.closest("form[action]")?.getAttribute("action") : undefined;
+      const previousRows = new Map(rows.map((row) => [row.dataset.jobId, row]));
+      const parent = rows[0].parentNode;
+      let previous = rows[0].previousElementSibling;
+      let nextFocus;
+      for (const update of updates) {
+        const id = update.dataset.jobId;
+        const existing = previousRows.get(id);
+        const row = existing?.isEqualNode(update) ? existing : update;
+        const position = previous ? previous.nextElementSibling : parent.firstElementChild;
+        if (row !== position) parent.insertBefore(row, position);
+        if (existing && existing !== row) existing.remove();
+        previousRows.delete(id);
+        previous = row;
+        if (id === focusedId && focusedAction) {
+          const form = [...row.querySelectorAll("form[action]")]
+            .find((item) => item.getAttribute("action") === focusedAction);
+          nextFocus = form?.querySelector("button");
+        }
+      }
+      for (const row of previousRows.values()) row.remove();
+      if (nextFocus && doc.activeElement !== nextFocus) nextFocus.focus({ preventScroll: true });
+    }
+
     function replaceLists(parsed) {
       const current = [doc.getElementById("jobs-active"), doc.getElementById("jobs-history"),
         doc.getElementById("jobs-graph-banner"), doc.getElementById("jobs-workers")];
@@ -61,9 +96,10 @@
           item.open = opened.has(item.dataset.jobDetails);
         });
       }
-      current.forEach((item, index) => {
-        if (!item.contains(doc.activeElement)) item.replaceChildren(...incoming[index].childNodes);
+      current.slice(1).forEach((item, index) => {
+        if (!item.contains(doc.activeElement)) item.replaceChildren(...incoming[index + 1].childNodes);
       });
+      replaceActive(current[0], incoming[0]);
       return !historyFocused;
     }
 

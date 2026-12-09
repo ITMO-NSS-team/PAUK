@@ -1,11 +1,11 @@
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
 
 from requests.exceptions import Timeout
 
-from pauk.models import GitHubProfile, RepoLink, Repository
+from pauk.models import CodeLink, GitHubProfile, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
@@ -342,10 +342,7 @@ class RepositoriesStage(EnrichmentStage):
         profiles = {profile.id: profile for profile in self.prepared.read_models("github_profiles", GitHubProfile)}
         client = GitHubClient(self.config.request_timeout, self.config.github_token)
         availability: dict[str, tuple[str, str | None]] = {}
-        # Taken before the first fetch, because a fetch can rewrite `repo.url`
-        # to the canonical one GitHub redirects to. Recomputing this after the
-        # link pass would key the same row under its new URL, miss it in
-        # `attempted_repo_ids` and fetch it a second time.
+        # A lookup can rewrite a repository URL, so keep its original lookup key.
         unlinked = self._unlinked_repositories(repositories)
         pending_orgs: set[str] = set()
         if self.selection is None or self.selection.entity == "repositories":
@@ -371,6 +368,18 @@ class RepositoriesStage(EnrichmentStage):
         retired = self._completed_retired_keys(repositories)
         pending = self._pending_repository_urls(rows, repositories, unlinked, retired)
         total = len(pending)
+        # Prefetch only unconditional lookups. A stored current URL is a
+        # fallback if none of its planned alias lookups verifies the repository.
+        alias_targets: dict[str, str] = {}
+        deferred_repos: dict[str, Repository] = {}
+        deferred_urls = unlinked.keys() - pending.keys()
+        for key in pending:
+            repo = repositories.get(key) or retired.get(key)
+            if repo is not None and (current := _url_repo_id(repo.url)) in deferred_urls:
+                alias_targets[key] = current
+                deferred_repos.setdefault(current, repo)
+        aliases_left = Counter(alias_targets.values())
+        fallback_urls: dict[str, str] = {}
         pairs = [pair for url in pending.values() if (pair := _github_owner_name(url))]
         prefetched = False
 
@@ -388,7 +397,32 @@ class RepositoriesStage(EnrichmentStage):
         unverified_urls: set[str] = set()
         claims_to_refresh: dict[str, set[str]] = defaultdict(set)
         claims_to_keep: dict[str, set[str]] = defaultdict(set)
+        linked: list[tuple[str, CodeLink, str, Repository]] = []
         with self.progress_bar(total=total, unit="repository") as progress:
+            def attempt(repo: Repository, url_id: str, url: str, owner: str, name: str) -> None:
+                nonlocal total
+                historical = self._is_historical_lookup(repo, url_id)
+                try:
+                    result = self._enrich_repository(
+                        client, repo, owner, name, url, profiles, repo.processing.get(self.name), pending_orgs,
+                    )
+                except RepositoryIdentityConflict as error:
+                    result = ("failed", redact_text(error))
+                    unverified_urls.add(url_id)
+                if (historical or url_id in deferred_repos) and result[0] != "available":
+                    unverified_urls.add(url_id)
+                availability[url_id] = result
+
+                if (current := alias_targets.get(url_id)) is not None:
+                    aliases_left[current] -= 1
+                    if result[0] == "available" and _url_repo_id(repo.url) == current:
+                        availability[current] = result
+                    elif not aliases_left[current] and current not in availability:
+                        fallback_urls[current] = unlinked[current][0].url
+                        total += 1
+                        progress.add_to_total(1)
+                progress.update()
+
             if prefetched:
                 progress.report()
             for row in rows:
@@ -403,37 +437,38 @@ class RepositoriesStage(EnrichmentStage):
                     repo_id = f"github_{owner.lower()}_{name.lower()}"
                     if not self.in_scope("repositories", repo_id):
                         continue
-                    repo = repositories.get(repo_id) or retired.get(repo_id)
+                    repo = repositories.get(repo_id) or retired.get(repo_id) or deferred_repos.get(repo_id)
                     if repo is None:
                         repo = Repository(id=repo_id, url=url, name=name)
                         repositories[repo_id] = repo
                     state = repo.processing.get(self.name)
-                    if not self._needs_repository_attempt(repo_id, repo):
+                    if pending.pop(repo_id, None) is not None:
+                        attempt(repo, repo_id, url, owner, name)
+                    elif repo_id not in availability and not self._needs_repository_attempt(repo_id, repo):
                         self._queue_unfilled_organization(repo, profiles, pending_orgs)
                         if state.status == ProcessingStatus.COMPLETED:
                             availability[repo_id] = ("available", None)
-                    elif pending.pop(repo_id, None) is not None:
-                        historical_key = self._is_historical_lookup(repo, repo_id)
-                        result = self._enrich_repository(client, repo, owner, name, url, profiles, state, pending_orgs)
-                        availability[repo_id] = result
-                        if historical_key and result[0] != "available":
-                            unverified_urls.add(repo_id)
-                        progress.update()
+                    linked.append((row.publication_id, link, repo_id, repo))
 
-                    if repo_id in unverified_urls:
-                        claims_to_keep[repo.id].add(row.publication_id)
-                        for existing_id in repository_ids_by_citation.get(repo_id, ()):
-                            claims_to_keep[existing_id].add(row.publication_id)
-                        continue
+            for url_id, source_url in fallback_urls.items():
+                owner, name = _github_owner_name(source_url)
+                attempt(deferred_repos[url_id], url_id, source_url, owner, name)
 
+            for publication_id, link, repo_id, repo in linked:
+                if repo_id in unverified_urls:
+                    claims_to_keep[repo.id].add(publication_id)
                     for existing_id in repository_ids_by_citation.get(repo_id, ()):
-                        claims_to_refresh[existing_id].add(row.publication_id)
-                    if link.is_relevant is True and not link.url_ambiguous:
-                        claims_to_keep[repo.id].add(row.publication_id)
-                        if row.publication_id not in repo.publication_ids:
-                            repo.publication_ids.append(row.publication_id)
-                    if url not in repo.cited_urls:
-                        repo.cited_urls.append(url)
+                        claims_to_keep[existing_id].add(publication_id)
+                    continue
+                for existing_id in repository_ids_by_citation.get(repo_id, ()):
+                    claims_to_refresh[existing_id].add(publication_id)
+                if link.is_relevant is True and not link.url_ambiguous:
+                    claims_to_keep[repo.id].add(publication_id)
+                    if publication_id not in repo.publication_ids:
+                        repo.publication_ids.append(publication_id)
+                url = link.url.rstrip("/")
+                if url not in repo.cited_urls:
+                    repo.cited_urls.append(url)
 
             # Only matching links can replace existing claims. Keep old claims
             # when a historical URL could not be verified and retain claims

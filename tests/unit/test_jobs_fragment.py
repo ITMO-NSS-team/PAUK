@@ -72,7 +72,7 @@ class JobsFragmentTest(unittest.TestCase):
         for body in (fragment, page):
             self.assertIn("repositories 1/2", body)
             self.assertIn('action="/jobs/cancel"', body)
-            self.assertIn(job.id, body)
+            self.assertIn(f'<tr data-job-id="{job.id}">', body)
 
     def test_late_cancelled_map_shows_completed_result_in_history(self):
         job = store.enqueue(self.db, JobKind.MAP, {"seed": 42})

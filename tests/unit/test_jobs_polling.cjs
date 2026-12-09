@@ -12,11 +12,12 @@ function fixture(initialActive = false, initialPage = '2') {
   const focusedElement = {};
   const detail = { dataset: { jobDetails: 'one' }, open: true };
   const incomingDetail = { dataset: { jobDetails: 'one' }, open: false };
-  const active = { contains: (x) => x === focusedElement && focused === 'active', replaceChildren(...nodes) { this.nodes = nodes; } };
+  const active = { contains: (x) => x === focusedElement && focused === 'active', querySelectorAll: () => [],
+    replaceChildren(...nodes) { this.nodes = nodes; } };
   const history = { contains: (x) => x === focusedElement && focused === 'history', querySelectorAll: () => [detail], replaceChildren(...nodes) {
     this.nodes = nodes;
   } };
-  const incoming = { childNodes: ['active'] };
+  const incoming = { childNodes: ['active'], querySelectorAll: () => [] };
   const incomingHistory = { childNodes: ['history'], querySelectorAll: () => [incomingDetail] };
   const banner = { contains: (x) => x === focusedElement && focused === 'banner', replaceChildren(...nodes) { this.nodes = nodes; } };
   const workers = { contains: () => false, replaceChildren(...nodes) { this.nodes = nodes; } };
@@ -39,12 +40,77 @@ function fixture(initialActive = false, initialPage = '2') {
     })[id] }; } },
     fetch: async () => ({ ok: true, status: 200, redirected: false, text: async () => 'fragment' }),
   };
-  return { env, timers, box, detail, incomingDetail, active, history, banner, incomingBanner, workers, incomingWorkers,
+  return { env, timers, box, detail, incomingDetail, active, incoming, history, incomingHistory,
+    banner, incomingBanner, workers, incomingWorkers,
     setPage: (value) => { responsePage = value; },
     visibility: (hidden) => { document.hidden = hidden; listener(); },
     setActive: (value) => { responseActive = value; },
     focus: (value) => { focused = value; document.activeElement = value ? focusedElement : null; } };
 }
+
+function activeRows(f, initial, updated) {
+  const document = f.env.document;
+  const rows = [];
+  const parent = {
+    get firstElementChild() { return rows[0] || null; },
+    insertBefore(item, before) {
+      if (rows.includes(item)) rows.splice(rows.indexOf(item), 1);
+      rows.splice(before ? rows.indexOf(before) : rows.length, 0, item);
+      item.parentNode = this;
+    },
+  };
+  const makeRow = ([id, progress, canCancel = true]) => {
+    const form = { getAttribute: () => '/jobs/cancel', querySelector: () => button };
+    const button = {
+      closest: (selector) => selector === 'form[action]' ? form : row,
+      focus: () => { document.activeElement = button; },
+    };
+    const row = {
+      dataset: { jobId: id }, progress, button: canCancel ? button : null,
+      get previousElementSibling() { return rows[rows.indexOf(row) - 1] || null; },
+      get nextElementSibling() { return rows[rows.indexOf(row) + 1] || null; },
+      querySelectorAll: () => canCancel ? [form] : [],
+      isEqualNode: (other) => id === other.dataset.jobId && progress === other.progress &&
+        canCancel === Boolean(other.button),
+      remove() {
+        rows.splice(rows.indexOf(row), 1);
+        if (document.activeElement === button) document.activeElement = null;
+      },
+    };
+    return row;
+  };
+  initial.map(makeRow).forEach((item) => parent.insertBefore(item, null));
+  f.active.contains = (item) => Boolean(item) && rows.some((row) => row.button === item);
+  f.active.querySelectorAll = () => [...rows];
+  f.incoming.querySelectorAll = () => updated.map(makeRow);
+  f.incoming.childNodes = [];
+  return rows;
+}
+
+test('active rows follow job IDs while another cancel action has focus', async () => {
+  const f = fixture(true);
+  const rows = activeRows(f, [['A', '1/3'], ['B', '2/2']], [['C', '1/2'], ['A', '2/3']]);
+  rows[0].button.focus();
+  f.incomingHistory.childNodes = [{ id: 'B', state: 'done' }];
+
+  await createJobsPoller(f.env).poll();
+
+  assert.deepEqual(rows.map((row) => [row.dataset.jobId, row.progress]), [['C', '1/2'], ['A', '2/3']]);
+  assert.equal(f.env.document.activeElement, rows[1].button);
+  assert.deepEqual(f.history.nodes, [{ id: 'B', state: 'done' }]);
+});
+
+test('an active row drops a focused action that no longer exists', async () => {
+  const f = fixture(true);
+  const rows = activeRows(f, [['A', '1/3'], ['B', '1/2']], [['A', '2/3', false], ['B', '2/2']]);
+  rows[0].button.focus();
+
+  await createJobsPoller(f.env).poll();
+
+  assert.equal(rows[0].button, null);
+  assert.equal(f.env.document.activeElement, null);
+  assert.equal(rows[1].progress, '2/2');
+});
 
 test('initial interval follows active state', () => {
   for (const [active, delay] of [[true, 15000], [false, 60000]]) {
@@ -101,10 +167,10 @@ test('expired session stops polling and leaves job content intact', async () => 
   }
 });
 
-test('does not replace content while a job control has focus', async () => {
-  const f = fixture(); f.focus('active'); const poller = createJobsPoller(f.env);
-  await poller.poll(); assert.equal(f.active.nodes, undefined);
-  assert.deepEqual(f.history.nodes, ['history']);
+test('does not replace history while a history control has focus', async () => {
+  const f = fixture(); f.focus('history'); const poller = createJobsPoller(f.env);
+  await poller.poll(); assert.equal(f.history.nodes, undefined);
+  assert.deepEqual(f.active.nodes, ['active']);
 });
 
 test('a hung request is aborted, backs off, and recovers without overlap', async () => {
@@ -147,12 +213,12 @@ test('worker indicator follows polling while the active jobs block has focus', a
     f.incomingWorkers.childNodes = [label];
     await poller.poll();
     assert.deepEqual(f.workers.nodes, [label]);
-    assert.equal(f.active.nodes, undefined);
+    assert.deepEqual(f.active.nodes, ['active']);
   }
 });
 
 test('focused block alone is deferred and updates after blur', async () => {
-  for (const block of ['active', 'history', 'banner']) {
+  for (const block of ['history', 'banner']) {
     const f = fixture(); f.focus(block); const poller = createJobsPoller(f.env);
     await poller.poll();
     for (const name of ['active', 'history', 'banner']) {

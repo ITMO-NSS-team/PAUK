@@ -51,6 +51,11 @@ class _ReportingBar(tqdm):
             self._said = monotonic()
             self._emit(boundary=True)
 
+    def add_to_total(self, count: int) -> None:
+        """Include work that only became necessary after an earlier attempt."""
+        self._total += count
+        self.total = self._total
+
     def __exit__(self, exc_type, exc_value, traceback):
         result = super().__exit__(exc_type, exc_value, traceback)
         if exc_type is None:

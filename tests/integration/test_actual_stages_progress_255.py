@@ -14,6 +14,7 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
+from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore, RawStore
 
@@ -124,6 +125,47 @@ class ActualStagesProgressTest(unittest.TestCase):
         self.assertTrue(saved.has_readme)
         self.assertEqual(saved.processing["repositories"], state)
         self.assertEqual(saved.publication_ids, ["W1"])
+
+    def test_force_fallback_is_not_prefetched_or_counted_until_the_alias_fails(self):
+        current_url = "https://github.com/new/repo"
+        self.prepared.write_models("repositories", [
+            Repository(id="github_new_repo", name="repo", url=current_url, owner_login="new", github_id=7,
+                       merged_ids=["github_old_repo"], publication_ids=["W0"],
+                       processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)}),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/old/repo", is_relevant=True)]),
+        ])
+        old_api = f"{GitHubClient.API_URL}/repos/old/repo"
+        current_api = f"{GitHubClient.API_URL}/repos/new/repo"
+        progress = Mock()
+        config = Settings(data_dir=Path(self.tmp.name), github_token="test-token")
+        responses = [
+            {"data": {"item0": None}, "errors": [{"type": "NOT_FOUND", "path": ["item0"]}]},
+            HttpRequestError("GET", old_api, status_code=404),
+            {"id": 7, "name": "repo", "html_url": current_url, "description": "Refreshed",
+             "owner": {"login": "new", "type": "User"}},
+            {},
+        ]
+        stage = RepositoriesStage(self.prepared, self.raw, config, force=True, on_progress=progress)
+        stage.REPORT_SECONDS = 0
+        with patch.object(GitHubClient, "request_json", side_effect=responses) as request:
+            result = stage.run()
+
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ("POST", GitHubClient.GRAPHQL_URL), ("GET", old_api), ("GET", current_api), ("GET", current_api + "/readme"),
+        ])
+        query = request.call_args_list[0].kwargs["json"]["query"]
+        self.assertEqual(query.count("repository(owner:"), 1)
+        self.assertIn('repository(owner: "old", name: "repo")', query)
+        label = RepositoriesStage.progress_label
+        self.assertEqual([call.args for call in progress.call_args_list], [
+            ("Fetching GitHub metadata (batches)", 1, 1),
+            (label, 0, 1), (label, 1, 2), (label, 2, 2), (label, 2, 2),
+        ])
+        self.assertEqual(result["repositories"], 2)
+        saved, = self.prepared.read_models("repositories", Repository)
+        self.assertEqual((saved.description, saved.publication_ids), ("Refreshed", ["W0"]))
 
     def _run_prefetch_batches(self, events, on_batch_report=None):
         self.prepared.write_models("repo_links", [

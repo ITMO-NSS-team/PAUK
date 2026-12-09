@@ -1863,21 +1863,51 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertEqual(progress.call_args.args[1:], (2, 2))
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_force_does_not_treat_a_missing_known_alias_as_a_new_repository(self, github_client):
-        original, link = self._completed_renamed_repository(rekeyed=True)
+    def test_force_refreshes_current_url_after_alias_404_or_identity_conflict(self, github_client):
         api = github_client.return_value
-        api.get_repository.side_effect = HttpRequestError("GET", link.links[0].url, status_code=404)
-        progress = Mock()
+        api.has_readme.return_value = True
+        old_url = "https://github.com/old/FEDOT"
+        for reply, status, cites_current in (
+            (HttpRequestError("GET", old_url, status_code=404), "not_found", False),
+            ({"id": 8, "html_url": old_url}, "failed", True),
+        ):
+            with self.subTest(status=status):
+                original, _ = self._completed_renamed_repository(rekeyed=True)
+                if cites_current:
+                    self.prepared.upsert_models("repo_links", [
+                        RepoLink(publication_id="W3", links=[CodeLink(url=original.url, is_relevant=True)]),
+                    ])
+                api.reset_mock()
+                api.get_repository.side_effect = [
+                    reply,
+                    {"id": 7, "name": "FEDOT", "html_url": original.url, "description": "Refreshed",
+                     "language": "Python", "owner": {"login": "new", "type": "User"}},
+                ]
+                progress = Mock()
+                stage = RepositoriesStage(
+                    self.prepared, self.raw, force=True, on_progress=progress,
+                )
+                stage.REPORT_SECONDS = 0
 
-        result = RepositoriesStage(self.prepared, self.raw, force=True, on_progress=progress).run()
+                result = stage.run()
 
-        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
-        saved, = self.prepared.read_models("repo_links", RepoLink)
-        self.assertEqual(saved.links[0].availability, "not_found")
-        api.get_repository.assert_called_once_with("old", "FEDOT")
-        api.has_readme.assert_not_called()
-        self.assertEqual(result["repositories"], 1)
-        self.assertEqual(progress.call_args.args[1:], (1, 1))
+                saved, = self.prepared.read_models("repositories", Repository)
+                self.assertEqual((saved.id, saved.github_id, saved.description), (original.id, 7, "Refreshed"))
+                self.assertEqual(saved.publication_ids, ["W1", "W3"] if cites_current else ["W1"])
+                self.assertEqual(saved.cited_urls, [original.url] if cites_current else [])
+                self.assertEqual((saved.contributors, saved.department_ids, saved.merged_ids),
+                                 (original.contributors, original.department_ids, original.merged_ids))
+                self.assertEqual(saved.processing["repositories"].attempts, 5)
+                links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+                self.assertEqual(links["W2"].availability, status)
+                if cites_current:
+                    self.assertEqual(links["W3"].availability, "available")
+                self.assertEqual([call.args for call in api.get_repository.call_args_list],
+                                 [("old", "FEDOT"), ("new", "FEDOT")])
+                api.has_readme.assert_called_once_with("new", "FEDOT")
+                api.prefetch_repositories.assert_called_once_with([("old", "FEDOT")])
+                self.assertEqual(result["repositories"], 2)
+                self.assertEqual([call.args[1:] for call in progress.call_args_list], [(1, 2), (2, 2), (2, 2)])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_failed_alias_verification_preserves_old_claims_and_rejects_new_ones(self, github_client):
@@ -1924,26 +1954,35 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
-    def test_reused_alias_stops_before_rewriting_publication_links(self, github_client):
-        github_client.return_value.get_repository.return_value = {
-            "id": 8, "name": "FEDOT", "html_url": "https://github.com/old/FEDOT",
-            "owner": {"login": "old", "type": "User"},
-        }
-        github_client.return_value.has_readme.return_value = True
-        old = Repository(id="github_new_fedot", name="FEDOT", owner_login="new", github_id=7,
-                         url="https://github.com/new/FEDOT", merged_ids=["github_old_fedot"],
-                         publication_ids=["W1"], contributors=["P1"], department_ids=["D1"],
-                         processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
-        link = RepoLink(publication_id="W2", links=[CodeLink(url="https://github.com/old/FEDOT",
-                                                            is_relevant=True)])
-        self.prepared.write_models("repositories", [old])
-        self.prepared.write_models("repo_links", [link])
+    def test_reused_alias_keeps_saved_repository_and_continues_the_group(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        next_url = "https://github.com/org/next"
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W3", links=[CodeLink(url=next_url, is_relevant=True)]),
+        ])
+        api = github_client.return_value
+        api.get_repository.side_effect = [
+            {"id": 8, "html_url": link.links[0].url},
+            {"id": 9, "name": "next", "html_url": next_url, "owner": {"login": "org", "type": "User"}},
+        ]
+        api.has_readme.return_value = True
+        progress = Mock()
 
-        with self.assertRaisesRegex(RepositoryIdentityConflict, "different GitHub ID"):
-            RepositoriesStage(self.prepared, self.raw).run()
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
 
-        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [old])
-        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+        repos = self._row()
+        self.assertEqual(set(repos), {original.id, "github_org_next"})
+        self.assertEqual(repos[original.id], original)
+        self.assertEqual(repos["github_org_next"].publication_ids, ["W3"])
+        self.assertEqual(repos["github_org_next"].processing["repositories"].status, ProcessingStatus.COMPLETED)
+        links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(links["W2"].availability, "failed")
+        self.assertIn("different GitHub ID", links["W2"].availability_error)
+        self.assertEqual(links["W3"].availability, "available")
+        self.assertEqual([call.args for call in api.get_repository.call_args_list], [("old", "FEDOT"), ("org", "next")])
+        api.has_readme.assert_called_once_with("org", "next")
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(progress.call_args.args[1:], (2, 2))
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_current_url_collisions_do_not_fold_different_github_ids(self, github_client):
