@@ -32,8 +32,7 @@ export interface Affiliation {
   source: string;
 }
 
-// The public build (pauk/gui/graph_builder/public.py) keeps only `key` and
-// `pub_roles`; every other field exists in the private build only.
+// The public build keeps the key, display names, and per-publication roles.
 export interface AuthorDetail {
   key: string;
   openalex_id?: string;

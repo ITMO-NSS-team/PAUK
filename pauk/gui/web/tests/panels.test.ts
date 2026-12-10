@@ -374,16 +374,11 @@ describe("mountPanel", () => {
     expect(panel.textContent).not.toContain("Создан");
   });
 
-  it("public cards show the author's full label and omit the service section for every node type", async () => {
-    const sample = await loadSampleGraphData();
-    const data = {
-      ...sample,
-      authors: sample.authors.map((author) =>
-        author.key === "A1" ? { ...author, label: "Иванов Иван Иванович" } : author,
-      ),
-    };
+  it("public cards show the full author name from details and omit service for every node type", async () => {
+    const data = await loadSampleGraphData();
     const publicA1: AuthorDetail = {
       key: "A1",
+      name_ru: "Иванов Иван Иванович",
       pub_roles: { P1: { position: 1, corresponding: true } },
     };
     const store = new Store<AppState>({
@@ -405,6 +400,9 @@ describe("mountPanel", () => {
         store.set({ selection: { kind: "node", key } });
         expect(titles()).toEqual(["Общее"]);
       }
+      store.set({ selection: { kind: "node", key: "P1" } });
+      expect(panel.textContent).toContain("Иванов И.И.");
+      expect(panel.textContent).not.toContain("Иванов Иван Иванович");
     } finally {
       vi.unstubAllEnvs();
     }

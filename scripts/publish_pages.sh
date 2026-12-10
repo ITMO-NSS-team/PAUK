@@ -22,7 +22,7 @@ graph = json.loads((folder / 'graph-data.json').read_text())
 authors = json.loads((folder / 'authors-detail.json').read_text())
 if any(not re.fullmatch(r'a\d+', row.get('key', '')) for row in graph['authors']):
     raise SystemExit('Public author identifiers are not anonymized')
-if any(set(row) - {'key', 'pub_roles'} for row in authors):
+if any(set(row) - {'key', 'name_ru', 'name_en', 'pub_roles'} for row in authors):
     raise SystemExit('Personal author fields in public data')
 PY
 

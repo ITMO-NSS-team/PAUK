@@ -18,7 +18,7 @@ from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegr
 
 PERSONAL_FIELDS = {
     "email", "orcid", "google_scholar", "github", "degree", "affiliations", "openalex_id",
-    "name_ru", "name_en", "name_variants", "other_names",
+    "name_variants", "other_names",
     "first_name_ru", "second_name_ru", "surname_ru", "first_name_en", "second_name_en", "surname_en",
 }
 SERVICE_FIELDS = {"created_at", "updated_at", "versions"}
@@ -87,15 +87,21 @@ class PublicBuildTest(unittest.TestCase):
 
     def test_no_personal_or_service_field_appears_as_a_key_in_any_file(self):
         for name, data in self.files.items():
+            forbidden = PERSONAL_FIELDS | SERVICE_FIELDS
+            if name != "authors-detail.json":
+                forbidden |= {"name_ru", "name_en"}
             if name == "graph-data.json":
                 # Department and group tables legitimately carry name_en/name_variants.
                 data = {k: v for k, v in data.items() if k not in ("departments", "repo_groups")}
-            self.assertEqual(_keys(data) & (PERSONAL_FIELDS | SERVICE_FIELDS), set(), name)
+            self.assertEqual(_keys(data) & forbidden, set(), name)
 
-    def test_labels_show_full_names(self):
+    def test_map_labels_show_initials_and_details_keep_full_names(self):
         labels = {(a["label"], a["label_en"]) for a in self.graph["authors"]}
+        self.assertEqual(labels, {("Иванов И.", "Ivanov I."), ("Петров П.П.", "Petrov P.P."),
+                                  ("Кочемазов С.Е.", "Kochemazov S.E.")})
+        details = {a["key"]: (a["name_ru"], a["name_en"]) for a in self.files["authors-detail.json"]}
         self.assertEqual(
-            labels,
+            set(details.values()),
             {
                 ("Иванов Иван", "Ivanov Ivan"),
                 ("Петров Пётр Петрович", "Petrov Petr Petrovich"),
@@ -111,7 +117,7 @@ class PublicBuildTest(unittest.TestCase):
         self.assertLessEqual({e["t"] for e in self.graph["repo_author_edges"]}, authors)
         details = {d["key"]: d for d in self.files["authors-detail.json"]}
         self.assertEqual(set(details), authors)
-        self.assertEqual(set(next(iter(details.values()))), {"key", "pub_roles"})
+        self.assertEqual(set(next(iter(details.values()))), {"key", "name_ru", "name_en", "pub_roles"})
         self.assertIn({"P1": {"position": 1, "corresponding": True}}, [d["pub_roles"] for d in details.values()])
 
     def test_publication_and_repository_cards_keep_what_the_site_shows(self):
@@ -121,9 +127,9 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class PublicTextTest(unittest.TestCase):
-    def test_english_label_falls_back_to_full_russian_name(self):
+    def test_english_label_falls_back_to_short_russian_name(self):
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович"}
-        self.assertEqual(public_author_labels(row), ("Иванов Иван Иванович", "Иванов Иван Иванович"))
+        self.assertEqual(public_author_labels(row), ("Иванов И.И.", "Иванов И.И."))
 
     def test_abstracts_lose_emails_and_scraped_author_blocks(self):
         self.assertEqual(public_abstract("Data. Contact: a.b@itmo.ru for details"), "Data. Contact:  for details")

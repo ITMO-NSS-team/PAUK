@@ -5,13 +5,13 @@ CSS is still in the JSON anyone can download. Every row is cut down to a
 whitelist, so a field added to the builder later stays private until someone
 adds it here on purpose.
 
-- Author labels use the full name available in each language.
+- Author labels show surnames and initials. Full names are stored in the cards.
 - Author keys are renumbered (`a0`, `a1`, ...). The real ones are OpenAlex ids,
   which lead to the full name in one lookup, or `manual_person_<surname>_<name>`,
   which spell it out. Sequential keys mean a shared public link to an author
   card does not survive a rebuild; that is the price of keys that carry nothing.
-- `authors-detail.json` keeps only the per-publication author position and
-  corresponding flag. Emails, ORCID/GitHub/Scholar ids, degrees, affiliations,
+- `authors-detail.json` keeps full names and the per-publication author position
+  and corresponding flag. Emails, ORCID/GitHub/Scholar ids, degrees, affiliations,
   name variants and the record timestamps stay in the private build.
 """
 
@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import re
 
+from .nodes import author_label
+
 AUTHOR_FIELDS = ("key", "kind", "is_itmo", "dept", "label", "label_en", "pubs_count", "rank", "gx", "gy")
 REPO_FIELDS = ("key", "kind", "dept", "group", "label", "stars", "rank", "gx", "gy")
 PUB_FIELDS = ("key", "kind", "dept", "depts", "year", "n_authors", "rank", "gx", "gy")
-AUTHOR_DETAIL_FIELDS = ("key", "pub_roles")
+AUTHOR_DETAIL_FIELDS = ("key", "name_ru", "name_en", "pub_roles")
 REPO_DETAIL_FIELDS = ("key", "description", "url", "has_readme", "license", "contributors", "owner_type")
 
 
@@ -57,10 +59,22 @@ def _full_name(row: dict, lang: str) -> str:
     return (row.get(f"name_{lang}") or parts[0] or "").strip()
 
 
+def _short_name(row: dict, lang: str) -> str:
+    surname, first, second = (row.get(f"{part}_{lang}") for part in ("surname", "first_name", "second_name"))
+    if surname and (first or second):
+        return author_label(surname, first, second)
+    parts = _full_name(row, lang).split(maxsplit=1)
+    if len(parts) < 2:
+        return " ".join(parts)
+    surname, given = parts
+    initials = "".join(f"{word[0].upper()}." for word in given.replace(".", " ").split())
+    return f"{surname} {initials}" if initials else surname
+
+
 def public_author_labels(row: dict) -> tuple[str, str]:
-    """`(label, label_en)` for the public map, from one snapshot person row."""
-    label_ru = _full_name(row, "ru")
-    label_en = _full_name(row, "en")
+    """Short Russian and English labels for map nodes."""
+    label_ru = _short_name(row, "ru")
+    label_en = _short_name(row, "en")
     return label_ru or label_en, label_en or label_ru
 
 
@@ -107,7 +121,12 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
 
     public_detail = {
         "authors": [
-            {**_pick(row, AUTHOR_DETAIL_FIELDS), "key": new_key[row["key"]]}
+            {
+                **_pick(row, AUTHOR_DETAIL_FIELDS),
+                "key": new_key[row["key"]],
+                "name_ru": _full_name(person_by_id.get(row["key"], {}), "ru"),
+                "name_en": _full_name(person_by_id.get(row["key"], {}), "en"),
+            }
             for row in detail["authors"]
             if row["key"] in new_key
         ],
