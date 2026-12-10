@@ -149,7 +149,13 @@ def heartbeat(db: Database, job_id: str) -> bool:
 
 def finish(db: Database, job_id: str, result: dict[str, int] | None = None) -> bool:
     """Record a run that completed, with whatever counts it produced."""
-    return _settle(db, job_id, JobState.DONE, result=dict(result or {}))
+    return _settle(db, job_id, JobState.DONE, result=dict(result or {}), cancel_requested=False)
+
+
+def _finish_running(db: Database, job_id: str, result: dict[str, int]) -> bool:
+    """Record successful completion after the handler's last cancellation point."""
+    return _settle(db, job_id, JobState.DONE, when={"state": str(JobState.RUNNING)},
+                   result=dict(result), cancel_requested=False)
 
 
 def fail(db: Database, job_id: str, error: str) -> bool:
@@ -167,6 +173,7 @@ def request_cancel(db: Database, job_id: str) -> bool:
 
     A flag rather than a signal, so a half-written batch is never abandoned
     in the middle. A job that has not started yet is cancelled outright.
+    True acknowledges the request; a handler can still finish successfully.
     """
     moment = now()
     queued = db[COLLECTION].update_one(
@@ -182,12 +189,13 @@ def request_cancel(db: Database, job_id: str) -> bool:
     return running.matched_count > 0
 
 
-def _settle(db: Database, job_id: str, state: JobState, **fields) -> bool:
+def _settle(db: Database, job_id: str, state: JobState, *,
+            when: dict | None = None, **fields) -> bool:
     """Move a job to a state it will not leave."""
+    if when is None:
+        when = {"state": {"$nin": [str(name) for name in FINAL]}}
     update = {"state": str(state), "finished_at": now(), **fields}
-    result = db[COLLECTION].update_one(
-        {"_id": job_id, "state": {"$nin": [str(name) for name in FINAL]}},
-        {"$set": update})
+    result = db[COLLECTION].update_one({"_id": job_id, **when}, {"$set": update})
     if result.matched_count:
         logger.info("job %s %s", job_id, state)
     return result.matched_count > 0

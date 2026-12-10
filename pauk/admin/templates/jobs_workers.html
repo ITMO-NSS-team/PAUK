@@ -1,0 +1,13 @@
+<div id="jobs-workers">
+<p class="muted" style="margin:-8px 0 22px">
+  {% if workers is none %}
+  <span class="muted">Не удалось проверить состояние воркеров</span>
+  {% elif workers %}
+  <span class="kind kind-created">Воркер работает</span>
+  {% if workers|length > 1 %}<span class="muted">, их {{ workers|length }}</span>{% endif %}
+  {% else %}
+  <span class="kind kind-deleted">Воркер не работает</span>
+  <span>Запустить воркер <code>pauk admin worker</code></span>
+  {% endif %}
+</p>
+</div>

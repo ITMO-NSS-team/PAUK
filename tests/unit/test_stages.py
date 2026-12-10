@@ -35,7 +35,7 @@ from pauk.pipeline.stages.link_relevance import (
     _format_contexts,
 )
 from pauk.pipeline.stages.repo_people import RepoPeopleStage, _is_person
-from pauk.pipeline.stages.repositories import RepositoriesStage
+from pauk.pipeline.stages.repositories import RepositoriesStage, RepositoryIdentityConflict
 from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import SubscriptionLimitError
@@ -1784,7 +1784,9 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         github_client.return_value.get_repository.return_value = {
             **self.PAYLOAD, "html_url": "https://github.com/org/renamed", "name": "renamed",
         }
-        github_client.return_value.has_readme.side_effect = RuntimeError("502")
+        github_client.return_value.has_readme.side_effect = HttpRequestError(
+            "GET", "https://api.github.com/repos/org/curated/readme", status_code=502,
+        )
         self.prepared.write_models("repositories", [
             Repository(id="github_org_curated", name="curated",
                        url="https://github.com/org/curated"),
@@ -1795,6 +1797,385 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         ])
         RepositoriesStage(self.prepared, self.raw).run()
         self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_renamed_repository_has_one_attempt_in_progress_total(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/nccr-itmo/FEDOT"
+        current_url = "https://github.com/aimclub/FEDOT"
+        github_client.return_value.get_repository.return_value = {
+            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
+            "owner": {"login": "aimclub", "type": "User"},
+        }
+        self.prepared.write_models("repositories", [
+            Repository(id="github_nccr-itmo_fedot", name="FEDOT", url=current_url, github_id=7),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id=work, links=[CodeLink(
+                url=url, repository_github_id=7 if url == current_url else None,
+            )])
+            for work, url in [("W1", old_url), ("W2", old_url), ("W3", current_url)]
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, force=True, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        github_client.return_value.get_repository.assert_called_once_with("nccr-itmo", "fedot")
+        github_client.return_value.prefetch_repositories.assert_called_once_with([("nccr-itmo", "fedot")])
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(reports[-1][1:], (1, 1))
+
+    def _completed_renamed_repository(self, *, rekeyed=False):
+        old_url = "https://github.com/old/FEDOT"
+        repository = Repository(
+            id="github_new_fedot" if rekeyed else "github_old_fedot",
+            name="FEDOT", url="https://github.com/new/FEDOT", owner_login="new", github_id=7,
+            description="Saved description", language="Python", has_readme=True,
+            publication_ids=["W1"], contributors=["P1"], department_ids=["D1"],
+            merged_ids=["github_old_fedot"] if rekeyed else [],
+            processing={"repositories": ProcessingState(
+                status=ProcessingStatus.COMPLETED, attempts=4, result_count=1,
+            )},
+        )
+        link = RepoLink(publication_id="W2", links=[CodeLink(url=old_url, is_relevant=True)])
+        self.prepared.write_models("repositories", [repository])
+        self.prepared.write_models("repo_links", [link])
+        return repository, link
+
+    def _assert_saved_metadata(self, original):
+        saved = next(self.prepared.read_models("repositories", Repository))
+        self.assertEqual(saved.description, original.description)
+        self.assertEqual(saved.language, original.language)
+        self.assertTrue(saved.has_readme)
+        self.assertEqual(saved.contributors, original.contributors)
+        self.assertEqual(saved.department_ids, original.department_ids)
+        self.assertEqual(saved.processing, original.processing)
+        self.assertEqual(set(saved.publication_ids), {"W1", "W2"})
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_completed_alias_verification_preserves_metadata_despite_readme_outage(self, github_client):
+        original, _ = self._completed_renamed_repository()
+        api = github_client.return_value
+        api.get_repository.return_value = {
+            "id": 7, "name": "FEDOT", "html_url": original.url,
+            "owner": {"login": "new", "type": "User"},
+        }
+        api.has_readme.side_effect = HttpRequestError("GET", original.url + "/readme", status_code=503)
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+
+        self._assert_saved_metadata(original)
+        api.get_repository.assert_called_once_with("old", "fedot")
+        api.has_readme.assert_not_called()
+        api.contributors.assert_not_called()
+        api.get_users.assert_not_called()
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(progress.call_args.args[1:], (1, 1))
+        saved_link, = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(saved_link.links[0].availability, "available")
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_completed_alias_is_not_rechecked_once_its_identity_is_pinned(self, github_client):
+        original, _ = self._completed_renamed_repository()
+        api = github_client.return_value
+        api.get_repository.return_value = {
+            "id": 7, "name": "FEDOT", "html_url": original.url,
+            "owner": {"login": "new", "type": "User"},
+        }
+
+        for expected_attempts in (1, 0):
+            with self.subTest(attempts=expected_attempts):
+                progress = Mock()
+                result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+                api.get_repository.assert_called_once_with("old", "fedot")
+                api.has_readme.assert_not_called()
+                self.assertEqual(api.prefetch_repositories.call_args.args[0],
+                                 [("old", "fedot")] if expected_attempts else [])
+                self._assert_saved_metadata(original)
+                saved, = self.prepared.read_models("repositories", Repository)
+                self.assertEqual(saved.id, "github_new_fedot")
+                self.assertIn("github_old_fedot", saved.merged_ids)
+                saved_link, = self.prepared.read_models("repo_links", RepoLink)
+                self.assertEqual(saved_link.links[0].repository_github_id, 7)
+                self.assertEqual(result["repositories"], expected_attempts)
+                self.assertEqual(progress.call_args.args[1:], (expected_attempts, expected_attempts))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_missing_alias_does_not_stop_the_next_repository(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        next_url = "https://github.com/org/next"
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W3", links=[CodeLink(url=next_url, is_relevant=True)]),
+        ])
+        api = github_client.return_value
+        api.get_repository.side_effect = [
+            HttpRequestError("GET", link.links[0].url, status_code=404),
+            {"id": 8, "html_url": next_url, "name": "next", "owner": {"login": "org", "type": "User"}},
+        ]
+        api.has_readme.return_value = True
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+
+        repositories = {repo.id: repo for repo in self.prepared.read_models("repositories", Repository)}
+        self.assertEqual(repositories[original.id], original)
+        self.assertEqual(repositories["github_org_next"].publication_ids, ["W3"])
+        self.assertEqual(repositories["github_org_next"].processing["repositories"].status,
+                         ProcessingStatus.COMPLETED)
+        links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(links["W2"].availability, "not_found")
+        self.assertEqual(links["W3"].availability, "available")
+        self.assertEqual([call.args for call in api.get_repository.call_args_list],
+                         [("old", "fedot"), ("org", "next")])
+        api.has_readme.assert_called_once_with("org", "next")
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(progress.call_args.args[1:], (2, 2))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_force_refreshes_current_url_after_alias_404_or_identity_conflict(self, github_client):
+        api = github_client.return_value
+        api.has_readme.return_value = True
+        old_url = "https://github.com/old/FEDOT"
+        for reply, status, current_owner in (
+            (HttpRequestError("GET", old_url, status_code=404), "not_found", None),
+            ({"id": 8, "html_url": old_url, "name": "FEDOT", "owner": {"login": "old"}}, "available", 8),
+        ):
+            with self.subTest(status=status):
+                original, _ = self._completed_renamed_repository(rekeyed=True)
+                if current_owner is not None:
+                    self.prepared.upsert_models("repo_links", [
+                        RepoLink(publication_id="W3", links=[CodeLink(
+                            url=original.url, is_relevant=True, repository_github_id=7,
+                        )]),
+                    ])
+                api.reset_mock()
+                api.get_repository.side_effect = [
+                    reply,
+                    {"id": 7, "name": "FEDOT", "html_url": original.url, "description": "Refreshed",
+                     "language": "Python", "owner": {"login": "new", "type": "User"}},
+                ]
+                progress = Mock()
+                stage = RepositoriesStage(
+                    self.prepared, self.raw, force=True, on_progress=progress,
+                )
+                stage.REPORT_SECONDS = 0
+
+                result = stage.run()
+
+                repos = {repo.github_id: repo for repo in self._row().values()}
+                self.assertEqual(set(repos), {7, current_owner} if current_owner else {7})
+                saved = repos[7]
+                self.assertEqual((saved.id, saved.github_id, saved.description), (original.id, 7, "Refreshed"))
+                self.assertEqual(saved.publication_ids, ["W1", "W3"] if current_owner else ["W1"])
+                self.assertEqual(saved.cited_urls, [original.url] if current_owner else [])
+                self.assertEqual((saved.contributors, saved.department_ids, saved.merged_ids),
+                                 (original.contributors, original.department_ids, original.merged_ids))
+                self.assertEqual(saved.processing["repositories"].attempts, 5)
+                links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+                self.assertEqual(links["W2"].availability, status)
+                self.assertEqual(links["W2"].repository_github_id, current_owner)
+                if current_owner:
+                    self.assertEqual(repos[current_owner].publication_ids, ["W2"])
+                    self.assertEqual(links["W3"].availability, "available")
+                self.assertEqual([call.args for call in api.get_repository.call_args_list],
+                                 [("old", "fedot"), ("new", "FEDOT")])
+                expected_readmes = [("old", "fedot"), ("new", "FEDOT")] if current_owner else [("new", "FEDOT")]
+                self.assertEqual([call.args for call in api.has_readme.call_args_list], expected_readmes)
+                api.prefetch_repositories.assert_called_once_with([("old", "fedot")])
+                self.assertEqual(result["repositories"], 2)
+                self.assertEqual([call.args[1:] for call in progress.call_args_list],
+                                 [(1, 1), (1, 2), (2, 2), (2, 2)])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_failed_alias_verification_preserves_old_claims_and_rejects_new_ones(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        old_url = link.links[0].url
+        original.cited_urls = [original.url]
+        self.prepared.write_models("repositories", [original])
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W1", links=[
+                CodeLink(url=original.url, is_relevant=False, repository_github_id=7),
+                CodeLink(url=old_url, is_relevant=False),
+            ]),
+        ])
+        api = github_client.return_value
+        for error in (HttpRequestError("GET", old_url, status_code=503), TimeoutError("GitHub timed out")):
+            with self.subTest(error=type(error)):
+                api.get_repository.reset_mock()
+                api.get_repository.side_effect = error
+                progress = Mock()
+
+                result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+
+                api.get_repository.assert_called_once_with("old", "fedot")
+                api.has_readme.assert_not_called()
+                self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
+                for row in self.prepared.read_models("repo_links", RepoLink):
+                    for saved_link in row.links:
+                        if saved_link.url == old_url:
+                            self.assertEqual(saved_link.availability, "failed")
+                            self.assertTrue(saved_link.availability_error)
+                            self.assertIsNone(saved_link.repository_github_id)
+                        else:
+                            self.assertEqual(saved_link.availability, "available")
+                self.assertEqual(result["repositories"], 1)
+                self.assertEqual(progress.call_args.args[1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_alias_verification_does_not_hide_unexpected_errors(self, github_client):
+        original, link = self._completed_renamed_repository(rekeyed=True)
+        github_client.return_value.get_repository.side_effect = RuntimeError("unexpected failure")
+
+        with self.assertRaisesRegex(RuntimeError, "^unexpected failure$"):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), [original])
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_reused_address_keeps_historical_publication_and_continues_the_group(self, github_client):
+        original, link = self._completed_renamed_repository()
+        current_url = original.url
+        old_url = link.links[0].url
+        original.url, original.owner_login = old_url, "old"
+        self.prepared.upsert_models("repositories", [original])
+        next_url = "https://github.com/org/next"
+        self.prepared.upsert_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(
+                url=old_url, is_relevant=True, repository_github_id=7,
+            )]),
+            RepoLink(publication_id="W3", links=[CodeLink(url=next_url, is_relevant=True)]),
+        ])
+        api = github_client.return_value
+        api.get_repository.side_effect = [
+            {"id": 8, "name": "FEDOT", "html_url": old_url, "owner": {"login": "old", "type": "User"}},
+            {"id": 9, "name": "next", "html_url": next_url, "owner": {"login": "org", "type": "User"}},
+        ]
+        api.get_repository_by_id.return_value = {
+            "id": 7, "name": "FEDOT", "html_url": current_url, "owner": {"login": "new", "type": "User"},
+            "description": original.description, "language": original.language,
+        }
+        api.has_readme.return_value = True
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, on_progress=progress).run()
+
+        repos = self._row()
+        self.assertEqual(set(repos), {original.id, "github-id:8", "github_org_next"})
+        historical = repos[original.id]
+        self.assertEqual((historical.github_id, historical.url, historical.publication_ids), (7, current_url, ["W1"]))
+        self.assertTrue(historical.keep_id_on_rename)
+        self.assertTrue(historical.has_readme)
+        self.assertEqual((historical.description, historical.language), (original.description, original.language))
+        self.assertEqual((historical.contributors, historical.department_ids),
+                         (original.contributors, original.department_ids))
+        self.assertEqual((repos["github-id:8"].github_id, repos["github-id:8"].publication_ids), (8, ["W2"]))
+        self.assertEqual(repos["github_org_next"].publication_ids, ["W3"])
+        self.assertEqual(repos["github_org_next"].processing["repositories"].status, ProcessingStatus.COMPLETED)
+        links = {row.publication_id: row.links[0] for row in self.prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual([links[work].repository_github_id for work in ("W1", "W2", "W3")], [7, 8, 9])
+        self.assertEqual(links["W2"].availability, "available")
+        self.assertEqual(links["W3"].availability, "available")
+        self.assertEqual([call.args for call in api.get_repository.call_args_list], [("old", "fedot"), ("org", "next")])
+        api.get_repository_by_id.assert_called_once_with(7)
+        self.assertEqual([call.args for call in api.has_readme.call_args_list], [("old", "fedot"), ("org", "next")])
+        self.assertEqual(result["repositories"], 3)
+        self.assertEqual(progress.call_args.args[1:], (3, 3))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_force_rejects_an_unconfirmed_id_change_for_a_pinned_publication(self, github_client):
+        original, _ = self._completed_renamed_repository(rekeyed=True)
+        original.cited_urls = [original.url]
+        self.prepared.upsert_models("repositories", [original])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(
+                url=original.url, is_relevant=True, repository_github_id=7,
+            )]),
+        ])
+        api = github_client.return_value
+        api.get_repository.return_value = {"id": 8, "html_url": original.url, "description": "Other repository"}
+        progress = Mock()
+
+        result = RepositoriesStage(self.prepared, self.raw, force=True, on_progress=progress).run()
+
+        saved, = self.prepared.read_models("repositories", Repository)
+        self.assertEqual(saved, original)
+        row, = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(row.links[0].repository_github_id, 7)
+        self.assertEqual(row.links[0].availability, "failed")
+        self.assertIn("different GitHub ID", row.links[0].availability_error)
+        api.has_readme.assert_not_called()
+        self.assertEqual(result["repositories"], 1)
+        self.assertEqual(progress.call_args.args[1:], (1, 1))
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_current_url_collisions_do_not_fold_different_github_ids(self, github_client):
+        self._client(github_client)
+        url = self.PAYLOAD["html_url"]
+        rows = [
+            Repository(id="import-7", name="curated", url=url, github_id=7, publication_ids=["W1"]),
+            Repository(id="import-8", name="curated", url=url, github_id=8, publication_ids=["W2"]),
+        ]
+        self.prepared.write_models("repositories", rows)
+
+        with self.assertRaises(RepositoryIdentityConflict):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        github_client.return_value.get_repository.assert_not_called()
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), rows)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_ambiguous_completed_records_cannot_claim_a_new_link(self, github_client):
+        url = "https://github.com/org/curated"
+        complete = {"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)}
+        rows = [
+            Repository(id="github_org_curated", name="curated", url=url, github_id=7, processing=complete),
+            Repository(id="import-8", name="curated", url=url, github_id=8, processing=complete),
+        ]
+        link = RepoLink(publication_id="W2", links=[CodeLink(url=url, is_relevant=True)])
+        self.prepared.write_models("repositories", rows)
+        self.prepared.write_models("repo_links", [link])
+
+        with self.assertRaisesRegex(RepositoryIdentityConflict, "multiple GitHub IDs"):
+            RepositoriesStage(self.prepared, self.raw).run()
+
+        github_client.return_value.get_repository.assert_not_called()
+        self.assertEqual(list(self.prepared.read_models("repositories", Repository)), rows)
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [link])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_unknown_redirect_counts_both_actual_requests(self, github_client):
+        self._client(github_client)
+        old_url = "https://github.com/nccr-itmo/FEDOT"
+        current_url = "https://github.com/aimclub/FEDOT"
+        github_client.return_value.get_repository.return_value = {
+            **self.PAYLOAD, "html_url": current_url, "name": "FEDOT",
+            "owner": {"login": "aimclub"},
+        }
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id=work, links=[CodeLink(url=url, is_relevant=True)])
+            for work, url in (("W1", current_url), ("W2", old_url))
+        ])
+        reports = []
+        result = RepositoriesStage(
+            self.prepared, self.raw, on_progress=lambda *args: reports.append(args),
+        ).run()
+
+        self.assertEqual(
+            [call.args for call in github_client.return_value.get_repository.call_args_list],
+            [("aimclub", "fedot"), ("nccr-itmo", "fedot")],
+        )
+        self.assertEqual(result["repositories"], 2)
+        self.assertEqual(reports[-1][1:], (2, 2))
+        repo, = self._row().values()
+        self.assertEqual(repo.id, "github_aimclub_fedot")
+        self.assertEqual(repo.merged_ids, [])
+        self.assertEqual(set(repo.cited_urls), {old_url, current_url})
+        self.assertEqual(set(repo.publication_ids), {"W1", "W2"})
+        self.assertEqual({row.links[0].repository_github_id
+                          for row in self.prepared.read_models("repo_links", RepoLink)}, {repo.github_id})
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_two_rows_for_one_url_are_folded_rather_than_dropped(self, github_client):
@@ -1884,7 +2265,9 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         """With no payload on either row, the one that has already been tried
         wins - folding it away would reset the attempt counter."""
         self._client(github_client)
-        github_client.return_value.get_repository.side_effect = RuntimeError("404")
+        github_client.return_value.get_repository.side_effect = HttpRequestError(
+            "GET", "https://api.github.com/repos/org/curated", status_code=404,
+        )
         tried = Repository(id="zzz_last_by_id", name="curated",
                            url="https://github.com/org/curated")
         tried.processing["repositories"] = ProcessingState(
@@ -2145,6 +2528,97 @@ class StageProgressTest(unittest.TestCase):
     def test_a_stage_nobody_is_watching_runs_as_before(self):
         stage = CountingStage(self.prepared, self.raw, Settings())
         self.assertEqual(stage.run(), {"seen": 5})
+
+
+    def test_manual_bar_counts_when_tqdm_is_disabled(self):
+        stage = self.stage()
+        stage.REPORT_SECONDS = 0
+        with patch("sys.stderr.isatty", return_value=False), stage.progress_bar(total=5, label="repos") as bar:
+            self.assertTrue(bar.disable)
+            bar.update(2)
+            bar.update(3)
+        self.assertEqual(self.told, [("repos", 2, 5), ("repos", 5, 5), ("repos", 5, 5)])
+
+    def test_manual_bar_throttles_callback(self):
+        with (patch("pauk.pipeline.stages.base.monotonic", side_effect=[10.0, 10.5, 11.0]),
+              self.stage().progress_bar(total=3, label="repos") as bar):
+            bar.update()
+            bar.update()
+            bar.update()
+        self.assertEqual(self.told, [("repos", 1, 3), ("repos", 3, 3), ("repos", 3, 3)])
+
+    def test_manual_bar_flushes_throttled_progress_on_success(self):
+        with (patch("pauk.pipeline.stages.base.monotonic", side_effect=[10.0, 10.5]),
+              self.stage().progress_bar(total=5, label="repos") as bar):
+            bar.update()
+            bar.update()
+        self.assertEqual(self.told, [("repos", 1, 5), ("repos", 2, 5)])
+
+    def test_manual_bar_checks_cancel_at_unchanged_report_boundary(self):
+        state = {"cancel": False, "checks": 0}
+
+        def report(label, done, total):
+            state["checks"] += 1
+            if state["cancel"]:
+                raise StoppedFromOutsideError("cancelled")
+
+        stage = CountingStage(self.prepared, self.raw, Settings(), on_progress=report)
+        with (patch("pauk.pipeline.stages.base.monotonic", side_effect=[10.0, 10.1]),
+              self.assertRaisesRegex(StoppedFromOutsideError, "cancelled")):
+            bar = stage.progress_bar(total=1)
+            bar.update()
+            state["cancel"] = True
+            bar.report()
+        self.assertEqual(state["checks"], 2)
+
+    def test_empty_manual_bar_reports_zero_on_success(self):
+        with self.stage().progress_bar(total=5, label="repos"):
+            pass
+        self.assertEqual(self.told, [("repos", 0, 5)])
+
+    def test_manual_bar_does_not_flush_on_exception(self):
+        with (patch("pauk.pipeline.stages.base.monotonic", side_effect=[10.0, 10.5]),
+              self.assertRaisesRegex(RuntimeError, "inside"),
+              self.stage().progress_bar(total=2, label="repos") as bar):
+            bar.update()
+            bar.update()
+            raise RuntimeError("inside")
+        self.assertEqual(self.told, [("repos", 1, 2)])
+
+    def test_manual_bar_final_callback_exception_propagates(self):
+        def report(label, done, total):
+            if done == 2:
+                raise StoppedFromOutsideError("cancelled")
+
+        stage = CountingStage(self.prepared, self.raw, Settings(), on_progress=report)
+        with (patch("pauk.pipeline.stages.base.monotonic", side_effect=[10.0, 10.5]),
+              self.assertRaisesRegex(StoppedFromOutsideError, "cancelled"),
+              stage.progress_bar(total=2) as bar):
+            bar.update()
+            bar.update()
+
+    def test_manual_bar_reports_changed_description(self):
+        stage = self.stage()
+        stage.REPORT_SECONDS = 0
+        with stage.progress_bar(total=2, label="repos") as bar:
+            bar.update()
+            bar.set_description_str("repos: owners")
+            bar.update()
+        self.assertEqual(self.told, [("repos", 1, 2), ("repos: owners", 2, 2), ("repos: owners", 2, 2)])
+
+    def test_manual_bar_without_callback(self):
+        stage = CountingStage(self.prepared, self.raw, Settings())
+        with stage.progress_bar(total=1) as bar:
+            bar.update()
+
+    def test_manual_bar_propagates_callback_exception(self):
+        def refuse(label, done, total):
+            raise StoppedFromOutsideError(label)
+
+        stage = CountingStage(self.prepared, self.raw, Settings(), on_progress=refuse)
+        stage.REPORT_SECONDS = 0
+        with self.assertRaises(StoppedFromOutsideError), stage.progress_bar(total=1) as bar:
+            bar.update()
 
 
 class StageProgressReachesThePageTest(unittest.TestCase):

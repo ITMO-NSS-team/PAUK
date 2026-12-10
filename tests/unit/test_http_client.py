@@ -270,13 +270,16 @@ class GitHubBatchTest(unittest.TestCase):
         data = {"item" + str(i): self.repository() for i in range(25)}
         replies = [{"data": data}, {"data": {"item0": self.repository()}}]
         pairs = [("org", f"repo{i}") for i in range(26)] + [("ORG", "REPO0")]
+        report = mock.Mock()
         with mock.patch.object(self.client, "request_json", side_effect=replies) as request:
-            self.client.prefetch_repositories(pairs)
+            self.client.prefetch_repositories(pairs, on_batch=report)
+            self.client.prefetch_repositories(pairs, on_batch=report)
             repo = self.client.get_repository("Org", "Repo0")
             self.assertTrue(self.client.has_readme("ORG", "REPO25"))
             self.assertEqual(request.call_count, 2)
             queries = [call.kwargs["json"]["query"] for call in request.call_args_list]
             self.assertEqual([query.count("repository(owner:") for query in queries], [25, 1])
+        self.assertEqual(report.call_args_list, [mock.call(1, 2), mock.call(2, 2)])
         self.assertEqual(repo["id"], 3_000_000_000)
         self.assertEqual(repo["html_url"], "https://github.com/org/new")
 
@@ -325,15 +328,17 @@ class GitHubBatchTest(unittest.TestCase):
     def test_a_failed_repository_batch_does_not_skip_the_next_batch(self):
         failure = HttpRequestError("POST", self.client.GRAPHQL_URL, status_code=502)
         pairs = [("org", f"repo{i}") for i in range(self.client.REPOSITORIES_PER_QUERY + 1)]
+        report = mock.Mock()
         with mock.patch.object(self.client, "request_json", side_effect=[
             failure, {"data": {"item0": self.repository()}},
         ]) as request:
-            self.client.prefetch_repositories(pairs)
+            self.client.prefetch_repositories(pairs, on_batch=report)
             with self.assertRaises(HttpRequestError) as error:
                 self.client.get_repository(*pairs[0])
             self.assertEqual(error.exception.status_code, 502)
             self.assertEqual(self.client.get_repository(*pairs[-1])["id"], 3_000_000_000)
         self.assertEqual(request.call_count, 2)
+        self.assertEqual(report.call_args_list, [mock.call(1, 2), mock.call(2, 2)])
 
     def test_a_failed_profile_batch_does_not_skip_the_next_batch(self):
         failure = HttpRequestError("POST", self.client.GRAPHQL_URL, status_code=502)
@@ -360,14 +365,16 @@ class GitHubBatchTest(unittest.TestCase):
         client = GitHubClient(timeout=5)
         self.addCleanup(client.session.close)
         missing = HttpRequestError("GET", f"{client.API_URL}/users/gone", status_code=404)
+        report = mock.Mock()
         with mock.patch.object(client, "request_json", side_effect=[{"id": 1}, {}, missing, {"login": "here"}]) as request:
-            client.prefetch_repositories([("org", "repo")])
+            client.prefetch_repositories([("org", "repo")], on_batch=report)
             self.assertEqual(client.get_repository("org", "repo")["id"], 1)
             self.assertTrue(client.has_readme("org", "repo"))
             profiles = client.get_users(["gone", "here"])
         self.assertIs(profiles["gone"], missing)
         self.assertEqual(profiles["here"], {"login": "here"})
         self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"] * 4)
+        report.assert_not_called()
 
 
 if __name__ == "__main__":
