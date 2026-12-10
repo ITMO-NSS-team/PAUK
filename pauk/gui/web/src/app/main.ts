@@ -26,7 +26,13 @@ import { mountTabs } from "../features/tabs";
 import { mountThemePicker } from "../features/themePicker";
 import { mountUrlSync } from "../features/urlSync";
 import { mountNodeProximity } from "../map/proximity";
-import { flyToSelection, mountReactiveGraph, populateGraph, type KeptBranches } from "../map/build";
+import {
+  flyToSelection,
+  mountReactiveGraph,
+  populateGraph,
+  type KeptBranches,
+  type SandboxBranch,
+} from "../map/build";
 import { mountRegions } from "../map/regions";
 import { drawNodeLabels, type LabelNode } from "../map/labels";
 
@@ -117,11 +123,11 @@ function renderApp(data: GraphData): void {
   const sandboxButtons = [requireElement("menu-sandbox"), requireElement("map-sandbox")];
   const branchSandbox = requireElement("branch-sandbox");
   let sandboxInvoker: HTMLElement | null = null;
-  let sandboxInput: { keys: string[]; focus?: string } | null = null;
+  let sandboxInput: SandboxBranch | undefined;
 
-  function openSandbox(source: HTMLElement, keys?: Iterable<string>, focus?: string): void {
+  function openSandbox(source: HTMLElement, branch?: SandboxBranch): void {
     sandboxInvoker = source;
-    sandboxInput = keys ? { keys: [...keys], focus } : null;
+    sandboxInput = branch;
     store.set({ screen: "sandbox" });
   }
 
@@ -181,8 +187,8 @@ function renderApp(data: GraphData): void {
     if (screen === "sandbox" && !sandboxOpen) {
       sandboxOpen = true;
       const input = sandboxInput;
-      sandboxInput = null;
-      sandbox.open(input?.keys, input?.focus);
+      sandboxInput = undefined;
+      sandbox.open(input);
     } else if (screen !== "sandbox" && sandboxInvoker) {
       sandboxInvoker.focus();
       sandboxInvoker = null;
@@ -203,7 +209,7 @@ function mountMainMap(
   data: GraphData,
   details: NodeDetails,
   resources: Record<NodeKind, DetailResource>,
-  openSandbox: (source: HTMLElement, keys?: Iterable<string>, focus?: string) => void,
+  openSandbox: (source: HTMLElement, branch?: SandboxBranch) => void,
   previous: { camera: CameraState; kept: KeptBranches } | null,
 ) {
   const {
@@ -247,7 +253,6 @@ function mountMainMap(
   });
   renderer.on("afterRender", () => {
     const threshold = store.get().filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default;
-    if (renderer.getCamera().getState().ratio > threshold) return;
     const context = renderer.getCanvases().labels?.getContext("2d");
     if (context)
       drawNodeLabels(
@@ -255,6 +260,7 @@ function mountMainMap(
         selected.concat(hovered, forced, candidates),
         renderer.getSettings(),
         themeById(store.get().theme).map.labelHalo,
+        renderer.getCamera().getState().ratio <= threshold,
       );
   });
 

@@ -38,6 +38,7 @@ export function mountSandboxNetwork(
   const hovered: LabelNode[] = [];
   let active: string | null = null;
   let anchor: string | null = null;
+  let branchRoots: ReadonlySet<string> = new Set();
   let hover: string | null = null;
   let emphasizedEdges = new Set<string>();
   let routeNodes = new Set<string>();
@@ -61,7 +62,8 @@ export function mountSandboxNetwork(
     defaultDrawNodeLabel: (_context, node) => (node.forceLabel ? selected : candidates).push(node),
     defaultDrawNodeHover: (_context, node) => hovered.push(node),
     nodeReducer(key, node) {
-      const focus = key === active || key === anchor || key === hover;
+      const keepLabel = key === active || key === anchor || branchRoots.has(key);
+      const focus = keepLabel || key === hover;
       const neighbor = routeNodes.has(key) || (hover !== null && graph.areNeighbors(hover, key));
       return {
         ...node,
@@ -69,13 +71,20 @@ export function mountSandboxNetwork(
           (focus ? MAP_CONFIG.node.radiusSelected : Math.max(node.size, proximitySize(key) ?? 0)) *
           (display().nodeSize / FILTER_CONFIG.nodeSize.default),
         forceLabel: focus || (graph.order <= 36 && neighbor),
+        keepLabel,
         zIndex: focus ? 1 : 0,
       };
     },
     edgeReducer(edge, attributes) {
-      if (edgeRatio > display().edgeZoomThreshold) return { ...attributes, hidden: true };
-      const isFocused =
-        emphasizedEdges.has(edge) || (hover !== null && graph.hasExtremity(edge, hover));
+      const [from, to] = graph.extremities(edge);
+      const kept =
+        emphasizedEdges.has(edge) ||
+        from === anchor ||
+        to === anchor ||
+        branchRoots.has(from) ||
+        branchRoots.has(to);
+      if (!kept && edgeRatio > display().edgeZoomThreshold) return { ...attributes, hidden: true };
+      const isFocused = kept || (hover !== null && graph.hasExtremity(edge, hover));
       const { map, colorScheme } = theme();
       const contextColor =
         graph.order > 30 || hover !== null
@@ -114,12 +123,13 @@ export function mountSandboxNetwork(
   });
   renderer.on("afterRender", () => {
     const context = renderer.getCanvases().labels?.getContext("2d");
-    if (context && camera.ratio <= display().labelZoomThreshold) {
+    if (context) {
       drawNodeLabels(
         context,
         hovered.concat(selected, candidates),
         renderer.getSettings(),
         theme().map.labelHalo,
+        camera.ratio <= display().labelZoomThreshold,
       );
     }
   });
@@ -162,10 +172,12 @@ export function mountSandboxNetwork(
       edges: DiagramEdge[],
       selectedKey: string | null,
       anchorKey: string | null,
+      roots: ReadonlySet<string>,
       describe: (key: string) => NetworkNode,
     ) {
       active = selectedKey;
       anchor = anchorKey;
+      branchRoots = roots;
       emphasizedEdges = new Set();
       routeNodes = new Set();
       for (const { from, to, highlighted } of edges) {

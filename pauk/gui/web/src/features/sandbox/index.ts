@@ -6,6 +6,7 @@ import { groupIdOf, groupsById, nodeLabel } from "../../core/data";
 import { kindLabel, t } from "../../core/i18n";
 import type { AppState, Store } from "../../core/state";
 import { themeById } from "../../core/themes";
+import type { SandboxBranch } from "../../map/build";
 import { buildDisplaySliders, type DisplaySettings } from "../filterControls";
 import { renderNodeSummaryCard, renderPanelList, type NodeDetails } from "../panels";
 import { buildSearchIndex, searchHits } from "../search";
@@ -21,6 +22,7 @@ const HISTORY_LIMIT = 50;
 
 interface WorkspaceSnapshot {
   keys: string[];
+  roots: string[];
   anchor: string | null;
   active: string | null;
 }
@@ -102,6 +104,7 @@ export function mountSandbox(
   );
 
   let picked = new Set<string>();
+  let branchRoots = new Set<string>();
   const past: WorkspaceSnapshot[] = [];
   const future: WorkspaceSnapshot[] = [];
   let view: View = "network";
@@ -150,7 +153,7 @@ export function mountSandbox(
   }
 
   function snapshot(): WorkspaceSnapshot {
-    return { keys: [...picked], anchor, active };
+    return { keys: [...picked], roots: [...branchRoots], anchor, active };
   }
 
   function workspaceChanged(): void {
@@ -180,6 +183,7 @@ export function mountSandbox(
     if (!previous) return;
     destination.push(snapshot());
     picked = new Set(previous.keys);
+    branchRoots = new Set(previous.roots);
     setAnchor(previous.anchor);
     active = previous.active;
     workspaceChanged();
@@ -213,11 +217,13 @@ export function mountSandbox(
     target?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
-  function add(keys: Iterable<string>, focus?: string): void {
+  function add(keys: Iterable<string>, focus?: string, roots: readonly string[] = []): void {
     const additions = [...keys].filter((key) => graph().nodes.has(key) && !picked.has(key));
-    if (additions.length) {
+    const newRoots = roots.filter((key) => graph().nodes.has(key) && !branchRoots.has(key));
+    if (additions.length || newRoots.length) {
       remember();
       for (const key of additions) picked.add(key);
+      for (const key of newRoots) if (picked.has(key)) branchRoots.add(key);
     }
     setAnchor(anchor ?? picked.values().next().value ?? null);
     active = focus !== undefined && picked.has(focus) ? focus : (active ?? anchor);
@@ -250,6 +256,7 @@ export function mountSandbox(
   function remove(key: string): void {
     remember();
     picked.delete(key);
+    branchRoots.delete(key);
     if (anchor === key) setAnchor(picked.values().next().value ?? null);
     if (active === key) active = anchor;
     pending = null;
@@ -545,7 +552,7 @@ export function mountSandbox(
         focusNode,
         () => display,
       );
-      graphView.render(networkLayout, edges, active, anchor, (key) => {
+      graphView.render(networkLayout, edges, active, anchor, branchRoots, (key) => {
         const node = graph().nodes.get(key);
         if (!node) throw new Error(`sandbox node missing: ${key}`);
         const name = nodeLabel(node, lang(), details.publications);
@@ -670,6 +677,7 @@ export function mountSandbox(
     if (confirm.returnValue !== "clear") return;
     remember();
     picked.clear();
+    branchRoots.clear();
     setAnchor(null);
     active = null;
     example ??= findExample();
@@ -727,11 +735,11 @@ export function mountSandbox(
   });
 
   return {
-    open(keys?: Iterable<string>, focus?: string) {
+    open(branch?: SandboxBranch) {
       updateSearchIndex();
       if (!picked.size) example ??= findExample();
       dialog.showModal();
-      if (keys) add(keys, focus);
+      if (branch) add(branch.keys, branch.focus, branch.roots);
       else render();
       search.focus();
     },

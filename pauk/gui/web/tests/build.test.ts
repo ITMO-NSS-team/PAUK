@@ -14,6 +14,7 @@ import {
   parseDeptNodeKey,
   populateGraph,
 } from "../src/map/build";
+import { drawNodeLabels } from "../src/map/labels";
 
 const NO_FILTER = {
   minCoauth: 1,
@@ -868,6 +869,40 @@ describe("applyGraphStyling (via mountReactiveGraph) selection/hover and neighbo
 });
 
 describe("applyGraphStyling edge visibility by camera.ratio", () => {
+  it("keeps the active node and earlier branch roots visible beyond the zoom thresholds", async () => {
+    const data = await loadSampleGraphData();
+    const graph = new Graph();
+    for (const key of ["A1", "A2", "A3", "A4", "A5"]) graph.addNode(key, { x: 0, y: 0 });
+    graph.addEdgeWithKey("first", "A1", "A3");
+    graph.addEdgeWithKey("between", "A1", "A2");
+    graph.addEdgeWithKey("second", "A2", "A4");
+    graph.addEdgeWithKey("unrelated", "A4", "A5");
+    const store = new Store<AppState>(initialState({
+      expandSelection: true,
+      selection: { kind: "node", key: "A1" },
+      filters: { ...NO_FILTER, edgeZoomThreshold: 0.5 },
+    }));
+    const { renderer, getReducer, fireCameraUpdated } = fakeRenderer(graph);
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    store.set({ selection: { kind: "node", key: "A2" } });
+    fireCameraUpdated(MAP_CONFIG.camera.maxRatio);
+
+    const nodeReducer = getReducer("nodeReducer");
+    const edgeReducer = getReducer("edgeReducer");
+    for (const key of ["A1", "A2"]) {
+      expect(nodeReducer(key, NODE_BASE)).toMatchObject({ label: "L", forceLabel: true, keepLabel: true });
+    }
+    expect(nodeReducer("A3", NODE_BASE)).not.toHaveProperty("keepLabel", true);
+    for (const key of ["first", "between", "second"]) {
+      expect(edgeReducer(key, EDGE_BASE)).toMatchObject({ hidden: false, size: MAP_CONFIG.edge.widthSelected });
+    }
+    expect(edgeReducer("unrelated", EDGE_BASE)).toMatchObject({ hidden: true });
+
+    store.set({ expandSelection: false });
+    expect(edgeReducer("first", EDGE_BASE)).toMatchObject({ hidden: true });
+    expect(edgeReducer("second", EDGE_BASE)).toMatchObject({ hidden: false });
+  });
+
   it("hides edges when ratio is above the threshold (filters.edgeZoomThreshold), shows them when below", async () => {
     const data = await loadSampleGraphData();
     const graph = new Graph();
@@ -895,6 +930,32 @@ describe("applyGraphStyling edge visibility by camera.ratio", () => {
     fireCameraUpdated(edgeZoomThreshold + 0.1);
     expect(refresh).toHaveBeenCalledTimes(2);
   });
+});
+
+it("draws nearby selected labels on separate lines beyond the label zoom threshold", () => {
+  const fillText = vi.fn();
+  const context = {
+    canvas: { clientWidth: 250, clientHeight: 150 },
+    measureText: () => ({
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: 30,
+      actualBoundingBoxAscent: 9,
+      actualBoundingBoxDescent: 3,
+    }),
+    strokeText: vi.fn(),
+    fillText,
+  } as unknown as CanvasRenderingContext2D;
+  const first = { ...NODE_BASE, x: 30, y: 50, label: "First", key: "A1", keepLabel: true };
+  const second = { ...first, label: "Second", key: "A2" };
+  drawNodeLabels(context, [
+    { ...NODE_BASE, label: "Unselected" },
+    first,
+    first,
+    second,
+  ], { labelFont: "Arial", labelSize: 14, labelWeight: "normal" }, "#202020", false);
+
+  expect(fillText.mock.calls.map(([label]) => label)).toEqual(["First", "Second"]);
+  expect(fillText.mock.calls[0]?.[2]).not.toBe(fillText.mock.calls[1]?.[2]);
 });
 
 describe("mountReactiveGraph", () => {

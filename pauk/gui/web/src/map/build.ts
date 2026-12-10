@@ -7,6 +7,7 @@ import { grantIndex, groupIdOf, groupsById, nodeLabel } from "../core/data";
 import { localize, type Lang } from "../core/i18n";
 import { themeById } from "../core/themes";
 import { isRegionMode, type AppState, type Selection, type Store, type TabId } from "../core/state";
+import type { LabelNode } from "./labels";
 
 type GraphNode = AuthorNode | RepoNode | PubNode;
 type Filters = AppState["filters"];
@@ -281,15 +282,16 @@ function applyGraphStyling(
     );
   }
 
-  renderer.setSetting("nodeReducer", (nodeKey, data): Partial<NodeDisplayData> => {
+  renderer.setSetting("nodeReducer", (nodeKey, data) => {
     if (parseDeptNodeKey(nodeKey) !== null || outsideSelection(nodeKey)) {
       return { ...data, hidden: true, label: "", forceLabel: false, highlighted: false };
     }
-    const res: Partial<NodeDisplayData> = { ...data };
+    const res: Partial<NodeDisplayData> & Pick<LabelNode, "keepLabel"> = { ...data };
     const selection = store.get().selection;
     const isSelected = selection?.kind === "node" && selection.key === nodeKey;
     const edgeEndpoints = selectionEdgeEndpoints();
     const isSelectedEdgeEndpoint = edgeEndpoints !== null && edgeEndpoints.includes(nodeKey);
+    const keepLabel = isSelected || roots.has(nodeKey) || isSelectedEdgeEndpoint;
 
     if (isSelected) {
       res.highlighted = true;
@@ -314,26 +316,29 @@ function applyGraphStyling(
       selection?.kind === "dept" ||
       selection?.kind === "grant";
 
-    if (!isSelected && anyFocusActive) {
+    if (!keepLabel && anyFocusActive) {
       if (
         isNeighborOfSelection ||
         isHoveredNode ||
         isNeighborOfHover ||
-        isSelectedEdgeEndpoint ||
         isNeighborOfEdgeSelection ||
         inSelectedDept(nodeKey) ||
         inSelectedGrant(nodeKey)
       ) {
         // No forced labels for hover neighbours: too noisy while moving the mouse.
-        if (isNeighborOfSelection || isSelectedEdgeEndpoint || inSelectedGrant(nodeKey))
-          res.forceLabel = true;
+        if (isNeighborOfSelection || inSelectedGrant(nodeKey)) res.forceLabel = true;
       } else {
         res.color = themeById(store.get().theme).map.dimNode;
         res.label = "";
       }
     }
 
-    if (selKey !== null && !isSelected && !isNeighborOfSelection && !isHoveredNode) res.label = "";
+    if (keepLabel) {
+      res.forceLabel = true;
+      res.keepLabel = true;
+    } else if (selKey !== null && !isNeighborOfSelection && !isHoveredNode) {
+      res.label = "";
+    }
     res.size =
       (res.size ?? data.size) *
       ((store.get().filters.nodeSize ?? FILTER_CONFIG.nodeSize.default) / MAP_CONFIG.node.radius);
@@ -346,25 +351,24 @@ function applyGraphStyling(
       return { ...data, hidden: true };
     }
 
-    if (cameraRatio > store.get().filters.edgeZoomThreshold) return { ...data, hidden: true };
-
     const selection = store.get().selection;
     const isSelectedEdge =
       selection?.kind === "edge" &&
       ((s === selection.s && t === selection.t) || (s === selection.t && t === selection.s));
 
-    if (isSelectedEdge) {
+    const selKey = selectionFocusKey();
+    const touchesSelection = roots.has(s) || roots.has(t) || s === selKey || t === selKey;
+    const beyondThreshold = cameraRatio > store.get().filters.edgeZoomThreshold;
+    if (isSelectedEdge || (beyondThreshold && touchesSelection)) {
       return {
         ...data,
         color: themeById(store.get().theme).map.edgeSelected,
         size: MAP_CONFIG.edge.widthSelected,
       };
     }
+    if (beyondThreshold) return { ...data, hidden: true };
 
-    const selKey = selectionFocusKey();
     const edgeEndpoints = selectionEdgeEndpoints();
-    const touchesSelection =
-      roots.has(s) || roots.has(t) || (selKey !== null && (s === selKey || t === selKey));
     const touchesEdgeSelectionEndpoint =
       edgeEndpoints !== null && (edgeEndpoints.includes(s) || edgeEndpoints.includes(t));
     const touchesHover = hoveredNode !== null && (s === hoveredNode || t === hoveredNode);
@@ -441,13 +445,19 @@ export interface KeptBranches {
   connectedOnly: boolean;
 }
 
+export interface SandboxBranch {
+  keys: string[];
+  roots: string[];
+  focus?: string;
+}
+
 export function mountReactiveGraph(
   renderer: Sigma,
   store: Store<AppState>,
   data: GraphData,
   pubDetails: PubDetailsByKey,
   proximitySize: (key: string) => number | undefined = () => undefined,
-  openSandbox?: (source: HTMLElement, keys: Iterable<string>, focus?: string) => void,
+  openSandbox?: (source: HTMLElement, branch: SandboxBranch) => void,
   kept?: KeptBranches,
 ): () => void {
   const graph = renderer.getGraph();
@@ -528,7 +538,7 @@ export function mountReactiveGraph(
       if (!neighborhood.size) return;
       const { selection } = store.get();
       const focus = selection?.kind === "node" ? selection.key : roots.values().next().value;
-      openSandbox?.(sandboxButton, neighborhood, focus);
+      openSandbox?.(sandboxButton, { keys: [...neighborhood], roots: [...roots], focus });
     };
   }
   syncExpansion(true);
