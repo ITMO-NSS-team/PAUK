@@ -61,7 +61,21 @@ describe("mountFilters", () => {
     }
   }
 
-  it("labels the sidebar section (\"Фильтры\"/\"Filters\") for the current language", () => {
+  it("synchronizes programmatic filters without replacing focused controls", () => {
+    withContainer(() => {
+      const store = new Store<AppState>(initialState());
+      const unmount = mountFilters(store);
+      const checkbox = checkboxByLabel("Показывать внешних авторов");
+      checkbox?.focus();
+      store.set({ filters: { ...store.get().filters, showExternalAuthors: true } });
+      expect(checkbox?.checked).toBe(true);
+      expect(document.activeElement).toBe(checkbox);
+      expect(checkboxByLabel("Показывать внешних авторов")).toBe(checkbox);
+      unmount();
+    });
+  });
+
+  it('labels the sidebar section ("Фильтры"/"Filters") for the current language', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ lang: "ru" }));
       mountFilters(store);
@@ -72,16 +86,20 @@ describe("mountFilters", () => {
     });
   });
 
-  it("on tab 1: edge zoom (shared), coauthorship threshold, then two shared region controls", () => {
+  it("on tab 1: shared display controls and the coauthorship threshold", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
       expect(container.hidden).toBe(false);
       const inputs = container.querySelectorAll("input[type='range']");
-      expect(inputs).toHaveLength(4);
-      expect((inputs[0] as HTMLInputElement).value).toBe("0.2"); // edge zoom comes first
-      expect((inputs[1] as HTMLInputElement).value).toBe("1");
+      expect(inputs).toHaveLength(5);
+      expect(
+        container.querySelector<HTMLInputElement>('input[data-filter="edgeZoomThreshold"]')?.value,
+      ).toBe("0.2");
+      expect(
+        container.querySelector<HTMLInputElement>('input[data-filter="minCoauth"]')?.value,
+      ).toBe("1");
     });
   });
 
@@ -90,18 +108,18 @@ describe("mountFilters", () => {
       const store = new Store<AppState>(initialState({ tab: 3 }));
       mountFilters(store);
 
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(5);
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(6);
     });
   });
 
-  it("on tab 2 (repositories) only the shared controls: edge zoom and regions, the panel is not hidden", () => {
+  it("on tab 2 (repositories) only the shared display controls, the panel is not hidden", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ tab: 2 }));
       mountFilters(store);
 
       expect(container.hidden).toBe(false);
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(3);
-      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(1); // only the regions toggle
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(4);
+      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(1);
     });
   });
 
@@ -110,20 +128,20 @@ describe("mountFilters", () => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
-      // [0] is the shared edge zoom slider.
-      const input = container.querySelectorAll("input[type='range']")[1] as HTMLInputElement;
+      const input = container.querySelector('input[data-filter="minCoauth"]') as HTMLInputElement;
       input.value = "7";
       input.dispatchEvent(new Event("input"));
 
-      // The value label updates at once, without waiting for the debounce.
-      expect(container.querySelectorAll(".filter-row__value")[1]?.textContent).toBe("7");
-      expect(store.get().filters.minCoauth).toBe(1); // not applied yet
+      expect(input.closest(".filter-row")?.querySelector(".filter-row__value")?.textContent).toBe(
+        "7",
+      );
+      expect(store.get().filters.minCoauth).toBe(1);
 
       vi.advanceTimersByTime(FILTER_CONFIG.debounceMs - 1);
-      expect(store.get().filters.minCoauth).toBe(1); // still not applied
+      expect(store.get().filters.minCoauth).toBe(1);
 
       vi.advanceTimersByTime(1);
-      expect(store.get().filters.minCoauth).toBe(7); // applied after debounceMs
+      expect(store.get().filters.minCoauth).toBe(7);
     });
   });
 
@@ -132,7 +150,7 @@ describe("mountFilters", () => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
-      const input = container.querySelectorAll("input[type='range']")[1] as HTMLInputElement;
+      const input = container.querySelector('input[data-filter="minCoauth"]') as HTMLInputElement;
       const move = (value: number): void => {
         input.value = String(value);
         input.dispatchEvent(new Event("input"));
@@ -153,23 +171,22 @@ describe("mountFilters", () => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
-      const input = container.querySelectorAll("input[type='range']")[1] as HTMLInputElement;
-      // Each input restarts the timer; only the value the user stopped on is applied.
+      const input = container.querySelector('input[data-filter="minCoauth"]') as HTMLInputElement;
       for (const value of [2, 3, 4, 5, 6, 7]) {
         input.value = String(value);
         input.dispatchEvent(new Event("input"));
         vi.advanceTimersByTime(FILTER_CONFIG.debounceMs - 1);
       }
-      expect(store.get().filters.minCoauth).toBe(1); // no intermediate tick applied
+      expect(store.get().filters.minCoauth).toBe(1);
 
       vi.advanceTimersByTime(1);
-      expect(store.get().filters.minCoauth).toBe(7); // only the last value applied
+      expect(store.get().filters.minCoauth).toBe(7);
     });
   });
 
   it("moving the shared edge zoom slider writes edgeZoomThreshold regardless of the tab", () => {
     withContainer(() => {
-      const store = new Store<AppState>(initialState({ tab: 2 })); // a tab without its own filters
+      const store = new Store<AppState>(initialState({ tab: 2 }));
       mountFilters(store);
 
       const input = container.querySelector("input[type='range']") as HTMLInputElement;
@@ -181,6 +198,22 @@ describe("mountFilters", () => {
     });
   });
 
+  it("discards pending slider input when its tab is replaced", () => {
+    withContainer(() => {
+      const store = new Store<AppState>(initialState());
+      mountFilters(store);
+      const input = container.querySelector<HTMLInputElement>('[data-filter="edgeZoomThreshold"]');
+      if (!input) throw new Error("edge slider missing");
+      input.value = "0.1";
+      input.dispatchEvent(new Event("input"));
+
+      store.set({ tab: 2 });
+      store.set({ tab: 1 });
+      vi.advanceTimersByTime(FILTER_CONFIG.debounceMs);
+      expect(store.get().filters.edgeZoomThreshold).toBe(0.2);
+    });
+  });
+
   it("switching tabs rebuilds the tab-specific controls, but the shared edge zoom stays", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
@@ -189,12 +222,11 @@ describe("mountFilters", () => {
       store.set({ tab: 2 });
 
       expect(container.hidden).toBe(false);
-      // Shared by all tabs: edge zoom, region zoom, region min nodes.
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(3);
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(4);
     });
   });
 
-  it("tabs 1 and 3 have the \"Показывать без департамента\" checkbox, tab 2 does not", () => {
+  it('tabs 1 and 3 have the "Показывать без департамента" checkbox, tab 2 does not', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
@@ -208,20 +240,21 @@ describe("mountFilters", () => {
     });
   });
 
-  it("unchecking the \"Показывать без департамента\" checkbox writes false to the matching filters field", () => {
+  it('unchecking the "Показывать без департамента" checkbox writes false to the matching filters field', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
       const checkbox = checkboxByLabel("Показывать без департамента");
-      if (!checkbox) throw new Error("the \"Показывать без департамента\" checkbox must be on the authors tab");
+      if (!checkbox)
+        throw new Error('the "Показывать без департамента" checkbox must be on the authors tab');
       checkbox.checked = false;
       checkbox.dispatchEvent(new Event("change"));
 
       expect(store.get().filters.showNoDeptAuthors).toBe(false);
     });
   });
-  it("the \"Показывать внешних авторов\" checkbox on the authors tab is off by default and enables the filter", () => {
+  it('the "Показывать внешних авторов" checkbox on the authors tab is off by default and enables the filter', () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
@@ -236,7 +269,7 @@ describe("mountFilters", () => {
     });
   });
 
-  it("the \"Регионы департаментов\" checkbox is on every tab and toggles only the current one", () => {
+  it('the "Регионы департаментов" checkbox is on every tab and toggles only the current one', () => {
     withContainer(() => {
       const store = new Store<AppState>(
         initialState({
@@ -258,15 +291,22 @@ describe("mountFilters", () => {
     });
   });
 
-  it("region sliders write regionZoomThreshold and regionMinNodes, the edge zoom range does not overlap the region range", () => {
+  it("region sliders write regionZoomThreshold and regionMinNodes, edge and label zoom ranges do not overlap the region range", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState());
       mountFilters(store);
 
       const ranges = [...container.querySelectorAll<HTMLInputElement>("input[type='range']")];
-      const [edgeZoom] = ranges;
-      const [regionZoom, minNodes] = ranges.slice(-2); // region rows come last
-      expect(Number(edgeZoom?.max)).toBeLessThanOrEqual(Number(regionZoom?.min));
+      const edgeZoom = ranges.find((input) => input.dataset.filter === "edgeZoomThreshold");
+      const [regionZoom, minNodes] = ranges.slice(-2);
+      const labelZoom = ranges.find((input) => input.dataset.filter === "labelZoomThreshold");
+      expect([edgeZoom?.min, labelZoom?.min]).toEqual(["0.01", "0.01"]);
+      expect([edgeZoom?.max, labelZoom?.max, regionZoom?.min]).toEqual(["0.25", "0.25", "0.25"]);
+      expect([
+        FILTER_CONFIG.edgeZoom.default,
+        FILTER_CONFIG.labelZoom.default,
+        FILTER_CONFIG.regionZoom.default,
+      ]).toEqual([0.25, 0.25, 0.25]);
 
       if (!regionZoom || !minNodes) throw new Error("the region sliders must be in the filters");
       regionZoom.value = "0.4";
@@ -282,8 +322,9 @@ describe("mountFilters", () => {
 });
 
 describe("mountHiddenAuthorReveal", () => {
-  // A1, A2: ITMO co-authors of P1; A3: alone on P2, no repos (isolated); E1: external.
   const data = {
+    pubs: [],
+    departments: [],
     authors: [
       { key: "A1", is_itmo: true, pubs_count: 1 },
       { key: "A2", is_itmo: true, pubs_count: 1 },
@@ -306,6 +347,21 @@ describe("mountHiddenAuthorReveal", () => {
         showIsolatedAuthors: false,
       },
     });
+
+  it("reveals a publication hidden by year and department filters", () => {
+    const store = new Store<AppState>(hiddenByDefault());
+    store.set({ filters: { ...store.get().filters, yearMax: 2020, showNoDeptPubs: false } });
+    const sample = {
+      ...data,
+      departments: [{ id: 0, color: "#8a8f98" }],
+      pubs: [{ key: "P1", kind: "pub", year: 2026, dept: 0 }],
+    } as unknown as GraphData;
+    const unmount = mountHiddenAuthorReveal(store, sample);
+    store.set({ tab: 3, selection: { kind: "node", key: "P1" } });
+    expect(store.get().filters.yearMax).toBe(2026);
+    expect(store.get().filters.showNoDeptPubs).toBe(true);
+    unmount();
+  });
 
   it("selecting a hidden external author enables the external filter, otherwise the selection would go nowhere", () => {
     const store = new Store<AppState>(hiddenByDefault());
@@ -330,6 +386,8 @@ describe("mountHiddenAuthorReveal", () => {
 
   it("selecting an external coauthor of an author without links enables only the external filter, which gives the author a link", () => {
     const soloWithExternal = {
+      pubs: [],
+      departments: [],
       authors: [
         { key: "A1", is_itmo: true, pubs_count: 1 },
         { key: "E1", is_itmo: false, pubs_count: 1 },
