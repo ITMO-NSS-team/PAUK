@@ -498,6 +498,31 @@ def _needs_write(current: dict, fields: dict[str, Any]) -> bool:
     return any(current.get(name) != value for name, value in fields.items())
 
 
+def _is_pdf_append(override: dict) -> bool:
+    return (override.get("kind") == "node" and override.get("label") == "Publication"
+            and override.get("op") in (SET, CREATE)
+            and bool((override.get("append_fields") or {}).get("pdf_urls")))
+
+
+def _is_implements_deletion(override: dict) -> bool:
+    return (override.get("kind"), override.get("op"), override.get("src_label"), override.get("rel_type"),
+            override.get("tgt_label")) == ("rel", DELETE, "Repository", "IMPLEMENTS", "Publication")
+
+
+def active_pdf_decisions(db: Database, publication_ids: set[str]) -> list[dict]:
+    """Return active PDF additions for the recorded ids of one publication."""
+    return list(db[COLLECTION].find({
+        "active": True, "kind": "node", "label": "Publication", "op": {"$in": [SET, CREATE]},
+        "target_id": {"$in": sorted(publication_ids)}, "append_fields.pdf_urls.0": {"$exists": True},
+    }))
+
+
+def pdf_source_urls(override: dict) -> list[str]:
+    """Return independently recorded source URLs for a PDF decision."""
+    urls = (override.get("source_value") or {}).get("pdf_urls", (override.get("auto_value") or {}).get("pdf_urls"))
+    return [url for url in urls if isinstance(url, str)] if isinstance(urls, list) else []
+
+
 def apply_overrides(
     client, db: Database, *, published_pdf_urls: dict[str, list[str]] | None = None,
     publications_with_replaced_pdf_urls: set[str] | None = None,
@@ -521,17 +546,26 @@ def apply_overrides(
         place, and how many targets no longer exist.
     """
     applied = unchanged = missing = 0
-    for override in active_overrides(db):
+    overrides = active_overrides(db)
+    implements_deletions = any(map(_is_implements_deletion, overrides))
+    aliases = client.fetch_merged_id_map("Publication") if implements_deletions or any(map(_is_pdf_append, overrides)) else {}
+    repository_aliases = client.fetch_merged_id_map("Repository") if implements_deletions else {}
+    for override in overrides:
         if override.get("op") == LINK:
             # A claim, not an instruction: only a prune reads these.
             unchanged += 1
             continue
         if override.get("kind") == "rel":
             # The loader skips these; an edge made by anything else goes here.
+            src_id, tgt_id = override["src_id"], override["target_id"]
             try:
                 removed = delete_relationship(
                     client, override["src_label"], override["rel_type"], override["tgt_label"],
-                    override["src_id"], override["target_id"])
+                    src_id, tgt_id)
+                if _is_implements_deletion(override):
+                    survivor = (repository_aliases.get(src_id, src_id), aliases.get(tgt_id, tgt_id))
+                    if survivor != (src_id, tgt_id):
+                        removed += delete_relationship(client, "Repository", "IMPLEMENTS", "Publication", *survivor)
             except MutationError as error:
                 logger.warning("override %s skipped: %s", override["_id"], error)
                 missing += 1
@@ -539,7 +573,8 @@ def apply_overrides(
             applied += bool(removed)
             unchanged += not removed
             continue
-        label, target_id = override["label"], override["target_id"]
+        label, recorded_id = override["label"], override["target_id"]
+        target_id = aliases.get(recorded_id, recorded_id) if _is_pdf_append(override) else recorded_id
         try:
             current = read_node(client, label, target_id)
         except MutationError:
@@ -562,6 +597,10 @@ def apply_overrides(
             # A hand-made record carries the same kind of row as a hand edit.
             fields = override.get("fields") or {}
             append_fields = override.get("append_fields") or {}
+            if target_id != recorded_id:
+                # Only reviewed PDF additions follow a folded publication.
+                fields = {}
+                append_fields = {"pdf_urls": append_fields["pdf_urls"]}
             desired = dict(fields)
             source_updates: dict[str, Any] = {}
             if (label == "Publication" and published_pdf_urls is not None
@@ -572,11 +611,7 @@ def apply_overrides(
                     confirmed = set(urls)
                     if target_id not in publications_with_replaced_pdf_urls:
                         # An alias fold adds to the survivor without replacing its source URLs.
-                        previous = (override.get("source_value") or {}).get(
-                            "pdf_urls", (override.get("auto_value") or {}).get("pdf_urls"),
-                        )
-                        if isinstance(previous, list):
-                            confirmed.update(previous)
+                        confirmed.update(pdf_source_urls(override))
                     current_urls = current.get("pdf_urls")
                     urls = [url for url in current_urls if url in confirmed] if isinstance(current_urls, list) else []
                 source_updates["pdf_urls"] = urls

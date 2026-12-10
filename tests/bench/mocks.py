@@ -346,6 +346,9 @@ class RecordingNeo4jClient:
                 matched += 1
         return matched
 
+    def fetch_mention_occurrences_batch(self, label, pairs):
+        return {pair: dict(self.edges.get(("Publication", "MENTIONS_LINK", label, *pair), {})) for pair in pairs}
+
     def sync_mentions_links_batch(self, publications) -> int:
         removed = 0
         for publication_id, repository_keys, candidate_ids in publications:

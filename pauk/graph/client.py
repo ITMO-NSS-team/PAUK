@@ -218,8 +218,8 @@ def _union_values(current: list, extra: list) -> list:
 _MENTION_DEFAULTS = {"pdf_id": "", "page_number": 0, "context": "", "context_source": "", "reference_label": ""}
 _MENTION_PROJECTION = ", ".join("." + key for key in _MENTION_DEFAULTS)
 _MOVE_MENTIONS_END = f"""
-    WITH new, old_edges, [keep{{{_MENTION_PROJECTION}}}] +
-         [old IN old_edges | old{{{_MENTION_PROJECTION}}}] AS sources
+    WITH new, old_edges, [keep{{{_MENTION_PROJECTION}, .manual_evidence}}] +
+         [old IN old_edges | old{{{_MENTION_PROJECTION}, .manual_evidence}}] AS sources
     FOREACH (old IN old_edges | DELETE old)
     WITH new, [s IN sources WHERE any(k IN keys(s) WHERE s[k] IS NOT NULL)] AS sources
     WHERE size(sources) > 1
@@ -254,7 +254,19 @@ def _merge_mention_occurrences(sources: list[dict]) -> dict[str, list]:
 
 def _finish_edge_move(tx: ManagedTransaction, result: Result) -> None:
     """Write merged arrays for colliding mentions while the move still holds its write locks."""
-    patches = [{"edge_id": row["edge_id"], "properties": _merge_mention_occurrences(row["sources"])} for row in result]
+    patches = []
+    for row in result:
+        sources = row["sources"]
+        properties = _merge_mention_occurrences(sources)
+        manual_evidence = _union_values(
+            [],
+            [item for source in sources for item in (source.get("manual_evidence") or [])
+             if isinstance(item, str)],
+        )
+        if manual_evidence:
+            properties["manual_evidence"] = manual_evidence
+        if properties:
+            patches.append({"edge_id": row["edge_id"], "properties": properties})
     if patches:
         tx.run("""
             UNWIND $patches AS patch
@@ -1288,6 +1300,21 @@ class Neo4jClient:
         )
         with self.driver.session() as session:
             return session.execute_write(lambda tx: tx.run(query, batch=batch).single()["removed"])
+
+    def fetch_mention_occurrences_batch(
+        self, label: str, pairs: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], dict]:
+        """Read the aligned occurrence arrays for the same endpoints a mention upsert will match."""
+        target_key = {"Repository": "url", "LinkCandidate": "id"}[label]
+        query = cast(LiteralString, f"""
+            UNWIND $pairs AS pair
+            MATCH (:Publication {{id: pair[0]}})-[r:MENTIONS_LINK]->(:{label} {{{target_key}: pair[1]}})
+            RETURN pair, r{{{_MENTION_PROJECTION}}} AS occurrences
+        """)
+        with self.driver.session() as session:
+            return session.execute_read(lambda tx: {
+                tuple(row["pair"]): row["occurrences"] for row in tx.run(query, pairs=pairs)
+            })
 
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
         """Remove occurrences from withdrawn PDFs and delete unsupported, unclaimed mentions."""

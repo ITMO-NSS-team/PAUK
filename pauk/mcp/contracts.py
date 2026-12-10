@@ -230,11 +230,13 @@ class Repository(RepositoryLink):
 
 
 class Evidence(Contract):
-    """One stored extraction occurrence, not an independent source."""
+    """One extracted occurrence or separately approved manual citation."""
 
-    unit: Literal["extraction_occurrence"] = "extraction_occurrence"
+    unit: Literal["extraction_occurrence", "manual_approved_citation"] = "extraction_occurrence"
     verdict: Literal["accepted", "rejected", "unknown"]
     classification_status: Text
+    origin: Literal["extracted", "manual_review"] = "extracted"
+    review_status: Literal["approved"] | None = None
     context: Text
     pages: Annotated[list[Annotated[int, Field(strict=True, ge=0)]], Field(max_length=20)]
     source_kind: Literal["abstract", "pdf_text", "pdf_annotation", "reference", "citation", "deposit_title"] | None
@@ -272,11 +274,13 @@ class Explanation(Contract):
     source_system: Literal["PAUK"] = "PAUK"
     retrieval_mode: Literal["cached_prepared_graph"] = "cached_prepared_graph"
     evidence_note: Literal[
-        "Entries are extraction occurrences for this publication-repository pair, not independent sources. "
+        "Evidence origin distinguishes extracted occurrences from manually approved citations. "
+        "Extracted entries for this publication-repository pair are not independent sources. "
         "Document count and unique file/version identity are unknown; cached PDF IDs are logical references, "
         "not hashes, versions or URLs."
     ] = (
-        "Entries are extraction occurrences for this publication-repository pair, not independent sources. "
+        "Evidence origin distinguishes extracted occurrences from manually approved citations. "
+        "Extracted entries for this publication-repository pair are not independent sources. "
         "Document count and unique file/version identity are unknown; cached PDF IDs are logical references, "
         "not hashes, versions or URLs."
     )

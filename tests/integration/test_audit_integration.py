@@ -268,6 +268,90 @@ class PromoteLinkCandidatesIntegrationTest(Neo4jIntegrationTestCase):
 
 
 class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
+    def _publish_groups(self, db, *groups):
+        from unittest.mock import patch
+
+        from pauk.graph import load
+        from pauk.settings import Settings
+
+        graph, _ = self._audited()
+        with patch.object(load, "audited_client", return_value=graph), patch.object(graph, "close"):
+            for group in groups:
+                load.load_jsonl_group(Settings(), db, group)
+
+    def test_group_withdrawal_preserves_folded_sibling_on_empty_and_partial_republish(self):
+        import mongomock
+
+        from pauk.storage import PreparedStore
+
+        db = mongomock.MongoClient().pauk
+        shared = "https://github.com/org/shared"
+        local_only = "https://github.com/org/withdrawn"
+        outside = "https://github.com/org/outside"
+        complete = {"code_links": {"status": "completed"}}
+        for key, pdf, second in (("W1", "withdrawn", local_only), ("W2", "retained", outside)):
+            store = PreparedStore(db, key)
+            store.write_rows("publications", [{"id": key, "_processing": complete}])
+            store.write_rows("repositories", [{"id": "repo", "url": shared}])
+            occurrence = {"pdf_id": pdf, "context": key, "page_number": 7, "source": "reference", "reference_label": "9"}
+            store.write_rows("repo_links", [{"publication_id": key, "links": [
+                {"url": url, "occurrences": [occurrence]} for url in (shared, second)
+            ]}])
+        self._publish_groups(db, "W1", "W2")
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        self.assertCountEqual(self._mentions()["W1", "repo"]["pdf_id"], ["withdrawn", "retained"])
+        current = PreparedStore(db, "W1")
+        local = {"url": shared, "occurrences": [{"pdf_id": "extra", "context": "new", "page_number": 3}]}
+        for links in ([], [local]):
+            status = "completed" if links else "completed_empty"
+            current.write_rows("publications", [{"id": "W1", "_processing": {"code_links": {"status": status}}}])
+            current.write_rows("repo_links", [{"publication_id": "W1", "links": links, "revoked_pdf_ids": ["withdrawn"]}])
+            self._publish_groups(db, "W1", "W1")
+            mentions = self._mentions()
+            self.assertEqual(set(mentions), {("W1", "repo"), ("W1", outside)})
+            edge = mentions["W1", "repo"]
+            fields = ("pdf_id", "context", "page_number", "context_source", "reference_label")
+            expected = [("retained", "W2", 7, "reference", "9")]
+            if links:
+                expected.append(("extra", "new", 3, "", ""))
+            self.assertCountEqual(zip(*(edge[key] for key in fields), strict=True), expected)
+
+    def test_replaying_old_group_after_undo_preserves_native_quotes_and_honours_renewal(self):
+        import mongomock
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.storage import PreparedStore
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        current, old = PreparedStore(db, "current"), PreparedStore(db, "old")
+        url = "https://publisher.org/review.pdf"
+        reviewed = {"pdf_id": approved_pdf_id(url), "context": "from review", "page_number": 1}
+        native = {"pdf_id": "W2", "context": "native", "page_number": 8}
+        shared, extra = "https://github.com/org/shared", "https://github.com/org/extra"
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+        for store, key in ((current, "W1"), (old, "W2")):
+            store.write_rows("publications", [{"id": key, "_processing": {"code_links": {"status": "completed"}}}])
+            store.write_rows("repo_links", [{"publication_id": key, "links": [
+                {"url": extra, "occurrences": [reviewed]},
+                {"url": shared, "occurrences": [reviewed, native] if key == "W2" else [reviewed]},
+            ]}])
+        self._publish_groups(db, "current", "old")
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        deactivate_override(db, "Publication", "W1")
+        current.write_rows("publications", [{"id": "W1", "_processing": {"code_links": {"status": "completed_empty"}}}])
+        current.write_rows("repo_links", [{"publication_id": "W1", "links": [], "revoked_pdf_ids": [reviewed["pdf_id"]]}])
+        for group in ("current", "old", "old"):
+            self._publish_groups(db, group)
+            mentions = self._mentions()
+            self.assertEqual(set(mentions), {("W1", shared)})
+            self.assertEqual(mentions["W1", shared]["pdf_id"], ["W2"])
+            self.assertEqual(mentions["W1", shared]["context"], ["native"])
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+        self._publish_groups(db, "old", "old")
+        self.assertEqual(self._mentions()["W1", extra]["pdf_id"], [reviewed["pdf_id"]])
+        self.assertCountEqual(self._mentions()["W1", shared]["pdf_id"], ["W2", reviewed["pdf_id"]])
+
     @staticmethod
     def _mentions():
         with _raw_client.driver.session() as session:

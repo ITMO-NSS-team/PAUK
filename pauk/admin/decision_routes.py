@@ -29,6 +29,7 @@ from pauk.graph.overrides import (
     DELETE,
     LINK,
     SET,
+    active_pdf_decisions,
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
@@ -71,6 +72,7 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
     snapshot: dict = {}
     back: dict = {}
     appended: dict = {}
+    publication_aliases: dict[str, str] = {}
     try:
         if kind == "rel":
             if op == LINK:
@@ -93,6 +95,11 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
             elif op == SET:
                 back = decisions.source_of_truth(db, label, node_id)
                 appended = decisions.manual_appends(db, label, node_id)
+                if label == "Publication" and "pdf_urls" in appended:
+                    publication_aliases = graph.fetch_merged_id_map("Publication")
+                    if node_id in publication_aliases:
+                        back = {}
+                        appended = {"pdf_urls": appended["pdf_urls"]}
             # Only the decision the page showed: it may be another one by now.
             dropped = deactivate_override(db, label, node_id, only_op=op or None)
     except KeyError:
@@ -104,11 +111,19 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
     restored = ""
     try:
         if op == SET and kind == "node":
+            target_id = publication_aliases.get(node_id, node_id)
             restore_fields = dict(back)
+            if label == "Publication" and "pdf_urls" in appended:
+                identities = {target_id, *(old for old, survivor in publication_aliases.items() if survivor == target_id)}
+                retained = {url for decision in active_pdf_decisions(db, identities)
+                            for url in decision["append_fields"]["pdf_urls"] if isinstance(url, str)}
+                removed = [url for url in appended.pop("pdf_urls") if url not in retained]
+                if removed:
+                    appended["pdf_urls"] = removed
             if appended:
                 remaining_keys = [name for name in appended if name not in restore_fields]
                 if remaining_keys:
-                    current = read_node(graph, label, node_id)
+                    current = read_node(graph, label, target_id)
                     for name in remaining_keys:
                         existing_list = current.get(name)
                         if isinstance(existing_list, list):
@@ -118,7 +133,7 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
                             ]
             # The same for a field: nothing else would put it back.
             if restore_fields:
-                update_node(graph, label, node_id, restore_fields)
+                update_node(graph, label, target_id, restore_fields)
                 restored = "field"
         elif op == DELETE and kind == "rel":
             create_relationship(graph, *triple, src_id, tgt_id, snapshot)

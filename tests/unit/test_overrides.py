@@ -542,6 +542,17 @@ class RelationshipOverrideTest(unittest.TestCase):
         self.assertNotIn(("Person", "AUTHORED", "Publication", "A1", "W1"),
                          self.graph.relationships)
 
+    def test_reapply_removes_existing_implements_between_survivors(self) -> None:
+        self.graph.add("Publication", "W2", merged_ids=["W1"])
+        self.graph.add("Repository", "R2", merged_ids=["R1"])
+        self.graph.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("R2", "W2", {})])
+        record_relationship_override(self.db, "Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "R2", "W2"), self.graph.relationships)
+
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_unchanged"], 1)
+
     def test_a_row_the_registry_no_longer_knows_does_not_break_a_publish(self):
         # apply_overrides runs inside publish; a relationship type dropped
         # in a refactor, or a hand-edited document, must not take a whole

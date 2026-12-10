@@ -53,9 +53,11 @@ from pauk.graph.overrides import (
     DELETE,
     LINK,
     SET,
+    active_pdf_decisions,
     deactivate_override,
     override_generation,
     override_id,
+    pdf_source_urls,
     record_override,
     record_relationship_override,
     relationship_override_id,
@@ -585,63 +587,55 @@ def _apply_mentions(
     if ambiguous:
         raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
     quote_text = claimed.get("quote")
-    edge_props = (
-        {
-            "context": [quote_text],
-            "page_number": [0],
-            "pdf_id": [""],
-            "context_source": [""],
-            "classification_status": "classified",
-        }
-        if quote_text
-        else {}
-    )
+    manual_quote = quote_text if isinstance(quote_text, str) else ""
     if repo_id is not None and repo_props is not None:
         repo_url = repo_props.get("url")
         if not isinstance(repo_url, str) or not repo_url:
             raise ValueError("У найденного репозитория не заполнено поле url для связи MENTIONS_LINK.")
-        existed = _edge_exists(
+        edge = _edge_exists(
             graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url
-        ) is not None
-        if not existed:
+        )
+        previous_manual = edge.get("manual_evidence") if edge else None
+        manual_values = list(previous_manual) if isinstance(previous_manual, list) else []
+        value = manual_quote or ("" if not manual_values else None)
+        if value is not None and value not in manual_values:
+            manual_values.append(value)
+        try:
+            create_relationship(
+                graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
+                {"manual_evidence": manual_values},
+            )
+        except DriverError as error:
             try:
+                probed = _edge_exists(graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url)
+            except (MutationError, Neo4jError, DriverError):
+                raise _UncertainGraphState(
+                    "Связь с Neo4j оборвалась при добавлении MENTIONS_LINK; "
+                    "проверьте и восстановите предложение после восстановления графа."
+                ) from error
+            if probed is None or probed.get("manual_evidence") != manual_values:
+                raise
+        def _undo_repository_mention() -> None:
+            if edge is None:
+                delete_relationship(graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url)
+            else:
                 create_relationship(
-                    graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url, edge_props
+                    graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
+                    {"manual_evidence": previous_manual if isinstance(previous_manual, list) else []},
                 )
-            except DriverError as error:
-                try:
-                    probed = _edge_exists(
-                        graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url
-                    )
-                except (MutationError, Neo4jError, DriverError):
-                    raise _UncertainGraphState(
-                        "Связь с Neo4j оборвалась при добавлении MENTIONS_LINK; "
-                        "проверьте и восстановите предложение после восстановления графа."
-                    ) from error
-                if probed is None:
-                    raise
-            _record(
-                undo=lambda: delete_relationship(
-                    graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url
-                ),
-                write=lambda: record_relationship_override(
-                    db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
-                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-                ),
-            )
-        else:
-            _record(
-                undo=lambda: None,
-                write=lambda: record_relationship_override(
-                    db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
-                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-                ),
-            )
+
+        _record(
+            undo=_undo_repository_mention,
+            write=lambda: record_relationship_override(
+                db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
+                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
+            ),
+        )
         return {
             "action": "mentions_repository",
             "publication_id": pub_id,
             "repository_id": repo_id,
-            "created_edge": not existed,
+            "created_edge": edge is None,
         }
 
     normalized_url = normalize_repo_url_query(claimed.get("repository_url"))
@@ -693,70 +687,73 @@ def _apply_mentions(
         return True
 
     try:
-        existed = _edge_exists(
+        edge = _edge_exists(
             graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url
-        ) is not None
+        )
     except (MutationError, Neo4jError, DriverError):
         if not _cleanup_candidate():
             raise _UncertainGraphState(
                 "Не удалось откатить LinkCandidate после сбоя проверки связи MENTIONS_LINK."
             ) from None
         raise
-    if not existed:
+    previous_manual = edge.get("manual_evidence") if edge else None
+    manual_values = list(previous_manual) if isinstance(previous_manual, list) else []
+    value = manual_quote or ("" if not manual_values else None)
+    if value is not None and value not in manual_values:
+        manual_values.append(value)
+    try:
+        create_relationship(
+            graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
+            {"manual_evidence": manual_values},
+        )
+    except (MutationError, Neo4jError):
+        if not _cleanup_candidate():
+            raise _UncertainGraphState(
+                "Не удалось откатить LinkCandidate после сбоя создания связи MENTIONS_LINK."
+            ) from None
+        raise
+    except DriverError as error:
         try:
-            create_relationship(
-                graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url, edge_props
+            probed = _edge_exists(
+                graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url
             )
-        except (MutationError, Neo4jError):
+        except (MutationError, Neo4jError, DriverError):
+            raise _UncertainGraphState(
+                "Связь с Neo4j оборвалась при добавлении MENTIONS_LINK для кандидата; "
+                "проверьте и восстановите предложение после восстановления графа."
+            ) from error
+        if probed is None or probed.get("manual_evidence") != manual_values:
             if not _cleanup_candidate():
                 raise _UncertainGraphState(
-                    "Не удалось откатить LinkCandidate после сбоя создания связи MENTIONS_LINK."
-                ) from None
-            raise
-        except DriverError as error:
-            try:
-                probed = _edge_exists(
-                    graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url
-                )
-            except (MutationError, Neo4jError, DriverError):
-                raise _UncertainGraphState(
-                    "Связь с Neo4j оборвалась при добавлении MENTIONS_LINK для кандидата; "
-                    "проверьте и восстановите предложение после восстановления графа."
+                    "Связь MENTIONS_LINK не создалась, но откат LinkCandidate не завершился; "
+                    "проверьте и восстановите предложение."
                 ) from error
-            if probed is None:
-                if not _cleanup_candidate():
-                    raise _UncertainGraphState(
-                        "Связь MENTIONS_LINK не создалась, но откат LinkCandidate не завершился; "
-                        "проверьте и восстановите предложение."
-                    ) from error
-                raise
+            raise
 
-        def _undo_mentions_candidate() -> None:
+    def _undo_mentions_candidate() -> None:
+        if edge is None:
             delete_relationship(graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url)
-            if not _cleanup_candidate():
-                raise MutationError("не удалось завершить откат LinkCandidate")
+        else:
+            create_relationship(
+                graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
+                {"manual_evidence": previous_manual if isinstance(previous_manual, list) else []},
+            )
+        if not _cleanup_candidate():
+            raise MutationError("не удалось завершить откат LinkCandidate")
 
-        _record(
-            undo=_undo_mentions_candidate,
-            write=lambda: record_relationship_override(
-                db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
-                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-            ),
-        )
-    else:
-        _record(
-            undo=lambda: None,
-            write=lambda: record_relationship_override(
-                db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
-                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-            ),
-        )
+    _record(
+        undo=_undo_mentions_candidate,
+        write=lambda: record_relationship_override(
+            db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url,
+            op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
+        ),
+    )
     return {
         "action": "mentions_candidate",
         "publication_id": pub_id,
         "candidate_id": normalized_url,
         "created_candidate": created_candidate,
-        "created_edge": not existed,
+        "created_edge": edge is None,
     }
 
 
@@ -775,6 +772,7 @@ def _apply_full_text(
         raise ValueError("Некорректный URL полного текста.")
     previous = pub_props.get("pdf_urls")
     existing = [item for item in previous if isinstance(item, str)] if isinstance(previous, list) else []
+    baseline = _pdf_approval_baseline(db, pub_id, pub_props, existing)
     generation = override_generation(db, "Publication", pub_id)
     if evidence_url in existing:
         _record(
@@ -786,7 +784,7 @@ def _apply_full_text(
                 SET,
                 actor=actor,
                 note=note,
-                auto_value={"pdf_urls": list(existing)},
+                auto_value={"pdf_urls": baseline},
                 graph_updated_at=pub_props.get("updated_at"),
                 expected_generation=generation,
                 append_fields={"pdf_urls": [evidence_url]},
@@ -831,7 +829,7 @@ def _apply_full_text(
             SET,
             actor=actor,
             note=note,
-            auto_value={"pdf_urls": list(existing)},
+            auto_value={"pdf_urls": baseline},
             graph_updated_at=updated.get("updated_at"),
             expected_generation=generation,
             append_fields={"pdf_urls": [evidence_url]},
@@ -839,6 +837,16 @@ def _apply_full_text(
         ),
     )
     return {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url}
+
+
+def _pdf_approval_baseline(db, pub_id: str, props: dict[str, Any], existing: list[str]) -> list[str]:
+    aliases = props.get("merged_ids") or []
+    if not aliases or not existing:
+        return existing
+    decisions = active_pdf_decisions(db, {pub_id, *aliases})
+    appended = {url for row in decisions for url in row["append_fields"]["pdf_urls"] if isinstance(url, str)}
+    confirmed = {url for row in decisions for url in pdf_source_urls(row)}
+    return [url for url in existing if url not in appended or url in confirmed]
 
 
 def _has_suggestion_provenance(override_doc: dict[str, Any] | None, suggestion_id: str) -> bool:
@@ -1038,19 +1046,18 @@ def _inspect_applied_state(
             return "not_applied", None
         existing = pub_props.get("pdf_urls")
         pdf_list = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
-        node_ov = db[OVERRIDES].find_one(
-            {"_id": override_id("Publication", pub_id), "active": True, "op": {"$ne": DELETE}}
-        )
-        appended = ((node_ov or {}).get("append_fields") or {}).get("pdf_urls") or []
-        has_ov = bool(node_ov and isinstance(appended, list) and evidence_url in appended)
-        if evidence_url in pdf_list and has_ov and _has_suggestion_provenance(node_ov, sid):
+        overrides = active_pdf_decisions(db, {pub_id, *(pub_props.get("merged_ids") or ())})
+        matching = [row for row in overrides if evidence_url in row["append_fields"]["pdf_urls"]]
+        if evidence_url in pdf_list and any(_has_suggestion_provenance(row, sid) for row in matching):
             return (
                 "applied",
                 {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url},
             )
-        if _belongs_to_another_suggestion(node_ov, sid) and has_ov and evidence_url in pdf_list:
+        owned = any(_has_suggestion_provenance(row, sid) for row in overrides)
+        if (not owned and evidence_url in pdf_list and matching
+                and all(_belongs_to_another_suggestion(row, sid) for row in matching)):
             return "not_applied", None
-        if not _has_suggestion_provenance(node_ov, sid) and evidence_url not in pdf_list and not has_ov:
+        if not owned and evidence_url not in pdf_list and not matching:
             return "not_applied", None
         return (
             "partial",

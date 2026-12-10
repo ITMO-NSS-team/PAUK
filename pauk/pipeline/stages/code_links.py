@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
 import unicodedata
@@ -11,15 +10,20 @@ from typing import NamedTuple, cast
 from urllib.parse import urlencode, urlparse
 
 import pymupdf as fitz
+from neo4j.exceptions import DriverError, Neo4jError
 from pymongo.database import Database
 
+from pauk.aliases import MergeAliasConflict
+from pauk.graph.client import Neo4jClient
 from pauk.graph.overrides import COLLECTION, appended_field_values
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
+from pauk.settings import Settings
 from pauk.sources.base import HttpClient
 from pauk.sources.public_pdf import download_public_pdf
 from pauk.storage import PdfStore, link_suggestions
+from pauk.urls import approved_pdf_id as _approved_pdf_id
 from pauk.urls import normalize_repo_url, safe_evidence_url
 
 from .base import EnrichmentStage
@@ -585,8 +589,34 @@ def _archived_repository_url(publication: Publication) -> str | None:
     return f"https://github.com/{match.group(1)}/{match.group(2)}"
 
 
-def _approved_pdf_id(url: str) -> str:
-    return "approved-" + hashlib.sha256(url.encode()).hexdigest()
+def _published_aliases(config: Settings) -> dict[str, set[str]] | None:
+    """Find each publication's graph identities, or signal an unavailable lookup."""
+    if not config.neo4j_password:
+        return {}
+    try:
+        client = Neo4jClient(config.neo4j_uri, config.neo4j_user, config.neo4j_password,
+                            connection_timeout=2, retry_time=0)
+        try:
+            aliases = client.fetch_merged_id_map("Publication")
+        finally:
+            client.close()
+    except (DriverError, Neo4jError, MergeAliasConflict, ValueError) as error:
+        logger.warning("code_links: cannot resolve publication aliases in Neo4j (%s)", type(error).__name__)
+        return None
+    by_id: dict[str, set[str]] = defaultdict(set)
+    for alias, survivor in aliases.items():
+        by_id[survivor].update((alias, survivor))
+    return {node_id: ids for ids in by_id.values() for node_id in ids}
+
+
+def _previous_approved_pdfs(
+    state: ProcessingState | None, previous: RepoLink | None, active: dict[str, str],
+) -> dict[str, str]:
+    """Keep verified active inputs when a graph outage hides the original alias."""
+    known = set((state.request_key or "").split(",")) if state else set()
+    if previous:
+        known.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
+    return {source_id: active[source_id] for source_id in known & active.keys()}
 
 
 def _pdf_decision_history(mongo_db: Database | None) -> tuple[dict[str, datetime | None], dict[str, set[str]]]:
@@ -684,18 +714,24 @@ class CodeLinksStage(EnrichmentStage):
             else {}
         )
         history, source_ids = _pdf_decision_history(mongo_db)
+        published = _published_aliases(self.config) if publications and (approved_pdfs or history) else {}
+        active = {_approved_pdf_id(url): url for urls in approved_pdfs.values() for url in urls
+                  if isinstance(url, str)} if published is None else {}
         self.legacy_pdf_ids: set[str] = set()
         candidates = []
         for publication in publications:
             if not self.selected("publications", publication.id):
                 continue
             state = publication.processing.get(self.name)
-            aliases = [publication.id, *publication.merged_ids, *(v.openalex_id for v in publication.versions)]
+            aliases = sorted({publication.id, *publication.merged_ids, *(v.openalex_id for v in publication.versions),
+                              *((published or {}).get(publication.id) or ())})
             extra = {
                 _approved_pdf_id(url): url for alias in aliases for url in approved_pdfs.get(alias, ())
                 if isinstance(url, str)
             }
             previous = links_by_publication.get(publication.id)
+            if active:
+                extra.update(_previous_approved_pdfs(state, previous, active))
             legacy = self._unattributed_ids(publication, previous, aliases, history)
             self.legacy_pdf_ids.update(legacy)
             request_key = ",".join(sorted([*extra, *("excluded-" + key for key in legacy)])) or None

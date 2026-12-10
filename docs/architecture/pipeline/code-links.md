@@ -208,6 +208,12 @@ publication's previous relevance verdict. The prepared `RepoLink.revoked_pdf_ids
 retains the withdrawn IDs across retries until the source becomes active again.
 On retry, older rows recover those IDs from approved full-text decisions and
 retained PDF overrides, including decisions for a merged publication ID.
+When Neo4j is configured, the stage also checks the published alias map for
+folds recorded only in the graph. If that lookup fails, it keeps previously
+seen PDF inputs whose reviews are still active and uses the prepared aliases
+for other decisions. Publishing reapplies approved URLs to the survivor.
+The decisions keep their original IDs for history and undo, which takes
+effect on the current survivor.
 Publishing applies those withdrawals even if another PDF timed out. A mention
 survives when another source supports it or an editor claimed the relationship.
 For older primary caches without

@@ -212,20 +212,21 @@ results are combined; an incomplete alias blocks cleanup of the folded
 publication. Manual claims (`graph_overrides.op=link`) are preserved; cleanup
 does not delete nodes. Deletions are audited.
 
-A PDF withdrawal is more specific. On publish, `RepoLink.revoked_pdf_ids`
-identifies occurrences to remove from the surviving publication's mention
-edges even if another PDF timed out. An edge survives when another source
-still supports it or an editor has claimed it.
+On publish, `RepoLink.revoked_pdf_ids` identifies occurrences to remove
+from the surviving publication's mention edges even if another PDF timed
+out. If an older group's snapshot still supplies an occurrence from that
+approved PDF, the loader checks the sibling withdrawal and the active
+editorial decision before creating the edge. Evidence from other PDFs and
+manual claims continues to support the edge.
 
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
-confirmed repositories. Stale edges are removed only for publications whose
-`link_relevance` ended as `completed` or `completed_empty`. A `failed` status
-removes nothing: a transient model error must not destroy the last confirmed
-state of the graph. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
-are protected from cleanup, including after publication or repository ids
-are folded. A claim neither recreates an absent edge nor expands the cleanup
-scope.
+confirmed repositories. Removing stale edges requires a complete
+`link_relevance` result for every version represented by the surviving
+publication. An incomplete result preserves the last confirmed graph
+state. Manual `IMPLEMENTS` claims protect existing edges during automatic
+cleanup. Manual deletions apply to both the recorded edge and the
+surviving edge after publication or repository IDs are folded.
 
 ## `client.py`: talking to Neo4j
 

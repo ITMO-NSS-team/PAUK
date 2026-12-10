@@ -209,13 +209,20 @@ class AdminSuggestionsTest(unittest.TestCase):
             rationale="Paper cites baseline repo in section 4.",
             quote="We compare against github.com/org/existing",
         )["suggestion_id"]
+        edge_key = ("Publication", "MENTIONS_LINK", "Repository", "W2", "https://github.com/org/existing")
+        self.graph.relationships[edge_key] = {
+            "context": ["Automatically extracted comparison."],
+            "page_number": [4],
+            "pdf_id": ["W2.pdf"],
+            "context_source": ["pdf_text"],
+            "classification_status": "classified",
+        }
         r1 = self.client.post(f"/suggestions/{s_repo}/approve", data={"csrf": csrf})
         self.assertEqual(r1.status_code, 303)
         self.assertIn("done=approved", r1.headers["location"])
-        edge_key = ("Publication", "MENTIONS_LINK", "Repository", "W2", "https://github.com/org/existing")
         self.assertIn(edge_key, self.graph.relationships)
-        self.assertEqual(self.graph.relationships[edge_key]["context"], ["We compare against github.com/org/existing"])
-        self.assertEqual(self.graph.relationships[edge_key]["page_number"], [0])
+        self.assertEqual(self.graph.relationships[edge_key]["context"], ["Automatically extracted comparison."])
+        self.assertEqual(self.graph.relationships[edge_key]["manual_evidence"], ["We compare against github.com/org/existing"])
 
         s_cand = link_suggestions.submit(
             self.db,
@@ -242,16 +249,31 @@ class AdminSuggestionsTest(unittest.TestCase):
             url="https://github.com/other/preexisting",
             host="github.com",
         )
+        preexisting_candidate_edge = (
+            "Publication", "MENTIONS_LINK", "LinkCandidate", "W1", "https://github.com/other/preexisting"
+        )
+        self.graph.relationships[preexisting_candidate_edge] = {
+            "context": ["Existing extraction citation."],
+            "page_number": [2],
+            "pdf_id": ["W1.pdf"],
+            "context_source": ["pdf_text"],
+        }
         s_pre = link_suggestions.submit(
             self.db,
             publication_id="W1",
             proposed_relation=link_suggestions.MENTIONS,
             repository_url="https://github.com/other/preexisting",
             rationale="Existing LinkCandidate protection test.",
+            quote="Manually reviewed candidate evidence.",
         )["suggestion_id"]
         r3 = self.client.post(f"/suggestions/{s_pre}/approve", data={"csrf": csrf})
         self.assertEqual(r3.status_code, 303)
         self.assertIn("done=approved", r3.headers["location"])
+        self.assertEqual(self.graph.relationships[preexisting_candidate_edge]["context"], ["Existing extraction citation."])
+        self.assertEqual(
+            self.graph.relationships[preexisting_candidate_edge]["manual_evidence"],
+            ["Manually reviewed candidate evidence."],
+        )
         self.assertIsNotNone(
             self.db[OVERRIDES].find_one(
                 {"_id": "node:LinkCandidate:https://github.com/other/preexisting", "op": CREATE, "active": True}
@@ -1023,6 +1045,25 @@ class AdminSuggestionsTest(unittest.TestCase):
         recovered = self.client.post(f"/suggestions/{second}/recover", data={"csrf": csrf})
         self.assertIn("done=recovered_pending", recovered.headers["location"])
         self.assertEqual(link_suggestions.get(self.db, second)["status"], link_suggestions.PENDING)
+
+    def test_full_text_recovery_uses_the_original_decision_after_a_fold(self) -> None:
+        csrf = self.sign_in("roman")
+        url = "https://example.org/review.pdf"
+        suggestion_id = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=url, rationale="The approval was committed before the publication was folded.",
+        )["suggestion_id"]
+        with patch("pauk.admin.suggestion_routes.link_suggestions.complete_approval", side_effect=AutoReconnect("down")):
+            self.assertEqual(self.client.post(f"/suggestions/{suggestion_id}/approve", data={"csrf": csrf}).status_code, 503)
+        old = self.graph.nodes.pop(("Publication", "W1"))
+        self.graph.add("Publication", "W3", merged_ids=["W1"], pdf_urls=old["pdf_urls"])
+
+        recovered = self.client.post(f"/suggestions/{suggestion_id}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_approved", recovered.headers["location"])
+        decision = link_suggestions.get(self.db, suggestion_id)
+        self.assertEqual(decision["status"], link_suggestions.APPROVED)
+        self.assertEqual(decision["applied_effect"]["publication_id"], "W3")
+        self.assertEqual(decision["applied_effect"]["evidence_url"], url)
 
     def test_full_text_recovery_keeps_graph_only_new_url_ambiguous(self) -> None:
         from datetime import timedelta

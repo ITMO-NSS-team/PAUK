@@ -100,9 +100,17 @@ def _evidence(row: dict[str, Any], allowed: bool) -> Evidence:
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         confidence = None
     relevant = row.get("relevant")
+    origin = row.get("origin")
+    origin = origin if isinstance(origin, str) and origin in {"extracted", "manual_review"} else "extracted"
+    review_status = row.get("review_status")
+    review_status = review_status if review_status == "approved" else None
+    unit = "manual_approved_citation" if origin == "manual_review" and review_status == "approved" else "extraction_occurrence"
     return Evidence(
+        unit=unit,
         verdict="accepted" if relevant is True else "rejected" if relevant is False else "unknown",
         classification_status=text(status, limit=100),
+        origin=origin,
+        review_status=review_status,
         context=text(row.get("context"), allowed=allowed and aligned, present=bool(row.get("context_present"))),
         pages=pages,
         source_kind=source,

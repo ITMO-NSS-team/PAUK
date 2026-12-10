@@ -189,6 +189,56 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(second.evidence[0].source_url)
         self.assertIsNone(second.next_cursor)
 
+    async def test_manual_evidence_survives_repository_fold_and_explanation(self) -> None:
+        async with self.driver.session(database="neo4j") as session:
+            result = await session.run(
+                """
+                MATCH (p:Publication {id: 'p-paper'})-[r:MENTIONS_LINK]->(:Repository {id: 'r-code'})
+                SET r.manual_evidence = ['Editor approved canonical citation']
+                WITH p
+                MATCH (target:Repository {id: 'r-code'})
+                CREATE (duplicate:Publication {id: 'p-paper-duplicate', title: 'Duplicate paper'})
+                CREATE (duplicate)-[:MENTIONS_LINK {
+                    context: ['Duplicate extracted citation'], page_number: [7], pdf_id: ['duplicate.pdf'],
+                    context_source: ['pdf_text'], manual_evidence: ['Editor approved duplicate citation']
+                }]->(target)
+                """
+            )
+            await result.consume()
+        neo_client = Neo4jClient(self.uri, self.username, SYNTHETIC_PASSWORD)
+        try:
+            neo_client.upsert_relationships_batch(
+                "Publication",
+                "Repository",
+                "MENTIONS_LINK",
+                [
+                    (
+                        "p-paper",
+                        "https://github.com/pauk-test/code",
+                        {
+                            "context": ["Republished extracted citation"],
+                            "page_number": [8],
+                            "pdf_id": ["republished.pdf"],
+                            "context_source": ["pdf_text"],
+                        },
+                    )
+                ],
+                tgt_match_prop="url",
+            )
+            neo_client.merge_publication_nodes_batch([("p-paper-duplicate", "p-paper")])
+        finally:
+            neo_client.close()
+        result = await self.service.explain_link(
+            ExplainRequest(publication_id="p-paper", repository_id="r-code", page_size=10)
+        )
+        manual = {item.context.value for item in result.evidence if item.origin == "manual_review"}
+        extracted = {item.context.value for item in result.evidence if item.origin == "extracted"}
+        self.assertEqual(
+            manual,
+            {"Editor approved canonical citation", "Editor approved duplicate citation"},
+        )
+        self.assertEqual(extracted, {"Republished extracted citation", "Duplicate extracted citation"})
+
     async def test_rejected_unknown_scalar_and_misaligned_evidence(self) -> None:
         for identifier, verdict in (("r-dependency", "rejected"), ("r-unknown", "unknown")):
             result = await self.service.explain_link(
@@ -430,7 +480,10 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
             ExplainRequest(publication_id="p-paper", repository_id="r-url-only")
         )
         self.assertFalse(explained.implements)
-        self.assertEqual(explained.evidence[0].context.value, "Compared with nameless-repo on split A.")
+        manual = next(item for item in explained.evidence if item.origin == "manual_review")
+        self.assertEqual(manual.unit, "manual_approved_citation")
+        self.assertEqual(manual.review_status, "approved")
+        self.assertEqual(manual.context.value, "Compared with nameless-repo on split A.")
         pub_props = neo_client.fetch_node_properties("Publication", "p-e2e-submit")
         self.assertIsNotNone(pub_props)
         self.assertEqual(pub_props.get("pdf_urls"), ["https://arxiv.org/pdf/2501.12345.pdf"])

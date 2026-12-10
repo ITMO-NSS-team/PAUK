@@ -137,26 +137,52 @@ IMPLEMENTS = (
     "RETURN true AS implements LIMIT 1"
 )
 EVIDENCE = """
+CALL () {
 MATCH (p:Publication {id: $publication_id})-[m:MENTIONS_LINK]->(r:Repository {id: $repository_id})
 WITH m,
      CASE WHEN m.context IS :: LIST<STRING> THEN m.context ELSE [] END AS contexts,
      CASE WHEN m.page_number IS :: LIST<INTEGER> THEN m.page_number ELSE [] END AS pages,
      CASE WHEN m.pdf_id IS :: LIST<STRING> THEN m.pdf_id ELSE [] END AS pdfs,
      CASE WHEN m.context_source IS :: LIST<STRING> THEN m.context_source ELSE [] END AS sources
-WITH m, contexts, pages, sources, size(contexts) AS count,
+WITH m, contexts, pages, pdfs, sources, size(contexts) AS count,
      size(contexts) > 0 AND size(contexts) = size(pages) AND size(contexts) = size(pdfs) AS aligned
-UNWIND CASE WHEN aligned THEN range(0, count - 1) ELSE [0] END AS occurrence
+UNWIND CASE
+         WHEN aligned THEN range(0, count - 1)
+         WHEN count + size(pages) + size(pdfs) + size(sources) > 0
+           OR m.context IS NOT NULL OR m.page_number IS NOT NULL OR m.pdf_id IS NOT NULL
+           OR m.context_source IS NOT NULL
+           OR m.classification_status IS NOT NULL OR m.is_relevant IS NOT NULL
+           OR m.llm_confidence IS NOT NULL OR m.llm_reason IS NOT NULL THEN [0]
+         ELSE []
+       END AS occurrence
 RETURN elementId(m) AS edge, occurrence, aligned,
        CASE WHEN $text AND aligned THEN substring(contexts[occurrence], 0, 1001) ELSE null END AS context,
        aligned AND coalesce(contexts[occurrence], '') <> '' AS context_present,
        CASE WHEN aligned THEN pages[occurrence] ELSE null END AS page,
        CASE WHEN aligned AND size(sources) = count THEN sources[occurrence] ELSE null END AS source,
+       'extracted' AS origin, null AS review_status,
        m.is_relevant AS relevant, m.llm_confidence AS confidence,
        CASE WHEN $text THEN substring(m.llm_reason, 0, 501) ELSE null END AS reason,
        m.llm_reason IS NOT NULL AS reason_present,
        CASE WHEN m.classification_status IN ['pending', 'classified', 'failed']
             THEN m.classification_status ELSE null END AS classification_status
-ORDER BY edge, occurrence SKIP $offset LIMIT $limit
+
+UNION ALL
+
+MATCH (:Publication {id: $publication_id})-[m:MENTIONS_LINK]->(:Repository {id: $repository_id})
+WITH m, CASE WHEN m.manual_evidence IS :: LIST<STRING> THEN m.manual_evidence ELSE [] END AS manual
+UNWIND CASE WHEN size(manual) > 0 THEN range(0, size(manual) - 1) ELSE [] END AS occurrence
+RETURN elementId(m) AS edge, occurrence, true AS aligned,
+       CASE WHEN $text THEN substring(manual[occurrence], 0, 1001) ELSE null END AS context,
+       coalesce(manual[occurrence], '') <> '' AS context_present,
+       null AS page, null AS source,
+       'manual_review' AS origin, 'approved' AS review_status,
+       null AS relevant, null AS confidence,
+       null AS reason, false AS reason_present, null AS classification_status
+}
+RETURN edge, occurrence, aligned, context, context_present, page, source, origin, review_status,
+       relevant, confidence, reason, reason_present, classification_status
+ORDER BY edge, occurrence, origin SKIP $offset LIMIT $limit
 """
 
 

@@ -403,6 +403,49 @@ class ExtractPdfTest(unittest.TestCase):
 
 
 class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
+    def test_graph_only_alias_supplies_approved_pdf_and_later_withdrawal(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+        from neo4j.exceptions import ServiceUnavailable
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage, _approved_pdf_id
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore, RawStore
+
+        db = mongomock.MongoClient().pauk
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(directory), pdf_crawler_url="", neo4j_password="test-only")
+        approved = "https://example.org/reviewed.pdf"
+        record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [approved]})
+        state = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)
+        prepared.write_models("publications", [
+            Publication(id="W3", title="Survivor", processing={"code_links": state}),
+        ])
+
+        with (patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
+              patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                    return_value=_make_pdf_bytes("Source: https://github.com/example/repo")) as download):
+            lookup = client.return_value.fetch_merged_id_map
+            lookup.return_value = {"W2": "W3"}
+            CodeLinksStage(prepared, raw, config=config).run()
+            download.assert_called_once()
+            [links] = prepared.read_models("repo_links", RepoLink)
+            self.assertEqual(links.links[0].occurrences[0].pdf_id, _approved_pdf_id(approved))
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 0)
+            lookup.side_effect = None
+            deactivate_override(db, "Publication", "W2")
+            CodeLinksStage(prepared, raw, config=config).run()
+
+        [links] = prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(links.links, [])
+        self.assertEqual(links.revoked_pdf_ids, [_approved_pdf_id(approved)])
+
     def test_failed_legacy_retry_recovers_withdrawals_from_receipt_and_inactive_override(self):
         import tempfile
         from pathlib import Path

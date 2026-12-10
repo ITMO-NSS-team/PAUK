@@ -128,6 +128,10 @@ class _WouldWrite:
 
         return self._retain_edges(("Repository", "IMPLEMENTS", "Publication"), keep)
 
+    def fetch_mention_occurrences_batch(self, label: str, pairs: list[tuple[str, str]]) -> dict:
+        """Preview compares endpoint pairs only."""
+        return {}
+
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
         """The preview records edges from current prepared occurrences, already filtered by the stage."""
         return 0

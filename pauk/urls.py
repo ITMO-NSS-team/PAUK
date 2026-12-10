@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import socket
 from collections.abc import Iterable
@@ -19,6 +20,11 @@ APPROVED_REPO_HOSTS = frozenset(
         "doi.org",
     }
 )
+
+
+def approved_pdf_id(url: str) -> str:
+    """Return the shared cache and occurrence identity for a reviewed PDF URL."""
+    return "approved-" + hashlib.sha256(url.encode()).hexdigest()
 
 
 def _split_approved_url(value: str) -> tuple[str, str] | None:

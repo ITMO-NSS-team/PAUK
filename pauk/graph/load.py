@@ -92,6 +92,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
                 client, rows_by_file, tombstoned_relationships(mongo_db),
                 tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
                 claimed_relationships=claimed_relationships(mongo_db),
+                prepared=prepared,
             )
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db, published_pdf_urls=published_pdf_urls,

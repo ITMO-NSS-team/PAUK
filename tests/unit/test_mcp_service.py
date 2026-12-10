@@ -303,6 +303,48 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             evidence = await self._explain({"aligned": True, "confidence": score})
             self.assertIsNone(evidence.confidence)
 
+    async def test_manual_approved_citation_has_distinct_origin_and_review_status(self) -> None:
+        evidence = await self._explain(
+            {
+                "aligned": True,
+                "context": "Verified by an editor.",
+                "context_present": True,
+                "origin": "manual_review",
+                "review_status": "approved",
+            }
+        )
+        self.assertEqual(evidence.unit, "manual_approved_citation")
+        self.assertEqual(evidence.origin, "manual_review")
+        self.assertEqual(evidence.review_status, "approved")
+        self.assertEqual(evidence.context.value, "Verified by an editor.")
+
+    async def test_explanation_pagination_roundtrips_between_extracted_and_manual_evidence(self) -> None:
+        rows = [
+            {"aligned": True, "origin": "extracted", "context": "From a PDF", "context_present": True},
+            {
+                "aligned": True,
+                "origin": "manual_review",
+                "review_status": "approved",
+                "context": "Editor approved this quote.",
+                "context_present": True,
+            },
+        ]
+        service = Service(
+            StubReader([[{"id": "p"}], [{"id": "r"}], [], rows, [{"id": "p"}], [{"id": "r"}], [], rows[1:]]),
+            b"key",
+        )
+        first = await service.explain_link(
+            ExplainRequest(publication_id="p", repository_id="r", page_size=1)
+        )
+        self.assertEqual(first.evidence[0].unit, "extraction_occurrence")
+        self.assertIsNotNone(first.next_cursor)
+        second = await service.explain_link(
+            ExplainRequest(publication_id="p", repository_id="r", page_size=1, cursor=first.next_cursor)
+        )
+        self.assertEqual(second.evidence[0].unit, "manual_approved_citation")
+        self.assertEqual(second.evidence[0].review_status, "approved")
+        self.assertIsNone(second.next_cursor)
+
     async def test_evidence_privacy_truncation_and_misalignment(self) -> None:
         row = {
             "aligned": True,

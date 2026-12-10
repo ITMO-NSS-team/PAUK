@@ -156,9 +156,14 @@ shift offsets.
 
 ## Evidence limits
 
-Each evidence entry has `unit="extraction_occurrence"`. The root
-`evidence_note` scopes these entries to this publication-repository pair;
-multiple occurrences/source kinds are not independent sources. Document count
+Extracted evidence has `unit="extraction_occurrence"` and `origin="extracted"`.
+A citation approved by an editor has `unit="manual_approved_citation"`,
+`origin="manual_review"`, and `review_status="approved"`. Its approval
+applies to the mention. It carries no extractor page, source kind or
+classifier score. Both use the same context disclosure policy.
+
+The root `evidence_note` scopes entries to one publication-repository pair.
+Multiple occurrences can come from the same source. Document count
 and unique file/version identity remain unknown. Stored `pdf_id` values are
 logical cached references (often a publication ID), not file hashes, versions
 or URLs; they are not exposed or used to invent grouping/source counts.
