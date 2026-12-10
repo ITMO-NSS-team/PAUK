@@ -51,32 +51,18 @@ def _initial(value: str) -> str:
     return f"{value[0].upper()}."
 
 
-def _mask_surname(surname: str) -> str:
-    """First two letters and an ellipsis ("Иванов" -> "Ив…"); one letter for a surname of three or fewer."""
-    letters = surname.strip()
-    return f"{letters[: 1 if len(letters) <= 3 else 2]}…"
-
-
-def author_label(
-    surname: str | None, first: str | None, second: str | None, *, public: bool = False
-) -> str:
+def author_label(surname: str | None, first: str | None, second: str | None) -> str:
     """One format for any author: surname first, then initials.
 
     Takes the three name parts of one language; a label per language is
-    assembled separately. `public=True` is the GitHub Pages form: the surname
-    is cut to its first letters and every given name and patronymic becomes an
-    initial ("Ив… И. И."), so no full name reaches the public files. There is no fallback to a raw combined string:
-    guessing surname/given-name/patronymic by word order is what the LLM step in
-    author_names.py replaced. An empty surname returns "", and the caller picks
+    assembled separately. An empty surname returns "", and the caller picks
     the fallback.
     """
     surname, first, second = surname or "", first or "", second or ""
     if not surname:
         return ""
     initials = [_initial(part) for part in (first.strip(" ."), second.strip(" .")) if part]
-    if public:
-        surname = _mask_surname(surname)
-    formatted = (" " if public else "").join(initials)
+    formatted = "".join(initials)
     return f"{surname} {formatted}" if formatted else surname
 
 
@@ -138,7 +124,7 @@ class AuthorNodeBuilder:
             `detail` into `authors-detail.json`. These are the private rows;
             `public.py::to_public` derives the published ones from them. The
             map label is the full "Surname I.O." form,
-            `author_label(..., public=False)`.
+            `author_label(...)`.
         """
         # set() because a data mismatch could count a publication twice.
         pubs_count = {per: len(set(self.authorship.author_pubs.get(per, []))) for per in self.assignment.static_depts}
@@ -155,14 +141,14 @@ class AuthorNodeBuilder:
             pid_ = row["id"]  # "id", not "key": the snapshot column name
             x, y = self.pos[pid_]
             # Full surname + initials, see build()'s docstring.
-            label_ru = author_label(row.get("surname_ru"), row.get("first_name_ru"), row.get("second_name_ru"), public=False) or row.get("name_ru") or ""
+            label_ru = author_label(row.get("surname_ru"), row.get("first_name_ru"), row.get("second_name_ru")) or row.get("name_ru") or ""
             # The *_en name parts are not populated by any pipeline stage, but
             # name_en (free-text transliteration) is. Falling back to it, not
             # to label_ru, keeps the EN interface from showing Russian names.
             # It is not run through author_label(): there is no reliable
             # surname/given-name split for free text.
             label_en = (
-                author_label(row.get("surname_en"), row.get("first_name_en"), row.get("second_name_en"), public=False)
+                author_label(row.get("surname_en"), row.get("first_name_en"), row.get("second_name_en"))
                 or row.get("name_en")
                 or label_ru
             )

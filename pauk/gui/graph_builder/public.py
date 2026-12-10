@@ -5,8 +5,7 @@ CSS is still in the JSON anyone can download. Every row is cut down to a
 whitelist, so a field added to the builder later stays private until someone
 adds it here on purpose.
 
-- Author names are masked to the first letters of the surname plus initials
-  ("Ив… И. И.", `author_label(..., public=True)`), in both languages.
+- Author labels use the full name available in each language.
 - Author keys are renumbered (`a0`, `a1`, ...). The real ones are OpenAlex ids,
   which lead to the full name in one lookup, or `manual_person_<surname>_<name>`,
   which spell it out. Sequential keys mean a shared public link to an author
@@ -19,8 +18,6 @@ adds it here on purpose.
 from __future__ import annotations
 
 import re
-
-from .nodes import author_label
 
 AUTHOR_FIELDS = ("key", "kind", "is_itmo", "dept", "label", "label_en", "pubs_count", "rank", "gx", "gy")
 REPO_FIELDS = ("key", "kind", "dept", "group", "label", "stars", "rank", "gx", "gy")
@@ -52,30 +49,19 @@ SCRAPED_AUTHOR_BLOCK = re.compile(r"orcid\.org/|More by ", re.IGNORECASE)
 AUTHOR_EDGE_ENDS = {"coauth_edges": ("s", "t"), "repo_author_edges": ("t",), "all_edges": ("s",)}
 
 
-def mask_free_text_name(text: str | None) -> str:
-    """The public form of a name known only as one string.
-
-    The snapshot writes these surname first ("Kochemazov Stepan Evgenievich"),
-    so the first word is masked as a surname and every later one, including
-    dotted initials like "M.D.", becomes an initial.
-    """
-    words = (text or "").replace(".", " ").split()
-    if not words:
-        return ""
-    return " ".join([author_label(words[0], None, None, public=True), *(f"{word[0].upper()}." for word in words[1:])])
+def _full_name(row: dict, lang: str) -> str:
+    """Prefer the structured name, with the original display name as a fallback."""
+    parts = [row.get(f"{part}_{lang}") for part in ("surname", "first_name", "second_name")]
+    if parts[0] and any(parts[1:]):
+        return " ".join(part.strip() for part in parts if part and part.strip())
+    return (row.get(f"name_{lang}") or parts[0] or "").strip()
 
 
 def public_author_labels(row: dict) -> tuple[str, str]:
     """`(label, label_en)` for the public map, from one snapshot person row."""
-    label_ru = author_label(
-        row.get("surname_ru"), row.get("first_name_ru"), row.get("second_name_ru"), public=True
-    ) or mask_free_text_name(row.get("name_ru"))
-    label_en = (
-        author_label(row.get("surname_en"), row.get("first_name_en"), row.get("second_name_en"), public=True)
-        or mask_free_text_name(row.get("name_en"))
-        or label_ru
-    )
-    return label_ru, label_en
+    label_ru = _full_name(row, "ru")
+    label_en = _full_name(row, "en")
+    return label_ru or label_en, label_en or label_ru
 
 
 def _pick(row: dict, fields: tuple[str, ...]) -> dict:
@@ -95,7 +81,7 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
     Args:
         summary: Contents of the private `graph-data.json`.
         detail: `{"authors": [...], "repos": [...], "pubs": [...]}`, the private detail files.
-        persons: Snapshot person rows, the source of the name parts for masking.
+        persons: Snapshot person rows, the source of the full author names.
 
     Returns:
         The same shape, safe to publish.

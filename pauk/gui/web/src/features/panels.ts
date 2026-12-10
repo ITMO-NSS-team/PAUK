@@ -828,7 +828,9 @@ export function mountPanel(
             { title: t("section.authorConnections", lang), rows: connections },
             { title: t("section.general", lang), rows },
             { title: t("section.private", lang), rows: privateRows },
-            { title: t("section.service", lang), rows: service },
+            ...(import.meta.env.MODE === "public"
+              ? []
+              : [{ title: t("section.service", lang), rows: service }]),
           ],
           true,
           subtitle,
@@ -915,7 +917,9 @@ export function mountPanel(
         kindLabel(node.kind, lang),
         [
           { title: t("section.general", lang), rows },
-          { title: t("section.service", lang), rows: [keyRow, kindRow] },
+          ...(import.meta.env.MODE === "public"
+            ? []
+            : [{ title: t("section.service", lang), rows: [keyRow, kindRow] }]),
         ],
         true,
         subtitle,

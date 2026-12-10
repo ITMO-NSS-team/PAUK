@@ -1,4 +1,4 @@
-"""The public variant of the site data: nothing personal or internal reaches it.
+"""The public variant of the site data exposes names and excludes private fields.
 
 Checks every file `write_site_data` puts into `public/` as published, by its
 words and its JSON keys, not the fields the site happens to show.
@@ -7,14 +7,13 @@ words and its JSON keys, not the fields the site happens to show.
 from __future__ import annotations
 
 import json
-import re
 import tempfile
 import unittest
 from pathlib import Path
 
 from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
 from pauk.gui.graph_builder.builder import write_site_data
-from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels
+from pauk.gui.graph_builder.public import public_abstract, public_author_labels
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 
 PERSONAL_FIELDS = {
@@ -23,14 +22,9 @@ PERSONAL_FIELDS = {
     "first_name_ru", "second_name_ru", "surname_ru", "first_name_en", "second_name_en", "surname_en",
 }
 SERVICE_FIELDS = {"created_at", "updated_at", "versions"}
-# Every surname, given name and patronymic in the fixture, in both alphabets.
-NAME_WORDS = {
-    "Иванов", "Ivanov", "Петров", "Petrov", "Кочемазов", "Kochemazov",
-    "Иван", "Ivan", "Пётр", "Петрович", "Petr", "Petrovich", "Stepan", "Evgenievich", "Степан", "Евгеньевич",
-}
 PERSONAL_VALUES = {
     "petrov@itmo.ru", "0000-0002-1825-0097", "petrov-gh", "scholar123", "к.ф.-м.н.",
-    "Institute of Secret Studies", "Petrov Petr Petrovich", "2026-08-14T10:23:45.123Z",
+    "Institute of Secret Studies", "P. P. Petrov", "2026-08-14T10:23:45.123Z",
 }
 
 
@@ -85,11 +79,6 @@ class PublicBuildTest(unittest.TestCase):
         cls.files = {name: json.loads(text) for name, text in cls.texts.items()}
         cls.graph = cls.files["graph-data.json"]
 
-    def test_no_part_of_a_name_appears_as_a_word_in_any_file(self):
-        for name, text in self.texts.items():
-            words = set(re.findall(r"\w+", text))
-            self.assertEqual(words & NAME_WORDS, set(), name)
-
     def test_no_personal_value_or_original_author_key_appears_in_any_file(self):
         original_keys = {'"A1"', '"A5000000002"', "manual_person_kochemazov_stepan"}
         for name, text in self.texts.items():
@@ -103,11 +92,15 @@ class PublicBuildTest(unittest.TestCase):
                 data = {k: v for k, v in data.items() if k not in ("departments", "repo_groups")}
             self.assertEqual(_keys(data) & (PERSONAL_FIELDS | SERVICE_FIELDS), set(), name)
 
-    def test_labels_are_surname_and_initials(self):
+    def test_labels_show_full_names(self):
         labels = {(a["label"], a["label_en"]) for a in self.graph["authors"]}
         self.assertEqual(
             labels,
-            {("Ив… И.", "Iv… I."), ("Пе… П. П.", "Pe… P. P."), ("Ко… С. Е.", "Ko… S. E.")},
+            {
+                ("Иванов Иван", "Ivanov Ivan"),
+                ("Петров Пётр Петрович", "Petrov Petr Petrovich"),
+                ("Кочемазов Степан Евгеньевич", "Kochemazov Stepan Evgenievich"),
+            },
         )
 
     def test_renumbered_keys_stay_consistent_across_edges_and_detail(self):
@@ -127,17 +120,10 @@ class PublicBuildTest(unittest.TestCase):
         self.assertEqual(self.files["repos-detail.json"][0]["url"], "https://x")
 
 
-class MaskingTest(unittest.TestCase):
-    def test_free_text_keeps_the_first_word_and_initials_the_rest(self):
-        self.assertEqual(mask_free_text_name("Иванов Иван Иванович"), "Ив… И. И.")
-        self.assertEqual(mask_free_text_name("Ivanov Ivan"), "Iv… I.")
-        self.assertEqual(mask_free_text_name("Gusarov D.A."), "Gu… D. A.")
-        self.assertEqual(mask_free_text_name("Иванов"), "Ив…")
-        self.assertEqual(mask_free_text_name(None), "")
-
-    def test_english_label_falls_back_to_the_masked_russian_one(self):
+class PublicTextTest(unittest.TestCase):
+    def test_english_label_falls_back_to_full_russian_name(self):
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович"}
-        self.assertEqual(public_author_labels(row), ("Ив… И. И.", "Ив… И. И."))
+        self.assertEqual(public_author_labels(row), ("Иванов Иван Иванович", "Иванов Иван Иванович"))
 
     def test_abstracts_lose_emails_and_scraped_author_blocks(self):
         self.assertEqual(public_abstract("Data. Contact: a.b@itmo.ru for details"), "Data. Contact:  for details")

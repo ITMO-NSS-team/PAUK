@@ -31,8 +31,9 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
 Both folders contain all four files. The private map uses surnames and initials
 when structured name fields are available. A single unparsed name is kept as
 provided. Full names and alternate spellings remain in the private author
-details for cards and global search. `public.py::to_public` masks labels and
-assigns sequential author keys. It remaps edges, whitelists fields and strips
+details for cards and global search. `public.py::to_public` uses full names in
+author labels and assigns sequential author keys. The public cards omit the
+Service section. The exporter remaps edges, whitelists fields and strips
 emails and scraped author blocks from abstracts. The source snapshot and
 private output remain intact. `npm run build:public` selects `data/gui/public`
 and emits `dist-public` with relative URLs; the default build uses private

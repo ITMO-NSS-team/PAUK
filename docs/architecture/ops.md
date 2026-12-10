@@ -187,7 +187,7 @@ a fresh public dataset instead; private JSON is never used as a fallback.
 No repository or release is modified during local checks.
 
 Public data is generated with `graph_builder/public.py::to_public`, preserving
-the main branch's public-site contract: masked names, remapped author IDs,
+the public-site contract: full author names, remapped author IDs,
 whitelisted fields and cleaned abstracts. The private variant is not used as
 a fallback. `npm run build:public` selects only the map entry, relative asset
 URLs and `data/gui/public`; it emits `dist-public`. The Pages workflow fetches

@@ -374,10 +374,14 @@ describe("mountPanel", () => {
     expect(panel.textContent).not.toContain("Создан");
   });
 
-  it("with public detail (key and pub_roles only) the author card keeps the masked label and has no private block", async () => {
-    const data = await loadSampleGraphData();
-    const a1 = data.authors.find((author) => author.key === "A1");
-    if (!a1) throw new Error("the fixture must contain author A1");
+  it("public cards show the author's full label and omit the service section for every node type", async () => {
+    const sample = await loadSampleGraphData();
+    const data = {
+      ...sample,
+      authors: sample.authors.map((author) =>
+        author.key === "A1" ? { ...author, label: "Иванов Иван Иванович" } : author,
+      ),
+    };
     const publicA1: AuthorDetail = {
       key: "A1",
       pub_roles: { P1: { position: 1, corresponding: true } },
@@ -387,13 +391,23 @@ describe("mountPanel", () => {
       selection: { kind: "node", key: "A1" },
     });
 
-    mountPanel(store, data, NO_PUB_DETAILS, indexDetailsByKey([publicA1]), NO_REPO_DETAILS);
+    vi.stubEnv("MODE", "public");
+    try {
+      mountPanel(store, data, NO_PUB_DETAILS, indexDetailsByKey([publicA1]), NO_REPO_DETAILS);
 
-    expect(panel.querySelector("h3")?.textContent).toBe(a1.label);
-    const titles = [...panel.querySelectorAll(".panel-section__title")].map((el) => el.textContent);
-    expect(titles).not.toContain("Приватное");
-    expect(panel.querySelector(".loading-indicator")).toBeNull();
-    expect(panel.textContent).toContain("автор для переписки");
+      expect(panel.querySelector("h3")?.textContent).toBe("Иванов Иван Иванович");
+      const titles = () =>
+        [...panel.querySelectorAll(".panel-section__title")].map((el) => el.textContent);
+      expect(titles()).toEqual(["Связи автора", "Общее"]);
+      expect(panel.querySelector(".loading-indicator")).toBeNull();
+      expect(panel.textContent).toContain("автор для переписки");
+      for (const key of ["P1", "R1"]) {
+        store.set({ selection: { kind: "node", key } });
+        expect(titles()).toEqual(["Общее"]);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("the authors overview drops the ORCID/GitHub/email shares when detail has no such fields (public build)", async () => {
