@@ -70,7 +70,7 @@ After `normalize`, you can inspect the paper and its authors in MongoDB.
 
 ## Run the full pipeline
 
-Start Neo4j alongside MongoDB and configure API access as described in the [full run guide](docs/full-run.md). The `author_names` stage also needs a staff directory at `data/static/russian_names.csv`. This file contains personal data and is kept out of the repository.
+Start Neo4j alongside MongoDB and configure API access as described in the [full run guide](docs/full-run.md).
 
 For example, take a week of ITMO publications from OpenAlex. `pauk run` collects, normalizes and enriches the records in MongoDB. Pass the same group name to `publish graph` to load them into Neo4j.
 
