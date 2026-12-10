@@ -2,6 +2,7 @@ import type {
   Affiliation,
   AuthorDetail,
   AuthorNode,
+  Department,
   GraphData,
   NodeKind,
   PubDetail,
@@ -135,6 +136,89 @@ function emailLink(email: string): PanelLink {
   return { kind: "link", href: `mailto:${email}`, text: email };
 }
 
+export interface NodeDetails {
+  authors: Map<string, AuthorDetail>;
+  publications: Map<string, PubDetail>;
+  repositories: Map<string, RepoDetail>;
+}
+
+function nodeSummary(
+  node: AuthorNode | PubNode | RepoNode,
+  dept: Department | undefined,
+  lang: AppState["lang"],
+  details: NodeDetails,
+) {
+  let title = nodeLabel(node, lang, details.publications);
+  let subtitle: string | null = null;
+  const rows: PanelRow[] = [
+    [
+      t("field.dept", lang),
+      dept ? localize(dept.name, dept.name_en, lang) : t("field.unknownDept", lang),
+    ],
+  ];
+  const publicationTopics: PanelRow[] = [];
+  if (node.kind === "author") {
+    rows.push([t("field.pubsCount", lang), String(node.pubs_count)]);
+    const detail = details.authors.get(node.key);
+    if (detail) {
+      const nameRu = detail.name_ru ?? "";
+      const nameEn = detail.name_en ?? "";
+      const full = localize(nameRu, nameEn, lang);
+      if (full) {
+        title = full;
+        const other = localize(nameEn, nameRu, lang);
+        if (other && other !== full) subtitle = other;
+      }
+      if (detail.openalex_id)
+        rows.push([t("field.openalexId", lang), [openalexIdLink(detail.openalex_id)]]);
+    }
+  } else if (node.kind === "repo") {
+    rows.push([t("field.stars", lang), String(node.stars)]);
+    const detail = details.repositories.get(node.key);
+    if (detail?.url) rows.push([t("field.github", lang), [codeLink(detail.url)]]);
+    if (detail?.description) rows.push([t("field.description", lang), detail.description]);
+    if (detail?.owner_type) rows.push([t("field.ownerType", lang), detail.owner_type]);
+    if (detail?.license) rows.push([t("field.license", lang), detail.license]);
+    if (detail?.has_readme) rows.push([t("field.hasReadme", lang), "✓"]);
+  } else {
+    rows.push([
+      t("field.year", lang),
+      node.year === null ? t("field.yearUnknown", lang) : String(node.year),
+    ]);
+    const detail = details.publications.get(node.key);
+    if (detail?.doi) rows.push([t("field.doi", lang), [doiLink(detail.doi)]]);
+    if (detail?.source_links?.length) {
+      rows.push([
+        t("field.sources", lang),
+        detail.source_links.map((source) => sourceUrlLink(source.source, source.url)),
+      ]);
+    } else if (detail?.openalex_url) {
+      rows.push([t("field.openalexUrl", lang), [openalexUrlLink(detail.openalex_url)]]);
+    }
+    if (detail?.type) publicationTopics.push([t("field.pubType", lang), detail.type]);
+    if (detail?.fields.length)
+      publicationTopics.push([t("field.pubFields", lang), detail.fields.join(", ")]);
+  }
+  return { title, subtitle, rows, publicationTopics };
+}
+
+export function renderNodeSummaryCard(
+  node: AuthorNode | PubNode | RepoNode,
+  dept: Department | undefined,
+  lang: AppState["lang"],
+  details: NodeDetails,
+): HTMLElement {
+  const { title, subtitle, rows, publicationTopics } = nodeSummary(node, dept, lang, details);
+  return buildCard({
+    title,
+    subtitle,
+    kind: kindLabel(node.kind, lang),
+    lang,
+    backLabel: null,
+    sections: [{ title: t("section.general", lang), rows: rows.concat(publicationTopics) }],
+  });
+}
+
 const AFFILIATION_SOURCE_LABELS: Record<string, string> = { openalex: "OpenAlex", orcid: "ORCID" };
 
 function affiliationItems(affiliations: Affiliation[]): (PanelLink | PanelText)[] {
@@ -186,34 +270,42 @@ export function mountPanel(
   resources?: Partial<Record<NodeKind, DetailResource>>,
 ): () => void {
   const container = requireElement("panel");
+  const details = { authors: authorDetails, publications: pubDetails, repositories: repoDetails };
+  const requests = new AbortController();
+  const { signal } = requests;
 
   // Written by `pauk reports build`, not by the site data build.
   const reportKeys = new Map<string, Set<string>>();
-  fetch(DATA_CONFIG.reportsIndexUrl)
+  fetch(DATA_CONFIG.reportsIndexUrl, { signal })
     .then((response) => (response.ok ? (response.json() as Promise<ReportsIndex>) : {}))
     .then((index: ReportsIndex) => {
+      if (signal.aborted) return;
       for (const [lang, keys] of Object.entries(index)) reportKeys.set(lang, new Set(keys));
       store.notify();
     })
-    .catch((error: unknown) => console.warn("reports/index.json:", error));
+    .catch((error: unknown) => {
+      if (!signal.aborted) console.warn("reports/index.json:", error);
+    });
 
   const videoKeys = new Set<string>();
-  fetch(DATA_CONFIG.videosIndexUrl, { cache: "no-cache" })
+  fetch(DATA_CONFIG.videosIndexUrl, { cache: "no-cache", signal })
     .then((response) => (response.ok ? response.json() : []))
     .then((index: unknown) => {
-      if (!Array.isArray(index)) return;
+      if (signal.aborted || !Array.isArray(index)) return;
       for (const key of index) {
         if (typeof key === "string") videoKeys.add(key);
       }
       if (videoKeys.size > 0) store.notify();
     })
-    .catch((error: unknown) => console.warn("videos/index.json:", error));
+    .catch((error: unknown) => {
+      if (!signal.aborted) console.warn("videos/index.json:", error);
+    });
 
   const implementationRates = new Map<
     string,
     { implemented: number; total: number; pct: number }
   >();
-  fetch(DATA_CONFIG.implementationRatesUrl)
+  fetch(DATA_CONFIG.implementationRatesUrl, { signal })
     .then((response) =>
       response.ok
         ? (response.json() as Promise<
@@ -222,11 +314,14 @@ export function mountPanel(
         : [],
     )
     .then((rows) => {
+      if (signal.aborted) return;
       for (const { pub, repo, ...rate } of rows)
         implementationRates.set(`${repo}\u0000${pub}`, rate);
       store.notify();
     })
-    .catch((error: unknown) => console.warn("implementation-rates.json:", error));
+    .catch((error: unknown) => {
+      if (!signal.aborted) console.warn("implementation-rates.json:", error);
+    });
 
   function withImplementationRate(
     refs: PanelEntityRef[],
@@ -627,37 +722,20 @@ export function mountPanel(
       const node = index.get(selection.key);
       if (!node) return hide();
 
-      const dept = deptById.get(node.dept);
-      let title = nodeLabel(node, lang, pubDetails);
-      let subtitle: string | null = null;
+      const { title, subtitle, rows, publicationTopics } = nodeSummary(
+        node,
+        deptById.get(node.dept),
+        lang,
+        details,
+      );
       const keyRow: PanelRow = [t("field.key", lang), node.key];
       const kindRow: PanelRow = [t("field.kind", lang), kindLabel(node.kind, lang)];
-      const deptRow: PanelRow = [
-        t("field.dept", lang),
-        dept ? localize(dept.name, dept.name_en, lang) : t("field.unknownDept", lang),
-      ];
-      const rows: PanelRow[] = [deptRow];
       if (node.kind === "author") {
-        const general: PanelRow[] = [
-          deptRow,
-          [t("field.pubsCount", lang), String(node.pubs_count)],
-        ];
         const privateRows: PanelRow[] = [];
         const service: PanelRow[] = [keyRow, kindRow];
 
         const authorDetail = authorDetails.get(node.key);
         if (authorDetail) {
-          const nameRu = authorDetail.name_ru ?? "";
-          const nameEn = authorDetail.name_en ?? "";
-          const fullName = localize(nameRu, nameEn, lang);
-          if (fullName) {
-            title = fullName;
-            const otherName = localize(nameEn, nameRu, lang);
-            if (otherName && otherName !== fullName) subtitle = otherName;
-          }
-          if (authorDetail.openalex_id)
-            general.push([t("field.openalexId", lang), [openalexIdLink(authorDetail.openalex_id)]]);
-
           if (authorDetail.degree) privateRows.push([t("field.degree", lang), authorDetail.degree]);
           if (authorDetail.github)
             privateRows.push([t("field.github", lang), [githubLink(authorDetail.github)]]);
@@ -748,7 +826,7 @@ export function mountPanel(
           kindLabel(node.kind, lang),
           [
             { title: t("section.authorConnections", lang), rows: connections },
-            { title: t("section.general", lang), rows: general },
+            { title: t("section.general", lang), rows },
             { title: t("section.private", lang), rows: privateRows },
             { title: t("section.service", lang), rows: service },
           ],
@@ -757,21 +835,10 @@ export function mountPanel(
         );
       }
       if (node.kind === "repo") {
-        rows.push([t("field.stars", lang), String(node.stars)]);
         const group = node.group === undefined ? undefined : repoGroupById.get(node.group);
-        if (group) rows.push([t(`group.kind.${group.kind}`, lang), deptRefsOf([group.id], lang)]);
-        if (repoDetails.has(node.key)) {
-          const repoDetail = repoDetails.get(node.key);
-          if (repoDetail?.url) rows.push([t("field.github", lang), [codeLink(repoDetail.url)]]);
-          if (repoDetail?.description)
-            rows.push([t("field.description", lang), repoDetail.description]);
-          if (repoDetail?.owner_type)
-            rows.push([t("field.ownerType", lang), repoDetail.owner_type]);
-          if (repoDetail?.license) rows.push([t("field.license", lang), repoDetail.license]);
-          if (repoDetail?.has_readme) rows.push([t("field.hasReadme", lang), "✓"]);
-        } else {
-          rows.push([t("field.loadingDetails", lang), LOADING]);
-        }
+        if (group)
+          rows.splice(2, 0, [t(`group.kind.${group.kind}`, lang), deptRefsOf([group.id], lang)]);
+        if (!repoDetails.has(node.key)) rows.push([t("field.loadingDetails", lang), LOADING]);
         const reportLinks = reportLinksOf(node.key, lang);
         if (reportLinks.length > 0) rows.push([t("field.report", lang), reportLinks]);
 
@@ -794,21 +861,8 @@ export function mountPanel(
           ]);
       }
       if (node.kind === "pub") {
-        rows.push([
-          t("field.year", lang),
-          node.year === null ? t("field.yearUnknown", lang) : String(node.year),
-        ]);
-
         const detail = pubDetails.get(node.key);
         if (!detail) rows.push([t("field.loadingDetails", lang), LOADING]);
-        if (detail?.doi) rows.push([t("field.doi", lang), [doiLink(detail.doi)]]);
-        if (detail?.source_links && detail.source_links.length > 0)
-          rows.push([
-            t("field.sources", lang),
-            detail.source_links.map((source) => sourceUrlLink(source.source, source.url)),
-          ]);
-        else if (detail?.openalex_url)
-          rows.push([t("field.openalexUrl", lang), [openalexUrlLink(detail.openalex_url)]]);
         if (videoKeys.has(node.key))
           rows.push([
             t("field.video", lang),
@@ -820,9 +874,7 @@ export function mountPanel(
               },
             ],
           ]);
-        if (detail?.type) rows.push([t("field.pubType", lang), detail.type]);
-        if (detail && detail.fields.length > 0)
-          rows.push([t("field.pubFields", lang), detail.fields.join(", ")]);
+        rows.push(...publicationTopics);
         if (detail && detail.funding.length > 0)
           rows.push([
             t("field.grants", lang),
@@ -993,18 +1045,23 @@ export function mountPanel(
 
   render(store.get());
   const unsubscribe = store.subscribe(render);
-  return unsubscribe;
+  return () => {
+    requests.abort();
+    unsubscribe();
+    container.hidden = true;
+    container.replaceChildren();
+  };
 }
 
 interface PanelCardOptions {
-  loading: () => HTMLElement;
+  loading?: () => HTMLElement;
   title: string;
   kind: string;
   sections: PanelSection[];
   lang: AppState["lang"];
   backLabel: string | null;
-  onSelectRef: (selection: Selection) => void;
-  onBack: () => void;
+  onSelectRef?: (selection: Selection) => void;
+  onBack?: () => void;
   subtitle?: string | null;
   extra?: HTMLElement | null;
 }
@@ -1020,7 +1077,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     back.type = "button";
     back.className = "panel-back";
     back.textContent = backLabel;
-    back.addEventListener("click", onBack);
+    if (onBack) back.addEventListener("click", onBack);
     card.appendChild(back);
   }
 
@@ -1060,7 +1117,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     button.type = "button";
     button.className = "panel-entity-ref";
     button.textContent = ref.label;
-    button.addEventListener("click", () => onSelectRef(ref.selection));
+    button.addEventListener("click", () => onSelectRef?.(ref.selection));
     return button;
   }
 
@@ -1172,7 +1229,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
       if (typeof value === "string") {
         dd.textContent = value;
       } else if (value === LOADING) {
-        dd.appendChild(options.loading());
+        dd.appendChild(options.loading?.() ?? createLoadingIndicator());
       } else if (!Array.isArray(value) && value.kind === "longText") {
         dt.classList.add("panel-row--block");
         dd.classList.add("panel-row--block");

@@ -1,4 +1,3 @@
-import type Sigma from "sigma";
 import type { GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
 import { t, type Lang, type LocaleKey } from "../../core/i18n";
 import type { AppState, Store, TabId } from "../../core/state";
@@ -23,7 +22,6 @@ export function mountTabs(
   tabButtonsEl: HTMLElement,
   tabContentEl: HTMLElement,
   store: Store<AppState>,
-  renderer: Sigma,
   data: GraphData,
   pubDetails: Map<string, PubDetail>,
   repoDetails: Map<string, RepoDetail>,
@@ -39,14 +37,7 @@ export function mountTabs(
 
     activeUnmount?.();
     activeTab = tabId;
-    activeUnmount = TAB_MODULES[tabId].mount(
-      tabContentEl,
-      store,
-      renderer,
-      data,
-      pubDetails,
-      repoDetails,
-    );
+    activeUnmount = TAB_MODULES[tabId].mount(tabContentEl, store, data, pubDetails, repoDetails);
 
     for (const button of buttons) {
       button.classList.toggle("tab-button--active", Number(button.dataset.tab) === tabId);
@@ -71,10 +62,10 @@ export function mountTabs(
 
   tabButtonsEl.addEventListener("click", onButtonsClick);
   applyLang(store.get().lang);
-  activateTab(store.get().tab);
+  if (store.get().screen === "app") activateTab(store.get().tab);
   const unsubscribe = store.subscribe((state) => {
     applyLang(state.lang);
-    activateTab(state.tab);
+    if (state.screen === "app") activateTab(state.tab);
   });
 
   return () => {

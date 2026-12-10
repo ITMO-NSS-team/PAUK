@@ -80,6 +80,14 @@ describe("buildRegions", () => {
     expect(buildRegions(cluster(0, 0, 5, 1), 10)).toEqual([]);
     expect(buildRegions([], 10)).toEqual([]);
   });
+
+  it("uses the minimum layout spacing to draw a visible region around a single node", () => {
+    const points = [{ x: 100, y: 100, dept: 1 }];
+    const regions = buildRegions(points, 1, 26);
+
+    expect(regionDeptAt(regions, { x: 110, y: 100 })).toBe(1);
+    expect(buildRegions(points, 2, 26)).toEqual([]);
+  });
 });
 
 function authorNode(key: string, point: RegionPoint): AuthorNode {

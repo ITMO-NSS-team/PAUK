@@ -2,7 +2,7 @@ import type Graph from "graphology";
 import type Sigma from "sigma";
 import type { EdgeDisplayData, NodeDisplayData } from "sigma/types";
 import type { AuthorNode, Edge, GraphData, PubDetail, PubNode, RepoNode } from "../contracts/graph";
-import { MAP_CONFIG, NO_DEPT_COLOR } from "../core/config";
+import { FILTER_CONFIG, MAP_CONFIG, NO_DEPT_COLOR } from "../core/config";
 import { grantIndex, groupIdOf, groupsById, nodeLabel } from "../core/data";
 import { localize, type Lang } from "../core/i18n";
 import { themeById } from "../core/themes";
@@ -334,6 +334,9 @@ function applyGraphStyling(
     }
 
     if (selKey !== null && !isSelected && !isNeighborOfSelection && !isHoveredNode) res.label = "";
+    res.size =
+      (res.size ?? data.size) *
+      ((store.get().filters.nodeSize ?? FILTER_CONFIG.nodeSize.default) / MAP_CONFIG.node.radius);
     return res;
   });
 
@@ -415,7 +418,7 @@ function selectionExistsIn(graph: Graph, selection: Selection): boolean {
  * camera lives in Sigma's normalized space, raw layout coordinates send it
  * off screen. Edges do not move the camera.
  */
-function flyToSelection(renderer: Sigma, selection: Selection): void {
+export function flyToSelection(renderer: Sigma, selection: Selection): void {
   if (selection === null || selection.kind === "edge" || selection.kind === "grant") return;
 
   const key = selection.kind === "node" ? selection.key : deptNodeKey(selection.id);
@@ -433,21 +436,29 @@ function flyToSelection(renderer: Sigma, selection: Selection): void {
   });
 }
 
+export interface KeptBranches {
+  roots: string[];
+  connectedOnly: boolean;
+}
+
 export function mountReactiveGraph(
   renderer: Sigma,
   store: Store<AppState>,
   data: GraphData,
   pubDetails: PubDetailsByKey,
   proximitySize: (key: string) => number | undefined = () => undefined,
+  openSandbox?: (source: HTMLElement, keys: Iterable<string>, focus?: string) => void,
+  kept?: KeptBranches,
 ): () => void {
   const graph = renderer.getGraph();
-  const roots = new Set<string>();
+  const roots = new Set(kept?.roots);
   const neighborhood = new Set<string>();
   const toggle = document.getElementById("expand-toggle");
   const clear = document.getElementById("expand-clear");
   const count = document.getElementById("expand-count");
   const hideButton = document.getElementById("hide-unrelated");
-  let hideUnrelated = false;
+  const sandboxButton = document.getElementById("branch-sandbox");
+  let hideUnrelated = kept?.connectedOnly ?? false;
 
   function syncVisibility(state: AppState): void {
     const canHide = state.screen === "app" && state.selection?.kind === "node";
@@ -508,10 +519,19 @@ export function mountReactiveGraph(
       clear.hidden = !roots.size;
       clear.textContent = lang === "ru" ? "Сбросить" : "Clear";
     }
+    if (sandboxButton) sandboxButton.hidden = !roots.size || !openSandbox;
   }
   if (toggle) toggle.onclick = () => store.set({ expandSelection: !store.get().expandSelection });
   if (clear) clear.onclick = () => store.set({ selection: null });
-  syncExpansion(false);
+  if (sandboxButton) {
+    sandboxButton.onclick = () => {
+      if (!neighborhood.size) return;
+      const { selection } = store.get();
+      const focus = selection?.kind === "node" ? selection.key : roots.values().next().value;
+      openSandbox?.(sandboxButton, neighborhood, focus);
+    };
+  }
+  syncExpansion(true);
   const { setHoveredNode, setCameraRatio } = applyGraphStyling(
     renderer,
     store,
@@ -604,6 +624,7 @@ export function mountReactiveGraph(
       selectionChanged ||
       expansionChanged ||
       edgeVisibilityChanged ||
+      state.filters.nodeSize !== prevFilters.nodeSize ||
       detailsChanged ||
       hideUnrelated !== wasHidden
     )
@@ -612,6 +633,13 @@ export function mountReactiveGraph(
   });
 
   return () => {
+    if (kept) {
+      kept.roots = [...roots];
+      kept.connectedOnly = hideUnrelated;
+    }
+    if (toggle) toggle.onclick = null;
+    if (clear) clear.onclick = null;
+    if (sandboxButton) sandboxButton.onclick = null;
     hideButton?.removeEventListener("click", toggleVisibility);
     renderer.off("enterNode", onEnterNode);
     renderer.off("leaveNode", onLeaveNode);

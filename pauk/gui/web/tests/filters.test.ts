@@ -93,7 +93,7 @@ describe("mountFilters", () => {
 
       expect(container.hidden).toBe(false);
       const inputs = container.querySelectorAll("input[type='range']");
-      expect(inputs).toHaveLength(5);
+      expect(inputs).toHaveLength(6);
       expect(
         container.querySelector<HTMLInputElement>('input[data-filter="edgeZoomThreshold"]')?.value,
       ).toBe("0.2");
@@ -108,7 +108,7 @@ describe("mountFilters", () => {
       const store = new Store<AppState>(initialState({ tab: 3 }));
       mountFilters(store);
 
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(6);
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(7);
     });
   });
 
@@ -118,7 +118,7 @@ describe("mountFilters", () => {
       mountFilters(store);
 
       expect(container.hidden).toBe(false);
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(4);
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(5);
       expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(1);
     });
   });
@@ -184,6 +184,31 @@ describe("mountFilters", () => {
     });
   });
 
+  it("updates the displayed node size while dragging and applies it after the released pointer has settled", () => {
+    withContainer(() => {
+      const store = new Store<AppState>(initialState());
+      const unmount = mountFilters(store);
+      const input = container.querySelector<HTMLInputElement>('[data-filter="nodeSize"]');
+      if (!input) throw new Error("node size slider missing");
+      expect(input.value).toBe(String(FILTER_CONFIG.nodeSize.default));
+
+      const pointer = { pointerId: 7, isPrimary: true, button: 0 };
+      input.dispatchEvent(new PointerEvent("pointerdown", pointer));
+      input.value = "6";
+      input.dispatchEvent(new Event("input"));
+      expect(input.nextElementSibling?.textContent).toBe("6");
+      vi.advanceTimersByTime(FILTER_CONFIG.debounceMs * 2);
+      expect(store.get().filters.nodeSize).toBeUndefined();
+
+      window.dispatchEvent(new PointerEvent("pointerup", pointer));
+      vi.advanceTimersByTime(FILTER_CONFIG.debounceMs - 1);
+      expect(store.get().filters.nodeSize).toBeUndefined();
+      vi.advanceTimersByTime(1);
+      expect(store.get().filters.nodeSize).toBe(6);
+      unmount();
+    });
+  });
+
   it("moving the shared edge zoom slider writes edgeZoomThreshold regardless of the tab", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ tab: 2 }));
@@ -222,7 +247,7 @@ describe("mountFilters", () => {
       store.set({ tab: 2 });
 
       expect(container.hidden).toBe(false);
-      expect(container.querySelectorAll("input[type='range']")).toHaveLength(4);
+      expect(container.querySelectorAll("input[type='range']")).toHaveLength(5);
     });
   });
 

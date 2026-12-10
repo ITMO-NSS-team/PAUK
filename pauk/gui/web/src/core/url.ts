@@ -34,6 +34,7 @@ export function serializeUrlState(state: {
   selection: Selection;
 }): string {
   if (state.screen === "menu") return new URLSearchParams({ tab: MENU_SLUG }).toString();
+  if (state.screen === "sandbox") return "view=sandbox";
 
   const params = new URLSearchParams({ tab: TAB_SLUGS[state.tab] });
   const selection = state.selection;
@@ -61,6 +62,7 @@ export function parseUrlState(
   data: GraphData,
 ): { screen: Screen; tab: TabId; selection: Selection } {
   const params = new URLSearchParams(search);
+  if (params.get("view") === "sandbox") return { screen: "sandbox", tab: 1, selection: null };
   const rawTab = params.get("tab");
   const tab = rawTab !== null ? SLUG_TO_TAB[rawTab] : undefined;
 
@@ -79,8 +81,11 @@ export function parseUrlState(
     const s = params.get("s");
     const t = params.get("t");
     if (s !== null && t !== null) {
-      const edge = tabEdges(data, tab).find((e) => (e.s === s && e.t === t) || (e.s === t && e.t === s));
-      if (edge) return { screen: "app", tab, selection: { kind: "edge", s: edge.s, t: edge.t, w: edge.w } };
+      const edge = tabEdges(data, tab).find(
+        (e) => (e.s === s && e.t === t) || (e.s === t && e.t === s),
+      );
+      if (edge)
+        return { screen: "app", tab, selection: { kind: "edge", s: edge.s, t: edge.t, w: edge.w } };
     }
   } else if (kind === "grant") {
     // Grants live in pubs-detail.json, loaded after the URL is parsed, so the

@@ -59,6 +59,11 @@ wrong, at the cost of a wasted run or a confident wrong conclusion. Read them.
 - **Commit messages follow Conventional Commits**: `type(scope): short
   description`, type by meaning (`feat`/`fix`/`refactor`/`chore`/`docs`) -
   see `git log` for this repo's actual style.
+- **Handle bugs found during work by scope.** Fix a confirmed bug as part
+  of the current task if it falls within the scope of the issue or PR, and
+  run the relevant checks. For an unrelated bug, keep it out of the current
+  changes, briefly describe the finding in chat, and offer to open a separate
+  GitHub issue. Create that issue only when the user explicitly asks.
 - **Don't rename Neo4j relationships/labels without strong reason.**
   `pauk/cache/export.py` finds data by exact relationship names - a
   silent mismatch won't break with an error, `MATCH` will just stop

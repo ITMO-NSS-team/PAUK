@@ -1,22 +1,24 @@
 import Graph from "graphology";
 import Sigma from "sigma";
-import type { Settings } from "sigma/settings";
-import type { NodeDisplayData, PartialButFor } from "sigma/types";
-import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../contracts/graph";
+import type { CameraState } from "sigma/types";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail, NodeKind } from "../contracts/graph";
 import { DATA_CONFIG, FILTER_CONFIG, MAP_CONFIG } from "../core/config";
 import { loadGraphData } from "../core/data";
-import { DetailLoader } from "../core/details";
+import { DetailLoader, type DetailResource } from "../core/details";
 import { requireElement, showLoadError } from "../core/dom";
 import { t } from "../core/i18n";
 import { loggedStep } from "../core/log";
-import { isRegionMode, Store, type AppState } from "../core/state";
+import { isRegionMode, Store, type AppState, type TabId } from "../core/state";
 import { themeById } from "../core/themes";
+import { parseUrlState } from "../core/url";
 import { mountFilters, mountHiddenAuthorReveal } from "../features/filters";
 import { mountDetailErrors } from "../features/detailErrors";
 import { mountPanelToggles } from "../features/panelToggles";
 import { mountMobilePanels } from "../features/mobilePanels";
 import { mountGlobalSearch } from "../features/globalSearch";
-import { mountPanel } from "../features/panels";
+import { mountPanel, type NodeDetails } from "../features/panels";
+import { mountSandbox } from "../features/sandbox";
+import { sandboxCopy } from "../features/sandbox/copy";
 import { mountZoomControls } from "../features/zoomControls";
 import { mountSelection } from "../features/selection";
 import { mountStart } from "../features/start";
@@ -24,43 +26,9 @@ import { mountTabs } from "../features/tabs";
 import { mountThemePicker } from "../features/themePicker";
 import { mountUrlSync } from "../features/urlSync";
 import { mountNodeProximity } from "../map/proximity";
-import { mountReactiveGraph, populateGraph } from "../map/build";
+import { flyToSelection, mountReactiveGraph, populateGraph, type KeptBranches } from "../map/build";
 import { mountRegions } from "../map/regions";
-
-type LabelNode = PartialButFor<NodeDisplayData, "x" | "y" | "size" | "label" | "color">;
-
-function drawNodeLabels(
-  context: CanvasRenderingContext2D,
-  nodes: LabelNode[],
-  settings: Settings,
-): void {
-  context.font = `${settings.labelWeight} ${settings.labelSize}px ${settings.labelFont}`;
-  context.lineJoin = "round";
-  context.lineWidth = MAP_CONFIG.node.labelHaloWidth;
-  context.strokeStyle = themeById(store.get().theme).map.labelHalo;
-  const placed: { left: number; right: number; top: number; bottom: number }[] = [];
-  for (const node of nodes) {
-    if (!node.label) continue;
-    const x = node.x + node.size + 3;
-    const y = node.y + settings.labelSize / 3;
-    const metrics = context.measureText(node.label);
-    const pad = MAP_CONFIG.node.labelHaloWidth / 2 + 2;
-    const left = x - metrics.actualBoundingBoxLeft - pad;
-    const right = x + metrics.actualBoundingBoxRight + pad;
-    const top = y - metrics.actualBoundingBoxAscent - pad;
-    const bottom = y + metrics.actualBoundingBoxDescent + pad;
-    if (
-      placed.some(
-        (box) => left < box.right && right > box.left && top < box.bottom && bottom > box.top,
-      )
-    )
-      continue;
-    placed.push({ left, right, top, bottom });
-    context.strokeText(node.label, x, y);
-    context.fillStyle = node.color;
-    context.fillText(node.label, x, y);
-  }
-}
+import { drawNodeLabels, type LabelNode } from "../map/labels";
 
 const store = new Store<AppState>({
   screen: "menu",
@@ -76,6 +44,7 @@ const store = new Store<AppState>({
     showNoDeptPubs: true,
     showExternalAuthors: false,
     showIsolatedAuthors: false,
+    nodeSize: FILTER_CONFIG.nodeSize.default,
     edgeZoomThreshold: FILTER_CONFIG.edgeZoom.default,
     labelZoomThreshold: FILTER_CONFIG.labelZoom.default,
     showRegions: { ...FILTER_CONFIG.showRegions },
@@ -130,7 +99,118 @@ function renderApp(data: GraphData): void {
     pub: new DetailLoader(DATA_CONFIG.pubDetailsUrl, pubDetailsByKey, () => store.notify()),
     repo: new DetailLoader(DATA_CONFIG.repoDetailsUrl, repoDetailsByKey, () => store.notify()),
   };
+  const details = {
+    authors: authorDetailsByKey,
+    publications: pubDetailsByKey,
+    repositories: repoDetailsByKey,
+  };
+  const sandbox = mountSandbox(
+    requireElement("sandbox") as HTMLDialogElement,
+    store,
+    data,
+    details,
+    () => {
+      if (history.state?.sandboxBack) history.back();
+      else store.set({ screen: "menu" });
+    },
+  );
+  const sandboxButtons = [requireElement("menu-sandbox"), requireElement("map-sandbox")];
+  const branchSandbox = requireElement("branch-sandbox");
+  let sandboxInvoker: HTMLElement | null = null;
+  let sandboxInput: { keys: string[]; focus?: string } | null = null;
 
+  function openSandbox(source: HTMLElement, keys?: Iterable<string>, focus?: string): void {
+    sandboxInvoker = source;
+    sandboxInput = keys ? { keys: [...keys], focus } : null;
+    store.set({ screen: "sandbox" });
+  }
+
+  function labelSandboxButtons({ lang }: AppState): void {
+    for (const button of sandboxButtons) button.textContent = sandboxCopy[lang].open;
+    branchSandbox.textContent = sandboxCopy[lang].send;
+  }
+  for (const button of sandboxButtons) button.addEventListener("click", () => openSandbox(button));
+  labelSandboxButtons(store.get());
+  store.subscribe(labelSandboxButtons);
+
+  let map: ReturnType<typeof mountMainMap> | null = null;
+  let suspendedMap: { tab: TabId; camera: CameraState; kept: KeptBranches } | null = null;
+  let sandboxOpen = false;
+  let detailsStarted = false;
+  mountHiddenAuthorReveal(store, data);
+  store.set(parseUrlState(location.search, data));
+  mountUrlSync(store, data, {
+    camera: {
+      getState: () => map?.camera.getState() ?? { x: 0.5, y: 0.5, ratio: 1, angle: 0 },
+      animate: async (target, options) => {
+        await map?.camera.animate(target, options);
+      },
+    },
+    button: requireElement("map-back"),
+  });
+  mountMobilePanels(store);
+  mountPanelToggles(store);
+  mountDetailErrors(store, resources);
+  mountTabs(
+    requireElement("tab-buttons"),
+    requireElement("tab-content"),
+    store,
+    data,
+    pubDetailsByKey,
+    repoDetailsByKey,
+  );
+  mountFilters(store);
+  mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);
+
+  function switchScreen({ screen, tab }: AppState): void {
+    if (screen !== "app" && map) {
+      const current = map;
+      map = null;
+      const snapshot = current.dispose();
+      suspendedMap = screen === "sandbox" ? { tab, ...snapshot } : null;
+    }
+    if (screen !== "sandbox" && sandboxOpen) {
+      sandboxOpen = false;
+      sandbox.close();
+    }
+    if (screen === "app" && !map) {
+      const previous = suspendedMap?.tab === tab ? suspendedMap : null;
+      suspendedMap = null;
+      map = mountMainMap(data, details, resources, openSandbox, previous);
+    }
+    if (screen === "sandbox" && !sandboxOpen) {
+      sandboxOpen = true;
+      const input = sandboxInput;
+      sandboxInput = null;
+      sandbox.open(input?.keys, input?.focus);
+    } else if (screen !== "sandbox" && sandboxInvoker) {
+      sandboxInvoker.focus();
+      sandboxInvoker = null;
+    }
+    if (screen !== "menu" && !detailsStarted) {
+      detailsStarted = true;
+      for (const resource of Object.values(resources)) void resource.load();
+    }
+  }
+
+  store.subscribe(switchScreen);
+  switchScreen(store.get());
+
+  start.finishBoot();
+}
+
+function mountMainMap(
+  data: GraphData,
+  details: NodeDetails,
+  resources: Record<NodeKind, DetailResource>,
+  openSandbox: (source: HTMLElement, keys?: Iterable<string>, focus?: string) => void,
+  previous: { camera: CameraState; kept: KeptBranches } | null,
+) {
+  const {
+    publications: pubDetailsByKey,
+    authors: authorDetailsByKey,
+    repositories: repoDetailsByKey,
+  } = details;
   const container = requireElement("map");
   container.style.background = themeById(store.get().theme).map.background;
 
@@ -170,50 +250,69 @@ function renderApp(data: GraphData): void {
     if (renderer.getCamera().getState().ratio > threshold) return;
     const context = renderer.getCanvases().labels?.getContext("2d");
     if (context)
-      drawNodeLabels(context, selected.concat(hovered, forced, candidates), renderer.getSettings());
+      drawNodeLabels(
+        context,
+        selected.concat(hovered, forced, candidates),
+        renderer.getSettings(),
+        themeById(store.get().theme).map.labelHalo,
+      );
   });
 
-  // Before mountReactiveGraph, which drops a selection missing from the graph.
-  mountUrlSync(store, data, { camera: renderer.getCamera(), button: requireElement("map-back") });
-  mountHiddenAuthorReveal(store, data);
-  const proximitySize = mountNodeProximity(renderer, store);
-  mountReactiveGraph(renderer, store, data, pubDetailsByKey, proximitySize);
+  const camera = renderer.getCamera();
+  const kept = previous?.kept ?? { roots: [], connectedOnly: false };
+  const proximitySize = mountNodeProximity(
+    renderer,
+    () => !isRegionMode(store.get(), camera.getState().ratio),
+  );
+  const unmountGraph = mountReactiveGraph(
+    renderer,
+    store,
+    data,
+    pubDetailsByKey,
+    proximitySize,
+    openSandbox,
+    kept,
+  );
   let mapTheme = initial.theme;
-  store.subscribe((state) => {
+  const unsubscribeTheme = store.subscribe((state) => {
     if (state.theme === mapTheme) return;
     mapTheme = state.theme;
     container.style.background = themeById(state.theme).map.background;
     renderer.refresh();
   });
-
   const regions = mountRegions(renderer, store, data);
-  mountSelection(renderer, store, regions.deptAtViewport);
-  mountPanel(store, data, pubDetailsByKey, authorDetailsByKey, repoDetailsByKey, resources);
-  mountDetailErrors(store, resources);
-  mountMobilePanels(store);
-  mountPanelToggles(store);
-  new ResizeObserver(() => renderer.refresh()).observe(container);
-  mountTabs(
-    requireElement("tab-buttons"),
-    requireElement("tab-content"),
+  const unmountSelection = mountSelection(renderer, store, regions.deptAtViewport);
+  const unmountPanel = mountPanel(
     store,
-    renderer,
     data,
     pubDetailsByKey,
+    authorDetailsByKey,
     repoDetailsByKey,
+    resources,
   );
-  mountFilters(store);
-  mountZoomControls(renderer.getCamera(), store);
-  mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);
+  const unmountZoom = mountZoomControls(camera, store);
+  const resize = new ResizeObserver(() => renderer.refresh());
+  resize.observe(container);
+  if (previous) camera.setState(previous.camera);
+  else if (initial.selection) {
+    renderer.refresh();
+    flyToSelection(renderer, initial.selection);
+  }
 
-  console.info("Graph rendered (lists are ready, detail files load in the background):", {
-    departments: data.departments.length,
-    authors: data.authors.length,
-    repos: data.repos.length,
-    pubs: data.pubs.length,
-  });
-
-  for (const resource of Object.values(resources)) void resource.load();
-
-  start.finishBoot();
+  return {
+    camera,
+    dispose() {
+      const state = camera.getState();
+      regions.unmount();
+      unmountGraph();
+      unmountSelection();
+      unmountPanel();
+      unmountZoom();
+      unsubscribeTheme();
+      resize.disconnect();
+      renderer.kill();
+      graph.clear();
+      return { camera: state, kept };
+    },
+  };
 }

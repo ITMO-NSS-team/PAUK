@@ -1,10 +1,9 @@
 import type Sigma from "sigma";
 import { MAP_CONFIG } from "../core/config";
-import { isRegionMode, type AppState, type Store } from "../core/state";
 
 export function mountNodeProximity(
   renderer: Sigma,
-  store: Store<AppState>,
+  enabled: () => boolean = () => true,
 ): (key: string) => number | undefined {
   const graph = renderer.getGraph();
   const container = renderer.getContainer();
@@ -29,7 +28,7 @@ export function mountNodeProximity(
 
   function update(): void {
     frame = 0;
-    if (isRegionMode(store.get(), renderer.getCamera().ratio)) return resize(null);
+    if (!enabled()) return resize(null);
     if (!sorted) {
       const points: { key: string; x: number; y: number }[] = [];
       graph.forEachNode((key, node) => {
@@ -74,17 +73,26 @@ export function mountNodeProximity(
     resize(null);
   }
 
-  container.addEventListener("pointermove", (event) => {
+  function onPointerMove(event: PointerEvent): void {
     if (event.pointerType === "touch" || event.buttons) return clear();
     const bounds = container.getBoundingClientRect();
     pointer = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
     if (!frame) frame = requestAnimationFrame(update);
-  });
+  }
+  container.addEventListener("pointermove", onPointerMove);
   container.addEventListener("pointerleave", clear);
   renderer.getCamera().on("updated", clear);
-  graph.on("cleared", () => {
+  function onGraphClear(): void {
     sorted = null;
     clear();
+  }
+  graph.on("cleared", onGraphClear);
+  renderer.once("kill", () => {
+    cancelAnimationFrame(frame);
+    container.removeEventListener("pointermove", onPointerMove);
+    container.removeEventListener("pointerleave", clear);
+    renderer.getCamera().off("updated", clear);
+    graph.off("cleared", onGraphClear);
   });
   return (key) => (key === active ? activeSize : undefined);
 }

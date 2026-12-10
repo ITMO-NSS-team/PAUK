@@ -110,6 +110,7 @@ export type LocaleKey =
   | "filter.showIsolated"
   | "filter.showIsolatedHint"
   | "filter.edgeZoom"
+  | "filter.nodeSize"
   | "filter.labelZoom"
   | "map.zoomIn"
   | "map.zoomOut"
@@ -247,6 +248,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.showIsolatedHint":
       "Не больше одной публикации, без соавторов и репозиториев. Внешние соавторы учитываются, если включен их показ.",
     "filter.edgeZoom": "Порог показа рёбер",
+    "filter.nodeSize": "Размер узлов",
     "filter.labelZoom": "Порог показа подписей",
     "map.zoomIn": "Приблизить",
     "map.zoomOut": "Отдалить",
@@ -385,6 +387,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.showIsolatedHint":
       "At most one publication, no co-authors or repositories. External co-authors count when shown.",
     "filter.edgeZoom": "Edge visibility threshold",
+    "filter.nodeSize": "Node size",
     "filter.labelZoom": "Label visibility threshold",
     "map.zoomIn": "Zoom in",
     "map.zoomOut": "Zoom out",

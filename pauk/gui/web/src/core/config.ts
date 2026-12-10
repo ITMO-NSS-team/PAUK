@@ -52,6 +52,7 @@ export const REGION_CONFIG = {
 export const NO_DEPT_COLOR = "#8a8f98";
 
 export const FILTER_CONFIG = {
+  nodeSize: { min: MAP_CONFIG.node.radius, max: 12, step: 1, default: MAP_CONFIG.node.radius },
   coauth: { min: 1, max: 30 },
   sharedAuthors: { min: 1, max: 15 },
   year: { min: 2020, max: new Date().getFullYear() },

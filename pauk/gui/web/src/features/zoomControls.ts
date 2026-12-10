@@ -7,7 +7,7 @@ import type { AppState, Store } from "../core/state";
 export function mountZoomControls(
   camera: ReturnType<Sigma["getCamera"]>,
   store: Store<AppState>,
-): void {
+): () => void {
   const out = requireElement("zoom-out");
   const reset = requireElement("zoom-reset");
   const zoomIn = requireElement("zoom-in");
@@ -35,5 +35,12 @@ export function mountZoomControls(
     }
   }
   renderLabels(store.get());
-  store.subscribe(renderLabels);
+  const unsubscribe = store.subscribe(renderLabels);
+  return () => {
+    out.onclick = null;
+    reset.onclick = null;
+    zoomIn.onclick = null;
+    camera.off("updated", renderRatio);
+    unsubscribe();
+  };
 }

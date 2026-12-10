@@ -50,10 +50,12 @@ export function mountUrlSync(
     const view = views.get(entry);
     applyingFromHistory = true;
     try {
-      store.set({
-        ...parseUrlState(location.search, data),
-        ...(view && { filters: view.filters }),
-      });
+      const locationState = parseUrlState(location.search, data);
+      store.set(
+        locationState.screen === "sandbox"
+          ? { screen: "sandbox" }
+          : { ...locationState, ...(view && { filters: view.filters }) },
+      );
       // Supersede the selection's automatic camera animation after the graph rebuild.
       if (view) void navigation?.camera.animate(view.camera, { duration: 1 });
     } finally {
@@ -67,19 +69,21 @@ export function mountUrlSync(
   }
   navigation?.button.addEventListener("click", goBack);
   window.addEventListener("popstate", onPopState);
-  history.replaceState({ entry, backTab }, "", `?${serializeUrlState(prev)}`);
+  const sandboxBack = prev.screen === "sandbox" && history.state?.sandboxBack === true;
+  history.replaceState({ entry, backTab, sandboxBack }, "", `?${serializeUrlState(prev)}`);
   updateButton();
 
   const unsubscribe = store.subscribe((state) => {
-    const majorChange = state.screen !== prev.screen || state.tab !== prev.tab;
+    const majorChange =
+      state.screen !== prev.screen || (state.screen === "app" && state.tab !== prev.tab);
     if (!applyingFromHistory) {
       const url = `?${serializeUrlState(state)}`;
       if (majorChange) {
         remember();
         backTab = state.screen === "app" && prev.screen === "app" ? prev.tab : null;
         entry = newEntry();
-        history.pushState({ entry, backTab }, "", url);
-      } else if (state.selection !== prev.selection) {
+        history.pushState({ entry, backTab, sandboxBack: state.screen === "sandbox" }, "", url);
+      } else if (state.screen === "app" && state.selection !== prev.selection) {
         history.replaceState({ entry, backTab }, "", url);
       }
     }

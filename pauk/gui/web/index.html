@@ -148,14 +148,13 @@
           border-color 0.12s ease;
       }
 
-      /* Not hidden by [hidden] on purpose: Sigma needs real #map size while the
-         menu overlay covers the app. */
       #app {
         display: flex;
         height: 100%;
         padding-top: 68px;
         position: relative;
       }
+      #app[hidden] { display: none; }
       #sidebar {
         width: 312px;
         flex-shrink: 0;
@@ -164,6 +163,11 @@
         flex-direction: column;
         background: var(--surface);
         border-right: 1px solid var(--border);
+      }
+      .sidebar-settings {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
       }
       .sidebar-section-label {
         padding: 16px 16px 0;
@@ -219,7 +223,7 @@
         letter-spacing: 0.08em;
       }
       #brand { margin-left: auto; }
-      #brand, #map-back {
+      #brand, #map-back, #menu-sandbox, #map-sandbox, #sandbox-close {
         padding: 8px 12px;
         border: 1px solid var(--border);
         border-radius: 5px;
@@ -228,7 +232,7 @@
         font-size: 11px;
         font-weight: 500;
       }
-      #brand:hover, #map-back:hover {
+      #brand:hover, #map-back:hover, #menu-sandbox:hover, #map-sandbox:hover, #sandbox-close:hover {
         background: var(--surface-2);
         border-color: var(--muted);
       }
@@ -399,8 +403,11 @@
         font-weight: 600;
       }
 
-      #filter-bar {
+      #filter-bar, #sandbox-display {
         --filter-spider: url("./src/assets/icons/pauk-frame-accent.png");
+      }
+
+      #filter-bar {
         display: flex;
         flex-direction: column;
         gap: 12px;
@@ -476,8 +483,9 @@
         margin-top: 12px;
       }
       #tab-content {
-        flex: 1;
-        min-height: 140px;
+        flex: 0 1 auto;
+        min-height: 0;
+        max-height: 65%;
         overflow-y: auto;
       }
       .tab-search {
@@ -542,6 +550,7 @@
         padding: 10px 12px;
         border-top: 1px solid var(--border);
       }
+      .tab-pagination:empty { display: none; }
       .tab-pagination__button {
         width: 26px;
         height: 26px;
@@ -609,7 +618,7 @@
       .panel-card__titles {
         min-width: 0;
       }
-      #panel h3 {
+      :is(#panel, #sandbox-inspector) .panel-card h3 {
         margin: 0;
         min-width: 0;
         font-size: 20px;
@@ -635,31 +644,31 @@
         color: var(--muted);
         overflow-wrap: break-word;
       }
-      #panel dl {
+      :is(#panel, #sandbox-inspector) .panel-card dl {
         margin: 0;
         display: grid;
         /* minmax(0, ...): otherwise a long unbreakable key or URL widens the column past the panel. */
         grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
         gap: 0 12px;
       }
-      #panel dt,
-      #panel dd {
+      :is(#panel, #sandbox-inspector) .panel-card dt,
+      :is(#panel, #sandbox-inspector) .panel-card dd {
         padding: 10px 0;
         border-bottom: 1px solid var(--border);
       }
-      #panel dt {
+      :is(#panel, #sandbox-inspector) .panel-card dt {
         color: var(--muted);
       }
-      #panel dd {
+      :is(#panel, #sandbox-inspector) .panel-card dd {
         margin: 0;
         line-height: 1.45;
         overflow-wrap: anywhere;
       }
-      #panel dt:last-of-type,
-      #panel dd:last-of-type {
+      :is(#panel, #sandbox-inspector) .panel-card dt:last-of-type,
+      :is(#panel, #sandbox-inspector) .panel-card dd:last-of-type {
         border-bottom: none;
       }
-      #panel a {
+      :is(#panel, #sandbox-inspector) .panel-card a {
         color: var(--accent);
         text-decoration: underline;
       }
@@ -680,19 +689,19 @@
       .panel-section + .panel-section {
         margin-top: 16px;
       }
-      #panel dt.panel-row--block,
-      #panel dd.panel-row--block {
+      :is(#panel, #sandbox-inspector) .panel-card dt.panel-row--block,
+      :is(#panel, #sandbox-inspector) .panel-card dd.panel-row--block {
         grid-column: 1 / -1;
       }
-      #panel dt.panel-row--block {
+      :is(#panel, #sandbox-inspector) .panel-card dt.panel-row--block {
         padding-top: 16px;
         padding-bottom: 10px;
         border-bottom: none;
       }
-      #panel dt.panel-row--block:first-child {
+      :is(#panel, #sandbox-inspector) .panel-card dt.panel-row--block:first-child {
         padding-top: 7px;
       }
-      #panel dd.panel-row--block {
+      :is(#panel, #sandbox-inspector) .panel-card dd.panel-row--block {
         padding-top: 0;
         padding-bottom: 12px;
       }
@@ -1133,7 +1142,10 @@
         </a>
         <h1 class="menu-title" id="menu-title"></h1>
         <p class="menu-subtitle" id="menu-subtitle"></p>
-        <button type="button" id="menu-enter" class="menu-cta"></button>
+        <div class="menu-actions">
+          <button type="button" id="menu-enter" class="menu-cta"></button>
+          <button type="button" id="menu-sandbox"></button>
+        </div>
         <div class="menu-settings">
           <div class="menu-lang">
             <button type="button" data-lang="ru">RU</button>
@@ -1151,6 +1163,7 @@
           ><span>MAP</span>
         </div>
         <button type="button" id="map-back" hidden></button>
+        <button type="button" id="map-sandbox"></button>
         <button type="button" id="brand">← Menu</button>
       </header>
       <button type="button" id="mobile-backdrop" tabindex="-1" aria-label="Close panel"></button>
@@ -1170,14 +1183,16 @@
         <button type="button" id="mobile-close" hidden></button>
       </div>
       <aside id="sidebar">
-        <button type="button" id="global-search-trigger"></button>
-        <nav id="tab-buttons">
-          <button type="button" data-tab="1">Авторы</button>
-          <button type="button" data-tab="3">Публикации</button>
-          <button type="button" data-tab="2">Репозитории</button>
-        </nav>
-        <div class="sidebar-section-label" id="filters-section-label"></div>
-        <div id="filter-bar" hidden></div>
+        <div class="sidebar-settings">
+          <button type="button" id="global-search-trigger"></button>
+          <nav id="tab-buttons">
+            <button type="button" data-tab="1">Авторы</button>
+            <button type="button" data-tab="3">Публикации</button>
+            <button type="button" data-tab="2">Репозитории</button>
+          </nav>
+          <div class="sidebar-section-label" id="filters-section-label"></div>
+          <div id="filter-bar" hidden></div>
+        </div>
         <div id="tab-content"></div>
       </aside>
       <div class="map-workspace">
@@ -1192,6 +1207,7 @@
           <button id="hide-unrelated" type="button" aria-pressed="false" hidden></button>
           <span id="expand-count"></span>
           <button id="expand-clear" type="button" hidden></button>
+          <button id="branch-sandbox" type="button" hidden></button>
         </div>
         <button type="button" class="pane-toggle" aria-controls="sidebar" aria-expanded="true">‹</button>
         <button type="button" class="pane-toggle" aria-controls="panel" aria-expanded="true">›</button>
@@ -1207,6 +1223,92 @@
     <div id="filter-notice" role="status" hidden></div>
     <div id="detail-errors" role="alert" hidden></div>
     <div id="load-error" hidden></div>
+    <dialog id="sandbox" aria-labelledby="sandbox-title">
+      <header class="sandbox-header">
+        <div class="sandbox-heading">
+          <div class="map-brand">
+            <img src="./src/assets/icons/pauk-frame-accent.png" alt="" /><strong>PAUK</strong
+            ><span id="sandbox-title"></span>
+          </div>
+          <span id="sandbox-development"></span>
+        </div>
+        <button type="button" id="sandbox-close"></button>
+      </header>
+      <div class="sandbox-body">
+        <aside class="sandbox-controls">
+          <div class="sandbox-node-picker">
+            <label for="sandbox-query" id="sandbox-search-label"></label>
+            <input type="search" id="sandbox-query" autocomplete="off" />
+            <div id="sandbox-types"></div>
+            <div id="sandbox-warning" role="status" hidden></div>
+            <div id="sandbox-results"></div>
+            <div class="tab-pagination" id="sandbox-neighbor-pages" hidden>
+              <button type="button" class="tab-pagination__button" id="sandbox-neighbor-prev">‹</button>
+              <span class="tab-pagination__status" id="sandbox-neighbor-page" aria-live="polite"></span>
+              <button type="button" class="tab-pagination__button" id="sandbox-neighbor-next">›</button>
+            </div>
+          </div>
+          <details class="filter-settings" id="sandbox-display" open>
+            <summary id="sandbox-display-label"></summary>
+            <div id="sandbox-display-sliders"></div>
+          </details>
+        </aside>
+        <section class="sandbox-workspace" aria-labelledby="sandbox-workspace-label">
+          <div class="sandbox-workbar">
+            <h2 id="sandbox-workspace-label"></h2>
+            <span class="sandbox-muted" id="sandbox-status"></span>
+            <div class="sandbox-work-actions">
+              <button type="button" id="sandbox-undo" disabled></button>
+              <button type="button" id="sandbox-redo" disabled></button>
+              <button type="button" id="sandbox-reset" hidden></button>
+            </div>
+          </div>
+          <div class="sandbox-viewbar">
+            <div class="sandbox-work-actions" id="sandbox-views" role="group">
+              <button type="button" id="sandbox-view-network" aria-pressed="true"></button>
+              <button type="button" id="sandbox-view-columns" aria-pressed="false"></button>
+            </div>
+          </div>
+          <div id="sandbox-empty"></div>
+          <div id="sandbox-diagram" hidden>
+            <header class="sandbox-lanes sandbox-lane-headings" id="sandbox-lane-headings">
+              <h3 id="sandbox-head-author"></h3>
+              <h3 id="sandbox-head-pub"></h3>
+              <h3 id="sandbox-head-repo"></h3>
+            </header>
+            <div class="sandbox-diagram-body">
+              <div id="sandbox-network" role="group" hidden></div>
+              <div class="map-zoom" id="sandbox-zoom" role="group" hidden>
+                <button type="button" id="sandbox-zoom-out">−</button>
+                <button type="button" id="sandbox-zoom-fit"></button>
+                <button type="button" id="sandbox-zoom-in">+</button>
+              </div>
+              <div id="sandbox-columns-view" hidden>
+                <canvas aria-hidden="true" id="sandbox-edges"></canvas>
+                <div id="sandbox-viewport" tabindex="0">
+                  <div class="sandbox-lanes" id="sandbox-columns">
+                    <div class="sandbox-lane" id="sandbox-author"></div>
+                    <div class="sandbox-lane" id="sandbox-pub"></div>
+                    <div class="sandbox-lane" id="sandbox-repo"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <aside id="sandbox-inspector"></aside>
+      </div>
+      <dialog id="sandbox-confirm" aria-labelledby="sandbox-confirm-title">
+        <form method="dialog">
+          <h2 id="sandbox-confirm-title"></h2>
+          <p id="sandbox-confirm-description"></p>
+          <div class="sandbox-actions">
+            <button value="cancel" id="sandbox-confirm-cancel" autofocus></button>
+            <button value="clear" id="sandbox-confirm-clear"></button>
+          </div>
+        </form>
+      </dialog>
+    </dialog>
     <script type="module" src="/src/app/main.ts"></script>
   </body>
 </html>

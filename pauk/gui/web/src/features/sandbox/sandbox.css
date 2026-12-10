@@ -1,0 +1,563 @@
+.menu-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#branch-sandbox:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+#sandbox {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+#sandbox[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.sandbox-header {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-height: 68px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.sandbox-workbar h2,
+#sandbox-inspector h2,
+#sandbox-empty h2 {
+  margin: 0;
+  font-weight: 650;
+}
+
+#sandbox-title {
+  text-transform: uppercase;
+}
+
+.sandbox-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+#sandbox-development {
+  padding: 3px 14px 3px 8px;
+  border-inline-start: 2px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 50%, 100% 100%, 0 100%);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+#sandbox-close {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.sandbox-workbar h2,
+#sandbox-inspector h2 {
+  font-size: 15px;
+}
+
+.sandbox-body {
+  display: grid;
+  grid-template-columns: minmax(215px, 256px) minmax(0, 1fr) minmax(220px, 280px);
+  min-height: 0;
+}
+
+.sandbox-controls,
+#sandbox-inspector {
+  overflow: auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px;
+  background: var(--surface);
+}
+
+.sandbox-controls {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  border-right: 1px solid var(--border);
+}
+
+.sandbox-node-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px;
+}
+
+#sandbox-inspector {
+  border-left: 1px solid var(--border);
+}
+
+#sandbox-search-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+#sandbox-query {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+#sandbox-display {
+  flex: none;
+  max-height: 55%;
+  overflow: auto;
+  padding: 10px 18px 18px;
+}
+
+#sandbox-neighbor-pages {
+  border-top: 0;
+  padding: 4px 0 0;
+}
+
+#sandbox-neighbor-pages[hidden] {
+  display: none;
+}
+
+#sandbox-neighbor-pages button:disabled {
+  cursor: default;
+}
+
+#sandbox-types,
+.sandbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button)) {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button)):hover,
+#sandbox button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+#sandbox-types button {
+  font-size: 11px;
+}
+.sandbox-muted {
+  color: var(--muted);
+}
+#sandbox-results {
+  margin-top: 10px;
+}
+#sandbox-results > p {
+  margin: 0;
+}
+#sandbox-results .sandbox-suggestions {
+  margin-bottom: 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+#sandbox .sandbox-result {
+  display: block;
+  width: 100%;
+  margin-bottom: 5px;
+  padding: 8px 8px 8px 24px;
+  position: relative;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.sandbox-result small {
+  display: block;
+}
+
+#sandbox-warning {
+  margin-top: 12px;
+  padding: 10px;
+  border-left: 2px solid var(--accent);
+  border-radius: 4px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+#sandbox-warning p {
+  margin: 4px 0;
+}
+
+.sandbox-workspace {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  background: radial-gradient(circle, var(--border) 0.8px, transparent 1px) var(--bg) 0 0 / 16px
+    16px;
+}
+
+.sandbox-workbar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.sandbox-viewbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.sandbox-work-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+#sandbox-confirm {
+  width: min(390px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+#sandbox-confirm::backdrop {
+  background: rgb(0 0 0 / 48%);
+}
+
+#sandbox-confirm h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+#sandbox-confirm p {
+  margin: 7px 0 16px;
+  color: var(--muted);
+}
+
+#sandbox-confirm .sandbox-actions {
+  justify-content: flex-end;
+}
+
+#sandbox #sandbox-confirm-clear {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+#sandbox-empty {
+  align-self: center;
+  justify-self: center;
+  max-width: 340px;
+  margin: 12px;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  text-align: center;
+}
+#sandbox-empty p {
+  margin: 5px 0 0;
+}
+#sandbox-empty button {
+  margin-top: 12px;
+}
+
+#sandbox-diagram {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+}
+
+#sandbox [hidden] {
+  display: none;
+}
+
+.sandbox-lanes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(24px, 4vw, 56px);
+  padding: 0 22px;
+}
+
+.sandbox-lane-headings {
+  padding-top: 9px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.sandbox-lane-headings h3 {
+  margin: 0;
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.sandbox-diagram-body {
+  grid-row: 2;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#sandbox-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+#sandbox-viewport {
+  position: relative;
+  height: 100%;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 13px 0;
+}
+
+#sandbox-columns-view,
+#sandbox-network {
+  position: relative;
+  height: 100%;
+}
+
+#sandbox-network .sigma-edges {
+  opacity: 0.46;
+}
+
+.sandbox-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+#sandbox .sandbox-node {
+  position: relative;
+  width: 100%;
+  min-height: 32px;
+  padding-left: 23px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-size: 12px;
+  background: var(--surface);
+}
+
+#sandbox .sandbox-node[data-anchor] {
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.sandbox-node::before,
+.sandbox-result::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  width: 8px;
+  height: 8px;
+  transform: translateY(-50%);
+  background: var(--accent);
+}
+
+#sandbox [data-kind="author"]::before {
+  border-radius: 50%;
+}
+#sandbox [data-kind="pub"]::before {
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+#sandbox .sandbox-result::before {
+  top: 17px;
+}
+
+.sandbox-route {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.sandbox-route .sandbox-section-heading {
+  margin-top: 0;
+}
+
+.sandbox-route-path {
+  list-style: none;
+}
+
+.sandbox-path.sandbox-route-path {
+  padding-left: 0;
+}
+
+.sandbox-route-transition {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  padding-left: 3px;
+  color: var(--muted);
+}
+
+.sandbox-route-transition > span {
+  color: var(--accent);
+}
+
+#sandbox .sandbox-route-endpoint {
+  font-weight: 650;
+}
+
+.sandbox-path small {
+  display: block;
+}
+.sandbox-path {
+  overflow-wrap: anywhere;
+}
+.sandbox-hop-count {
+  margin: 10px 0;
+  color: var(--accent);
+  font-weight: 650;
+}
+.sandbox-path {
+  padding-left: 18px;
+  margin: 6px 0 10px;
+}
+.sandbox-path li + li {
+  margin-top: 6px;
+}
+#sandbox .sandbox-path button {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: var(--text);
+}
+#sandbox .sandbox-path button:hover {
+  color: var(--accent);
+}
+.sandbox-section-heading {
+  margin: 16px 0 6px;
+  font-size: 13px;
+}
+
+@media (max-width: 930px) {
+  .sandbox-body {
+    grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
+    overflow: auto;
+  }
+  .sandbox-controls {
+    grid-row: span 2;
+  }
+  .sandbox-workspace {
+    min-height: 445px;
+  }
+  #sandbox-inspector {
+    overflow: visible;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  .sandbox-header {
+    gap: 10px;
+    min-height: 50px;
+    padding: 8px 12px;
+  }
+  .sandbox-body {
+    display: flex;
+    flex-direction: column;
+  }
+  .sandbox-controls {
+    flex: 0 0 auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  #sandbox-display {
+    max-height: none;
+    padding: 10px 12px 12px;
+  }
+  #sandbox-query:not(:placeholder-shown) ~ #sandbox-results {
+    max-height: 125px;
+    overflow: auto;
+  }
+  .sandbox-workspace {
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+  .sandbox-workspace:has(#sandbox-diagram[hidden]) {
+    min-height: 220px;
+  }
+  #sandbox-viewport {
+    height: auto;
+    min-height: 145px;
+    max-height: 270px;
+  }
+  #sandbox-network {
+    height: 340px;
+  }
+  .sandbox-node-picker,
+  #sandbox-inspector {
+    padding: 12px;
+  }
+  #sandbox-inspector {
+    flex: 0 0 auto;
+  }
+  .sandbox-lanes {
+    gap: 13px;
+    padding-inline: 8px;
+  }
+  #sandbox-columns .sandbox-node {
+    font-size: 11px;
+    padding-left: 17px;
+  }
+  #sandbox-columns .sandbox-node::before {
+    left: 5px;
+    width: 7px;
+    height: 7px;
+  }
+  #sandbox .sandbox-lane-headings h3 {
+    font-size: 10px;
+    overflow-wrap: anywhere;
+  }
+}

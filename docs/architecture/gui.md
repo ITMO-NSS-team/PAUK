@@ -166,7 +166,8 @@ loading) then `map` (graph population, department regions) then `features`
 ### Navigation and search
 
 - The three tabs share the same map renderer and camera. Quick Search shows five
-  matching rows per page within the active tab and respects its node filters.
+  matching rows per page within the active tab, respects its node filters
+  and sits at the bottom of the sidebar.
 - Global search opens with the sidebar button or `/`. An empty query lists the
   largest departments. Matches are grouped by entity type with distinct shapes.
   Each group previews three results and expands with **Show more**. Enter in the
@@ -177,6 +178,26 @@ loading) then `map` (graph population, department regions) then `features`
 
 ### Graph display
 
+- **Sandbox** opens a workspace with its own selection. Open it from the menu
+  or map header, or transfer all retained nodes with **To sandbox** next to
+  **Keep branches**. The workspace survives closing and reopening in the same
+  page session. Adding a node without a direct link requires confirmation and
+  distinguishes an indirect path from a disconnected node.
+  Sandbox navigation uses `?view=sandbox`. Leaving a map releases its
+  renderer and graph. Columns view also releases the sandbox renderer.
+  The screens share loaded snapshot data and retain view state.
+- The sandbox indexes the snapshot's author, publication and repository edges
+  in the browser. Distance is the shortest number of hops between two nodes,
+  ignoring direction and weights. The path can include nodes outside the
+  workspace. Graph view uses Sigma for the camera, picking and labels. It
+  lays out the selected nodes in connected components, draws their direct
+  edges and uses a distinct shape for each node type. Columns view groups the
+  same nodes by type.
+  Selecting a node shows its general information. Route details appear when
+  the selected node differs from the starting node.
+  Both views share the selection and workspace. Undo and redo cover workspace
+  edits and use a separate history from map navigation.
+
 - **Keep branches** accumulates the neighborhoods of nodes on the same
   explored branch. Selecting a node outside the accumulated neighborhood
   starts a new branch. **Connected only** hides nodes outside the active
@@ -185,11 +206,14 @@ loading) then `map` (graph population, department regions) then `features`
 - **Show isolated authors** includes authors with at most one publication,
   no counted coauthors and no repository links. External coauthors count
   when **Show external authors** is enabled.
-- **Display settings** has shared edge, label and region visibility thresholds.
-  Edges and node labels are eligible at or below their thresholds
-  (`0.01–0.25`, default `0.25`). Labels that would overlap are suppressed.
-  Regions are enabled by default on each tab and become interactive above
-  the region threshold (`0.25–1.00`, default `0.25`).
+- **Display settings** has sliders for edge and label visibility, node size,
+  region visibility and minimum nodes per region. The sandbox keeps its own
+  values below the neighbor list and draws regions from the sandbox layout.
+  Slider values apply after release and a short pause. Edges and node labels
+  are eligible at or below their thresholds (`0.01–0.25` on the maps and
+  `0.01–2.00` in the sandbox). Labels that would overlap are suppressed.
+  Regions fill and show their labels above the region threshold
+  (`0.25–1.00`, default `0.25`) and are interactive on the map tabs.
 - The controls at the bottom left zoom out, show the camera ratio, and zoom
   in. A smaller ratio means a closer view. Clicking the ratio resets the
   camera. Camera movement redraws the viewport, with graph processing on

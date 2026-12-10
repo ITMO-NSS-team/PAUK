@@ -86,6 +86,32 @@ describe("mountUrlSync", () => {
     expect(history.length).toBe(lengthBefore + 1);
   });
 
+  it("keeps the sandbox route and its history separate from the active map", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState({ tab: 2 }));
+    const unmount = mountUrlSync(store, data);
+    try {
+      const before = history.length;
+      store.set({ screen: "sandbox" });
+      expect(location.search).toBe("?view=sandbox");
+      expect(history.length).toBe(before + 1);
+      store.set({ tab: 1 });
+      expect(location.search).toBe("?view=sandbox");
+      expect(history.length).toBe(before + 1);
+
+      const popped = new Promise<void>((resolve) =>
+        window.addEventListener("popstate", () => resolve(), { once: true }),
+      );
+      history.back();
+      await popped;
+      expect(location.search).toBe("?tab=repos");
+      expect(store.get().tab).toBe(2);
+      expect(store.get().screen).toBe("app");
+    } finally {
+      unmount();
+    }
+  });
+
   it("popstate restores the state from the URL into the store and does not create a new history entry", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());

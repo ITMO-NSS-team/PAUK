@@ -31,7 +31,7 @@ export function mountGlobalSearch(
   function buildIndex(): SearchHit[] {
     return buildSearchIndex(data, store.get().lang, pubDetails, repoDetails, authorDetails);
   }
-  let index = buildIndex();
+  let index: SearchHit[] = [];
   let indexedLang = store.get().lang;
   let detailVersion = `${pubDetails.size}/${repoDetails.size}/${authorDetails.size}`;
 
@@ -43,13 +43,16 @@ export function mountGlobalSearch(
   }
   renderTrigger(store.get().lang);
   const unsubscribeTrigger = store.subscribe((state) => {
+    if (state.screen !== "app" && !overlay.hidden) close();
     if (state.lang !== indexedLang) renderTrigger(state.lang);
     const nextVersion = `${pubDetails.size}/${repoDetails.size}/${authorDetails.size}`;
     if (state.lang !== indexedLang || nextVersion !== detailVersion) {
       indexedLang = state.lang;
       detailVersion = nextVersion;
-      index = buildIndex();
-      if (!overlay.hidden) render();
+      if (!overlay.hidden) {
+        index = buildIndex();
+        render();
+      }
     }
   });
 
@@ -161,6 +164,8 @@ export function mountGlobalSearch(
   let returnFocus: HTMLElement | null = null;
 
   function open(invoker: Element | null): void {
+    if (store.get().screen !== "app") return;
+    index = buildIndex();
     const lang = store.get().lang;
     returnFocus = invoker instanceof HTMLElement ? invoker : null;
     input.placeholder = t("search.placeholder", lang);
@@ -173,6 +178,8 @@ export function mountGlobalSearch(
 
   function close(restoreFocus = false): void {
     overlay.hidden = true;
+    index = [];
+    resultsEl.replaceChildren();
     if (restoreFocus) returnFocus?.focus();
     returnFocus = null;
   }
@@ -187,6 +194,7 @@ export function mountGlobalSearch(
   });
 
   function onKeydown(event: KeyboardEvent): void {
+    if (store.get().screen !== "app") return;
     if (!overlay.hidden && event.key === "Escape") {
       event.preventDefault();
       close(true);

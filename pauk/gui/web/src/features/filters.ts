@@ -5,101 +5,7 @@ import { requireElement } from "../core/dom";
 import { t, type Lang } from "../core/i18n";
 import type { AppState, Store } from "../core/state";
 
-interface FilterRowOptions {
-  key: keyof AppState["filters"];
-  label: string;
-  min: number;
-  max: number;
-  step?: number;
-  value: number;
-  onChange: (value: number) => void;
-}
-
-function buildFilterRow(options: FilterRowOptions): HTMLElement {
-  const row = document.createElement("label");
-  row.className = "filter-row";
-
-  const label = document.createElement("span");
-  label.className = "filter-row__label";
-  label.textContent = options.label;
-
-  const input = document.createElement("input");
-  input.type = "range";
-  input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.value);
-  input.min = String(options.min);
-  input.max = String(Math.max(options.max, options.value));
-  input.step = String(options.step ?? 1);
-  input.value = String(options.value);
-
-  const value = document.createElement("span");
-  value.className = "filter-row__value";
-  value.textContent = String(options.value);
-
-  // The value label updates on every tick, onChange is debounced: a graph
-  // rebuild per pixel of dragging lags.
-  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastValue = options.value;
-  input.addEventListener("filter-sync", () => {
-    clearTimeout(debounceTimer);
-    lastValue = Number(input.value);
-    value.textContent = input.value;
-  });
-  input.addEventListener("pointerdown", () => delete input.dataset.tilt);
-  input.addEventListener("input", () => {
-    value.textContent = input.value;
-    const parsed = Number(input.value);
-    if (parsed !== lastValue) input.dataset.tilt = parsed < lastValue ? "left" : "right";
-    lastValue = parsed;
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => options.onChange(parsed), FILTER_CONFIG.debounceMs);
-  });
-
-  row.append(label, input, value);
-  return row;
-}
-
-interface CheckboxRowOptions {
-  key: keyof AppState["filters"];
-  label: string;
-  hint?: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}
-
-function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
-  const row = document.createElement("label");
-  row.className = "filter-row";
-
-  const input = document.createElement("input");
-  input.type = "checkbox";
-  input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.checked);
-  input.checked = options.checked;
-  input.addEventListener("change", () => options.onChange(input.checked));
-
-  const label = document.createElement("span");
-  label.className = "filter-row__label";
-  label.textContent = options.label;
-
-  row.append(input, label);
-  if (options.hint) {
-    const description = document.createElement("span");
-    description.id = `filter-hint-${options.key}`;
-    description.className = "filter-row__hint";
-    description.textContent = options.hint;
-    label.id = `filter-label-${options.key}`;
-    input.setAttribute("aria-labelledby", label.id);
-    input.setAttribute("aria-describedby", description.id);
-
-    row.classList.add("filter-row--has-hint");
-    const control = document.createElement("span");
-    control.className = "filter-row__control";
-    input.replaceWith(control);
-    control.append(input, description);
-  }
-  return row;
-}
+import { buildCheckboxRow, buildDisplaySliders, buildFilterRow } from "./filterControls";
 
 export function mountFilters(store: Store<AppState>): () => void {
   const container = requireElement("filter-bar");
@@ -114,6 +20,15 @@ export function mountFilters(store: Store<AppState>): () => void {
   }
 
   function render(state: AppState): void {
+    if (state.screen !== "app") {
+      if (prevScreen === "app") {
+        for (const slider of container.querySelectorAll('input[type="range"]')) {
+          slider.dispatchEvent(new Event("filter-sync"));
+        }
+      }
+      prevScreen = state.screen;
+      return;
+    }
     if (state.tab === prevTab && state.lang === prevLang && state.screen === prevScreen) {
       for (const input of container.querySelectorAll<HTMLInputElement>("input[data-filter]")) {
         const key = input.dataset.filter as keyof AppState["filters"];
@@ -122,7 +37,9 @@ export function mountFilters(store: Store<AppState>): () => void {
             ? state.filters.showRegions[state.tab]
             : key === "labelZoomThreshold"
               ? (state.filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default)
-              : state.filters[key];
+              : key === "nodeSize"
+                ? (state.filters.nodeSize ?? FILTER_CONFIG.nodeSize.default)
+                : state.filters[key];
         if (input.dataset.syncedValue === String(next)) continue;
         input.dataset.syncedValue = String(next);
         if (input.type === "checkbox") input.checked = Boolean(next);
@@ -140,26 +57,7 @@ export function mountFilters(store: Store<AppState>): () => void {
 
     const { lang, filters } = state;
     sectionLabel.textContent = t("section.filters", lang);
-    const rows: HTMLElement[] = [
-      buildFilterRow({
-        label: t("filter.edgeZoom", lang),
-        min: FILTER_CONFIG.edgeZoom.min,
-        max: FILTER_CONFIG.edgeZoom.max,
-        step: FILTER_CONFIG.edgeZoom.step,
-        key: "edgeZoomThreshold",
-        value: filters.edgeZoomThreshold,
-        onChange: (value) => setFilter({ edgeZoomThreshold: value }),
-      }),
-      buildFilterRow({
-        label: t("filter.labelZoom", lang),
-        min: FILTER_CONFIG.labelZoom.min,
-        max: FILTER_CONFIG.labelZoom.max,
-        step: FILTER_CONFIG.labelZoom.step,
-        key: "labelZoomThreshold",
-        value: filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default,
-        onChange: (value) => setFilter({ labelZoomThreshold: value }),
-      }),
-    ];
+    const rows: HTMLElement[] = [];
 
     if (state.tab === 1) {
       rows.push(
@@ -226,23 +124,6 @@ export function mountFilters(store: Store<AppState>): () => void {
         onChange: (checked) =>
           setFilter({ showRegions: { ...store.get().filters.showRegions, [state.tab]: checked } }),
       }),
-      buildFilterRow({
-        label: t("filter.regionZoom", lang),
-        min: FILTER_CONFIG.regionZoom.min,
-        max: FILTER_CONFIG.regionZoom.max,
-        step: FILTER_CONFIG.regionZoom.step,
-        key: "regionZoomThreshold",
-        value: filters.regionZoomThreshold,
-        onChange: (value) => setFilter({ regionZoomThreshold: value }),
-      }),
-      buildFilterRow({
-        label: t("filter.regionMinNodes", lang),
-        min: FILTER_CONFIG.regionMinNodes.min,
-        max: FILTER_CONFIG.regionMinNodes.max,
-        key: "regionMinNodes",
-        value: filters.regionMinNodes,
-        onChange: (value) => setFilter({ regionMinNodes: value }),
-      }),
     );
 
     container.hidden = false;
@@ -250,24 +131,19 @@ export function mountFilters(store: Store<AppState>): () => void {
     advanced.className = "filter-settings";
     const summary = document.createElement("summary");
     summary.textContent = t("filter.displayOptions", lang);
-    advanced.append(summary);
-    const basic = rows.filter((row) => {
-      const key = row.querySelector<HTMLInputElement>("input")?.dataset.filter;
-      if (
-        key === "edgeZoomThreshold" ||
-        key === "labelZoomThreshold" ||
-        key === "regionZoomThreshold" ||
-        key === "regionMinNodes"
-      ) {
-        advanced.append(row);
-        return false;
-      }
-      return true;
-    });
+    advanced.append(summary, ...buildDisplaySliders(
+      {
+        ...filters,
+        nodeSize: filters.nodeSize ?? FILTER_CONFIG.nodeSize.default,
+        labelZoomThreshold: filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default,
+      },
+      lang,
+      (key, value) => setFilter({ [key]: value }),
+    ));
     for (const slider of container.querySelectorAll('input[type="range"]')) {
       slider.dispatchEvent(new Event("filter-sync"));
     }
-    container.replaceChildren(...basic, advanced);
+    container.replaceChildren(...rows, advanced);
   }
 
   render(store.get());
@@ -286,7 +162,7 @@ export function mountHiddenAuthorReveal(store: Store<AppState>, data: GraphData)
   let previousSelection = store.get().selection;
   return store.subscribe((state) => {
     const { selection, filters } = state;
-    if (selection === previousSelection) return;
+    if (state.screen !== "app" || selection === previousSelection) return;
     previousSelection = selection;
     const notice = document.getElementById("filter-notice");
     if (notice) notice.hidden = true;

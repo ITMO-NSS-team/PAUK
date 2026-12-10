@@ -10,7 +10,7 @@ import type { Coordinates } from "sigma/types";
 import type { GraphData } from "../contracts/graph";
 import { MAP_CONFIG, REGION_CONFIG } from "../core/config";
 import { localize } from "../core/i18n";
-import { isRegionMode, type AppState, type Store } from "../core/state";
+import type { AppState, Store } from "../core/state";
 import { groupIdOf, groupsById } from "../core/data";
 import { themeById } from "../core/themes";
 import { noDeptId, nodeFiltersChanged, tabGraphNodes } from "./build";
@@ -28,7 +28,7 @@ export interface Region {
   weight: number;
 }
 
-export function buildRegions(points: RegionPoint[], minNodes: number): Region[] {
+export function buildRegions(points: RegionPoint[], minNodes: number, minSpacing = 0): Region[] {
   const byDept = new Map<number, RegionPoint[]>();
   for (const point of points) {
     const list = byDept.get(point.dept) ?? [];
@@ -56,7 +56,10 @@ export function buildRegions(points: RegionPoint[], minNodes: number): Region[] 
   }
   // Kernel size from the mean node spacing; cell size from the kernel, capped by the grid size.
   const extent = Math.max(maxX - minX, maxY - minY, 1e-9);
-  const spacing = Math.sqrt(Math.max((maxX - minX) * (maxY - minY), extent * 1e-9) / count);
+  const spacing = Math.max(
+    minSpacing,
+    Math.sqrt(Math.max((maxX - minX) * (maxY - minY), extent * 1e-9) / count),
+  );
   const sigmaUnits = kernelScale * spacing;
   const cell = Math.max(sigmaUnits / cellsPerSigma, extent / gridMaxSize);
   const kernelSigma = Math.max(sigmaUnits / cell, 1);
@@ -284,32 +287,31 @@ export function wrapLabel(
  * Closer in: stroke only. A selected region keeps its fill and label at any
  * zoom; with a node or edge selected there are no region labels.
  */
-export function mountRegions(
+export function mountRegionLayers(
   renderer: Sigma,
-  store: Store<AppState>,
   data: GraphData,
-): { deptAtViewport: (point: Coordinates) => number | null; unmount: () => void } {
+  getView: () => Pick<AppState, "selection" | "lang" | "theme"> & {
+    showRegions: boolean;
+    regionZoomThreshold: number;
+  },
+  interactive = true,
+) {
   // Labels go above nodes, otherwise nodes cover them.
   const fillCanvas = renderer.createCanvas("regions", { beforeLayer: "edges" });
   const labelCanvas = renderer.createCanvas("region-labels", { afterLayer: "labels" });
   const deptById = groupsById(data);
-  const deptByNode = new Map(
-    [...data.authors, ...data.repos, ...data.pubs].map((node) => [node.key, groupIdOf(node)]),
-  );
-  const excludedDept = noDeptId(data);
-
+  const deptByNode = interactive
+    ? new Map([...data.authors, ...data.repos, ...data.pubs].map((node) => [node.key, groupIdOf(node)]))
+    : null;
   let regions: Region[] = [];
   let hoveredDept: number | null = null;
 
-  function rebuild(state: AppState): void {
-    const points = tabGraphNodes(data, state.tab, state.filters)
-      .filter((node) => groupIdOf(node) !== excludedDept)
-      .map((node) => ({ x: node.gx, y: node.gy, dept: groupIdOf(node) }));
-    regions = buildRegions(points, state.filters.regionMinNodes);
+  function rebuild(points: RegionPoint[], minNodes: number, minSpacing?: number): void {
+    regions = buildRegions(points, minNodes, minSpacing);
   }
 
-  function regionMode(): boolean {
-    return isRegionMode(store.get(), renderer.getCamera().getState().ratio);
+  function regionMode(view = getView()): boolean {
+    return view.showRegions && renderer.getCamera().getState().ratio > view.regionZoomThreshold;
   }
 
   function deptAtViewport(point: Coordinates): number | null {
@@ -335,16 +337,16 @@ export function mountRegions(
   function draw(): void {
     const fill = prepare(fillCanvas);
     const labels = prepare(labelCanvas);
-    const state = store.get();
-    if (!fill || !labels || !state.filters.showRegions[state.tab]) return;
+    const state = getView();
+    if (!fill || !labels || !state.showRegions) return;
 
-    const full = regionMode();
+    const full = regionMode(state);
     const { selection, lang } = state;
     const focusDept =
       selection?.kind === "dept"
         ? selection.id
         : selection?.kind === "node"
-          ? (deptByNode.get(selection.key) ?? null)
+          ? (deptByNode?.get(selection.key) ?? null)
           : null;
     const selectedDept = selection?.kind === "dept" ? selection.id : null;
     const cfg = REGION_CONFIG;
@@ -390,7 +392,7 @@ export function mountRegions(
     labels.textBaseline = "middle";
     labels.lineJoin = "round";
     labels.lineWidth = MAP_CONFIG.node.labelHaloWidth;
-    labels.strokeStyle = themeById(store.get().theme).map.labelHalo;
+    labels.strokeStyle = themeById(state.theme).map.labelHalo;
     const lineHeight = cfg.labelSize * cfg.labelLineHeight;
     const placed: { left: number; top: number; right: number; bottom: number }[] = [];
 
@@ -446,9 +448,43 @@ export function mountRegions(
     renderer.getContainer().style.cursor = "";
     draw();
   }
-  captor.on("mousemove", onMouseMove);
-  captor.on("mouseleave", onMouseLeave);
+  if (interactive) {
+    captor.on("mousemove", onMouseMove);
+    captor.on("mouseleave", onMouseLeave);
+  }
+  renderer.on("afterRender", draw);
 
+  return {
+    deptAtViewport,
+    rebuild,
+    unmount: () => {
+      renderer.off("afterRender", draw);
+      if (interactive) {
+        captor.off("mousemove", onMouseMove);
+        captor.off("mouseleave", onMouseLeave);
+      }
+      fillCanvas.remove();
+      labelCanvas.remove();
+    },
+  };
+}
+
+export function mountRegions(renderer: Sigma, store: Store<AppState>, data: GraphData) {
+  const excludedDept = noDeptId(data);
+  const layers = mountRegionLayers(renderer, data, () => {
+    const { selection, lang, theme, filters, tab } = store.get();
+    return {
+      selection, lang, theme,
+      showRegions: filters.showRegions[tab],
+      regionZoomThreshold: filters.regionZoomThreshold,
+    };
+  });
+  function rebuild(state: AppState): void {
+    const points = tabGraphNodes(data, state.tab, state.filters)
+      .filter((node) => groupIdOf(node) !== excludedDept)
+      .map((node) => ({ x: node.gx, y: node.gy, dept: groupIdOf(node) }));
+    layers.rebuild(points, state.filters.regionMinNodes);
+  }
   rebuild(store.get());
   let prev = store.get();
   const unsubscribe = store.subscribe((state) => {
@@ -463,17 +499,11 @@ export function mountRegions(
     }
     prev = state;
   });
-  renderer.on("afterRender", draw);
-
   return {
-    deptAtViewport,
+    deptAtViewport: layers.deptAtViewport,
     unmount: () => {
-      renderer.off("afterRender", draw);
-      captor.off("mousemove", onMouseMove);
-      captor.off("mouseleave", onMouseLeave);
       unsubscribe();
-      fillCanvas.remove();
-      labelCanvas.remove();
+      layers.unmount();
     },
   };
 }

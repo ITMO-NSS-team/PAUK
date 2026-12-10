@@ -1,4 +1,3 @@
-import type Sigma from "sigma";
 import { describe, expect, it } from "vitest";
 import type { GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
 import { indexDetailsByKey } from "../src/core/data";
@@ -11,10 +10,6 @@ import { loadSampleGraphData, loadSamplePubDetails } from "./fixtures";
 
 const NO_PUB_DETAILS = new Map<string, PubDetail>();
 const NO_REPO_DETAILS = new Map<string, RepoDetail>();
-
-function fakeRenderer(): Sigma {
-  return {} as unknown as Sigma;
-}
 
 function initialState(overrides: Partial<AppState> = {}): AppState {
   return {
@@ -76,7 +71,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     const sorted = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count);
     expect(listItems(container).map((el) => el.textContent)).toEqual(
@@ -98,7 +93,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     expect(listItems(container).map((el) => el.textContent)).not.toContain(
       `${first.label}${first.pubs_count}`,
     );
@@ -112,7 +107,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     store.set({ lang: "en" });
 
     const sorted = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count);
@@ -126,7 +121,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     listItems(container)[0]?.click();
 
     const author = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count)[0];
@@ -138,7 +133,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     const search = container.querySelector<HTMLInputElement>(".tab-search");
     if (!search) throw new Error("the tab must contain a search field");
 
@@ -153,7 +148,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     const search = container.querySelector<HTMLInputElement>(".tab-search");
     if (!search) throw new Error("the tab must contain a search field");
 
@@ -170,7 +165,7 @@ describe("authorsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     const search = container.querySelector<HTMLInputElement>(".tab-search");
     if (!search) throw new Error("the tab must contain a search field");
 
@@ -188,7 +183,7 @@ describe("reposTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    reposTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    reposTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     const stars = listItems(container).map((el) => Number(el.textContent?.match(/\d+/)?.[0]));
     expect(stars).toEqual([...stars].sort((a, b) => b - a));
@@ -212,7 +207,7 @@ describe("mountTabs tab switching", () => {
     const buttons = buttonsMarkup();
     const content = document.createElement("div");
 
-    mountTabs(buttons, content, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    mountTabs(buttons, content, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     expect(listItems(content)).toHaveLength(5);
     expect(buttons.querySelector('[data-tab="1"]')?.classList.contains("tab-button--active")).toBe(
@@ -226,7 +221,7 @@ describe("mountTabs tab switching", () => {
     const buttons = buttonsMarkup();
     const content = document.createElement("div");
 
-    mountTabs(buttons, content, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    mountTabs(buttons, content, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     (buttons.querySelector('[data-tab="2"]') as HTMLButtonElement).click();
 
     expect(store.get().tab).toBe(2);
@@ -245,7 +240,7 @@ describe("mountTabs tab switching", () => {
     const buttons = buttonsMarkup();
     const content = document.createElement("div");
 
-    mountTabs(buttons, content, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    mountTabs(buttons, content, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     (buttons.querySelector('[data-tab="2"]') as HTMLButtonElement).click();
 
     expect(store.get().selection).toEqual({ kind: "node", key: "A1" });
@@ -258,7 +253,7 @@ describe("pubsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    pubsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    pubsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     const years = listItems(container).map((el) => el.textContent?.includes("неизвестен"));
     const firstUnknownIndex = years.indexOf(true);
@@ -273,7 +268,7 @@ describe("pubsTab", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    pubsTab.mount(container, store, fakeRenderer(), data, pubDetails, NO_REPO_DETAILS);
+    pubsTab.mount(container, store, data, pubDetails, NO_REPO_DETAILS);
 
     const readLabels = () =>
       Array.from(container.querySelectorAll(".tab-list-item__label"), (el) => el.textContent);
@@ -294,7 +289,7 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     const store = new Store<AppState>(initialState({ lang: "ru" }));
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     expect(container.querySelector(".sidebar-section-label")?.textContent).toBe("Быстрый поиск");
 
     store.set({ lang: "en" });
@@ -306,7 +301,7 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     expect(listItems(container)).toHaveLength(5);
     expect(listItems(container)[0]?.textContent).toContain("Автор 00");
@@ -337,7 +332,7 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     container
       .querySelector<HTMLButtonElement>('.tab-pagination__button[aria-label="Следующая страница"]')
       ?.click();
@@ -357,7 +352,7 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
-    authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     expect(container.querySelector(".tab-pagination")?.children).toHaveLength(0);
   });
@@ -368,14 +363,7 @@ describe("publication visibility", () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 3 }));
     const container = document.createElement("div");
-    const unmount = pubsTab.mount(
-      container,
-      store,
-      fakeRenderer(),
-      data,
-      NO_PUB_DETAILS,
-      NO_REPO_DETAILS,
-    );
+    const unmount = pubsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
     store.set({ filters: { ...store.get().filters, yearMax: 2000 } });
     const expected = data.pubs.filter((pub) => pub.year === null || pub.year <= 2000);
     expect(listItems(container)).toHaveLength(expected.length);

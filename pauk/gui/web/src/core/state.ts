@@ -18,11 +18,7 @@ export type Selection =
   | { kind: "grant"; key: string }
   | null;
 
-/**
- * The menu is an overlay: #app keeps its size underneath, since Sigma is
- * created before the user leaves the menu.
- */
-export type Screen = "menu" | "app";
+export type Screen = "menu" | "app" | "sandbox";
 
 export interface AppState {
   expandSelection?: boolean;
@@ -39,6 +35,7 @@ export interface AppState {
     showNoDeptPubs: boolean;
     showExternalAuthors: boolean;
     showIsolatedAuthors: boolean;
+    nodeSize?: number;
     edgeZoomThreshold: number;
     labelZoomThreshold?: number;
     showRegions: Record<TabId, boolean>;

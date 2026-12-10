@@ -1,0 +1,157 @@
+import { FILTER_CONFIG } from "../core/config";
+import { t, type Lang } from "../core/i18n";
+
+const DISPLAY_SLIDERS = {
+  edgeZoomThreshold: { ...FILTER_CONFIG.edgeZoom, label: "filter.edgeZoom" },
+  labelZoomThreshold: { ...FILTER_CONFIG.labelZoom, label: "filter.labelZoom" },
+  nodeSize: { ...FILTER_CONFIG.nodeSize, label: "filter.nodeSize" },
+  regionZoomThreshold: { ...FILTER_CONFIG.regionZoom, label: "filter.regionZoom" },
+  regionMinNodes: { ...FILTER_CONFIG.regionMinNodes, label: "filter.regionMinNodes" },
+} as const;
+
+type DisplaySlider = keyof typeof DISPLAY_SLIDERS;
+export type DisplaySettings = Record<DisplaySlider, number>;
+
+export function buildDisplaySliders(
+  values: DisplaySettings,
+  lang: Lang,
+  change: (key: DisplaySlider, value: number) => void,
+  zoomMax?: number,
+): HTMLElement[] {
+  return (Object.keys(DISPLAY_SLIDERS) as DisplaySlider[]).map((key) => {
+    const config = DISPLAY_SLIDERS[key];
+    return buildFilterRow({
+      ...config,
+      max: zoomMax !== undefined && (key === "edgeZoomThreshold" || key === "labelZoomThreshold")
+        ? zoomMax
+        : config.max,
+      key,
+      label: t(config.label, lang),
+      value: values[key],
+      onChange: (value) => change(key, value),
+    });
+  });
+}
+
+interface FilterRowOptions {
+  key: string;
+  label: string;
+  min: number;
+  max: number;
+  step?: number;
+  value: number;
+  onChange: (value: number) => void;
+}
+
+export function buildFilterRow(options: FilterRowOptions): HTMLElement {
+  const row = document.createElement("label");
+  row.className = "filter-row";
+
+  const label = document.createElement("span");
+  label.className = "filter-row__label";
+  label.textContent = options.label;
+
+  const input = document.createElement("input");
+  input.type = "range";
+  input.dataset.filter = options.key;
+  input.dataset.syncedValue = String(options.value);
+  input.min = String(options.min);
+  input.max = String(Math.max(options.max, options.value));
+  input.step = String(options.step ?? 1);
+  input.value = String(options.value);
+
+  const value = document.createElement("span");
+  value.className = "filter-row__value";
+  value.textContent = String(options.value);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let dragging: AbortController | undefined;
+  let appliedValue = options.value;
+  let lastValue = options.value;
+
+  function schedule(): void {
+    clearTimeout(timer);
+    if (dragging || appliedValue === lastValue) return;
+    timer = setTimeout(() => {
+      appliedValue = lastValue;
+      options.onChange(appliedValue);
+    }, FILTER_CONFIG.debounceMs);
+  }
+
+  input.addEventListener("filter-sync", () => {
+    clearTimeout(timer);
+    dragging?.abort();
+    dragging = undefined;
+    appliedValue = Number(input.value);
+    lastValue = appliedValue;
+    value.textContent = input.value;
+  });
+  input.addEventListener("pointerdown", (event) => {
+    delete input.dataset.tilt;
+    if (event.button !== 0 || !event.isPrimary) return;
+    clearTimeout(timer);
+    dragging?.abort();
+    dragging = new AbortController();
+    const { signal } = dragging;
+    function finish(pointer: PointerEvent): void {
+      if (pointer.pointerId !== event.pointerId) return;
+      dragging?.abort();
+      dragging = undefined;
+      schedule();
+    }
+    window.addEventListener("pointerup", finish, { signal });
+    window.addEventListener("pointercancel", finish, { signal });
+  });
+  input.addEventListener("input", () => {
+    value.textContent = input.value;
+    const parsed = Number(input.value);
+    if (parsed !== lastValue) input.dataset.tilt = parsed < lastValue ? "left" : "right";
+    lastValue = parsed;
+    schedule();
+  });
+
+  row.append(label, input, value);
+  return row;
+}
+
+interface CheckboxRowOptions {
+  key: string;
+  label: string;
+  hint?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}
+
+export function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
+  const row = document.createElement("label");
+  row.className = "filter-row";
+
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.dataset.filter = options.key;
+  input.dataset.syncedValue = String(options.checked);
+  input.checked = options.checked;
+  input.addEventListener("change", () => options.onChange(input.checked));
+
+  const label = document.createElement("span");
+  label.className = "filter-row__label";
+  label.textContent = options.label;
+
+  row.append(input, label);
+  if (options.hint) {
+    const description = document.createElement("span");
+    description.id = `filter-hint-${options.key}`;
+    description.className = "filter-row__hint";
+    description.textContent = options.hint;
+    label.id = `filter-label-${options.key}`;
+    input.setAttribute("aria-labelledby", label.id);
+    input.setAttribute("aria-describedby", description.id);
+
+    row.classList.add("filter-row--has-hint");
+    const control = document.createElement("span");
+    control.className = "filter-row__control";
+    input.replaceWith(control);
+    control.append(input, description);
+  }
+  return row;
+}

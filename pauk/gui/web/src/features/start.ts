@@ -57,7 +57,7 @@ export function mountStart(store: Store<AppState>): {
   function render(state: AppState): void {
     const isMenu = state.screen === "menu";
     menu.hidden = !isMenu;
-    app.hidden = isMenu;
+    app.hidden = state.screen !== "app";
 
     const lang = state.lang;
     brand.textContent = t("brand.backToMenu", lang);

@@ -21,7 +21,7 @@ interface NodeListTabConfig<T extends NodeLike> {
 
 export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<T>): TabModule {
   return {
-    mount(container, store, _renderer, data, pubDetails) {
+    mount(container, store, data, pubDetails) {
       const sorted = [...config.items(data)].sort(config.compare);
 
       container.replaceChildren();
@@ -82,6 +82,7 @@ export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<
       }
 
       function render(state: AppState): void {
+        if (state.screen !== "app") return;
         sectionLabel.textContent = t("section.quickSearch", state.lang);
         searchInput.placeholder = t("tab.searchPlaceholder", state.lang);
 
