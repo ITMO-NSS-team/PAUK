@@ -251,10 +251,17 @@ role `editor`). `user` needs MongoDB only. See [../admin-panel.md](../admin-pane
 
 ## `rag`: retrieval over the graph
 
-`pauk rag readmes | index | profiles | drop | ask | pool | metrics`: indexes
-built as profiles in Neo4j (only `rag_*` properties and indexes), search in
-`dense`/`bm25`/`hybrid` modes, pooling and metrics for ablations. MongoDB is
-not needed. See [rag.md](rag.md).
+`pauk rag readmes | index | profiles | drop | status | sync | ask | pool |
+metrics`: indexes built as profiles in Neo4j (only `rag_*` properties and
+indexes), search in `dense`/`bm25`/`hybrid` modes, pooling and metrics for
+ablations. MongoDB is not needed. See [rag.md](rag.md).
+
+`status` and `sync` are the step after `pauk publish`: `pauk publish` does not
+touch `rag_*`, so a new publication is invisible to search until the index is
+rebuilt. `pauk rag status` reports new, changed and cleared nodes per built
+profile without loading the embedding model; `pauk rag sync` rebuilds only what
+the text hash marks as behind — one model by default, `--all-models` for an
+ablation.
 
 ## `cache export` and `cache inspect`
 

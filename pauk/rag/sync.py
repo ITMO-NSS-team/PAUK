@@ -1,0 +1,203 @@
+"""Bring the built RAG indexes up to date after `pauk publish`.
+
+`pauk publish` writes nodes with `SET n += ...` and never touches `rag_*`
+properties (`pauk/rag/graph.py`), so a new publication has no text or vector
+until the index is rebuilt. `status` reports what is missing without loading
+the embedding model; `sync` rebuilds only the profiles that are behind.
+
+The text of a profile is shared by all models (`rag_text_<profile>`), while
+vectors and hashes are per model (`rag_vec_<profile>_<model>`), so a build for
+one model rewrites the text the others were embedded from. `sync --all-models`
+keeps them together; the production graph is expected to hold one model.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pauk.settings import Settings
+
+from .graph import Graph
+from .index import build, is_research, manifest_path, text_hash
+from .models import Model
+from .models import get as get_model
+from .profiles import Profile
+from .readme import load_readme
+
+logger = logging.getLogger(__name__)
+
+README_FIELDS = {"readme", "readme_raw"}
+
+
+@dataclass(frozen=True)
+class Target:
+    """One built profile: the unit `status` reports and `sync` rebuilds."""
+
+    profile: Profile
+    model: Model
+    built_at: str | None = None
+
+    @property
+    def key(self) -> str:
+        return f"{self.profile.name}@{self.model.alias}"
+
+
+def built(config: Settings) -> list[Target]:
+    """Profiles with a manifest under `data/rag/profiles`; nothing is built without one."""
+    found = []
+    for path in sorted((config.data_dir / "rag" / "profiles").glob("*@*.json")):
+        target = _read_manifest(path)
+        if target is not None:
+            found.append(target)
+    return found
+
+
+def production(config: Settings, profile: str = "full", model: str | None = None) -> Target:
+    """The single profile the deployment keeps up to date; fails when it was never built."""
+    spec = get_model(model or config.rag_embedding_model)
+    path = manifest_path(config, profile, spec.alias)
+    if not path.is_file():
+        raise SystemExit(f"profile {profile!r} is not built with {spec.alias}; run `pauk rag index "
+                         f"--profile {profile} --model {spec.alias}` first")
+    target = _read_manifest(path)
+    if target is None:
+        raise SystemExit(f"cannot read manifest {path}")
+    return target
+
+
+def _read_manifest(path: Path) -> Target | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data["profile"]
+        profile = Profile(
+            raw["name"],
+            tuple(raw.get("publication") or ()),
+            tuple(raw.get("repository") or ()),
+            skip_non_research=bool(raw.get("skip_non_research", True)),
+            description=raw.get("description") or "",
+        )
+        return Target(profile, get_model(data["model"]), data.get("built_at"))
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning("manifest %s is unreadable: %s", path, exc)
+        return None
+
+
+def status(config: Settings, targets: list[Target], graph: Graph | None = None) -> dict[str, Any]:
+    """Per label: how many nodes are new, changed, cleared, and how many READMEs are missing.
+
+    No embedding model is touched, so this is cheap enough to run before every
+    rebuild and in a deployment check.
+    """
+    own_graph = graph is None
+    graph = graph or Graph(config)
+    try:
+        report = {target.key: _target_status(config, graph, target) for target in targets}
+    finally:
+        if own_graph:
+            graph.close()
+    return {
+        "targets": report,
+        "stale": sum(entry["stale"] for entry in report.values()),
+        "missing_readme": sum(entry["missing_readme"] for entry in report.values()),
+    }
+
+
+def _target_status(config: Settings, graph: Graph, target: Target) -> dict[str, Any]:
+    labels = {}
+    for label in target.profile.labels():
+        rows = graph.nodes(label, target.profile, target.model.alias)
+        labels[label] = _label_status(config, target, label, rows)
+    return {
+        "profile": target.profile.name,
+        "model": target.model.alias,
+        "built_at": target.built_at,
+        "labels": labels,
+        "stale": sum(counts["stale"] for counts in labels.values()),
+        "missing_readme": sum(counts["readme_missing"] for counts in labels.values()),
+    }
+
+
+def _label_status(config: Settings, target: Target, label: str, rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Mirror `index._build_label` so that its next run agrees with this count."""
+    counts = {"nodes": len(rows), "fresh": 0, "new": 0, "changed": 0, "cleared": 0,
+              "not_research": 0, "readme_missing": 0, "stale": 0}
+    uses_readme = label == "Repository" and README_FIELDS & set(target.profile.repository)
+    for row in rows:
+        if label == "Repository" and uses_readme:
+            cached = load_readme(config, row["id"])
+            if cached is None and row.get("has_readme"):
+                # Rebuilding now would drop the README from the text and quietly
+                # make the document worse: the cache is behind, not the graph.
+                counts["readme_missing"] += 1
+                continue
+            row["readme"] = cached or ""
+        if label == "Publication" and target.profile.skip_non_research and not is_research(row):
+            text = ""
+        else:
+            text = target.profile.compose(label, row)
+        if not text:
+            if row.get("hash"):
+                counts["cleared"] += 1
+            else:
+                counts["not_research"] += 1
+            continue
+        stored = row.get("hash")
+        if stored is None:
+            counts["new"] += 1
+        elif stored != text_hash(target.model.name, text):
+            counts["changed"] += 1
+        else:
+            counts["fresh"] += 1
+    counts["stale"] = counts["new"] + counts["changed"] + counts["cleared"]
+    return counts
+
+
+def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
+         builder: Callable[..., dict[str, Any]] = build, fetch_readmes: bool = False,
+         force: bool = False) -> dict[str, Any]:
+    """Rebuild only what is behind; a fresh profile never loads the model.
+
+    With `fetch_readmes` missing READMEs are downloaded first. Without it a
+    profile that needs one stops instead of embedding a shortened text: a silent
+    downgrade of the index is worse than a failed sync.
+    """
+    before = status(config, targets, graph=graph)
+    results = {}
+    for target in targets:
+        entry = before["targets"][target.key]
+        if entry["stale"] == 0 and not force:
+            if entry["missing_readme"]:
+                logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
+                               target.key, entry["missing_readme"])
+            results[target.key] = {"status": "up to date", "stale": 0}
+            continue
+        if entry["missing_readme"]:
+            if not fetch_readmes:
+                raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
+                                 f"cached README, and rebuilding would drop it from their text; "
+                                 f"run `pauk rag readmes` or pass --fetch-readmes")
+            _fetch_readmes(config, target, graph)
+        logger.info("%s: rebuilding %d changed, %d new, %d cleared",
+                    target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
+                    _count(before, target.key, "cleared"))
+        manifest = builder(config, target.profile, model=target.model.alias, force=force)
+        results[target.key] = {"status": "rebuilt", "stale": entry["stale"], "labels": manifest.get("labels")}
+    after = status(config, targets, graph=graph)
+    return {"targets": results, "stale_before": before["stale"], "stale_after": after["stale"]}
+
+
+def _count(report: dict[str, Any], key: str, field: str) -> int:
+    return sum(counts[field] for counts in report["targets"][key]["labels"].values())
+
+
+def _fetch_readmes(config: Settings, target: Target, graph: Graph) -> None:
+    from .readme import fetch
+
+    rows = graph.read("MATCH (r:Repository) WHERE r.has_readme RETURN r.id AS id, r.url AS url")
+    result = fetch(config, rows)
+    logger.info("READMEs before %s: %s", target.key, result)

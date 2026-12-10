@@ -45,6 +45,20 @@ def add_parser(subparsers) -> None:
     p.add_argument("--model", choices=list(MODELS), default=None,
                    help="drop only this model's vectors; without it the whole profile goes")
 
+    p = sub.add_parser("status", help="new, changed and cleared nodes of the built indexes; no model is loaded")
+    p.add_argument("--profile", default=None, help="limit to one profile (default: everything built)")
+    p.add_argument("--model", choices=list(MODELS), default=None, help="limit to one model")
+    p.add_argument("--check", action="store_true",
+                   help="exit 1 when something is stale or nothing is built, for a deployment check")
+
+    p = sub.add_parser("sync", help="rebuild the built indexes after pauk publish, only where the hash changed")
+    p.add_argument("--profile", default="full")
+    p.add_argument("--model", choices=list(MODELS), default=None,
+                   help="default: PAUK_RAG_EMBEDDING_MODEL, the model the deployment keeps current")
+    p.add_argument("--all-models", action="store_true", help="every model with a manifest, for an ablation")
+    p.add_argument("--fetch-readmes", action="store_true", help="download missing READMEs before embedding")
+    p.add_argument("--force", action="store_true", help="re-embed even when the hash matches")
+
     p = sub.add_parser("ask", help="answer one question, print JSON")
     p.add_argument("question")
     p.add_argument("--model", choices=list(MODELS), default=None,
@@ -177,6 +191,33 @@ def run(args, config: Settings) -> None:
         for model in [args.model] if args.model else MODELS:
             manifest_path(config, args.profile, model).unlink(missing_ok=True)
         print(json.dumps({"profile": args.profile, "model": args.model, "cleared_nodes": removed}, indent=2))
+    elif command == "status":
+        from .sync import built, status
+
+        targets = built(config)
+        if args.profile:
+            targets = [target for target in targets if target.profile.name == args.profile]
+        if args.model:
+            targets = [target for target in targets if target.model.alias == args.model]
+        if not targets:
+            logger.warning("no built profile matches; run `pauk rag index` first")
+        report = status(config, targets)
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        if args.check and (report["stale"] or not report["targets"]):
+            raise SystemExit(1)
+    elif command == "sync":
+        from .sync import built, production, sync
+
+        if args.all_models:
+            targets = built(config)
+            if args.model:
+                targets = [target for target in targets if target.model.alias == args.model]
+            if not targets:
+                raise SystemExit("no built profile to sync; run `pauk rag index` first")
+        else:
+            targets = [production(config, args.profile, args.model)]
+        result = sync(config, targets, fetch_readmes=args.fetch_readmes, force=args.force)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif command == "ask":
         from .retrieve import Rag
 
