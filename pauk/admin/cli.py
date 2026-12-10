@@ -10,6 +10,7 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import os
 from contextlib import suppress
 
 from pymongo.database import Database
@@ -83,7 +84,7 @@ def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("admin", help="edit the graph by hand")
     parser.add_argument("--actor", default=None,
                         help="who is making the change; recorded in the audit log "
-                             "(default: the OS user)")
+                             "(default: the OS user or numeric UID)")
     commands = parser.add_subparsers(dest="admin_command", required=True)
 
     node = commands.add_parser("node", help="nodes").add_subparsers(
@@ -223,6 +224,14 @@ def _print_schema() -> None:
               f"{RELATIONSHIPS[(source, rel_type, target)]}")
 
 
+def _default_actor() -> str:
+    """Identify the OS user, including container UIDs without a passwd entry."""
+    try:
+        return f"user:{getpass.getuser()}"
+    except (KeyError, OSError):
+        return f"user:uid-{os.getuid()}"
+
+
 def run(args, config: Settings, db: Database | None) -> None:
     """Execute one `pauk admin` command.
 
@@ -255,7 +264,7 @@ def run(args, config: Settings, db: Database | None) -> None:
         _run_worker(args, config, db)
         return
 
-    actor = args.actor or f"user:{getpass.getuser()}"
+    actor = args.actor or _default_actor()
     client = audited_client(config, db)
     try:
         with actor_context(actor, source="admin-cli"):

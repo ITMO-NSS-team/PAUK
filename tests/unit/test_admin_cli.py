@@ -187,10 +187,26 @@ class RunTest(unittest.TestCase):
                           self.config, None)
         self.assertEqual((seen["actor"], seen["source"]), ("user:petrov", "admin-cli"))
 
+    def test_an_unavailable_username_falls_back_to_the_uid(self):
+        for error in (KeyError, OSError):
+            with self.subTest(error=error):
+                db = mongomock.MongoClient()["pauk_test"]
+                self.graph.add("Person", "A1", name_en="Ivan Petrov")
+                with (patch("getpass.getuser", side_effect=error),
+                      patch("os.getuid", return_value=1004)):
+                    admin_cli.run(parse("node", "set", "Person", "A1", "--set", "name_ru=Иванов"),
+                                  self.config, db)
+                (decision,) = active_overrides(db)
+                self.assertEqual(decision["actor"], "user:uid-1004")
+
     def test_an_explicit_actor_wins(self):
+        db = mongomock.MongoClient()["pauk_test"]
         args = parse("--actor", "user:ivanova", "node", "set", "Person", "A1",
                      "--set", "name_ru=Иванова")
-        self.assertEqual(args.actor, "user:ivanova")
+        with patch("getpass.getuser", side_effect=AssertionError("must not look up the user")):
+            admin_cli.run(args, self.config, db)
+        (decision,) = active_overrides(db)
+        self.assertEqual(decision["actor"], "user:ivanova")
 
     def test_merging_asks_before_doing_something_irreversible(self):
         self.graph.add("Person", "A2", name_en="I. Petrov")
