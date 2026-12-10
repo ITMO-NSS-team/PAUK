@@ -14,7 +14,7 @@ from pauk.admin import deps, nodes
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph import load
-from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError
+from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError, merge_nodes
 from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
@@ -1449,6 +1449,30 @@ class FieldNormalizationTest(unittest.TestCase):
                 node = self.graph.nodes["Person", node_id]
                 self.assertEqual(node["github"], "second")
                 self.assertEqual(node["github_accounts"], ["second", "old"])
+
+    def test_undo_after_a_partial_publish_keeps_accounts_from_another_group(self):
+        primary = PreparedStore(self.db, "first")
+        primary.write_models("persons", [
+            Person(id="A1", is_itmo=True, github="first", github_accounts=["first", "second"]),
+        ])
+        other = PreparedStore(self.db, "other")
+        other.write_models("persons", [
+            Person(id="A2", is_itmo=True, github="third", github_accounts=["third"]),
+        ])
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, primary.group)
+            load.load_jsonl_group(Settings(), self.db, other.group)
+            merge_nodes(self.graph, "Person", "A2", "A1")
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second", "third"])
+            self.assertEqual(self.submit("/nodes/Person/A1", github_accounts='["first"]').status_code, 303)
+            load.load_jsonl_group(Settings(), self.db, primary.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second", "third"])
 
     def test_undo_after_repeated_publish_does_not_keep_a_manual_github_account_on_a_fold(self):
         prepared = PreparedStore(self.db, "sample")
