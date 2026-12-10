@@ -14,6 +14,7 @@ from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
 from pauk.settings import Settings
 
 from .graph_snapshot import dated_snapshot_path, latest_snapshot, read_snapshot, write_snapshot
+from .snapshot_schema import SNAPSHOT_COLUMNS, validate_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +350,9 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
     unknown = set(tables or ()) - queries.keys()
     if unknown:
         raise ValueError(f"unknown snapshot tables: {sorted(unknown)}")
-    return {name: query() for name, query in queries.items() if tables is None or name in tables}
+    graph = {name: query() for name, query in queries.items() if tables is None or name in tables}
+    validate_snapshot(graph, tables=graph.keys(), fresh_export=True)
+    return graph
 
 
 class GraphSnapshotExporter:
@@ -393,11 +396,7 @@ class GraphSnapshotExporter:
                 raise ValueError(f"unknown snapshot groups: {sorted(unknown)}, known: {sorted(SNAPSHOT_GROUPS)}")
             tables = {table for group in only for table in SNAPSHOT_GROUPS[group]}
             base_path = latest_snapshot(self.config.cache_dir)
-            base = read_snapshot(base_path)
-            all_tables = {table for group in SNAPSHOT_GROUPS.values() for table in group}
-            missing = all_tables - tables - base.keys()
-            if missing:
-                raise ValueError(f"{base_path} has no {sorted(missing)} - run a full 'pauk cache export'")
+            base = read_snapshot(base_path, tables=SNAPSHOT_COLUMNS.keys() - tables)
             logger.info("cache export --only %s: re-reading %s, the rest from %s", ",".join(only), sorted(tables), base_path)
 
         # Resolved so a relative --output does not depend on the working directory.
@@ -410,8 +409,9 @@ class GraphSnapshotExporter:
             driver.verify_connectivity()  # fail fast with a clear error, not on the first real query
             fresh = load_db(driver, tables)
             for name, rows in fresh.items():
-                if name in base:
-                    logger.info("  %s: %d -> %d rows", name, len(base[name]), len(rows))
+                old_rows = base.get(name)
+                if isinstance(old_rows, list):
+                    logger.info("  %s: %d -> %d rows", name, len(old_rows), len(rows))
             write_snapshot(target, {**base, **fresh})
         finally:
             driver.close()

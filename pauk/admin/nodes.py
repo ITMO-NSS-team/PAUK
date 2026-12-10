@@ -35,6 +35,7 @@ from pauk.graph.mutations import (
     LIST_ORDER,
     NODE_FIELDS,
     NODE_LIST_FIELDS,
+    NODE_SCALAR_FIELDS,
     RELATIONSHIPS,
     RESERVED_FIELDS,
     SEARCH_FIELDS,
@@ -145,25 +146,36 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
         if name not in form:
             continue
         raw = str(form[name])
-        if name in NODE_LIST_FIELDS[label]:
+        if name in NODE_SCALAR_FIELDS[label]:
+            if current is None and not raw.strip():
+                continue
+            if current is not None and raw == _displayed_value(current.get(name)):
+                continue
+            fields[name] = raw
+        elif name in NODE_LIST_FIELDS[label]:
             if name == "github_accounts" and current is None and not raw.strip():
                 continue
-            if current is not None:
-                previous = current.get(name)
-                displayed = (str(templates.env.call_filter("tojson", previous))
-                             if isinstance(previous, (list, dict)) else "" if previous is None else str(previous))
-                if raw == displayed:
-                    if name == "github_accounts":
-                        continue
-                    try:
-                        normalize_fields(label, {name: previous})
-                    except MutationError:
-                        continue
+            if current is not None and raw == _displayed_value(previous := current.get(name)):
+                if name == "github_accounts":
+                    continue
+                try:
+                    normalize_fields(label, {name: previous})
+                except MutationError:
+                    continue
             fields[name] = raw
         else:
             fields[name] = (_parse_new_value(raw) if current is None
                             else _parse_value(raw, current.get(name)))
-    return normalize_fields(label, fields, current=current)
+    return normalize_fields(label, fields, scalar_text=True, current=current)
+
+
+def _displayed_value(value: object) -> str:
+    """Match the form's text so untouched legacy fields can be left alone."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict)):
+        return str(templates.env.call_filter("tojson", value))
+    return str(value)
 
 
 def _field_hints(label: str) -> dict[str, str]:

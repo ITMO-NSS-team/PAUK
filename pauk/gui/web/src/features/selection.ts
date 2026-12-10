@@ -35,7 +35,6 @@ export function mountSelection(
     store.set({ selection: { kind: "node", key: node } });
   }
 
-  /** `edge` is a graphology key, so the endpoints come from the graph. */
   function onClickEdge({ edge, event }: SigmaEdgeEventPayload): void {
     if (regionMode()) return selectRegionAt(event);
     const [s, t] = graph.extremities(edge);
@@ -44,10 +43,28 @@ export function mountSelection(
   }
 
   function onClickStage({ event }: SigmaStageEventPayload): void {
+    if (!regionMode() && store.get().selection?.kind === "node") {
+      // Small peripheral nodes can fall between pixels in the picking buffer.
+      let nearest: string | null = null;
+      let bestDistance = 7;
+      graph.forEachNode((key) => {
+        const node = renderer.getNodeDisplayData(key);
+        if (!node || node.hidden || node.size <= 0) return;
+        const point = renderer.framedGraphToViewport(node);
+        const distance = Math.hypot(point.x - event.x, point.y - event.y);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          nearest = key;
+        }
+      });
+      if (nearest !== null) {
+        store.set({ selection: { kind: "node", key: nearest } });
+        return;
+      }
+    }
     selectRegionAt(event);
   }
 
-  /** In region mode the regions own the cursor. */
   function onEnterInteractive(): void {
     if (!regionMode()) renderer.getContainer().style.cursor = "pointer";
   }

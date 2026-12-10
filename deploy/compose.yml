@@ -179,6 +179,7 @@ services:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ${PAUK_HOME}/site/${PAUK_STAND}:/srv/site:ro
       - ${PAUK_ESSDATA}/reports/${PAUK_STAND}:/srv/reports:ro
+      - ${PAUK_ESSDATA}/videos/${PAUK_STAND}:/srv/videos:ro
       - ${PAUK_HOME}/logs/site:/var/log/pauk
     ports: ["8520-8529:8520-8529"]
     restart: unless-stopped

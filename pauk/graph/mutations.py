@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import get_args, get_origin
+from contextlib import suppress
+from datetime import date, datetime
+from types import NoneType
+from typing import Literal, get_args, get_origin
 
-from pydantic import AnyHttpUrl, ValidationError
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from pauk.models import Department, GitHubProfile, LinkCandidate, Organization, Person, Publication, Repository
 from pauk.models.person import distinct_github_logins
@@ -67,16 +70,40 @@ NODE_FIELDS = {
     for label, names in NODE_SNAPSHOT_FIELDS.items()
 }
 RELATIONSHIPS = _build_relationships()
+_NODE_MODELS = (Department, Organization, Person, Publication, Repository, GitHubProfile, LinkCandidate)
 NODE_LIST_FIELDS = {
     model.__name__: {
         name: get_args(field.annotation)[0]
         for name, field in model.model_fields.items()
         if name in NODE_FIELDS[model.__name__] and get_origin(field.annotation) is list
     }
-    for model in (Department, Organization, Person, Publication, Repository, GitHubProfile, LinkCandidate)
+    for model in _NODE_MODELS
 }
 # The public model keeps code_url as JSON text for compatibility with the map.
 NODE_LIST_FIELDS["Publication"]["code_url"] = str
+
+
+_DATETIME_ADAPTER = TypeAdapter(datetime)
+
+
+def _scalar_fields(model) -> dict[str, tuple[object, bool]]:
+    """Get scalar types and nullability from the editable model fields."""
+    fields = {}
+    for name in NODE_FIELDS[model.__name__] - NODE_LIST_FIELDS[model.__name__].keys():
+        annotation = model.model_fields[name].annotation if name in model.model_fields else None
+        options = get_args(annotation)
+        nullable = NoneType in options
+        if nullable and len(options) == 2:
+            annotation = next(kind for kind in options if kind is not NoneType)
+        if annotation in (str, bool, int, date, datetime) or (
+            get_origin(annotation) is Literal and all(isinstance(value, str) for value in get_args(annotation))
+        ):
+            fields[name] = annotation, nullable
+    return fields
+
+
+NODE_SCALAR_FIELDS = {model.__name__: _scalar_fields(model) for model in _NODE_MODELS}
+
 
 # What the search box looks at: explicit, since these go into Cypher.
 SEARCH_FIELDS: dict[str, tuple[str, ...]] = {
@@ -252,8 +279,58 @@ def _code_url_text(value: object) -> str | None:
     return json.dumps(urls, ensure_ascii=False)
 
 
-def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False,
-                     current: dict | None = None) -> dict:
+def _temporal_value(name: str, value: object, kind: type) -> str:
+    """Validate ISO text without changing its representation in the graph."""
+    if isinstance(value, str):
+        with suppress(ValueError):
+            if kind is date and date.fromisoformat(value).isoformat() == value:
+                return value
+            # Strict JSON datetime validation also accepts Unix timestamps as strings.
+            if kind is datetime and value[10:11] in ("T", "t", " "):
+                _DATETIME_ADAPTER.validate_json(json.dumps(value), strict=True)
+                return value
+    expected = "дату (ГГГГ-ММ-ДД)" if kind is date else "дату и время в формате ISO 8601"
+    raise MutationError(f"{name}: укажите {expected}")
+
+
+def _scalar_value(name: str, value: object, kind: object, nullable: bool, *, from_text: bool) -> object:
+    """Parse form text and enforce model types before data reaches the graph."""
+    if from_text and isinstance(value, str):
+        value = value.strip()
+        if not value:
+            value = None
+        elif kind is bool:
+            token = value.casefold()
+            if token in ("true", "1", "да", "yes", "on"):
+                value = True
+            elif token in ("false", "0", "нет", "no", "off"):
+                value = False
+        elif kind is int:
+            with suppress(ValueError):
+                value = int(value)
+    if value is None:
+        if nullable:
+            return None
+        raise MutationError(f"{name}: поле нельзя очистить")
+    if kind is date or kind is datetime:
+        return _temporal_value(name, value, kind)
+    if get_origin(kind) is Literal:
+        choices = get_args(kind)
+        if value not in choices:
+            raise MutationError(f"{name}: укажите одно из значений: {', '.join(choices)}")
+        return value
+    if type(value) is kind:
+        if kind is int and not -(2**63) <= value < 2**63:
+            raise MutationError(f"{name}: целое число вне диапазона Neo4j")
+        return value
+    expected = {str: "текст", bool: "true или false", int: "целое число"}[kind]
+    raise MutationError(f"{name}: укажите {expected}")
+
+
+def normalize_fields(
+    label: str, props: dict, *, from_snapshot: bool = False, scalar_text: bool = False,
+    current: dict | None = None,
+) -> dict:
     """Validate new input; preserve stored values when restoring a snapshot."""
     if from_snapshot:
         validate_snapshot_fields(label, props)
@@ -265,6 +342,9 @@ def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False,
             fields[name] = _code_url_text(fields[name])
         elif name in NODE_LIST_FIELDS[label]:
             fields[name] = _list_value(name, fields[name], NODE_LIST_FIELDS[label][name])
+        elif name in NODE_SCALAR_FIELDS[label]:
+            kind, nullable = NODE_SCALAR_FIELDS[label][name]
+            fields[name] = _scalar_value(name, fields[name], kind, nullable, from_text=scalar_text)
     if label == "Person":
         if "github_accounts" in fields:
             accounts = distinct_github_logins(*(fields["github_accounts"] or []))
@@ -282,9 +362,10 @@ def normalize_fields(label: str, props: dict, *, from_snapshot: bool = False,
 
 
 def field_values_equal(name: str, before: object, after: object) -> bool:
-    """Ignore formatting changes in valid JSON-text containers."""
+    """Compare stored values, ignoring formatting in valid JSON-text containers."""
     if before == after:
-        return True
+        # Python considers True, 1 and 1.0 equal, but their graph types differ.
+        return not isinstance(before, (bool, int, float)) or type(before) is type(after)
     if name not in JSON_TEXT_FIELDS and name != "code_url":
         return False
     if not isinstance(before, str) or not isinstance(after, str):
