@@ -12,13 +12,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pauk.cache.tests.fixtures import complete_snapshot
 from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
-from pauk.gui.graph_builder.builder import write_site_data
+from pauk.gui.graph_builder.builder import GraphDataBuilder, write_site_data
 from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 
 PERSONAL_FIELDS = {
-    "email", "orcid", "google_scholar", "github", "degree", "affiliations", "openalex_id",
+    "email", "orcid", "google_scholar", "github", "github_accounts", "degree", "affiliations", "openalex_id",
     "name_ru", "name_en", "name_variants", "other_names",
     "first_name_ru", "second_name_ru", "surname_ru", "first_name_en", "second_name_en", "surname_en",
 }
@@ -29,7 +30,7 @@ NAME_WORDS = {
     "Иван", "Ivan", "Пётр", "Петрович", "Petr", "Petrovich", "Stepan", "Evgenievich", "Степан", "Евгеньевич",
 }
 PERSONAL_VALUES = {
-    "petrov@itmo.ru", "0000-0002-1825-0097", "petrov-gh", "scholar123", "к.ф.-м.н.",
+    "petrov@itmo.ru", "0000-0002-1825-0097", "petrov-gh", "petrov-secondary", "scholar123", "к.ф.-м.н.",
     "Institute of Secret Studies", "Petrov Petr Petrovich", "2026-08-14T10:23:45.123Z",
 }
 
@@ -42,6 +43,7 @@ def _sample_db() -> dict:
         "name_ru": "Петров Пётр Петрович", "name_en": "Petrov Petr Petrovich",
         "name_variants": ["Petrov Petr Petrovich", "P. P. Petrov"], "other_names": ["Petr Petrov"],
         "degree": "к.ф.-м.н.", "github": "petrov-gh", "orcid": "0000-0002-1825-0097",
+        "github_accounts": ["petrov-gh", "petrov-secondary"],
         "openalex_id": "A5000000002", "google_scholar": "scholar123", "email": "petrov@itmo.ru",
         "affiliations": '[{"name": "Institute of Secret Studies", "ror": "", "years": [2020], "source": "orcid"}]',
         "created_at": "2026-08-14T10:23:45.123Z", "updated_at": "2026-09-01T08:00:00.5Z",
@@ -128,6 +130,14 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class MaskingTest(unittest.TestCase):
+    def test_a_legacy_non_text_github_value_does_not_break_the_card(self):
+        db = complete_snapshot(_sample_db())
+        db["persons"][0].update(github=True, github_accounts=["valid"])
+        _summary, details = GraphDataBuilder(db, seed=325).build()
+        row = next(row for row in details["authors"] if row["key"] == db["persons"][0]["id"])
+        self.assertEqual(row["github"], "valid")
+        self.assertEqual(row["github_accounts"], ["valid"])
+
     def test_free_text_keeps_the_first_word_and_initials_the_rest(self):
         self.assertEqual(mask_free_text_name("Иванов Иван Иванович"), "Ив… И. И.")
         self.assertEqual(mask_free_text_name("Ivanov Ivan"), "Iv… I.")

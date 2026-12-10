@@ -483,7 +483,7 @@ export function mountPanel(
         withDetail++;
         if (detail.email !== undefined) hasContacts = true;
         if (detail.orcid) withOrcid++;
-        if (detail.github) withGithub++;
+        if (detail.github || detail.github_accounts?.length) withGithub++;
         if (detail.email) withEmail++;
       }
       // The public build has no contact fields at all; 0% would read as "nobody has one".
@@ -659,8 +659,8 @@ export function mountPanel(
             general.push([t("field.openalexId", lang), [openalexIdLink(authorDetail.openalex_id)]]);
 
           if (authorDetail.degree) privateRows.push([t("field.degree", lang), authorDetail.degree]);
-          if (authorDetail.github)
-            privateRows.push([t("field.github", lang), [githubLink(authorDetail.github)]]);
+          const accounts = authorDetail.github_accounts ?? (authorDetail.github ? [authorDetail.github] : []);
+          if (accounts.length) privateRows.push([t("field.github", lang), accounts.map(githubLink)]);
           if (authorDetail.orcid)
             privateRows.push([t("field.orcid", lang), [orcidLink(authorDetail.orcid)]]);
           if (authorDetail.google_scholar) {

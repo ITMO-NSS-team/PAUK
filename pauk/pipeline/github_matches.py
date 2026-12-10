@@ -2,7 +2,14 @@
 
 from collections.abc import Iterable
 
-from pauk.models.person import Contribution, GitHubMatchField, GitHubMatchResult, GitHubMatchState, Person
+from pauk.models.person import (
+    Contribution,
+    GitHubMatchField,
+    GitHubMatchResult,
+    GitHubMatchState,
+    Person,
+    distinct_github_logins,
+)
 
 
 def retract_matches(person: Person) -> list[GitHubMatchResult]:
@@ -19,6 +26,10 @@ def retract_matches(person: Person) -> list[GitHubMatchResult]:
     if state.github is not None and person.github == state.github:
         person.github = None
         cleared.add("github")
+    generated = {login.casefold() for login in state.github_accounts}
+    person.github_accounts = distinct_github_logins(
+        person.github, *(login for login in person.github_accounts if login.casefold() not in generated)
+    )
     if state.email is not None and person.email == state.email:
         independently_known = any(address.strip().casefold() == state.email.casefold()
                                   for address in person.emails)
@@ -45,10 +56,11 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
     """Overlay matches and record only values absent from independent sources."""
     combined: dict[str, GitHubMatchResult] = {}
     for match in matches:
-        if match.login not in combined:
-            combined[match.login] = match.model_copy(deep=True)
+        key = match.login.casefold()
+        if key not in combined:
+            combined[key] = match.model_copy(deep=True)
             continue
-        known = combined[match.login]
+        known = combined[key]
         known.email = known.email or match.email
         for contribution in match.contributed_to:
             # A refreshed role must not be overwritten by its earlier value.
@@ -61,9 +73,18 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
             withdrawn.append(contribution.model_copy(deep=True))
     state = GitHubMatchState(matches=[combined[login] for login in sorted(combined)],
                             cleared_fields=sorted(cleared))
+    ranked = sorted(state.matches, key=lambda match: (
+        not match.profile_name_matches, -match.repository_count, match.login.casefold()
+    ))
+    independent = distinct_github_logins(person.github, *person.github_accounts)
+    known = {login.casefold() for login in independent}
+    state.github_accounts = [match.login for match in ranked if match.login.casefold() not in known]
+    person.github_accounts = distinct_github_logins(*independent, *(match.login for match in ranked))
+    if not person.github and person.github_accounts:
+        person.github = person.github_accounts[0]
+        if not independent:
+            state.github = person.github
     for match in state.matches:
-        if not person.github:
-            person.github = state.github = match.login
         if not person.email and match.email:
             person.email = state.email = match.email
         for contribution in match.contributed_to:
@@ -75,21 +96,24 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
                                    if not any(current.repository_id == contribution.repository_id
                                               for current in person.contributed_to)]
     retired = set(person.github_match.withdrawn_logins if person.github_match else ()) | set(withdrawn_logins)
-    state.withdrawn_logins = sorted(retired - combined.keys())
+    state.withdrawn_logins = sorted(login for login in retired if login.casefold() not in combined)
     person.github_match = state
 
 
 def withdraw_matches(person: Person, logins: set[str], *, clear_login: bool = True) -> bool:
     """Withdraw named accounts without reevaluating the person's other matches."""
     tracked = person.github_match.matches if person.github_match else ()
-    if not (clear_login and person.github in logins) and not any(match.login in logins for match in tracked):
+    logins = {login.casefold() for login in logins}
+    affected = set(distinct_github_logins(person.github, *person.github_accounts)) if clear_login else set()
+    affected = {login for login in affected if login.casefold() in logins}
+    if not affected and not any(match.login.casefold() in logins for match in tracked):
         return False
     previous = retract_matches(person)
-    legacy_refusal = clear_login and person.github in logins
-    legacy_login = person.github if legacy_refusal else None
+    legacy_refusal = person.github in affected
     if legacy_refusal:
         person.github = None
-    apply_matches(person, [match for match in previous if match.login not in logins],
+    person.github_accounts = [login for login in person.github_accounts if login not in affected]
+    apply_matches(person, [match for match in previous if match.login.casefold() not in logins],
                   cleared_fields=("github",) if legacy_refusal else (),
-                  withdrawn_logins=(legacy_login,) if legacy_login else ())
+                  withdrawn_logins=affected)
     return True

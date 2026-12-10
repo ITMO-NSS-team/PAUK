@@ -17,6 +17,7 @@ from typing import Literal, get_args, get_origin
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from pauk.models import Department, GitHubProfile, LinkCandidate, Organization, Person, Publication, Repository
+from pauk.models.person import distinct_github_logins
 
 from .client import Neo4jClient
 from .extract import JSON_TEXT_FIELDS, NODE_REGISTRY
@@ -328,6 +329,7 @@ def _scalar_value(name: str, value: object, kind: object, nullable: bool, *, fro
 
 def normalize_fields(
     label: str, props: dict, *, from_snapshot: bool = False, scalar_text: bool = False,
+    current: dict | None = None,
 ) -> dict:
     """Validate new input; preserve stored values when restoring a snapshot."""
     if from_snapshot:
@@ -343,6 +345,19 @@ def normalize_fields(
         elif name in NODE_SCALAR_FIELDS[label]:
             kind, nullable = NODE_SCALAR_FIELDS[label][name]
             fields[name] = _scalar_value(name, fields[name], kind, nullable, from_text=scalar_text)
+    if label == "Person":
+        if "github_accounts" in fields:
+            accounts = distinct_github_logins(*(fields["github_accounts"] or []))
+            fields.update(github_accounts=accounts, github=accounts[0] if accounts else None)
+        elif current is not None and "github" in fields and fields["github"] != current.get("github"):
+            first = fields["github"]
+            if first is not None and not isinstance(first, str):
+                raise MutationError("github: укажите логин")
+            old = current.get("github")
+            rest = [login for login in distinct_github_logins(*(current.get("github_accounts") or []))
+                    if not isinstance(old, str) or login.casefold() != old.casefold()]
+            accounts = distinct_github_logins(first, *rest)
+            fields.update(github_accounts=accounts, github=accounts[0] if accounts else None)
     return as_stored(fields)
 
 

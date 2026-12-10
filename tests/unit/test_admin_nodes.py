@@ -13,7 +13,8 @@ from pymongo.errors import AutoReconnect
 from pauk.admin import deps, nodes
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
-from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError
+from pauk.graph import load
+from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError, merge_nodes
 from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
@@ -26,7 +27,10 @@ from pauk.graph.overrides import (
     tombstoned_relationships,
 )
 from pauk.gui.graph_builder.nodes import dense_rank
+from pauk.models import GitHubMatchResult, Person
+from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.settings import Settings
+from pauk.storage import PreparedStore
 from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_mutations import FakeGraph
 
@@ -1397,6 +1401,145 @@ class FieldNormalizationTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertNotIn(("Publication", "W9"), self.graph.nodes)
         self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+    def test_editing_github_accounts_updates_the_primary_and_survives_publish(self):
+        self.graph.add("Person", "A1", github="project", github_accounts=["project", "personal", "other"])
+        response = self.submit("/nodes/Person/A1", github_accounts='["personal","other","PERSONAL"]')
+        self.assertEqual(response.status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        decision = self.db[COLLECTION].find_one({"target_id": "A1"})
+        expected = {"github": "personal", "github_accounts": ["personal", "other"]}
+        self.assertEqual(decision["fields"], expected)
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
+        node.update(github="project", github_accounts=["project", "personal", "other"])
+        apply_overrides(self.graph, self.db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
+        response = self.submit("/nodes/Person/A1", github="new-primary")
+        self.assertEqual(response.status_code, 303)
+        expected = {"github": "new-primary", "github_accounts": ["new-primary", "other"]}
+        self.assertEqual(self.db[COLLECTION].find_one({"target_id": "A1"})["fields"], expected)
+        self.graph.nodes["Person", "A1"].update(github="project", github_accounts=["project", "other"])
+        apply_overrides(self.graph, self.db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual({name: node[name] for name in expected}, expected)
+
+        self.assertEqual(self.submit("/nodes/Person/A1", github="").status_code, 303)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "other")
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["other"])
+
+    def test_scalar_only_github_decisions_preserve_new_accounts_and_can_be_undone(self):
+        for index, replacement in enumerate((None, "replacement")):
+            with self.subTest(replacement=replacement):
+                node_id = f"A{index}"
+                self.graph.add("Person", node_id, github="second", github_accounts=["second", "old"])
+                record_override(self.db, "Person", node_id, SET, {"github": replacement},
+                                auto_value={"github": "old"})
+                expected = [replacement, "second"] if replacement else ["second"]
+
+                for _ in range(2):
+                    apply_overrides(self.graph, self.db)
+                    node = self.graph.nodes["Person", node_id]
+                    self.assertEqual(node["github"], expected[0])
+                    self.assertEqual(node["github_accounts"], expected)
+
+                undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+                self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+                node = self.graph.nodes["Person", node_id]
+                self.assertEqual(node["github"], "second")
+                self.assertEqual(node["github_accounts"], ["second", "old"])
+
+    def test_undo_after_a_partial_publish_keeps_accounts_from_another_group(self):
+        primary = PreparedStore(self.db, "first")
+        primary.write_models("persons", [
+            Person(id="A1", is_itmo=True, github="first", github_accounts=["first", "second"]),
+        ])
+        other = PreparedStore(self.db, "other")
+        other.write_models("persons", [
+            Person(id="A2", is_itmo=True, github="third", github_accounts=["third"]),
+        ])
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, primary.group)
+            load.load_jsonl_group(Settings(), self.db, other.group)
+            merge_nodes(self.graph, "Person", "A2", "A1")
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second", "third"])
+            self.assertEqual(self.submit("/nodes/Person/A1", github_accounts='["first"]').status_code, 303)
+            load.load_jsonl_group(Settings(), self.db, primary.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second", "third"])
+
+        self.assertEqual(self.submit("/nodes/Person/A1", github_accounts='["second"]').status_code, 303)
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, other.group)
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second", "third"])
+
+    def test_undo_after_repeated_publish_does_not_keep_a_manual_github_account_on_a_fold(self):
+        prepared = PreparedStore(self.db, "sample")
+        prepared.write_models("persons", [
+            Person(id="A1", is_itmo=True, github="old", github_accounts=["old", "second"], merged_ids=["A2"]),
+        ])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, prepared.group)
+                self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["manual", "second"])
+
+            undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+            self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["old", "second"])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["old", "second"])
+
+    def test_undo_keeps_a_manual_github_account_later_confirmed_by_the_source(self):
+        prepared = PreparedStore(self.db, "sample")
+        author = Person(id="A1", is_itmo=True, github="old", github_accounts=["old"], merged_ids=["A2"])
+        prepared.write_models("persons", [author])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            author.github_accounts.append("manual")
+            prepared.write_models("persons", [author])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "old")
+        self.assertEqual(node["github_accounts"], ["old", "manual"])
+
+    def test_undo_keeps_the_published_source_when_it_now_matches_the_manual_account(self):
+        prepared = PreparedStore(self.db, "sample")
+        author = Person(id="A1", is_itmo=True, merged_ids=["A2"])
+        apply_matches(author, [GitHubMatchResult(login="old")])
+        prepared.write_models("persons", [author])
+        record_override(self.db, "Person", "A1", SET, {"github": "manual"}, auto_value={"github": "old"})
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+            withdraw_matches(author, {"old"})
+            apply_matches(author, [GitHubMatchResult(login="manual")])
+            prepared.write_models("persons", [author])
+            load.load_jsonl_group(Settings(), self.db, prepared.group)
+
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "manual")
+        self.assertEqual(node["github_accounts"], ["manual"])
 
     def test_a_plain_url_survives_editing_and_republishing(self):
         url = "https://github.com/be2rlab/QUORUM"

@@ -95,7 +95,8 @@ the relation-like models.
     addresses, which `github_match` uses to recognize an account (an account
     is identified by the address it commits with, not the one chosen for
     display).
-  - `github` is filled from ORCID links and by the `github_match` stage;
+  - `github_accounts` lists GitHub logins from ORCID and the `github_match`
+    stage. `github` keeps the primary login for existing callers.
     `google_scholar` comes from ORCID links.
   - `github_match` records applied account matches and their additions over
     independent sources. `GitHubMatchResult` holds one account's login, address

@@ -30,6 +30,7 @@ from pauk.graph.mutations import (
     delete_node,
     delete_relationship,
     merge_nodes,
+    normalize_fields,
     read_node,
     read_relationship,
     restore_node,
@@ -438,11 +439,14 @@ def _set_fields(args, client, db, actor: str) -> dict:
     """
     fields = _parse_assignments(args.assignments, label=args.label)
     before = read_node(client, args.label, args.id)
+    fields = normalize_fields(args.label, fields, current=before)
     generation = (override_generation(db, args.label, args.id)
                   if db is not None and not args.once else None)
     # Graph first: it is the step that can be refused.
-    node = update_node(client, args.label, args.id, fields,
-                       expected_updated_at=args.expect_updated_at)
+    expected = args.expect_updated_at
+    if "github_accounts" in fields and expected is None:
+        expected = before["updated_at"]
+    node = update_node(client, args.label, args.id, fields, expected_updated_at=expected)
     if db is not None and not args.once:
         persist_decision(
             undo=lambda: update_node(client, args.label, args.id, {name: before.get(name) for name in fields},

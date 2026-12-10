@@ -18,6 +18,7 @@ from typing import NamedTuple
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH
 from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Repository
+from pauk.models.person import distinct_github_logins
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches, withdraw_matches
 from pauk.pipeline.normalize import _merge_person
@@ -310,7 +311,7 @@ class GitHubMatchStage(EnrichmentStage):
         """
         questions: list[dict] = []
         for row in decisions:
-            answered = verdicts.get(row["login"], {}).get(row["person"])
+            answered = verdicts.get(row["login"].casefold(), {}).get(row["person"])
             if answered is not None:
                 # So the journal shows a person overruled the signals, not the rules themselves.
                 row["rule"] = "manual"
@@ -425,16 +426,22 @@ class GitHubMatchStage(EnrichmentStage):
         profiles = list(self.prepared.read_models("github_profiles", GitHubProfile))
         known_logins = {profile.login for profile in profiles} | {
             person.github for person in people if person.github
+        } | {login for person in people for login in person.github_accounts
         } | {match.login for person in people if person.github_match for match in person.github_match.matches} | {
             login for person in people if person.github_match for login in person.github_match.withdrawn_logins}
+        known_logins = {login.casefold() for login in known_logins}
         answers = review.github_decisions(self.prepared.db)
-        answered_ids = {member for members in answers if members & known_logins
-                        for member in members - known_logins}
+        answered_ids = {member for members in answers if any(value.casefold() in known_logins for value in members)
+                        for member in members if member.casefold() not in known_logins}
+        # Older rows and author-supplied links can use different casing from GitHub.
+        owner_logins = [re.compile(f"^{re.escape(login)}$", re.IGNORECASE)
+                        for login in sorted(known_logins)]
         owners = self.prepared.db["persons"].distinct("id", {"$or": [
-            {"github": {"$in": list(known_logins)}},
-            {"github_match.matches.login": {"$in": list(known_logins)}},
-            {"github_match.withdrawn_logins": {"$in": list(known_logins)}},
-        ]}) if known_logins else []
+            {"github": {"$in": owner_logins}},
+            {"github_accounts": {"$in": owner_logins}},
+            {"github_match.matches.login": {"$in": owner_logins}},
+            {"github_match.withdrawn_logins": {"$in": owner_logins}},
+        ]}) if owner_logins else []
         local_ids = {person.id for person in people}
         # Answers are global: an owner in another group must still compete with this group's candidates.
         context = [person for person in self.prepared.get_models(
@@ -458,8 +465,8 @@ class GitHubMatchStage(EnrichmentStage):
             retract_matches(person)
         source_owners: dict[str, set[str]] = defaultdict(set)
         for person in independent:
-            if person.github:
-                source_owners[person.github].add(aliases.get(person.id, person.id))
+            for login in distinct_github_logins(person.github, *person.github_accounts):
+                source_owners[login.casefold()].add(aliases.get(person.id, person.id))
         matching_people: dict[str, Person] = {}
         for person in sorted(independent, key=lambda person: (person.id in aliases, person.id)):
             canonical = aliases.get(person.id, person.id)
@@ -470,15 +477,16 @@ class GitHubMatchStage(EnrichmentStage):
                 matching_people[canonical] = person
         authors, email_index, name_index = self._authors(list(matching_people.values()))
         accounts = self._accounts(profiles, repositories)
+        login_spellings = {login.casefold(): login for login in accounts}
         bridge = self._bridge(list(matching_people.values()))
         logger.info("github_match: %d accounts against %d ITMO authors",
                     len(accounts), len(authors))
 
         verdicts: dict[str, dict[str, str]] = {}
         for members, verdict in answers.items():
-            for login in (member for member in members if member in known_logins):
+            for login in (member for member in members if member.casefold() in known_logins):
                 for person_id in members - {login}:
-                    verdicts.setdefault(login, {})[person_id] = verdict
+                    verdicts.setdefault(login.casefold(), {})[person_id] = verdict
 
         by_id = {person.id: person for person in candidates}
         covered = {aliases.get(person.id, person.id) for person in people if self.selected("persons", person.id)}
@@ -496,7 +504,7 @@ class GitHubMatchStage(EnrichmentStage):
                 "signals": fit.signals,
                 "evidence": fit.evidence,
                 "decision": fit.decision,
-                "confidence": ("high" if fit.author_id in source_owners[login]
+                "confidence": ("high" if fit.author_id in source_owners[login.casefold()]
                                else confidence(fit.signals, fit.evidence.get("in_bridge", False))),
                 "repos": sorted(accounts[login]["repos"]),
             }
@@ -506,8 +514,8 @@ class GitHubMatchStage(EnrichmentStage):
         evaluated: set[str] = set()
         # Sorted: two runs over the same data must reach the same decisions.
         for login in sorted(accounts):
-            claims = {person_id: review.SAME for person_id in source_owners[login]}
-            claims.update(verdicts.get(login, {}))
+            claims = {person_id: review.SAME for person_id in source_owners[login.casefold()]}
+            claims.update(verdicts.get(login.casefold(), {}))
             unavailable = sorted(person_id for person_id, verdict in claims.items()
                                  if verdict == review.SAME and person_id not in authors)
             if unavailable:
@@ -562,16 +570,25 @@ class GitHubMatchStage(EnrichmentStage):
                     continue
                 role = "owner" if repository.owner_login == row["login"] else "contributor"
                 contributions.append(Contribution(repository_id=repository.id, role=role))
+            account = accounts[row["login"]]
+            profile_name = _norm_name(account["profile"]["name"])
+            name_matches = any(
+                len(trusted.split()) >= 2 and name_similarity(profile_name, trusted) == 1
+                for trusted in authors[person.id]["trusted"]
+            )
             results[person.id].append(GitHubMatchResult(
-                login=row["login"], email=pick_email(accounts[row["login"]]["emails"]),
+                login=row["login"], email=pick_email(account["emails"]),
+                profile_name_matches=name_matches, repository_count=len(account["repos"]),
                 contributed_to=contributions,
             ))
 
         asked = {row["login"] for row in questions if row["status"] == "held"}
         invalidated = asked | {login for login in evaluated if self.selection is None and login not in chosen}
-        answered = {login for login, said in verdicts.items() if covered & said.keys()}
+        invalidated_keys = {login.casefold() for login in invalidated}
+        evaluated_keys = {login.casefold() for login in evaluated}
+        answered = {login_spellings.get(login, login) for login, said in verdicts.items() if covered & said.keys()}
         action_logins = linked | invalidated | answered
-        review_scopes = {login: covered | (verdicts.get(login, {}).keys() & matching_people.keys()
+        review_scopes = {login: covered | (verdicts.get(login.casefold(), {}).keys() & matching_people.keys()
                                           if login in linked | answered else set())
                          for login in evaluated}
         write_ids = local_ids | results.keys()
@@ -579,14 +596,17 @@ class GitHubMatchStage(EnrichmentStage):
             subject = aliases.get(person.id, person.id)
             withdrawn = {login for login in action_logins
                          if (login in linked and chosen[login]["person"] != subject)
-                         or verdicts.get(login, {}).get(subject) == review.DIFFERENT}
-            pending = set(person.github_match.withdrawn_logins) & action_logins if person.github_match else set()
+                         or verdicts.get(login.casefold(), {}).get(subject) == review.DIFFERENT}
+            retired = {login.casefold() for login in person.github_match.withdrawn_logins} if person.github_match else set()
+            pending = {login for login in action_logins if login.casefold() in retired}
             tracked = person.github_match.matches if person.github_match else ()
-            if (person.github not in withdrawn and not pending
-                    and not any(match.login in withdrawn | invalidated for match in tracked)):
+            known = {login.casefold() for login in distinct_github_logins(person.github, *person.github_accounts,
+                                                                         *(match.login for match in tracked))}
+            removed = {login for login in withdrawn if login.casefold() in known}
+            retired_matches = {match.login.casefold() for match in tracked} & invalidated_keys
+            affected = pending | removed | {login for login in invalidated if login.casefold() in retired_matches}
+            if not affected:
                 continue
-            affected = pending | (withdrawn & ({person.github} | {match.login for match in tracked})) | {
-                match.login for match in tracked if match.login in invalidated}
 
             def remove_accounts(current: Person, withdrawn=withdrawn) -> None:
                 changed = withdraw_matches(current, withdrawn)
@@ -604,7 +624,7 @@ class GitHubMatchStage(EnrichmentStage):
 
         for person_id in sorted(write_ids & covered):
             person = by_id[person_id]
-            refused = verdicts.get(person.github, {}).get(person.id) == review.DIFFERENT
+            refused = verdicts.get((person.github or "").casefold(), {}).get(person.id) == review.DIFFERENT
             if person.github_match is None and person.id not in results and not refused:
                 continue
             assigned = results.get(person.id, [])
@@ -613,15 +633,16 @@ class GitHubMatchStage(EnrichmentStage):
             def assign_accounts(current: Person, assigned=assigned) -> None:
                 nonlocal filled
                 filled = False
-                refused = verdicts.get(current.github, {}).get(current.id) == review.DIFFERENT
+                refused = verdicts.get((current.github or "").casefold(), {}).get(current.id) == review.DIFFERENT
                 if current.github_match is None and not assigned and not refused:
                     return
                 previous_email = current.email
                 previous = retract_matches(current)
-                still_matched = {match.login for match in assigned}
+                still_matched = {match.login.casefold() for match in assigned}
                 # Group reads may omit profiles or repositories collected by another group.
-                retained = [match for match in previous if (match.login not in evaluated or match.login in still_matched)
-                            and verdicts.get(match.login, {}).get(current.id) != review.DIFFERENT]
+                retained = [match for match in previous
+                            if (match.login.casefold() not in evaluated_keys or match.login.casefold() in still_matched)
+                            and verdicts.get(match.login.casefold(), {}).get(current.id) != review.DIFFERENT]
                 if refused:
                     current.github = None
                 apply_matches(current, [*assigned, *retained], cleared_fields=("github",) if refused else ())
@@ -634,7 +655,11 @@ class GitHubMatchStage(EnrichmentStage):
         questions.extend(row for row in reports if row["status"] == "disputed"
                          and row["person"] in review_scopes.get(row["login"], set()))
         review.record_held(self.prepared.db, questions, source=review.STAGE)
-        review.record_disputed(self.prepared.db, questions, aliases=aliases,
+        login_aliases = {
+            member: login_spellings[member.casefold()]
+            for members in answers for member in members if member.casefold() in login_spellings
+        }
+        review.record_disputed(self.prepared.db, questions, aliases={**aliases, **login_aliases},
                                github_scope=review_scopes)
         # A committed handoff must not widen the scope of another account's questions.
         settled = {login: chosen.get(login) for login in evaluated

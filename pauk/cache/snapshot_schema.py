@@ -84,6 +84,7 @@ SNAPSHOT_COLUMNS: dict[str, tuple[str, ...]] = {
 
 EXPORT_COLUMNS = {
     **SNAPSHOT_COLUMNS,
+    "persons": SNAPSHOT_COLUMNS["persons"] + ("github_accounts",),
     "publications": SNAPSHOT_COLUMNS["publications"] + ("sources", "source_keys", "identifiers", "source_records"),
 }
 

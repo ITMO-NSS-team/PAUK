@@ -336,6 +336,8 @@ def record_disputed(db: Database, report: list[dict], *, aliases: dict[str, str]
                      "acknowledged_dispute_token": question.get("acknowledged_dispute_token")}
             original_members = sorted(member for member in question["members"]
                                       if aliases.get(member, member) in subjects)
+            login = next((member for member in original_members if aliases.get(member, member) == row["login"]),
+                         row["login"])
             token = _github_dispute_token(question["_id"], original_members, row)
             if question.get("acknowledged_dispute_token") == token:
                 db[COLLECTION].update_one(
@@ -343,7 +345,7 @@ def record_disputed(db: Database, report: list[dict], *, aliases: dict[str, str]
                     {"$unset": dict.fromkeys(DISPUTE_FIELDS, "")})
                 continue
             changes = {"disputed_at": moment, "disputed_rule": row.get("rule"),
-                       "disputed_members": original_members, "disputed_token": token, "login": row["login"]}
+                       "disputed_members": original_members, "disputed_token": token, "login": login}
         else:
             if kind in PERSON_KINDS:
                 if person_answers is None:
@@ -401,7 +403,7 @@ def _retire_github_disputes(db: Database, answers: dict[frozenset[str], tuple[st
         if any(answer is not None and answer[0] == DIFFERENT and answer[1]["_id"] == question["_id"]
                for answer in effective):
             login = question.get("login") or (question.get("evidence") or {}).get("login")
-            covered = (scope or {}).get(login)
+            covered = (scope or {}).get(aliases.get(login, login))
             if covered is None or any(pair - {aliases.get(login, login)} - covered for pair in subjects):
                 continue
             if any(frozenset(pair) in active_pairs for pair in subjects):

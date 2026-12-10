@@ -5,6 +5,7 @@ from typing import LiteralString, cast
 from neo4j import GraphDatabase
 
 from pauk.aliases import flatten_merges
+from pauk.models.person import distinct_github_logins
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ BOOLEAN_MERGE_FIELDS = {
     "Repository": {"has_readme"},
 }
 LIST_MERGE_FIELDS = {
-    "Person": {"name_variants", "other_names", "emails", "merged_ids"},
+    "Person": {"name_variants", "other_names", "emails", "merged_ids", "github_accounts"},
     "Publication": {"fields", "merged_ids", "pdf_urls", "sources", "source_keys"},
     "Repository": {"cited_urls", "contributors", "merged_ids"},
 }
@@ -279,6 +280,12 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
             updates[key] = duplicate_value
     if label == "Person":
         updates.update(_merge_membership_properties(canonical, duplicate))
+        accounts = distinct_github_logins(
+            canonical.get("github"), *(canonical.get("github_accounts") or []),
+            duplicate.get("github"), *(duplicate.get("github_accounts") or []),
+        )
+        if accounts and accounts != canonical.get("github_accounts"):
+            updates["github_accounts"] = accounts
         addresses = updates.get("emails", canonical.get("emails")) or []
         merged = _union_values(addresses, [
             value for value in (canonical.get("email"), duplicate.get("email")) if value
@@ -312,6 +319,11 @@ def _preserve_merged_person_lists(stored: dict, incoming: dict) -> dict:
     for field in LIST_MERGE_FIELDS["Person"] | JSON_LIST_MERGE_FIELDS["Person"]:
         if field in combined:
             props[field] = combined[field]
+    if "github_accounts" in incoming:
+        props["github_accounts"] = distinct_github_logins(
+            incoming.get("github", stored.get("github")), *incoming["github_accounts"],
+            *(props.get("github_accounts") or []),
+        )
     return props
 
 

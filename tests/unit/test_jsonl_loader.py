@@ -11,7 +11,7 @@ from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import CodeLink, Contribution, GitHubMatchResult, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.pipeline.github_matches import apply_matches, retract_matches
+from pauk.pipeline.github_matches import apply_matches, retract_matches, withdraw_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from pauk.urls import deduplicate_repo_urls
@@ -166,6 +166,46 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         retract_matches(self.author)
         apply_matches(self.author, [])
 
+    def test_older_matches_publish_all_logins_before_the_next_match_run(self):
+        row = self.author.model_dump(mode="json", by_alias=True)
+        row.pop("github_accounts")
+        row["github_match"]["matches"].append({"login": "second"})
+        load_prepared_rows(self.graph, {"persons.jsonl": [row]})
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["coder42", "second"])
+
+    def test_withdrawing_one_account_keeps_other_accounts_in_the_graph(self):
+        apply_matches(self.author, [*retract_matches(self.author), GitHubMatchResult(login="second")])
+        load_prepared_rows(self.graph, self.rows())
+        withdraw_matches(self.author, {"coder42"})
+        load_prepared_rows(self.graph, self.rows())
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "second")
+
+    def test_withdrawing_a_login_from_a_merged_row_removes_only_that_login(self):
+        self.author.merged_ids = ["A2"]
+        apply_matches(self.author, [*retract_matches(self.author), GitHubMatchResult(login="second")])
+        load_prepared_rows(self.graph, self.rows())
+        self.graph.nodes["Person", "A1"]["github_accounts"].append("graph-only")
+        withdraw_matches(self.author, {"coder42"})
+
+        for _ in range(2):
+            load_prepared_rows(self.graph, self.rows())
+            self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second", "graph-only"])
+
+    def test_publishing_a_new_primary_reorders_the_list_on_a_merged_row(self):
+        self.author.merged_ids = ["A2"]
+        second = GitHubMatchResult(login="second")
+        previous = retract_matches(self.author)
+        apply_matches(self.author, [*previous, second])
+        load_prepared_rows(self.graph, self.rows())
+        self.graph.nodes["Person", "A1"]["github_accounts"].append("graph-only")
+
+        apply_matches(self.author, [second.model_copy(update={"profile_name_matches": True}),
+                                    *retract_matches(self.author)])
+        load_prepared_rows(self.graph, self.rows())
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github"], "second")
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["second", "coder42", "graph-only"])
+
     def test_withdrawal_reaches_a_person_folded_only_on_the_graph(self):
         load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "homepage": "https://lab.test"}))
         merge_nodes(self.graph, "Person", "A1", "A3")
@@ -174,10 +214,20 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         for _ in range(2):
             load_prepared_rows(self.graph, self.rows())
             self.assertIsNone(self.graph.nodes["Person", "A3"].get("github"))
+            self.assertEqual(self.graph.nodes["Person", "A3"].get("github_accounts"), [])
             self.assertIsNone(self.graph.nodes["Person", "A3"].get("email"))
             self.assertEqual(self.graph.nodes["Person", "A3"]["homepage"], "https://lab.test")
             self.assertNotIn(("Person", "CONTRIBUTED_TO", "Repository", "A3", "R1"), self.graph.relationships)
             self.assertNotIn(("Person", "A1"), self.graph.nodes)
+
+    def test_graph_only_survivor_keeps_its_primary_account_after_alias_withdrawal(self):
+        load_prepared_rows(self.graph, self.rows({"id": "A3", "is_itmo": True, "github": "graph-only"}))
+        merge_nodes(self.graph, "Person", "A1", "A3")
+        self.withdraw()
+        load_prepared_rows(self.graph, self.rows())
+        survivor = self.graph.nodes["Person", "A3"]
+        self.assertEqual(survivor["github"], "graph-only")
+        self.assertEqual(survivor["github_accounts"], ["graph-only"])
 
     def test_publishing_reads_independent_sources_of_the_survivor_without_claiming_their_group(self):
         db = mongomock.MongoClient()["pauk_test"]
@@ -200,6 +250,22 @@ class GitHubMatchPublicationTest(unittest.TestCase):
         self.assertEqual(props["email"], "independent@lab.test")
         self.assertEqual(self.graph.relationships["Person", "CONTRIBUTED_TO", "Repository", "A3", "R1"]["role"], "owner")
         self.assertEqual(db.persons.find_one({"id": independent.id}), before)
+
+    def test_publishing_a_fold_uses_its_independent_primary_first_in_the_list(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        source = PreparedStore(db, "independent")
+        source.write_models("persons", [Person(id="A2", is_itmo=True, github="independent")])
+        matched = PreparedStore(db, "matched")
+        matched.write_models("persons", [self.author])
+        load_prepared_rows(self.graph, self.rows({"id": "A2", "github": "independent", "is_itmo": True}))
+        merge_nodes(self.graph, "Person", "A2", "A1")
+
+        with (mock.patch.object(load, "audited_client", return_value=self.graph),
+              mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), db, "matched")
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "independent")
+        self.assertEqual(node["github_accounts"], ["independent", "coder42"])
 
     def test_repository_folds_and_manual_claims_are_respected(self):
         original = self.author.model_copy(deep=True)

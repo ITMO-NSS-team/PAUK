@@ -141,6 +141,7 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
         "p.other_names AS other_names, "
         "p.degree AS degree, "
         "p.github AS github, "
+        "p.github_accounts AS github_accounts, "
         "p.orcid AS orcid, "
         "p.google_scholar AS google_scholar, "
         "p.email AS email, "

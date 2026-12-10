@@ -21,6 +21,9 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from pauk.models.person import distinct_github_logins
+
+from .extract import person_github_accounts
 from .mutations import (
     MutationError,
     UnknownEntity,
@@ -440,7 +443,42 @@ def tombstoned_ids(db: Database, label: str) -> set[str]:
     }
 
 
-def apply_overrides(client, db: Database, *, document_id: str | None = None) -> dict[str, int]:
+def _published_github_accounts(client, people: list[dict]) -> dict[str, tuple[set[str], set[str]]]:
+    """Track confirmed and explicitly withdrawn logins for each published survivor."""
+    aliases = client.fetch_merged_id_map("Person")
+    accounts: dict[str, tuple[set[str], set[str]]] = {}
+    for row in people:
+        logins = person_github_accounts(row)
+        withdrawn = (row.get("github_match") or {}).get("withdrawn_logins") or ()
+        if logins or withdrawn:
+            confirmed, removed = accounts.setdefault(aliases.get(row["id"], row["id"]), (set(), set()))
+            confirmed.update(login.casefold() for login in logins)
+            removed.update(login.casefold() for login in withdrawn)
+    return accounts
+
+
+def _github_source(current: dict, override: dict, fields: dict,
+                   published: tuple[set[str], set[str]] | None, *, survivor_published: bool) -> dict:
+    """Recover a folded node's source snapshot across partial publications."""
+    earlier = {**(override.get("auto_value") or {}), **(override.get("source_value") or {})}
+    known = distinct_github_logins(earlier.get("github"), *(earlier.get("github_accounts") or []))
+    manual = distinct_github_logins(fields.get("github"), *(fields.get("github_accounts") or []))
+    confirmed, withdrawn = published if published is not None else (set(), set())
+    manual_only = {login.casefold() for login in manual} - {login.casefold() for login in known}
+    excluded = (manual_only | withdrawn) - confirmed
+    observed = distinct_github_logins(current.get("github"), *(current.get("github_accounts") or []))
+    if published is None:
+        accounts = observed
+    elif survivor_published:
+        accounts = distinct_github_logins(*observed, *known)
+    else:
+        accounts = distinct_github_logins(*known, *observed)
+    accounts = [login for login in accounts if login.casefold() not in excluded]
+    return {**current, "github": accounts[0] if accounts else None, "github_accounts": accounts}
+
+
+def apply_overrides(client, db: Database, *, document_id: str | None = None,
+                    published_people: list[dict] | None = None) -> dict[str, int]:
     """Reapply decisions after publishing, dedup or `pauk admin overrides apply`.
 
     The panel limits reapplication after undo to the selected record.
@@ -450,12 +488,15 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None) -> 
             recorded.
         db: Mongo database holding the overrides.
         document_id: Apply only this decision; omitted for a full publish.
+        published_people: Prepared rows used to distinguish fresh logins from manual edits.
 
     Returns:
         Counts: how many overrides were applied, how many were already in
         place, and how many targets no longer exist.
     """
     applied = unchanged = missing = 0
+    published_accounts = None
+    published_ids = {row["id"] for row in published_people or ()}
     for override in active_overrides(db, document_id=document_id):
         if override.get("op") == LINK:
             # A claim, not an instruction: only a prune reads these.
@@ -501,14 +542,36 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None) -> 
                     fields.update(normalize_fields(label, {name: value}))
                 except MutationError:
                     fields.update(normalize_fields(label, {name: value}, from_snapshot=True))
-            covered = {name: current.get(name) for name, value in fields.items()
+            source = current
+            edits_accounts = label == "Person" and bool(fields.keys() & {"github", "github_accounts"})
+            if edits_accounts:
+                if published_accounts is None:
+                    published_accounts = _published_github_accounts(client, published_people) if published_people else {}
+                if current.get("merged_ids"):
+                    source = _github_source(current, override, fields, published_accounts.get(target_id),
+                                            survivor_published=target_id in published_ids)
+            if (label == "Person" and "github" in fields and "github_accounts" not in fields
+                    and (fields["github"] is None or isinstance(fields["github"], str))):
+                # Old edits only knew the primary. Keep new secondary accounts live.
+                original = (override.get("auto_value") or {}).get("github", source.get("github"))
+                fields.update(normalize_fields(label, {"github": fields["github"]},
+                                               current={**source, "github": original}))
+            covered = {name: source.get(name) for name, value in fields.items()
                        if not field_values_equal(name, current.get(name), value)}
+            source_updates = {f"source_value.{name}": value for name, value in covered.items()}
+            if edits_accounts and (target_id in (published_accounts or {})
+                                   or ("github_accounts" in fields and covered.keys() & {"github", "github_accounts"})):
+                previous_source = override.get("source_value") or {}
+                for name in ("github", "github_accounts"):
+                    value = source.get(name)
+                    if name not in previous_source or previous_source[name] != value:
+                        source_updates[f"source_value.{name}"] = value
+            if source_updates:
+                version = override.get("write_id", {"$exists": False})
+                db[COLLECTION].update_one({"_id": override["_id"], "write_id": version}, {"$set": source_updates})
             if not covered:
                 unchanged += 1
                 continue
-            db[COLLECTION].update_one(
-                {"_id": override["_id"]},
-                {"$set": {f"source_value.{name}": value for name, value in covered.items()}})
             update_node(client, label, target_id, {name: fields[name] for name in covered}, from_snapshot=True)
             applied += 1
         except MutationError as error:

@@ -9,7 +9,7 @@ from pauk.models import Authorship, GitHubMatchResult, Person, Publication
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.stages.persons import PersonsStage
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, RawStore
+from pauk.storage import PreparedStore, RawStore, review
 
 ITMO_INSTITUTION = {"display_name": "ITMO University", "ror": "https://ror.org/04txgxn49"}
 
@@ -44,7 +44,7 @@ def orcid_record(name, start=None, end=None, ror=None):
 
 
 class AffiliationBackfillTest(unittest.TestCase):
-    def run_stage(self, person, publications, author_payload, orcid_payload=None):
+    def run_stage(self, person, publications, author_payload, orcid_payload=None, *, github_answers=()):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
@@ -53,6 +53,8 @@ class AffiliationBackfillTest(unittest.TestCase):
         raw = RawStore(db, "sample")
         prepared.write_models("persons", [person])
         prepared.write_models("publications", publications)
+        for members, verdict in github_answers:
+            review.record_verdict(db, review.GITHUB, members, verdict)
         with patch("pauk.pipeline.stages.persons.OpenAlexClient") as openalex, \
              patch("pauk.pipeline.stages.persons.OrcidClient") as orcid, \
              patch("pauk.pipeline.stages.persons.CrossrefClient"):
@@ -188,6 +190,16 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         # compare accounts on.
         self.assertEqual(result.github, "adeptvin1")
 
+    def test_orcid_keeps_all_valid_accounts_without_case_duplicates(self):
+        result = self.run_orcid(self.orcid_urls(
+            "https://github.com/org/project",
+            "https://github.com/Main",
+            "https://github.com/main",
+            "https://github.com/secondary?tab=repositories",
+        ))
+        self.assertEqual(result.github, "Main")
+        self.assertEqual(result.github_accounts, ["Main", "secondary"])
+
     def test_later_orcid_confirmation_survives_removing_the_match(self):
         person = Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1")
         apply_matches(person, [GitHubMatchResult(login="coder42", email="account@lab.test")])
@@ -198,7 +210,16 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         retract_matches(result)
 
         self.assertEqual(result.github, "coder42")
+        self.assertEqual(result.github_accounts, ["coder42"])
         self.assertEqual(result.email, "account@lab.test")
+
+    def test_orcid_refresh_does_not_restore_an_explicitly_refused_account(self):
+        person = Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1", merged_ids=["A2"],
+                        github="main", github_accounts=["main"])
+        payload = self.orcid_urls("https://github.com/main", "https://github.com/secondary")
+        result = self.run_stage(person, [], openalex_author(orcid="0000-1"), payload,
+                                github_answers=[(["A2", "Secondary"], review.DIFFERENT)])
+        self.assertEqual(result.github_accounts, ["main"])
 
     def test_a_link_pasted_from_the_address_bar_still_names_the_account(self):
         # Authors paste what the browser showed them, tab and all.
