@@ -167,9 +167,11 @@ footnotes and scans without a text layer are not recovered.
 
 For ordinary extraction, direct `pdf_urls` are tried in source order:
 `best_oa_location.pdf_url`, then the non-empty `locations[].pdf_url`.
-The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
-processed separately, even if a primary PDF was read. They are tried before
-falling back to the crawler and use the same download queue, with arXiv paced
+A full run tries known sources, including the crawler when applicable, before
+[`arxiv_versions`](arxiv-versions.md) looks for papers still missing text.
+Previously recorded arXiv sources are processed separately, even if a primary
+PDF was read. Within a pass they are tried before falling back to the crawler
+and use the same download queue, with arXiv paced
 at one request every 15 seconds per host. After a shared arXiv download,
 waiters check both the verified preprint cache and the URL cache again.
 If a publication needs the crawler, has a DOI and

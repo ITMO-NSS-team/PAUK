@@ -39,7 +39,14 @@ from pauk.storage.pdf import (
 from pauk.storage.prepared import PreparedRowMissing, PreparedWriteRejected
 from pauk.urls import normalize_repo_url
 
-from .arxiv_versions import ArxivPreprint, arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints
+from .arxiv_versions import (
+    ArxivPreprint,
+    ArxivVersionsStage,
+    arxiv_doi_identity,
+    arxiv_pdf_identity,
+    arxiv_preprints,
+    wants_arxiv_copy,
+)
 from .base import EnrichmentStage
 
 logger = logging.getLogger(__name__)
@@ -929,6 +936,9 @@ _ARXIV_PREPRINT_QUERY = {
 }
 
 
+_PdfDownloadErrors = dict[tuple[str, str, str], str]
+
+
 class CodeLinksStage(EnrichmentStage):
     name = "code_links"
     progress_label = "Publications: finding code links in abstracts and PDFs"
@@ -941,8 +951,20 @@ class CodeLinksStage(EnrichmentStage):
         )
         return [Publication.model_validate(row) for row in rows]
 
-    def run(self) -> dict[str, int]:
-        publications = list(self.prepared.read_models("publications", Publication))
+    def run(self, *, for_preprint_discovery: bool = False,
+            previous_download_errors: _PdfDownloadErrors | None = None) -> dict[str, int]:
+        self.for_preprint_discovery = for_preprint_discovery
+        self.previous_download_errors = previous_download_errors or {}
+        self.download_errors: _PdfDownloadErrors = {}
+        if self.selection is not None and self.selection.entity == "publications":
+            publications = self.prepared.get_models("publications", self.selection.ids, Publication, in_group=True)
+        else:
+            publications = self.prepared.read_models("publications", Publication)
+        stats: dict[str, int] = {}
+        if for_preprint_discovery:
+            publications = list(publications)
+            arxiv = ArxivVersionsStage(self.prepared, self.raw, self.config, self.selection, self.force)
+            stats["arxiv_found"] = len(arxiv.seed_native_pdfs(publications))
         links_by_publication = {
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
         }
@@ -963,20 +985,19 @@ class CodeLinksStage(EnrichmentStage):
         )
         self.crawler_available: bool | None = None
         self.http = PdfDownloader(self.config, client_factory=HttpClient)
-        changed = 0
+        self.processed_publications: set[str] = set()
 
         def persist(pub: Publication, fetched: _PdfResult) -> None:
-            nonlocal changed
             try:
                 links_by_publication[pub.id] = self._save_result(pub, fetched)
             except (_PdfInputsChanged, PreparedRowMissing, PreparedWriteRejected):
                 logger.info("code_links: inputs changed for %s", pub.id)
             else:
-                changed += 1
+                self.processed_publications.add(pub.id)
 
         with closing(self.http):
             self._fetch_all(candidates, previous_links, persist)
-        return {"publications": changed, "repo_links": len(links_by_publication)}
+        return {**stats, "publications": len(self.processed_publications), "repo_links": len(links_by_publication)}
 
     def _perform_pdf_io(self, task: _PdfTask) -> _PdfResponse:
         if isinstance(task, _PdfSave):
@@ -1509,6 +1530,8 @@ class CodeLinksStage(EnrichmentStage):
             evidence.setdefault(url, []).extend(occurrences)
 
         checkpoint = pub
+        discovery_pending = (self.for_preprint_discovery and wants_arxiv_copy(pub)
+                             and not any(page.strip() for page in pages))
         replace = self.force and fetched.main_finalized and not pub.arxiv_sources
         superseded_arxiv = self._superseded_arxiv_ids(pub, fetched)
 
@@ -1523,7 +1546,17 @@ class CodeLinksStage(EnrichmentStage):
                 )
             fresh = _merge_url_spellings(fresh)
             if replace:
-                row.links = [link for link in row.links if _is_manual_link(link)]
+                # A preprint may add evidence later in this run. Keep the
+                # existing verdict when the first pass found identical evidence.
+                unchanged = {
+                    normalize_repo_url(url): {occ.model_dump_json() for occ in occurrences}
+                    for url, occurrences in fresh.items()
+                } if discovery_pending else {}
+                row.links = [
+                    link for link in row.links
+                    if _is_manual_link(link)
+                    or unchanged.get(normalize_repo_url(link.url)) == {occ.model_dump_json() for occ in link.occurrences}
+                ]
                 reopen = True
             else:
                 reopen = _remove_stale_evidence(
@@ -1833,9 +1866,13 @@ class CodeLinksStage(EnrichmentStage):
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
-        inputs = publication_pdf_inputs(pub)
-        primary_inputs = publication_pdf_inputs(pub, primary_only=True) if pub.arxiv_sources else inputs
-        legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, primary_inputs)
+        inputs = publication_pdf_inputs(pub, primary_only=True)
+        legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, inputs)
+        if pub.arxiv_sources and self.pdf_store.sources_changed(pub.id, inputs[pub.id]):
+            # Older publication-keyed entries hashed supplemental URLs too.
+            old_key = pdf_inputs_key(pub.pdf_urls, pub.doi)
+            if not self.pdf_store.sources_changed(pub.id, old_key):
+                inputs = inputs | {pub.id: old_key}
 
         result.primary.update(version_ids)
         seen_files = set()
@@ -1953,10 +1990,14 @@ class CodeLinksStage(EnrichmentStage):
         sources: Iterable[tuple[str, dict[str, int]]],
     ) -> Generator[_PdfStep, _PdfResume, PdfPages]:
         key = record.key if record else pub.id
-        metadata = record or pub
-        inputs_key = pdf_inputs_key(metadata.pdf_urls, metadata.doi)
+        inputs_key = (pdf_inputs_key(record.pdf_urls, record.doi) if record
+                      else publication_pdf_inputs(pub, primary_only=True)[key])
         errors = []
         for source_url, options in sources:
+            attempt = (pub.id, key, source_url)
+            if error := self.previous_download_errors.get(attempt):
+                errors.append(error)
+                continue
             data = None
             try:
                 if identity := arxiv_pdf_identity(source_url):
@@ -1970,7 +2011,10 @@ class CodeLinksStage(EnrichmentStage):
             except (CancelledError, _PdfCacheWriteError, _PdfInputsChanged):
                 raise
             except Exception as exc:
-                errors.append(redact_text(exc) or type(exc).__name__)
+                error = redact_text(exc) or type(exc).__name__
+                if self.for_preprint_discovery:
+                    self.download_errors[attempt] = error
+                errors.append(error)
                 continue
             yield _PdfSave(pub, key, data, inputs_key=inputs_key)
             return pages, occurrences, None

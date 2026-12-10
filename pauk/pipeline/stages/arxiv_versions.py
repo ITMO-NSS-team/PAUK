@@ -1,7 +1,7 @@
 """Append an arXiv PDF link to papers without full text, found by DOI via Semantic Scholar.
 
-Runs before code_links, which reads each newly discovered source independently
-of the publication's main PDF and existing repository evidence.
+In a full run, code_links reads known PDFs first and then reads the sources
+discovered here for publications that still lack text.
 """
 
 from __future__ import annotations
@@ -174,11 +174,12 @@ class ArxivVersionsStage(EnrichmentStage):
     name = "arxiv_versions"
     progress_label = "Publications: looking up arXiv copies of papers without full text"
 
-    def run(self) -> dict[str, int]:
+    def run(self, *, seed_native: bool = True) -> dict[str, int]:
         publications = list(self.prepared.read_models("publications", Publication))
         self.with_links = {row.publication_id for row in self.prepared.read_models("repo_links", RepoLink)
                            if row.links}
-        found, failed = self._seed_native_pdfs(publications), 0
+        self.updated_publications = self.seed_native_pdfs(publications) if seed_native else set()
+        found, failed = len(self.updated_publications), 0
         candidates = [
             publication for publication in publications
             if self.selected("publications", publication.id)
@@ -199,12 +200,14 @@ class ArxivVersionsStage(EnrichmentStage):
                 failed += len(batch)
             else:
                 self.raw.append("semantic_scholar", {"records": records}, {"dois": dois})
-                found += sum(self._apply(publication, arxiv_id(record))
-                             for publication, record in zip(batch, records, strict=True))
+                updated = {publication.id for publication, record in zip(batch, records, strict=True)
+                           if self._apply(publication, arxiv_id(record))}
+                self.updated_publications.update(updated)
+                found += len(updated)
             self.prepared.upsert_models("publications", batch)
         return {"arxiv_looked_up": len(candidates), "arxiv_found": found, "arxiv_failed": failed}
 
-    def _seed_native_pdfs(self, publications: Iterable[Publication]) -> int:
+    def seed_native_pdfs(self, publications: Iterable[Publication]) -> set[str]:
         """Restore the primary candidate for native arXiv DOI records without a PDF URL."""
         changed = []
         for publication in publications:
@@ -225,20 +228,20 @@ class ArxivVersionsStage(EnrichmentStage):
                 publication.processing.pop("code_links", None)
                 changed.append(publication)
         self.prepared.upsert_models("publications", changed)
-        return len(changed)
+        return {publication.id for publication in changed}
 
-    def _apply(self, publication: Publication, identifier: str | None) -> int:
+    def _apply(self, publication: Publication, identifier: str | None) -> bool:
         identity = _parse_arxiv_id(identifier) if identifier else None
         if identity is None:
             self._record(publication, ProcessingStatus.COMPLETED_EMPTY, 0)
-            return 0
+            return False
         url = f"https://arxiv.org/pdf/{''.join(identity)}"
         publication.pdf_urls.append(url)
         publication.arxiv_sources.append(ArxivSource(url=url))
         if publication.id not in self.with_links:
             publication.processing.pop("code_links", None)
         self._record(publication, ProcessingStatus.COMPLETED, 1)
-        return 1
+        return True
 
     def _record(self, publication: Publication, status: ProcessingStatus, count: int,
                 error: str | None = None) -> None:

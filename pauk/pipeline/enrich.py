@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
+from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES, ArxivVersionsStage, CodeLinksStage
 from pauk.pipeline.stages.base import OnProgress, PreparedSelection
 from pauk.settings import Settings, settings
 from pauk.storage import PreparedStore, RawStore
@@ -46,14 +46,35 @@ class Enricher:
         if stage_name not in (None, "all") and stage_name not in self.stages:
             available = ", ".join(self.stages)
             raise ValueError(f"unknown enrichment stage {stage_name!r}; choose one of: {available}, all")
-        classes = ALL_STAGES if stage_name in (None, "all") else (self.stages[stage_name],)
+        full_run = stage_name in (None, "all")
+        classes = ALL_STAGES if full_run else (self.stages[stage_name],)
         result: dict[str, int] = {}
+        code_links: CodeLinksStage | None = None
         with logging_redirect_tqdm():
             for done, stage_class in enumerate(classes):
                 if on_stage is not None:
                     on_stage(stage_class.name, done, len(classes))
+                on_progress = _inside(on_stage, done, len(classes))
                 stage = stage_class(self.prepared, self.raw, self.config, selection, force,
-                                    on_progress=_inside(on_stage, done, len(classes)))
-                for key, value in stage.run().items():
+                                    on_progress=on_progress)
+                if isinstance(stage, CodeLinksStage) and full_run:
+                    code_links = stage
+                    counts = stage.run(for_preprint_discovery=True)
+                elif isinstance(stage, ArxivVersionsStage) and code_links is not None:
+                    counts = stage.run(seed_native=False)
+                    if stage.updated_publications:
+                        fallback = CodeLinksStage(
+                            self.prepared, self.raw, self.config,
+                            PreparedSelection("publications", frozenset(stage.updated_publications)),
+                            on_progress=on_progress,
+                        )
+                        fallback_result = fallback.run(previous_download_errors=code_links.download_errors)
+                        result["publications"] = len(
+                            code_links.processed_publications | fallback.processed_publications,
+                        )
+                        result["repo_links"] = fallback_result["repo_links"]
+                else:
+                    counts = stage.run()
+                for key, value in counts.items():
                     result[key] = result.get(key, 0) + value
         return result

@@ -109,13 +109,14 @@ Beyond the plain mapping it does the following:
 
 `Enricher.run(stage_name, selection, force)` runs one stage or all of them
 (`ALL_STAGES`, in the order fixed in `pipeline/stages/__init__.py`: `persons`,
-`departments`, `arxiv_versions`, `code_links`, `link_relevance`, `emails`,
+`departments`, `code_links`, `arxiv_versions`, `link_relevance`, `emails`,
 `repositories`, `repo_people`, `dedup`, `github_match`, `author_names`).
 Atomicity is per-document in MongoDB (see [../storage.md](../storage.md)).
 
-The order is not arbitrary. `arxiv_versions` runs before `code_links`
-because it adds the arXiv PDF link that `code_links` then downloads. `emails`
-reads the full text downloaded by `code_links` and runs before
+`code_links` first reads already known PDFs. Then `arxiv_versions` seeks an
+arXiv copy for publications that still lack text. If it adds any URLs, the
+full run calls `code_links` on those publications before `link_relevance`.
+`emails` reads the resulting full text and runs before
 `github_match`, so that a found address can
 identify an account. `github_match` needs both the accounts collected by
 `repo_people` and the authorships already folded by `dedup`.
