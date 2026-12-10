@@ -6,12 +6,17 @@ Nodes must be loaded before relationships: Cypher MATCH skips missing endpoints.
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
-from collections.abc import Callable
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from itertools import chain
+
+from pydantic import ValidationError
 
 from pauk.aliases import flatten_merges
+from pauk.models import RepoLink
 from pauk.models.person import distinct_github_logins
-from pauk.urls import normalize_repo_url
+from pauk.models.repository import citation_needs_repository_history
+from pauk.urls import RepositoryCitation, RepositoryLookup, normalize_repo_url, repository_citation
 
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, chunked
@@ -49,6 +54,37 @@ def _stage_failed(row: dict, stage: str) -> bool:
 def _stage_succeeded(row: dict, stage: str) -> bool:
     state = (row.get("_processing") or {}).get(stage) or {}
     return state.get("status") in {"completed", "completed_empty"}
+
+
+def _relevance_scopes(
+    publications: list[dict], repo_links: list[dict],
+) -> tuple[set[str], set[str], dict[str, set[RepositoryCitation]]]:
+    """Choose publications whose assessed links match the rows being published."""
+    links_by_publication = {row["publication_id"]: row for row in repo_links}
+    complete, incomplete = set(), set()
+    confirmed: dict[str, set[RepositoryCitation]] = {}
+    for pub in publications:
+        state = (pub.get("_processing") or {}).get("link_relevance") or {}
+        status = state.get("status")
+        if status in {"not_started", "failed"}:
+            incomplete.add(pub["id"])
+        elif status in {"completed", "completed_empty"}:
+            row = links_by_publication.get(pub["id"]) or {}
+            key = state.get("request_key")
+            try:
+                assessment = RepoLink.model_validate(row) if isinstance(row.get("links"), list) else None
+            except ValidationError:
+                assessment = None
+            if key is not None:
+                matches = assessment is not None and assessment.relevance_key(pub.get("title")) == key
+            else:
+                matches = not any(link.get("classification_status") in {"pending", "failed"}
+                                  for link in row.get("links") or [])
+            (complete if matches else incomplete).add(pub["id"])
+            if matches and assessment is not None:
+                confirmed[pub["id"]] = {link.repository_citation for link in assessment.links
+                                        if link.is_relevant is True and not link.url_ambiguous}
+    return complete, incomplete, confirmed
 
 
 def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
@@ -120,9 +156,49 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
         client.delete_relationships_batch("Person", "Repository", "CONTRIBUTED_TO", chunk)
 
 
+def resolve_repo_link_targets(
+    row: dict, lookup: RepositoryLookup, references: Mapping[str, dict], prior_claims: Iterable[str] = (),
+    *, history_lookup: RepositoryLookup | None = None,
+) -> tuple[dict[RepositoryCitation, str], set[str]]:
+    """Resolve one publication's citations to repository IDs."""
+    resolved = {}
+    ambiguous = set()
+    links = row.get("links") or ()
+    pinned_urls = {normalize_repo_url(link["url"]) for link in links
+                   if link.get("url") and link.get("repository_github_id") is not None}
+    for link in links:
+        if not (url := link.get("url")):
+            continue
+        key = repository_citation(url, link.get("repository_github_id"))
+        url_key, github_id = key
+        if github_id is None:
+            if (link.get("repository_candidate_github_id") is not None
+                    or (url_key in pinned_urls and (history_lookup or lookup).has_citation_conflict(url))):
+                ambiguous.add(url)
+                continue
+            github_id = lookup.claimed_github_id(url, prior_claims)
+        availability = link.get("availability")
+        needs_history = github_id is None and citation_needs_repository_history(link)
+        if needs_history and (history_lookup or lookup).has_citation_conflict(url):
+            ambiguous.add(url)
+            continue
+        if github_id is None and availability in {"not_found", "failed"} and not needs_history:
+            continue
+        matches = lookup.matches(url, github_id)
+        unchecked = github_id is None and availability == "unchecked" and not needs_history
+        if unchecked and any(references[key].get("github_id") is not None
+                             and normalize_repo_url(references[key]["url"]) == url_key for key in matches):
+            continue
+        if len(matches) == 1:
+            resolved[key] = next(iter(matches))
+        elif len(matches) > 1:
+            ambiguous.add(url)
+    return resolved, ambiguous
+
+
 def extract_repo_links(
     pub_links_row: dict,
-    known_repository_urls: dict[str, str],
+    known_repository_urls: Mapping[RepositoryCitation, str],
     *,
     dropped_candidates: frozenset[str] | set[str] = frozenset(),
     synchronize_relevance: bool | None = None,
@@ -138,11 +214,11 @@ def extract_repo_links(
     LinkCandidate ids. Candidate promotions redirect edges from earlier loads.
 
     Args:
-        known_repository_urls: Normalized URL to the URL stored on the node.
+        known_repository_urls: Citation keys to the URLs stored on the nodes.
         dropped_candidates: Manually deleted candidates, which have no prepared
             rows for the loader's tombstone filter to exclude.
         synchronize_relevance: True replaces verdicts, including nulls;
-            False preserves them after a failed classification; None applies
+            False preserves them during an incomplete classification; None applies
             the legacy non-null-only update.
 
     Returns:
@@ -153,7 +229,9 @@ def extract_repo_links(
     candidate_nodes: list[tuple[str, dict]] = []
     repo_edges: list[tuple[str, str, dict]] = []
     candidate_edges: list[tuple[str, str, dict]] = []
-    candidate_promotions: list[tuple[str, str]] = []
+    promotion_targets: dict[str, set[str]] = defaultdict(set)
+    promotable_urls = {}
+    unresolved_candidates = set()
 
     for link in pub_links_row.get("links") or []:
         url = link.get("url")
@@ -185,9 +263,9 @@ def extract_repo_links(
                 for candidate in occurrence.get("candidate_urls") or []
             })
             props["availability"] = link.get("availability", "unchecked")
-        if ambiguous:
+        if ambiguous and synchronize_relevance is not False:
             props["is_relevant"] = None
-        if occurrences:
+        if occurrences and synchronize_relevance is not False:
             props["context"] = [o.get("context") or "" for o in occurrences]
             props["page_number"] = [o.get("page_number") or 0 for o in occurrences]
             props["pdf_id"] = [o.get("pdf_id") or "" for o in occurrences]
@@ -195,14 +273,23 @@ def extract_repo_links(
                 props["context_source"] = [o.get("source") or "" for o in occurrences]
             if any(o.get("reference_label") for o in occurrences):
                 props["reference_label"] = [o.get("reference_label") or "" for o in occurrences]
-        stored_url = known_repository_urls.get(normalize_repo_url(url))
+        key = repository_citation(url, link.get("repository_github_id"))
+        stored_url = known_repository_urls.get(key)
         if stored_url is not None:
             repo_edges.append((publication_id, stored_url, props))
-            candidate_promotions.append((url, stored_url))
-        elif url not in dropped_candidates:
-            candidate_nodes.append((url, {"url": url, "host": link.get("host")}))
-            candidate_edges.append((publication_id, url, props))
+            promotion_targets[key[0]].add(stored_url)
+            if url not in dropped_candidates:
+                promotable_urls[url] = key[0]
+        else:
+            unresolved_candidates.add(key[0])
+            if url not in dropped_candidates:
+                candidate_nodes.append((url, {"url": url, "host": link.get("host")}))
+                candidate_edges.append((publication_id, url, props))
 
+    candidate_promotions = [
+        (url, next(iter(promotion_targets[key]))) for url, key in promotable_urls.items()
+        if key not in unresolved_candidates and len(promotion_targets[key]) == 1
+    ]
     return candidate_nodes, repo_edges, candidate_edges, candidate_promotions
 
 
@@ -233,6 +320,49 @@ def _keep_graph_merges(client, label: str, nodes: list[tuple[str, dict]],
     return kept
 
 
+def _repository_write_levels(repositories: Iterable[dict], published: Iterable[dict]) -> dict[str, int]:
+    """Schedule releases before reusing a URL. Conflicts and cycles stay unpublished."""
+    rows = {row["id"]: row for row in repositories if not _stage_failed(row, "repositories")}
+    targets = {key: normalize_repo_url(row["url"]) for key, row in rows.items()}
+    requested = Counter(targets.values())
+    already_published = {row["id"]: row for row in published}
+    occupants: dict[str, set[str]] = defaultdict(set)
+    for key, row in already_published.items():
+        occupants[normalize_repo_url(row["url"])].add(key)
+
+    waiting: dict[str, set[str]] = {}
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for key, row in rows.items():
+        target = targets[key]
+        identity = row.get("github_id")
+        previous = already_published.get(key, {}).get("github_id")
+        if identity is not None and previous not in (None, identity):
+            continue
+        if requested[target] > 1 and key not in occupants[target]:
+            continue
+        dependencies = occupants[target] - {key}
+        if any(targets.get(owner, target) == target for owner in dependencies):
+            continue
+        waiting[key] = dependencies
+        for owner in dependencies:
+            dependents[owner].append(key)
+
+    levels: dict[str, int] = {}
+    ready = [key for key, dependencies in waiting.items() if not dependencies]
+    level = 0
+    while ready:
+        next_ready = []
+        for key in ready:
+            levels[key] = level
+            for dependent in dependents[key]:
+                waiting[dependent].remove(key)
+                if not waiting[dependent]:
+                    next_ready.append(dependent)
+        ready = next_ready
+        level += 1
+    return levels
+
+
 def load_prepared_rows(
     client: Neo4jClient | AuditedNeo4jClient,
     rows_by_file: dict[str, list[dict]],
@@ -240,7 +370,12 @@ def load_prepared_rows(
     dropped_candidates: set[str] | None = None,
     report: Progress | None = None,
     claimed_relationships: set[tuple[str, str, str, str, str]] | None = None,
-) -> None:
+    accepted_implements: Callable[[dict[str, set[str] | None]], Iterable[tuple[str, str]]] | None = None,
+    repository_references: Iterable[dict] = (),
+    prior_automatic_claims: Mapping[str, set[str]] | None = None,
+    repository_history: Iterable[dict] = (),
+    repository_write_levels: Mapping[str, int] | None = None,
+) -> set[str]:
     """Load nodes, relationships, then folds and explicit withdrawals in batches.
 
     Args:
@@ -250,13 +385,59 @@ def load_prepared_rows(
         dropped_candidates: Manually deleted LinkCandidate ids.
         report: Progress callback; may raise to cancel between batches.
         claimed_relationships: Edges added by hand, protected from automatic cleanup.
+        accepted_implements: Look up cross-group claims given each assessed publication's repository IDs.
+        repository_references: Already published repositories available for resolving citations.
+        prior_automatic_claims: Prepared repository IDs for legacy citations without a GitHub ID.
+        repository_history: Identity references from other groups, used to detect reused addresses.
+        repository_write_levels: Repository IDs ordered by the address releases they depend on.
+
+    Returns:
+        Publication IDs whose citation edges are awaiting assessment or disambiguation.
     """
     node_batches: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     person_nodes: list[tuple[str, dict]] = []
     rel_batches: dict[tuple[str, str, str, str], list[tuple[str, str, dict]]] = defaultdict(list)
-    known_repository_urls: dict[str, str] = {}
-    candidate_promotions: dict[str, str] = {}
-    repository_ids_by_url: dict[str, str] = {}
+    references = {row["id"]: row for row in repository_references}
+    repositories = rows_by_file.get("repositories.jsonl") or []
+    if repository_write_levels is None:
+        repository_write_levels = _repository_write_levels(repositories, references.values())
+    repository_rows = [row for row in repositories
+                       if row["id"] in repository_write_levels or _stage_failed(row, "repositories")]
+    deferred = len(repositories) - len(repository_rows)
+    if deferred:
+        logger.warning("repositories: deferred %d update(s) until their GitHub addresses or identities can be reconciled",
+                       deferred)
+    for row in repository_rows:
+        if _stage_failed(row, "repositories"):
+            continue
+        previous = references.get(row["id"], {})
+        references[row["id"]] = {
+            **row,
+            "cited_urls": [*(previous.get("cited_urls") or ()), *(row.get("cited_urls") or ())],
+            "merged_ids": [*(previous.get("merged_ids") or ()), *(row.get("merged_ids") or ())],
+        }
+    lookup = RepositoryLookup.from_rows(references.values())
+    history_lookup = (RepositoryLookup.from_rows(chain(references.values(), repository_history))
+                      if repository_history else lookup)
+    repo_links_rows = rows_by_file.get("repo_links.jsonl") or []
+    legacy_claims = defaultdict(set)
+    for publication_id, repository_ids in (prior_automatic_claims or {}).items():
+        legacy_claims[publication_id].update(repository_ids)
+    for repository in repository_rows:
+        for publication_id in repository.get("automatic_publication_ids") or ():
+            legacy_claims[publication_id].add(repository["id"])
+    repositories_by_citation: dict[str, dict[RepositoryCitation, str]] = defaultdict(dict)
+    ambiguous_urls: dict[str, set[str]] = defaultdict(set)
+    for row in repo_links_rows:
+        publication_id = row["publication_id"]
+        resolved, ambiguous = resolve_repo_link_targets(
+            row, lookup, references, legacy_claims.get(publication_id, ()), history_lookup=history_lookup,
+        )
+        repositories_by_citation[publication_id] = resolved
+        if ambiguous:
+            ambiguous_urls[publication_id] = ambiguous
+    candidate_promotions: dict[tuple[str, str], str] = {}
+    repository_ids_by_url = {row["url"]: row["id"] for row in references.values()}
     mentions_scope = {
         row["id"] for row in rows_by_file.get("publications.jsonl") or []
         if _stage_succeeded(row, "code_links")
@@ -265,22 +446,24 @@ def load_prepared_rows(
         if isinstance(row.get("links"), list)
     }
     node_merges: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    implements_scope = {
-        row["id"]
-        for row in rows_by_file.get("publications.jsonl") or []
-        if _stage_succeeded(row, "link_relevance")
-    }
-    failed_relevance_scope = {
-        row["id"]
-        for row in rows_by_file.get("publications.jsonl") or []
-        if _stage_failed(row, "link_relevance")
-    }
+    implements_scope, incomplete_relevance_scope, confirmed_links = _relevance_scopes(
+        rows_by_file.get("publications.jsonl") or [], repo_links_rows,
+    )
+    incomplete_relevance_scope.update(ambiguous_urls)
+    implements_scope.difference_update(incomplete_relevance_scope)
+    mentions_scope.difference_update(incomplete_relevance_scope)
     desired_implements: dict[str, set[str]] = {
         publication_id: set() for publication_id in implements_scope
     }
+    automatic_claims: dict[str, set[str]] = {}
+
+    def same_repository(alias: str, canonical: str) -> bool:
+        left = references.get(alias, {}).get("github_id")
+        right = references.get(canonical, {}).get("github_id")
+        return left is None or right is None or left == right
 
     for filename, spec_key in FILE_SPECS.items():
-        rows = rows_by_file.get(filename)
+        rows = repository_rows if spec_key == "repository" else rows_by_file.get(filename)
         if not rows:
             logger.info("%s: no rows, skipping", filename)
             continue
@@ -288,7 +471,11 @@ def load_prepared_rows(
         skipped_failed = 0
         for row in rows:
             if spec_key == "repository":
-                repository_ids_by_url[row["url"]] = row["id"]
+                automatic = set(row.get("automatic_publication_ids") or []).difference(
+                    row.get("curated_publication_ids") or (),
+                )
+                if automatic:
+                    automatic_claims[row["id"]] = automatic
                 for publication_id in row.get("publication_ids") or []:
                     if publication_id in implements_scope:
                         desired_implements[publication_id].add(row["id"])
@@ -298,22 +485,22 @@ def load_prepared_rows(
                 skipped_failed += 1
                 continue
             labels, node = extract_node(row, spec)
+            merged_ids = row.get("merged_ids") or []
+            if spec_key == "repository":
+                merged_ids = [alias for alias in merged_ids if same_repository(alias, row["id"])]
+                if "merged_ids" in node[1]:
+                    node[1]["merged_ids"] = merged_ids
             if spec_key == "publication":
                 if row["id"] in implements_scope:
                     # Successful reclassification must clear an obsolete code_url.
                     node[1]["code_url"] = row.get("code_url")
-                elif row["id"] in failed_relevance_scope:
+                elif row["id"] in incomplete_relevance_scope:
                     # Keep the graph's last complete publication-level verdict.
                     node[1].pop("has_code", None)
                     node[1].pop("code_url", None)
             node_batches[labels].append(node)
-            for merged_id in row.get("merged_ids") or []:
+            for merged_id in merged_ids:
                 node_merges[spec_key].append((merged_id, row["id"]))
-            if spec_key == "repository":
-                # Resolve URLs cited before repository renames or canonicalization.
-                known_repository_urls[normalize_repo_url(row["url"])] = row["url"]
-                for cited in row.get("cited_urls") or []:
-                    known_repository_urls.setdefault(normalize_repo_url(cited), row["url"])
             for key, rels in extract_relationships(row, spec).items():
                 if key[2] == "MENTIONS_LINK" and row["id"] in mentions_scope:
                     # A completed extraction supersedes the legacy publication field.
@@ -337,7 +524,6 @@ def load_prepared_rows(
         for key, rels in extract_relationships(row, spec).items():
             rel_batches[key].extend(rels)
 
-    repo_links_rows = rows_by_file.get("repo_links.jsonl")
     if repo_links_rows:
         mentions_key = ("Publication", "LinkCandidate", "MENTIONS_LINK", "id")
         mentions_repo_key = ("Publication", "Repository", "MENTIONS_LINK", "url")
@@ -346,24 +532,26 @@ def load_prepared_rows(
             relevance_sync = (
                 True
                 if publication_id in implements_scope
-                else (False if publication_id in failed_relevance_scope else None)
+                else (False if publication_id in incomplete_relevance_scope else None)
             )
             candidate_nodes, repo_edges, candidate_edges, promotions = extract_repo_links(
                 row,
-                known_repository_urls,
-                dropped_candidates=dropped_candidates or frozenset(),
+                {key: references[repo_id]["url"] for key, repo_id in repositories_by_citation[publication_id].items()},
+                dropped_candidates=(dropped_candidates or set()) | ambiguous_urls[publication_id],
                 synchronize_relevance=relevance_sync,
             )
             node_batches["LinkCandidate"].extend(candidate_nodes)
             rel_batches[mentions_repo_key].extend(repo_edges)
             rel_batches[mentions_key].extend(candidate_edges)
-            candidate_promotions.update(promotions)
+            candidate_promotions.update(((publication_id, url), target) for url, target in promotions)
     else:
         logger.info("repo_links.jsonl: no rows, skipping")
 
     known_merges = {
         label: client.fetch_merged_id_map(label) for label in ("Person", "Publication", "Repository")
     }
+    known_merges["Repository"] = {alias: canonical for alias, canonical in known_merges["Repository"].items()
+                                  if same_repository(alias, canonical)}
     # Validate the complete alias graph before writes and before splitting it
     # into chunks: a chain can span two different chunks or source groups.
     merge_plans = {
@@ -374,6 +562,43 @@ def load_prepared_rows(
             ("Repository", node_merges["repository"]),
         )
     }
+    merged_id_maps = {label: dict(plan) for label, plan in merge_plans.items()}
+    publication_aliases = merged_id_maps["Publication"]
+    repository_aliases = merged_id_maps["Repository"]
+    incomplete = {publication_aliases.get(key, key) for key in incomplete_relevance_scope}
+    prepared_claims: dict[str, set[str]] = defaultdict(set)
+    confirmed_by_publication: dict[str, set[str]] = defaultdict(set)
+    if accepted_implements is not None:
+        scope = {publication_aliases.get(key, key) for key in implements_scope} - incomplete
+        identities: dict[str, set[str]] = defaultdict(set)
+        for alias, canonical in repository_aliases.items():
+            identities[canonical].add(alias)
+        for key, links in confirmed_links.items():
+            approved = confirmed_by_publication[publication_aliases.get(key, key)]
+            for citation in links:
+                if repo_id := repositories_by_citation[key].get(citation):
+                    canonical = repository_aliases.get(repo_id, repo_id)
+                    approved.add(canonical)
+                    approved.update(identities[canonical])
+        related = {key: confirmed_by_publication.get(key) for key in scope}
+        related.update({alias: related[canonical] for alias, canonical in publication_aliases.items() if canonical in scope})
+        if related:
+            for repo, pub in accepted_implements(related):
+                prepared_claims[publication_aliases.get(pub, pub)].add(repository_aliases.get(repo, repo))
+
+    def keep_implements(repo: str, pub: str) -> bool:
+        if pub not in automatic_claims.get(repo, ()):
+            return True
+        canonical_pub = publication_aliases.get(pub, pub)
+        return canonical_pub not in incomplete and (
+            canonical_pub not in confirmed_by_publication
+            or repository_aliases.get(repo, repo) in prepared_claims.get(canonical_pub, ())
+        )
+
+    if automatic_claims and (incomplete or confirmed_by_publication):
+        for key, rels in rel_batches.items():
+            if key[2] == "IMPLEMENTS":
+                rels[:] = [(repo, pub, props) for repo, pub, props in rels if keep_implements(repo, pub)]
     _keep_graph_merges(client, "Person", person_nodes, known_merges["Person"])
     for label in ("Publication", "Repository"):
         _keep_graph_merges(client, label, node_batches.get(label) or [], known_merges[label])
@@ -381,10 +606,17 @@ def load_prepared_rows(
     node_total = len(person_nodes) + sum(len(nodes) for nodes in node_batches.values())
     written = 0
     for labels, nodes in node_batches.items():
-        for chunk in chunked(nodes):
-            client.upsert_nodes_batch(labels, chunk)
-            written += len(chunk)
-            _tick(report, "выкладка узлов", written, node_total)
+        batches = [nodes]
+        if labels == "Repository":
+            nodes_by_level = defaultdict(list)
+            for node in nodes:
+                nodes_by_level[repository_write_levels[node[0]]].append(node)
+            batches = [nodes_by_level[level] for level in sorted(nodes_by_level)]
+        for batch in batches:
+            for chunk in chunked(batch):
+                client.upsert_nodes_batch(labels, chunk)
+                written += len(chunk)
+                _tick(report, "выкладка узлов", written, node_total)
         logger.info("nodes (:%s): loaded %d", labels, len(nodes))
 
     for chunk in chunked(person_nodes):
@@ -397,8 +629,8 @@ def load_prepared_rows(
         len(person_nodes), itmo_count, len(person_nodes) - itmo_count,
     )
 
-    # Redirect earlier candidate edges now that their repositories are known.
-    for chunk in chunked(list(candidate_promotions.items())):
+    # A single URL may resolve differently for each publication.
+    for chunk in chunked([(url, target, pub) for (pub, url), target in candidate_promotions.items()]):
         client.promote_link_candidates_batch(chunk)
 
     rel_total = sum(len(rels) for rels in rel_batches.values())
@@ -429,19 +661,14 @@ def load_prepared_rows(
         client.merge_repository_nodes_batch(chunk)
 
     # Reapply graph-only folds after an older group's rows recreated their aliases.
-    merged_id_maps: dict[str, dict[str, str]] = {}
     for label, fold in (
         ("Person", client.merge_person_nodes_batch),
         ("Publication", client.merge_publication_nodes_batch),
         ("Repository", client.merge_repository_nodes_batch),
     ):
-        merged_id_map = dict(merge_plans[label])
-        merged_id_maps[label] = merged_id_map
         for chunk in chunked(merge_plans[label]):
             fold(chunk)
 
-    publication_aliases = merged_id_maps["Publication"]
-    repository_aliases = merged_id_maps["Repository"]
     _sync_github_withdrawals(client, rows_by_file.get("persons.jsonl") or [],
                              merged_id_maps["Person"], repository_aliases,
                              dropped_relationships, claimed_relationships)
@@ -459,8 +686,8 @@ def load_prepared_rows(
         if canonical_id not in desired_mentions:
             return
         repositories, candidates = desired_mentions[canonical_id]
-        if target_label == "LinkCandidate" and target_id in candidate_promotions:
-            target_label, target_id = "Repository", candidate_promotions[target_id]
+        if target_label == "LinkCandidate" and (repository_url := candidate_promotions.get((publication_id, target_id))):
+            target_label, target_id = "Repository", repository_url
         if target_label == "Repository":
             repository_id = repository_ids_by_url.get(target_id, target_id)
             repositories.add(repository_aliases.get(repository_id, repository_id))
@@ -494,7 +721,13 @@ def load_prepared_rows(
         resolved_implements[canonical_publication_id].update(
             repository_aliases.get(repository_id, repository_id)
             for repository_id in repository_ids
+            if keep_implements(repository_id, publication_id)
         )
+    for publication_id in incomplete:
+        resolved_implements.pop(publication_id, None)
+    for publication_id, repositories in prepared_claims.items():
+        if publication_id in resolved_implements:
+            resolved_implements[publication_id].update(repositories)
     # Manual claims are independent provenance, not stale model verdicts.
     for src_label, rel_type, tgt_label, src_id, tgt_id in claimed_relationships or ():
         if (src_label, rel_type, tgt_label) != ("Repository", "IMPLEMENTS", "Publication"):
@@ -516,3 +749,4 @@ def load_prepared_rows(
             len(implements_rows),
             removed_implements,
         )
+    return incomplete

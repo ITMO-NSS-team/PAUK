@@ -58,6 +58,10 @@ class FakePanelGraph(FakeGraph):
         return [{"id": work_id, **props} for (label, work_id), props in self.nodes.items()
                 if label == "Publication" and work_id in ids]
 
+    def fetch_repository_references(self):
+        return [{"id": repo_id, **props} for (label, repo_id), props in self.nodes.items()
+                if label == "Repository" and props.get("url")]
+
     def fetch_version_edges(self, members):
         return {(src, tgt): props.copy()
                 for (sl, rel, tl, src, tgt), props in self.relationships.items()

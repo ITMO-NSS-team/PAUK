@@ -11,6 +11,7 @@ from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror,
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 2000
+type CandidatePromotion = tuple[str, str] | tuple[str, str, str]
 
 # false and [] are meaningful values rather than missing data. Keep this
 # explicit per graph label so newly added fields do not acquire lossy behaviour.
@@ -503,7 +504,7 @@ class Neo4jClient:
         with self.driver.session() as session:
             session.execute_write(upsert)
 
-    def promote_link_candidates_batch(self, candidates: list[tuple[str, str]]) -> None:
+    def promote_link_candidates_batch(self, candidates: list[CandidatePromotion]) -> None:
         """Replace resolved LinkCandidates with their Repository targets.
 
         A publish performed while GitHub enrichment failed creates a
@@ -512,14 +513,15 @@ class Neo4jClient:
         Repository, then remove the candidate if nothing else references it.
 
         Args:
-            candidates: (candidate_id, repository_url) pairs.
+            candidates: (candidate_id, repository_url) pairs, optionally scoped by publication ID.
         """
         if not candidates:
             return
 
         batch = [
-            {"candidate_id": candidate_id, "repository_url": repository_url}
-            for candidate_id, repository_url in candidates
+            {"candidate_id": candidate_id, "repository_url": repository_url,
+             "publication_id": publication[0] if publication else None}
+            for candidate_id, repository_url, *publication in candidates
         ]
         move_query = cast(
             LiteralString,
@@ -528,6 +530,7 @@ class Neo4jClient:
             MATCH (candidate:LinkCandidate {id: row.candidate_id})
             MATCH (repository:Repository {url: row.repository_url})
             MATCH (publication:Publication)-[old:MENTIONS_LINK]->(candidate)
+            WHERE row.publication_id IS NULL OR publication.id = row.publication_id
             MERGE (publication)-[new:MENTIONS_LINK]->(repository)
             ON CREATE SET new += properties(old), new.created_at = coalesce(old.created_at, datetime()), new.updated_at = datetime()
             ON MATCH SET new += properties(old), new.updated_at = datetime()
@@ -912,6 +915,17 @@ class Neo4jClient:
             return session.execute_read(
                 lambda tx: [dict(record) for record in tx.run(query)])
 
+    def fetch_repository_references(self) -> list[dict]:
+        """Fetch the identifiers used to resolve citations to published repositories."""
+        query = """
+            MATCH (r:Repository)
+            WHERE r.id IS NOT NULL AND r.url IS NOT NULL
+            RETURN r.id AS id, r.url AS url, r.github_id AS github_id,
+                   r.cited_urls AS cited_urls, r.merged_ids AS merged_ids
+        """
+        with self.driver.session(default_access_mode="READ") as session:
+            return session.execute_read(lambda tx: [dict(record) for record in tx.run(query)])
+
     def fetch_node_ids(self, label: str) -> set[str]:
         """Return all ids for a label for set-based graph/source comparisons."""
         query = cast(LiteralString, f"MATCH (n:{label}) RETURN n.id AS id")
@@ -920,24 +934,30 @@ class Neo4jClient:
                 lambda tx: {record["id"] for record in tx.run(query) if record["id"] is not None})
 
     def fetch_relationship_pairs(self, src_label: str, rel_type: str, tgt_label: str,
-                                 tgt_match_prop: str = "id") -> set[tuple[str, str]]:
-        """Every edge of one triple, as the loader would name it.
+                                 tgt_match_prop: str = "id", *,
+                                 source_ids: set[str] | None = None) -> set[tuple[str, str]]:
+        """Edges of one triple, optionally limited to a set of source IDs.
 
         The far end is reported by whatever the loader matches it on (a
         url for a Repository, a login for a GitHubProfile), so the answer
         can be compared with what the prepared rows ask for without
         translating either side.
         """
+        source_query = "UNWIND $ids AS id" if source_ids is not None else ""
+        source_filter = " {id: id}" if source_ids is not None else ""
         query = cast(
             LiteralString,
             f"""
-            MATCH (src:{src_label})-[:{rel_type}]->(tgt:{tgt_label})
+            {source_query}
+            MATCH (src:{src_label}{source_filter})-[:{rel_type}]->(tgt:{tgt_label})
             RETURN src.id AS src_id, tgt.{tgt_match_prop} AS tgt_id
             """,
         )
+        batches = list(chunked(sorted(source_ids))) if source_ids is not None else ([],)
         with self.driver.session(default_access_mode="READ") as session:
             return session.execute_read(lambda tx: {
-                (record["src_id"], record["tgt_id"]) for record in tx.run(query)
+                (record["src_id"], record["tgt_id"])
+                for ids in batches for record in tx.run(query, ids=ids)
                 if record["src_id"] is not None and record["tgt_id"] is not None})
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:

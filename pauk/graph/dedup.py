@@ -41,7 +41,7 @@ from pauk.settings import Settings
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.person_identity import openalex_orcid_references, person_orcid_references
-from pauk.urls import normalize_repo_url
+from pauk.urls import normalize_repo_url, repository_merge_groups
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
 from .audit import actor_context, audited_client
@@ -568,7 +568,7 @@ def dedup_graph_repositories(client) -> tuple[int, list[dict]]:
     merges: list[tuple[str, str]] = []
     canonical_updates: list[tuple[str, dict]] = []
     report: list[dict] = []
-    for members in _grouped(pairs):
+    for members in repository_merge_groups(_grouped(pairs), {row["id"]: row.get("github_id") for row in rows}):
         ranked = sorted(
             (by_id[member] for member in members),
             key=lambda row: (
