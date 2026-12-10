@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthorDetail, PubDetail, RepoDetail } from "../src/contracts/graph";
 import { indexDetailsByKey, mergeDetailsInto } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
-import { mountPanel } from "../src/features/panels";
+import { mountPanel, renderPanelList } from "../src/features/panels";
 import {
   loadSampleAuthorDetails,
   loadSampleGraphData,
@@ -13,6 +13,37 @@ import {
 const NO_PUB_DETAILS = new Map<string, PubDetail>();
 const NO_AUTHOR_DETAILS = new Map<string, AuthorDetail>();
 const NO_REPO_DETAILS = new Map<string, RepoDetail>();
+
+it("mixed connection lists use node shapes and expand with the card disclosure", () => {
+  const select = vi.fn();
+  const list = renderPanelList(
+    {
+      kind: "list",
+      nodeKind: "mixed",
+      items: (["author", "pub", "repo", "author"] as const).map((nodeKind, i) => ({
+        kind: "ref",
+        selection: { kind: "node", key: String(i) },
+        label: `Node ${i}`,
+        meta: "Connection",
+        nodeKind,
+      })),
+    },
+    "en",
+    select,
+  );
+  const toggle = list.querySelector<HTMLButtonElement>(".panel-list__more");
+  const shapes = () =>
+    [...list.querySelectorAll("li[data-node-kind]")].map((el) => el.getAttribute("data-node-kind"));
+  expect(shapes()).toEqual(["author", "pub", "repo"]);
+  expect(toggle?.textContent).toBe("Show more");
+  toggle?.click();
+  expect(shapes()).toEqual(["author", "pub", "repo", "author"]);
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+  list.querySelectorAll<HTMLButtonElement>(".panel-entity-ref")[3]?.click();
+  expect(select).toHaveBeenCalledWith({ kind: "node", key: "3" });
+  toggle?.click();
+  expect(shapes()).toEqual(["author", "pub", "repo"]);
+});
 
 function initialState(overrides: Partial<AppState> = {}): AppState {
   return {

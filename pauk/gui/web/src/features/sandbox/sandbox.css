@@ -156,7 +156,7 @@
   margin-top: 10px;
 }
 
-#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button)) {
+#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button, .panel-entity-ref, .panel-list__more)) {
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -164,7 +164,7 @@
   color: var(--text);
 }
 
-#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button)):hover,
+#sandbox :where(.sandbox-body, #sandbox-confirm) button:where(:not(.map-zoom button, .panel-entity-ref, .panel-list__more)):hover,
 #sandbox button[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));

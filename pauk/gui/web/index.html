@@ -736,8 +736,10 @@
         margin: .38em 4px 0 -18px;
         background: var(--accent);
       }
-      .panel-list[data-node-kind="author"] li::before { border-radius: 50%; }
-      .panel-list[data-node-kind="pub"] li::before {
+      .panel-list[data-node-kind="author"] li::before,
+      .panel-list li[data-node-kind="author"]::before { border-radius: 50%; }
+      .panel-list[data-node-kind="pub"] li::before,
+      .panel-list li[data-node-kind="pub"]::before {
         clip-path: polygon(50% 0, 100% 100%, 0 100%);
       }
       .panel-list__body {

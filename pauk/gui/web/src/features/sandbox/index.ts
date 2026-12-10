@@ -7,7 +7,7 @@ import { t } from "../../core/i18n";
 import type { AppState, Store } from "../../core/state";
 import { themeById } from "../../core/themes";
 import { buildDisplaySliders, type DisplaySettings } from "../filterControls";
-import { renderNodeSummaryCard, type NodeDetails } from "../panels";
+import { renderNodeSummaryCard, renderPanelList, type NodeDetails } from "../panels";
 import { buildSearchIndex, searchHits } from "../search";
 import { sandboxCopy } from "./copy";
 import { LANES, mountSandboxColumns, type DiagramEdge } from "./diagram";
@@ -140,12 +140,6 @@ export function mountSandbox(
   function label(key: string): string {
     const node = graph().nodes.get(key);
     if (!node) return key;
-    if (node.kind === "author") {
-      const detail = details.authors.get(key);
-      const full =
-        lang() === "ru" ? detail?.name_ru || detail?.name_en : detail?.name_en || detail?.name_ru;
-      if (full) return full;
-    }
     return nodeLabel(node, lang(), details.publications);
   }
 
@@ -437,17 +431,25 @@ export function mountSandbox(
 
     const direct = [...(graph().links.get(current) ?? [])].filter(([key]) => picked.has(key));
     if (direct.length) {
-      const list = document.createElement("ul");
-      list.className = "sandbox-path";
-      for (const [key, relation] of direct) {
-        const item = document.createElement("li");
-        item.append(
-          textElement("small", c.relation[relation], "sandbox-muted"),
-          button(label(key), () => focusNode(key)),
-        );
-        list.append(item);
-      }
-      children.push(list);
+      children.push(
+        renderPanelList(
+          {
+            kind: "list",
+            nodeKind: "mixed",
+            items: direct.map(([key, relation]) => ({
+              kind: "ref",
+              selection: { kind: "node", key },
+              nodeKind: graph().nodes.get(key)?.kind,
+              label: label(key),
+              meta: c.relation[relation],
+            })),
+          },
+          lang(),
+          (selection) => {
+            if (selection.kind === "node") focusNode(selection.key);
+          },
+        ),
+      );
     } else {
       children.push(textElement("p", c.noDirect, "sandbox-muted"));
     }

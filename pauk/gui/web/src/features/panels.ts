@@ -51,7 +51,7 @@ interface PanelLink {
   download?: string;
 }
 interface PanelList {
-  nodeKind?: NodeKind;
+  nodeKind?: NodeKind | "mixed";
   kind: "list";
   items: (string | PanelText | PanelLink | PanelEntityRef)[];
 }
@@ -66,6 +66,7 @@ interface PanelText {
 }
 interface PanelEntityRef {
   kind: "ref";
+  nodeKind?: NodeKind;
   selection: Extract<Selection, { kind: "node" } | { kind: "dept" } | { kind: "grant" }>;
   label: string;
   meta?: string;
@@ -1064,11 +1065,114 @@ interface PanelCardOptions {
   sections: PanelSection[];
   lang: AppState["lang"];
   backLabel: string | null;
-  onSelectRef?: (selection: Selection) => void;
+  onSelectRef?: (selection: PanelEntityRef["selection"]) => void;
   onBack?: () => void;
   subtitle?: string | null;
   extra?: HTMLElement | null;
 }
+
+function linkElement(link: PanelLink): HTMLAnchorElement {
+  const a = document.createElement("a");
+  a.href = link.href;
+  if (link.download) a.download = link.download;
+  else {
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+  }
+  a.textContent = link.text;
+  return a;
+}
+
+function refElement(
+  ref: PanelEntityRef,
+  onSelectRef: PanelCardOptions["onSelectRef"],
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "panel-entity-ref";
+  button.textContent = ref.label;
+  button.addEventListener("click", () => onSelectRef?.(ref.selection));
+  return button;
+}
+
+function listItemElement(
+  item: PanelList["items"][number],
+  onSelectRef: PanelCardOptions["onSelectRef"],
+): HTMLLIElement {
+  const li = document.createElement("li");
+  const body = document.createElement("span");
+  body.className = "panel-list__body";
+  li.appendChild(body);
+  if (typeof item === "string") {
+    body.textContent = item;
+    return li;
+  }
+  if (item.kind === "ref" && item.nodeKind) li.dataset.nodeKind = item.nodeKind;
+  if (item.kind === "text") body.append(item.text);
+  else body.appendChild(item.kind === "link" ? linkElement(item) : refElement(item, onSelectRef));
+  if (item.meta) {
+    const meta = document.createElement("span");
+    meta.className = "panel-list__meta";
+    meta.textContent = item.meta;
+    body.append(" ", meta);
+  }
+  return li;
+}
+
+function disclosureButton(
+  lang: AppState["lang"],
+  update: (expanded: boolean) => void,
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "panel-list__more";
+  let expanded = false;
+
+  function renderButton(): void {
+    button.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
+    button.setAttribute("aria-expanded", String(expanded));
+  }
+
+  button.addEventListener("click", () => {
+    expanded = !expanded;
+    update(expanded);
+    renderButton();
+  });
+  renderButton();
+  return button;
+}
+
+export function renderPanelList(
+  value: PanelList,
+  lang: AppState["lang"],
+  onSelectRef?: PanelCardOptions["onSelectRef"],
+): HTMLUListElement {
+  const ul = document.createElement("ul");
+  ul.className = "panel-list";
+  if (value.nodeKind) ul.dataset.nodeKind = value.nodeKind;
+  const limit = value.nodeKind ? 3 : PANEL_CONFIG.listLimit;
+  const renderItem = (item: PanelList["items"][number]) => listItemElement(item, onSelectRef);
+  ul.append(...value.items.slice(0, limit).map(renderItem));
+  if (value.items.length <= limit) return ul;
+
+  const toggleItem = document.createElement("li");
+  toggleItem.className = "panel-list__toggle";
+  let extra: HTMLLIElement[] = [];
+  toggleItem.append(
+    disclosureButton(lang, (expanded) => {
+      if (expanded) {
+        extra = value.items.slice(limit).map(renderItem);
+        toggleItem.before(...extra);
+      } else {
+        for (const item of extra) item.remove();
+        extra = [];
+      }
+    }),
+  );
+  ul.append(toggleItem);
+  return ul;
+}
+
 
 /** No `innerHTML`: graph data must never be parsed as markup. */
 function buildCard(options: PanelCardOptions): HTMLElement {
@@ -1104,93 +1208,6 @@ function buildCard(options: PanelCardOptions): HTMLElement {
   head.append(titles, kindBadge);
   card.appendChild(head);
 
-  function linkElement(link: PanelLink): HTMLAnchorElement {
-    const a = document.createElement("a");
-    a.href = link.href;
-    if (link.download) a.download = link.download;
-    else {
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-    }
-    a.textContent = link.text;
-    return a;
-  }
-
-  function refElement(ref: PanelEntityRef): HTMLButtonElement {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "panel-entity-ref";
-    button.textContent = ref.label;
-    button.addEventListener("click", () => onSelectRef?.(ref.selection));
-    return button;
-  }
-
-  function listItemElement(item: PanelList["items"][number]): HTMLLIElement {
-    const li = document.createElement("li");
-    const body = document.createElement("span");
-    body.className = "panel-list__body";
-    li.appendChild(body);
-    if (typeof item === "string") {
-      body.textContent = item;
-      return li;
-    }
-    if (item.kind === "text") body.append(item.text);
-    else body.appendChild(item.kind === "link" ? linkElement(item) : refElement(item));
-    if (item.meta) {
-      const meta = document.createElement("span");
-      meta.className = "panel-list__meta";
-      meta.textContent = item.meta;
-      body.append(" ", meta);
-    }
-    return li;
-  }
-
-  function disclosureButton(update: (expanded: boolean) => void): HTMLButtonElement {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "panel-list__more";
-    let expanded = false;
-
-    function renderButton(): void {
-      button.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
-      button.setAttribute("aria-expanded", String(expanded));
-    }
-
-    button.addEventListener("click", () => {
-      expanded = !expanded;
-      update(expanded);
-      renderButton();
-    });
-    renderButton();
-    return button;
-  }
-
-  function listElement(value: PanelList): HTMLUListElement {
-    const ul = document.createElement("ul");
-    ul.className = "panel-list";
-    if (value.nodeKind) ul.dataset.nodeKind = value.nodeKind;
-    const limit = value.nodeKind ? 3 : PANEL_CONFIG.listLimit;
-    ul.append(...value.items.slice(0, limit).map(listItemElement));
-    if (value.items.length <= limit) return ul;
-
-    const toggleItem = document.createElement("li");
-    toggleItem.className = "panel-list__toggle";
-    let extra: HTMLLIElement[] = [];
-    toggleItem.append(
-      disclosureButton((expanded) => {
-        if (expanded) {
-          extra = value.items.slice(limit).map(listItemElement);
-          toggleItem.before(...extra);
-        } else {
-          for (const item of extra) item.remove();
-          extra = [];
-        }
-      }),
-    );
-    ul.append(toggleItem);
-    return ul;
-  }
-
   function longTextElement(value: PanelLongText): HTMLDivElement {
     const el = document.createElement("div");
     const words = value.text.split(/\s+/).filter(Boolean);
@@ -1205,7 +1222,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     el.append(
       text,
       " ",
-      disclosureButton((expanded) => {
+      disclosureButton(lang, (expanded) => {
         text.data = expanded ? value.text : preview;
       }),
     );
@@ -1241,7 +1258,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
       } else if (!Array.isArray(value)) {
         dt.classList.add("panel-row--block");
         dd.classList.add("panel-row--block");
-        dd.appendChild(listElement(value));
+        dd.appendChild(renderPanelList(value, lang, onSelectRef));
       } else if (value[0]?.kind === "link") {
         (value as PanelLink[]).forEach((link, i) => {
           if (i > 0) dd.append(", ");
@@ -1251,7 +1268,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
         (value as (PanelEntityRef | PanelText)[]).forEach((item, i) => {
           if (i > 0) dd.append(", ");
           if (item.kind === "text") dd.append(item.text);
-          else dd.appendChild(refElement(item));
+          else dd.appendChild(refElement(item, onSelectRef));
           if (item.meta) {
             const meta = document.createElement("span");
             meta.className = "panel-list__meta";
