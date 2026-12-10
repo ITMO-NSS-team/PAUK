@@ -416,6 +416,29 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     @mock.patch(STAGE_CLIENT)
+    def test_forced_preprint_fallback_does_not_repeat_a_failed_publisher_with_old_text(self, s2, http):
+        publisher = "https://publisher.example/new.pdf"
+        previous = "https://publisher.example/old.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        doi = "10.1/paper"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi=doi, pdf_urls=[publisher], full_text="Old publisher text"),
+        ])
+        PdfStore(self.db, self.config.pdf_dir).save(
+            "W1", _pdf("Old publisher text"), inputs_key=pdf_inputs_key([previous], doi),
+        )
+        http.return_value.get_bytes.side_effect = HttpRequestError("GET", publisher, status_code=403)
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Readable preprint"), arxiv)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+
+        self._enrich_all(force=True)
+
+        self._assert_downloads(http, mock.call.get_bytes(publisher), mock.call.get_bytes_with_url(arxiv))
+        s2.return_value.papers_by_doi.assert_called_once_with([doi])
+        self.assertIn("Readable preprint", self._work().full_text or "")
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
     def test_next_full_run_reads_a_preprint_saved_before_interruption(self, s2, http):
         arxiv = "https://arxiv.org/pdf/2201.06114"
         self.prepared.write_models("publications", [Publication(id="W1", title="Paper", doi="10.1/paper")])

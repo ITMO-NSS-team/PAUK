@@ -2007,7 +2007,7 @@ class CodeLinksStage(EnrichmentStage):
                 raise
             except Exception as exc:
                 error = redact_text(exc) or type(exc).__name__
-                if self.for_preprint_discovery and wants_arxiv_copy(pub):
+                if self.for_preprint_discovery:
                     self.download_errors[attempt] = error
                 errors.append(error)
                 continue
