@@ -1280,10 +1280,13 @@
             </header>
             <div class="sandbox-diagram-body">
               <div id="sandbox-network" role="group" hidden></div>
-              <div class="map-zoom" id="sandbox-zoom" role="group" hidden>
-                <button type="button" id="sandbox-zoom-out">−</button>
-                <button type="button" id="sandbox-zoom-fit"></button>
-                <button type="button" id="sandbox-zoom-in">+</button>
+              <div id="sandbox-map-controls" hidden>
+                <div class="map-zoom" id="sandbox-zoom" role="group">
+                  <button type="button" id="sandbox-zoom-out">−</button>
+                  <button type="button" id="sandbox-zoom-fit"></button>
+                  <button type="button" id="sandbox-zoom-in">+</button>
+                </div>
+                <ul id="sandbox-map-legend" role="list"></ul>
               </div>
               <div id="sandbox-columns-view" hidden>
                 <canvas aria-hidden="true" id="sandbox-edges"></canvas>

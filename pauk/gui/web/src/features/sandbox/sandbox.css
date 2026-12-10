@@ -341,6 +341,52 @@
   overflow: hidden;
 }
 
+#sandbox-map-controls {
+  position: absolute;
+  inset: auto 12px 12px;
+  z-index: 5;
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: none;
+}
+
+#sandbox-zoom {
+  position: static;
+  pointer-events: auto;
+}
+
+#sandbox-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 11px;
+  min-height: 36px;
+  margin: 0;
+  padding: 5px 9px;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+#sandbox-map-legend li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+#sandbox-map-legend li::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  background: var(--accent);
+}
+
 #sandbox-edges {
   position: absolute;
   inset: 0;

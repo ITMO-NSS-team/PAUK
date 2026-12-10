@@ -3,7 +3,7 @@ import type { CameraState } from "sigma/types";
 import type { SearchHit } from "../../contracts/search";
 import { FILTER_CONFIG, MAP_CONFIG, TAB_LIST_CONFIG } from "../../core/config";
 import { groupIdOf, groupsById, nodeLabel } from "../../core/data";
-import { t } from "../../core/i18n";
+import { kindLabel, t } from "../../core/i18n";
 import type { AppState, Store } from "../../core/state";
 import { themeById } from "../../core/themes";
 import { buildDisplaySliders, type DisplaySettings } from "../filterControls";
@@ -467,7 +467,7 @@ export function mountSandbox(
     columns.hidden = isNetwork;
     diagram.dataset.view = view;
     element("sandbox-lane-headings").hidden = isNetwork;
-    element("sandbox-zoom").hidden = !isNetwork || !picked.size;
+    element("sandbox-map-controls").hidden = !isNetwork || !picked.size;
     displaySettings.hidden = !isNetwork;
     for (const [key, item] of nodeButtons) {
       if (picked.has(key)) continue;
@@ -600,6 +600,15 @@ export function mountSandbox(
     viewButtons.network.textContent = c.network;
     viewButtons.columns.textContent = c.columns;
     element("sandbox-zoom").setAttribute("aria-label", c.zoom);
+    const legend = element("sandbox-map-legend");
+    legend.setAttribute("aria-label", c.legend);
+    legend.replaceChildren(
+      ...LANES.map((nodeKind) => {
+        const item = textElement("li", kindLabel(nodeKind, lang()));
+        item.dataset.kind = nodeKind;
+        return item;
+      }),
+    );
     zoomIn.setAttribute("aria-label", c.zoomIn);
     zoomOut.setAttribute("aria-label", c.zoomOut);
     zoomFit.textContent = c.fit;
