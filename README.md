@@ -2,7 +2,7 @@
 
 PAUK builds a graph of research papers, the people who wrote them and the software they mention. On the public map of ITMO research, you can start with a department to explore collaborations, open a paper to find its code, or follow a repository back to the studies that used it. You can also run the pipeline on your own selection of papers from OpenAlex.
 
-<p align="center"><a href="https://itmo-nss-team.github.io/PAUK/"><img src="docs/images/open-map.svg" alt="Open the map"></a> <a href="docs/full-run.md"><img src="docs/images/run-pipeline.svg" alt="Run the pipeline"></a> <a href="docs/architecture/neo4j-graph.md"><img src="docs/images/graph-schema.svg" alt="Graph schema"></a></p>
+<p align="center"><a href="https://itmo-nss-team.github.io/PAUK/"><img src="docs/images/open-map.svg" alt="Open the map"></a> <a href="#run-the-full-pipeline"><img src="docs/images/run-pipeline.svg" alt="Run the pipeline"></a> <a href="docs/architecture/neo4j-graph.md"><img src="docs/images/graph-schema.svg" alt="Graph schema"></a></p>
 
 ## Explore the research map
 
@@ -66,7 +66,30 @@ uv run pauk collect --id W3134621132 --name fedot-example
 uv run pauk normalize --group fedot-example
 ```
 
-After `normalize`, MongoDB contains the prepared publication record. To add it to a local map, follow the [full run guide](docs/full-run.md) to enrich the data, publish the group to Neo4j, export a snapshot and build the map. The guide covers API credentials and the staff directory required by the author-name stage.
+After `normalize`, you can inspect the paper and its authors in MongoDB.
+
+## Run the full pipeline
+
+Start Neo4j alongside MongoDB and configure API access as described in the [full run guide](docs/full-run.md). The `author_names` stage also needs a staff directory at `data/static/russian_names.csv`. This file contains personal data and is kept out of the repository.
+
+For example, take a week of ITMO publications from OpenAlex. `pauk run` collects, normalizes and enriches the records in MongoDB. Pass the same group name to `publish graph` to load them into Neo4j.
+
+```bash
+uv run pauk run --from 2025-03-01 --to 2025-03-07 --name itmo-week
+uv run pauk publish graph --group itmo-week
+```
+
+Export a snapshot of the entire Neo4j graph and build the map from it. The local web server requires Node.js and npm.
+
+```bash
+uv run pauk cache export
+uv run pauk gui build
+cd pauk/gui/web
+npm ci
+npm run dev
+```
+
+Open the local URL printed by Vite to explore the map.
 
 ## Documentation
 
