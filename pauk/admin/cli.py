@@ -10,6 +10,7 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import os
 from contextlib import suppress
 
 from pymongo.database import Database
@@ -20,6 +21,7 @@ from pauk.graph import prune
 from pauk.graph.audit import actor_context, audited_client
 from pauk.graph.mutations import (
     NODE_FIELDS,
+    NODE_SCALAR_FIELDS,
     RELATIONSHIPS,
     MutationError,
     NotFound,
@@ -68,13 +70,18 @@ def _parse_value(raw: str):
         return raw
 
 
-def _parse_assignments(pairs: list[str] | None) -> dict:
+def _parse_assignments(pairs: list[str] | None, *, label: str | None = None) -> dict:
     fields = {}
     for pair in pairs or []:
         name, separator, value = pair.partition("=")
         if not separator:
             raise SystemExit(f"--set expects field=value, got {pair!r}")
-        fields[name.strip()] = _parse_value(value)
+        name = name.strip()
+        parsed = _parse_value(value)
+        scalar = NODE_SCALAR_FIELDS.get(label, {}).get(name) if label else None
+        if scalar and scalar[0] is str and parsed is not None and not isinstance(parsed, str):
+            parsed = value
+        fields[name] = parsed
     return fields
 
 
@@ -83,7 +90,7 @@ def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("admin", help="edit the graph by hand")
     parser.add_argument("--actor", default=None,
                         help="who is making the change; recorded in the audit log "
-                             "(default: the OS user)")
+                             "(default: the OS user or numeric UID)")
     commands = parser.add_subparsers(dest="admin_command", required=True)
 
     node = commands.add_parser("node", help="nodes").add_subparsers(
@@ -223,6 +230,14 @@ def _print_schema() -> None:
               f"{RELATIONSHIPS[(source, rel_type, target)]}")
 
 
+def _default_actor() -> str:
+    """Identify the OS user, including container UIDs without a passwd entry."""
+    try:
+        return f"user:{getpass.getuser()}"
+    except (KeyError, OSError):
+        return f"user:uid-{os.getuid()}"
+
+
 def run(args, config: Settings, db: Database | None) -> None:
     """Execute one `pauk admin` command.
 
@@ -255,7 +270,7 @@ def run(args, config: Settings, db: Database | None) -> None:
         _run_worker(args, config, db)
         return
 
-    actor = args.actor or f"user:{getpass.getuser()}"
+    actor = args.actor or _default_actor()
     client = audited_client(config, db)
     try:
         with actor_context(actor, source="admin-cli"):
@@ -396,7 +411,7 @@ def _run_node(args, client, db, actor: str) -> None:
         print(json.dumps(read_node(client, args.label, args.id),
                          ensure_ascii=False, indent=2, default=str))
     elif args.node_command == "create":
-        fields = _parse_assignments(args.assignments)
+        fields = _parse_assignments(args.assignments, label=args.label)
         node = create_node(client, args.label, args.id, fields)
         # Claimed, not reapplied: a prune would take it for a leftover.
         if db is not None and not args.once:
@@ -421,7 +436,7 @@ def _set_fields(args, client, db, actor: str) -> dict:
     so the conflict screen can show what the source now claims. The graph is
     written first because it is the step that can be refused.
     """
-    fields = _parse_assignments(args.assignments)
+    fields = _parse_assignments(args.assignments, label=args.label)
     before = read_node(client, args.label, args.id)
     generation = (override_generation(db, args.label, args.id)
                   if db is not None and not args.once else None)

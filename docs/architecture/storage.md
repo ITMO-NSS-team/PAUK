@@ -106,12 +106,9 @@ keyed by `publication_id`.
 
 ### Versioning: `_version` and `revisions`
 
-Before writing, the store compares the new row content with what the document
-already holds (ignoring `_id`/`groups`/`_version`). **If the content is
-unchanged, nothing changes**: no `_version` bump, no history entry, only the
-`$addToSet` of the group (provenance). This is deliberate: every stage rereads
-and rewrites its whole working set on every run, and without the check the
-version would grow on every no-op run instead of on real events.
+Before writing, the store compares content, ignoring `_id`, `groups` and
+`_version`. An identical row only records group membership and creates no
+revision.
 
 If the content differs, the entire old document goes into the shared
 `revisions` collection (one for all entities, like `raw`), and `_version`
@@ -143,14 +140,10 @@ shown, because comparing with an empty document would look like a run that
 erased every field. The archive grows without bound and is trimmed by age
 with `pauk admin trim` ([cli.md](cli.md)).
 
-**Known simplification:** reading the previous state and writing it are two
-separate Mongo requests (`find_one` + `update_one`, not an atomic
-`find_one_and_update`). Truly concurrent writes to the same document from two
-groups can race. In practice runs are started by hand and do not overlap. A
-pipeline run holds its group (`PipelineRunner.run`) and publishing holds the
-graph, but nothing guards a single document across groups.
-`modify_model` uses a conditional version check for its own updates; the ordinary
-batch write methods retain the simplification above.
+Ordinary batch writes read and update separately. Concurrent batch writes
+from different groups can overwrite each other. `PipelineRunner.run` holds a
+group lock, publishing holds the graph lock, and `link_relevance` takes a lease
+per publication.
 
 ### Durable person merge sources
 
@@ -267,7 +260,7 @@ the disk. Legacy pointers and OpenAlex `W….pdf` files remain readable.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 
-The full request and response of every LLM call goes into a separate
+The prompt and final provider response of each LLM assessment go into a separate
 collection **per use case**, not one shared collection with a tag:
 `llm_logs_link_relevance` for link classification and `llm_logs_author_names`
 for name splitting. New call sites should get their own collections the same
@@ -285,9 +278,9 @@ llm_log.record(
 )
 ```
 
-Every call is logged in full, with no diff filter (unlike prepared
-versioning): each LLM call is a real event on its own. `author_names` writes a
-separate document for the corrective semantic retry too; its number is in
+In `link_relevance`, the reply that stops the stage for a quota or login
+error is also logged. `author_names` writes a separate document for each
+corrective semantic retry. Its number is in
 `context.response_attempt`. `OpenRouterClient.last_response`
 (`pauk/sources/llm.py`) is the raw OpenRouter body of the latest
 `chat_json()`, alongside `last_usage`.

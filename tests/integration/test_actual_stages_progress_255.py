@@ -38,6 +38,7 @@ class ActualStagesProgressTest(unittest.TestCase):
               patch("pauk.pipeline.stages.repositories.GitHubClient") as client):
             client.return_value.get_repository.side_effect = lambda owner, name: {
                 "html_url": f"https://github.com/{owner}/{name}", "name": name,
+                "id": {"one": 1, "two": 2}[name],
                 "owner": {"login": owner, "type": "User"},
             }
             client.return_value.has_readme.return_value = True
@@ -161,7 +162,7 @@ class ActualStagesProgressTest(unittest.TestCase):
         label = RepositoriesStage.progress_label
         self.assertEqual([call.args for call in progress.call_args_list], [
             ("Fetching GitHub metadata (batches)", 1, 1),
-            (label, 0, 1), (label, 1, 2), (label, 2, 2), (label, 2, 2),
+            (label, 0, 1), (label, 1, 1), (label, 1, 2), (label, 2, 2), (label, 2, 2),
         ])
         self.assertEqual(result["repositories"], 2)
         saved, = self.prepared.read_models("repositories", Repository)
