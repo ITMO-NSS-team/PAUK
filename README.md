@@ -59,7 +59,7 @@ uv sync
 uv run pauk --help
 ```
 
-For collection, start MongoDB and set `MONGO_URI`, `MONGO_DB` and your `OPENALEX_API_KEY` in a local `.env` file (see [.env.example](.env.example)). To collect the paper from the map example and prepare its records in MongoDB:
+Start MongoDB and set `MONGO_URI` and `MONGO_DB` in a local `.env` file (see [.env.example](.env.example)). To collect the paper from the map example and prepare its records in MongoDB:
 
 ```bash
 uv run pauk collect --id W3134621132 --name fedot-example
