@@ -86,7 +86,7 @@ export const sandboxCopy = {
     columns: "Колонки",
     zoom: "Масштаб графа",
     legend: "Типы узлов",
-    fit: "Вписать",
+    fit: "Весь граф",
     zoomIn: "Приблизить",
     zoomOut: "Отдалить",
     distance: "Кратчайший путь",

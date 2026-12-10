@@ -63,14 +63,11 @@ export function mountSandboxNetwork(
     nodeReducer(key, node) {
       const focus = key === active || key === anchor || key === hover;
       const neighbor = routeNodes.has(key) || (hover !== null && graph.areNeighbors(hover, key));
-      const dimmed = hover !== null && !focus && !neighbor;
       return {
         ...node,
         size:
           (focus ? MAP_CONFIG.node.radiusSelected : Math.max(node.size, proximitySize(key) ?? 0)) *
           (display().nodeSize / FILTER_CONFIG.nodeSize.default),
-        color: dimmed ? theme().map.dimNode : node.color,
-        label: dimmed ? "" : node.label,
         forceLabel: focus || (graph.order <= 36 && neighbor),
         zIndex: focus ? 1 : 0,
       };
