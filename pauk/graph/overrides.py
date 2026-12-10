@@ -458,16 +458,21 @@ def _published_github_accounts(client, people: list[dict]) -> dict[str, tuple[se
 
 
 def _github_source(current: dict, override: dict, fields: dict,
-                   published: tuple[set[str], set[str]] | None) -> dict:
+                   published: tuple[set[str], set[str]] | None, *, survivor_published: bool) -> dict:
     """Recover a folded node's source snapshot across partial publications."""
     earlier = {**(override.get("auto_value") or {}), **(override.get("source_value") or {})}
     known = distinct_github_logins(earlier.get("github"), *(earlier.get("github_accounts") or []))
     manual = distinct_github_logins(fields.get("github"), *(fields.get("github_accounts") or []))
     confirmed, withdrawn = published if published is not None else (set(), set())
-    excluded = ({login.casefold() for login in manual} - {login.casefold() for login in known} | withdrawn) - confirmed
-    accounts = distinct_github_logins(
-        current.get("github"), *(current.get("github_accounts") or []), *(known if published is not None else ())
-    )
+    manual_only = {login.casefold() for login in manual} - {login.casefold() for login in known}
+    excluded = (manual_only | withdrawn) - confirmed
+    observed = distinct_github_logins(current.get("github"), *(current.get("github_accounts") or []))
+    if published is None:
+        accounts = observed
+    elif survivor_published:
+        accounts = distinct_github_logins(*observed, *known)
+    else:
+        accounts = distinct_github_logins(*known, *observed)
     accounts = [login for login in accounts if login.casefold() not in excluded]
     return {**current, "github": accounts[0] if accounts else None, "github_accounts": accounts}
 
@@ -491,6 +496,7 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None,
     """
     applied = unchanged = missing = 0
     published_accounts = None
+    published_ids = {row["id"] for row in published_people or ()}
     for override in active_overrides(db, document_id=document_id):
         if override.get("op") == LINK:
             # A claim, not an instruction: only a prune reads these.
@@ -542,7 +548,8 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None,
                 if published_accounts is None:
                     published_accounts = _published_github_accounts(client, published_people) if published_people else {}
                 if current.get("merged_ids"):
-                    source = _github_source(current, override, fields, published_accounts.get(target_id))
+                    source = _github_source(current, override, fields, published_accounts.get(target_id),
+                                            survivor_published=target_id in published_ids)
             if (label == "Person" and "github" in fields and "github_accounts" not in fields
                     and (fields["github"] is None or isinstance(fields["github"], str))):
                 # Old edits only knew the primary. Keep new secondary accounts live.

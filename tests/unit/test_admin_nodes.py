@@ -1474,6 +1474,16 @@ class FieldNormalizationTest(unittest.TestCase):
         self.assertEqual(node["github"], "first")
         self.assertEqual(node["github_accounts"], ["first", "second", "third"])
 
+        self.assertEqual(self.submit("/nodes/Person/A1", github_accounts='["second"]').status_code, 303)
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, other.group)
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second", "third"])
+
     def test_undo_after_repeated_publish_does_not_keep_a_manual_github_account_on_a_fold(self):
         prepared = PreparedStore(self.db, "sample")
         prepared.write_models("persons", [
