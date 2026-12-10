@@ -93,3 +93,24 @@ extracted set. In `papers` mode the links PAUK found are hidden by default:
 showing them to the annotator would turn an independent search into a
 confirmation and inflate recall. The `pdf_urls` column in `papers` mode holds
 all PDF links separated by spaces.
+
+## Baseline: RAGU over the same graph
+
+Compares the query layer of PAUK with a general GraphRAG framework on one and
+the same knowledge graph; the design and results are in
+[ragu-baseline.md](ragu-baseline.md). `graph_ragu` is optional: `ragu_build.py`
+and `ragu_ask.py` need it, `ragu_export.py`, `ragu_gold.py`, `ragu_score.py`
+and `ragu_text_control.py` only need Neo4j.
+
+| Script | What it does | Writes |
+|---|---|---|
+| `ragu_export.py` | Exports the graph as RAGU `Entity`/`Relation` records, no extraction | `data_dir/ragu_baseline/graph/` |
+| `ragu_build.py` | Loads the records into a RAGU store; the store must be rebuilt with `--force` | store |
+| `ragu_gold.py` | Builds the graph-only questions and their id gold, with the text- and hop-distance checks | questions |
+| `ragu_ask.py` | Asks the questions through `LocalSearch` and `QueryPlanEngine`, saves answers and context | answers |
+| `ragu_paraphrase.py` | Replaces the exact paper title with a Russian topic description and keeps only questions whose seed is in the top-10 of PAUK retrieval | paraphrased questions |
+| `ragu_score.py` | Maps free-text answers back to ids (name clusters, Russian lemmas) and computes F1 | scored answers |
+| `ragu_text_control.py` | Measures that full-text search cannot reach the gold, which is what makes a question graph-only | no |
+
+`ragu_common.py` holds the shared embedder adapter and LLM client and is
+imported by the scripts, not run on its own.
