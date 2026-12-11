@@ -367,8 +367,8 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         source = "https://example.org/rediscovered.pdf"
         manual = "https://example.org/editor-only.pdf"
         _raw_client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {"pdf_urls": [source, manual]})])
-        record_override(db, "Publication", "W2", SET, auto_value={"pdf_urls": []},
-                        append_fields={"pdf_urls": [source, manual]})
+        decision = record_override(db, "Publication", "W2", SET, auto_value={"pdf_urls": []},
+                                   append_fields={"pdf_urls": [source, manual]})
         _raw_client.merge_publication_nodes_batch([("W2", "W1")])
         PreparedStore(db, "first").write_rows("publications", [{"id": "W1", "pdf_urls": []}])
         PreparedStore(db, "second").write_rows("publications", [{"id": "W2", "pdf_urls": [source]}])
@@ -381,6 +381,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
             csrf = db[SESSIONS].find_one({"_id": session_key(client.cookies[COOKIE])})["csrf"]
             response = client.post("/overrides/undo", data={
                 "csrf": csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+                "seen_write": decision["write_id"],
             })
             self.assertEqual(response.status_code, 303)
         self.assertEqual(self._node_props("W1")["pdf_urls"], [source])
@@ -400,7 +401,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         import mongomock
 
         from pauk.graph.jsonl_loader import load_prepared_rows
-        from pauk.models import Publication
+        from pauk.models import Publication, RepoLink
         from pauk.pipeline.stages.code_links import CodeLinksStage
         from pauk.settings import Settings
         from pauk.storage import PreparedStore, RawStore
@@ -421,8 +422,17 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         def extract():
             CodeLinksStage(store, raw, config=config, force=True).run()
 
-        def publish():
+        def publish(*, assessment_complete: bool = False) -> None:
             rows = {name + ".jsonl": list(store.read_rows(name)) for name in ("publications", "repo_links")}
+            if assessment_complete:
+                [publication] = rows["publications.jsonl"]
+                [links] = rows["repo_links.jsonl"]
+                for link in links["links"]:
+                    link.update(classification_status="classified", is_relevant=False)
+                publication["_processing"]["link_relevance"] = {
+                    "status": "completed",
+                    "request_key": RepoLink.model_validate(links).relevance_key(publication["title"]),
+                }
             load_prepared_rows(graph, rows)
 
         return store, extract, publish
@@ -477,7 +487,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
                                 return_value=_make_pdf_bytes(f"{removed}\n{shared}")))
         record_override(store.db, "Publication", "W1", SET, append_fields={"pdf_urls": [approved]})
         extract()
-        publish()
+        publish(assessment_complete=True)
         self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
         self.assertCountEqual(self._mentions()["W1", shared]["pdf_id"], ["", source_id])
         deactivate_override(store.db, "Publication", "W1")
@@ -496,7 +506,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         extract()
         [prepared] = store.read_models("repo_links", RepoLink)
         self.assertEqual(prepared.revoked_pdf_ids, [])
-        publish()
+        publish(assessment_complete=True)
         self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
 
     def test_withdrawal_filters_mixed_evidence_and_respects_claims_and_legacy_properties(self):

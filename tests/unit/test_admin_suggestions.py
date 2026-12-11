@@ -931,6 +931,7 @@ class AdminSuggestionsTest(unittest.TestCase):
             "done=approved",
             self.client.post(f"/suggestions/{s_dup}/approve", data={"csrf": csrf}).headers["location"],
         )
+        decision = self.db[OVERRIDES].find_one({"_id": "node:Publication:W2"})
         undo_resp = self.client.post(
             "/overrides/undo",
             data={
@@ -939,6 +940,7 @@ class AdminSuggestionsTest(unittest.TestCase):
                 "op": "set",
                 "label": "Publication",
                 "target_id": "W2",
+                "seen_write": decision["write_id"],
             },
         )
         self.assertEqual(undo_resp.status_code, 303)

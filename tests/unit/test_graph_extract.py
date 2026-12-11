@@ -1,8 +1,11 @@
+import json
 import unittest
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.graph.extract import NODE_REGISTRY, extract_node, extract_relationships
 from pauk.models.department import Department
 from pauk.models.person import Person
+from pauk.models.publication import Publication
 
 PERSON_ROW = {
     "id": "p1",
@@ -86,12 +89,48 @@ class ExtractNodeTest(unittest.TestCase):
         for stray in ("emails", "commit_names", "repos", "id"):
             self.assertNotIn(stray, props, f"{stray} leaked into node properties")
 
+    def test_publication_publishes_content_bound_abstract_provenance(self):
+        text = "A formula with 10^(3), not 103."
+        provenance = semantic_abstract_provenance(text)
+        row = {"id": "W1", "title": "Paper", "abstract": text, "abstract_provenance": provenance}
+        _, (_, props) = extract_node(row, NODE_REGISTRY["publication"])
+        self.assertEqual(props["abstract_provenance"], provenance)
+
+    def test_unverified_abstract_explicitly_revokes_old_graph_provenance(self):
+        for provenance in (None, "missing"):
+            row = {"id": "W1", "title": "Paper", "abstract": "Legacy flattened text"}
+            if provenance is None:
+                row["abstract_provenance"] = None
+            with self.subTest(provenance=provenance):
+                _, (_, props) = extract_node(row, NODE_REGISTRY["publication"])
+                self.assertIn("abstract_provenance", props)
+                self.assertIsNone(props["abstract_provenance"])
+
     def test_department_node_has_no_relationships(self):
         labels, (node_id, props) = extract_node(DEPARTMENT_ROW, NODE_REGISTRY["department"])
         self.assertEqual(labels, "Department")
         self.assertEqual(node_id, "d1")
         self.assertEqual(props, {"name_en": "ISU", "name_variants": ["ISU", "ICST"]})
         self.assertEqual(extract_relationships(DEPARTMENT_ROW, NODE_REGISTRY["department"]), {})
+
+    def test_publication_identity_and_provenance_are_json_text(self):
+        row = {
+            **PUBLICATION_ROW,
+            "schema_version": 2,
+            "sources": ["catalog"],
+            "source_keys": ["catalog:P1"],
+            "identifiers": [
+                {"scheme": "catalog", "value": "P1", "normalized_key": "catalog:P1"},
+            ],
+            "source_records": [
+                {"key": "catalog:P1", "source": "catalog", "source_id": "P1"},
+            ],
+        }
+        _, (_, props) = extract_node(row, NODE_REGISTRY["publication"])
+        self.assertEqual(props["sources"], ["catalog"])
+        self.assertEqual(props["source_keys"], ["catalog:P1"])
+        self.assertEqual(json.loads(props["identifiers"])[0]["normalized_key"], "catalog:P1")
+        self.assertEqual(json.loads(props["source_records"])[0]["key"], "catalog:P1")
 
 
 class ExtractRelationshipsTest(unittest.TestCase):
@@ -143,6 +182,8 @@ class GraphFieldCoverageTest(unittest.TestCase):
 
     PERSON_EXCLUDED = {
         "id": "used as the node id, not a prop",
+        "schema_version": "prepared-schema compatibility metadata, not a graph property",
+        "identifiers": "source identity provenance retained in MongoDB; graph uses canonical id and profile fields",
         "department_ids": "published as a BELONGS_TO relationship",
         "authored": "published as an AUTHORED relationship",
         "contributed_to": "published as a CONTRIBUTED_TO relationship",
@@ -155,6 +196,13 @@ class GraphFieldCoverageTest(unittest.TestCase):
         "id": "used as the node id, not a prop",
         "parent_id": "published as a PART_OF relationship",
         "organization_id": "published as a PART_OF relationship",
+    }
+    PUBLICATION_EXCLUDED = {
+        "id": "used as the node id, not a prop",
+        "department_ids": "published as a PRODUCED_BY relationship",
+        "mentions_links": "published as MENTIONS_LINK relationships",
+        "processing": "per-stage pipeline bookkeeping, never meant for the graph",
+        "arxiv_sources": "per-source pipeline bookkeeping for discovered arXiv PDFs, never meant for the graph",
     }
 
     def test_every_person_field_reaches_the_graph_or_is_excluded_with_a_reason(self):
@@ -181,6 +229,16 @@ class GraphFieldCoverageTest(unittest.TestCase):
                 f"Department.{field} reaches no graph node's prop_fields and has no "
                 "exclusion reason - add it to department prop_fields or to "
                 "DEPARTMENT_EXCLUDED above",
+            )
+
+    def test_every_publication_field_reaches_the_graph_or_is_excluded_with_a_reason(self):
+        covered = set(NODE_REGISTRY["publication"].prop_fields)
+        for field in Publication.model_fields:
+            if field in self.PUBLICATION_EXCLUDED:
+                continue
+            self.assertIn(
+                field, covered,
+                f"Publication.{field} reaches no graph property and has no exclusion reason",
             )
 
 

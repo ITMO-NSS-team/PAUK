@@ -6,7 +6,19 @@ stored in MongoDB. `data/static/` stays file-based: it is a versioned
 reference catalog, not intermediate pipeline data.
 
 **Files:** `pauk/storage/raw.py`, `prepared.py`, `mongo.py`, `review.py`,
-`atomic.py`, `naming.py`, `static.py`, `llm_log.py`, `pdf.py`, `person_merge_sources.py`.
+`atomic.py`, `naming.py`, `static.py`, `llm_log.py`, `pdf.py`, `person_identity.py`,
+`person_merge_sources.py`, `identity_refs.py`.
+
+`identity_keys` is global rather than group-scoped. Its `_id` is
+`<entity>:<scheme>:<normalized-value>` and `entity_id` is the immutable
+canonical owner. Exact source ids, DOI and ORCID resolve through it before a
+prepared row is built.
+
+Legacy `Person.orcid` is not automatically an identity key: the persons stage
+may have inferred it from a Crossref surname match. Migration and legacy
+compatibility lookup trust an ORCID only when the latest raw OpenAlex author
+record confirms it (or when a source-neutral `identifiers` entry already owns
+its provenance).
 
 PDF bytes live on disk (`Settings.pdf_dir`); Mongo holds only a pointer (the
 `pdfs` collection). `pauk/pipeline/stages/code_links.py` reads and writes
@@ -18,8 +30,10 @@ steps) is in [`../diagrams/mongodb-storage.md`](../diagrams/mongodb-storage.md).
 ## Entities are global, not per group
 
 There is one Mongo document per entity. Its `_id` is the entity's stable id
-(OpenAlex work id, a deterministic person id, and so on), and a `groups:
-[...]` field lists the names of the groups that touched it. If two
+(an opaque PAUK id; legacy OpenAlex ids are preserved for existing rows), and
+a `groups: [...]` field lists the names of the groups that touched it. New
+publications and people use `pub_<uuid4>` and `per_<uuid4>` respectively;
+external ids belong in `identifiers` and `source_records`. If two
 overlapping selections hit the same publication, it is enriched once: the
 enrichment stage of a new group sees the document already enriched by the
 previous group (same `processing` status, `pdf_urls`, and so on).
@@ -42,8 +56,9 @@ is the job of the dedup stages (`enrich dedup`, `pauk dedup graph`).
 
 ## `raw.py::RawStore`
 
-Append-only, collection `raw`, document `{source, group, fetched_at, request,
-payload}`. `append(source, payload, request)` is an `insert_one` with no
+Append-only, collection `raw`. V2 documents add `provider`, `record_type`,
+`record_key` and `schema_version` to `{source, group, fetched_at, request,
+payload}`. `append(...)` is an `insert_one` with no
 upsert, so fetch history is never overwritten. `read(source)` is
 `find({"source": source, "group": self.group})` sorted by `fetched_at`.
 
@@ -83,20 +98,17 @@ keyed by `publication_id`.
   Enrichment stages use it after an external request completes. Passing a
   subset to `write_models` would retract the group's claim on everything not
   in the subset, which is why `upsert_models` exists.
-- **`modify_model`**: rereads one existing row, applies a callback and saves it
-  only if its `_version` still matches. A conflict retries from the fresh row;
-  deletion or repeated conflicts raise `PreparedWriteConflict`. It keeps other
-  groups' claims and adds the current one. GitHub handoffs use it for both former
-  and new owners, preserving unrelated concurrent enrichment.
+- **`modify_model`**: applies a callback to the current row and retries if its
+  version changes. A `create` seed allows the callback to insert a new row.
+  Both `get_models` and `modify_model` look up records by `_id`. Pass
+  `in_group=True` to restrict reads and updates to the group's current members.
+  An optional confirmation can reject the edit and revert its written version.
 
 ### Versioning: `_version` and `revisions`
 
-Before writing, the store compares the new row content with what the document
-already holds (ignoring `_id`/`groups`/`_version`). **If the content is
-unchanged, nothing changes**: no `_version` bump, no history entry, only the
-`$addToSet` of the group (provenance). This is deliberate: every stage rereads
-and rewrites its whole working set on every run, and without the check the
-version would grow on every no-op run instead of on real events.
+Before writing, the store compares content, ignoring `_id`, `groups` and
+`_version`. An identical row only records group membership and creates no
+revision.
 
 If the content differs, the entire old document goes into the shared
 `revisions` collection (one for all entities, like `raw`), and `_version`
@@ -128,14 +140,10 @@ shown, because comparing with an empty document would look like a run that
 erased every field. The archive grows without bound and is trimmed by age
 with `pauk admin trim` ([cli.md](cli.md)).
 
-**Known simplification:** reading the previous state and writing it are two
-separate Mongo requests (`find_one` + `update_one`, not an atomic
-`find_one_and_update`). Truly concurrent writes to the same document from two
-groups can race. In practice runs are started by hand and do not overlap. A
-pipeline run holds its group (`PipelineRunner.run`) and publishing holds the
-graph, but nothing guards a single document across groups.
-`modify_model` uses a conditional version check for its own updates; the ordinary
-batch write methods retain the simplification above.
+Ordinary batch writes read and update separately. Concurrent batch writes
+from different groups can overwrite each other. `PipelineRunner.run` holds a
+group lock, publishing holds the graph lock, and `link_relevance` takes a lease
+per publication.
 
 ### Durable person merge sources
 
@@ -145,10 +153,20 @@ preservation idempotent; `(person_id, saved_at)` supports newest-first lookup.
 These snapshots are separate from `revisions` and are not removed by revision
 trimming. Unmerge prefers independent live rows, falling back to compatible
 pre-merge snapshots for deleted or aggregated rows. It also restores prepared
-rows and their groups so a later publish does not silently reapply the fold.
+rows and their groups, returns exclusive identity keys to their original
+owners, and repairs source-record/version author ownership so a later normalize
+or publish does not silently reapply the fold.
 If the live aggregate contains later content changes not explained by its source
 snapshots, undo refuses before mutation rather than overwriting that enrichment.
 Missing historical originals cannot be reconstructed without a surviving copy.
+
+`person_split_checkpoints` retains the validated reconstruction plan before
+restoration starts. Prepared rows, source-identity/reference restoration, graph
+nodes/edges and relevant overrides can be replayed after interruption. The
+graph's fold marker is removed only after restoration succeeds; retries accept
+only the planned before/after states and reject newer conflicting edits or
+source ownership. A completed checkpoint makes a lost final response retryable
+without hiding a later, different fold.
 
 ## `mongo.py`
 
@@ -184,7 +202,7 @@ again updates the document instead of creating a second one.
 | Field | Meaning |
 |---|---|
 | `_id` | `<kind>:<id>:<id>...` with members sorted, so (a, b) and (b, a) are one question |
-| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, or the read-only diagnostic `person_alias_conflict` |
+| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, `publication_version`, historical duplicate decisions `publication_pair`, or the read-only diagnostic `person_alias_conflict` |
 | `members` | who the question is about: person records, an account login, catalog records |
 | `evidence` | what the rules gathered: names, shared coauthors, departments, refusal reasons (`held_because`); refreshed on every repeated refusal so there is something to compare against |
 | `seen_at`, `source` | when the question was last asked and by whom: the collection stage (`stage`) or a graph pass (`graph`) |
@@ -194,6 +212,27 @@ again updates the document instead of creating a second one.
 | `skipped_at`, `skipped_by`, `disputed_at`, `disputed_rule` | the question was postponed; the rules changed their mind after a "different" answer |
 | `disputed_members`, `disputed_token` | the original members involved in a GitHub discrepancy and a fingerprint of its evidence |
 | `acknowledged_dispute_token` | the GitHub evidence a reviewer explicitly accepted with "оставить как есть" |
+| `write_id` (publication versions) | opaque token advanced by evidence/answer/skip/withdraw/retirement; CAS protects snapshot-based retirement from ABA changes |
+| `version_decided_order`, `version_withdrawn_order`, `version_skipped_order` | durable cross-row human-event order, allocated in `review_event_counters`; evidence refresh never advances it |
+| `withdrawn_at`, `withdrawn_by`, `withdrawn_answer` (publication versions) | original human withdrawal provenance, separate from automatic evidence freshness |
+| `version_retired_at` (publication versions) | inactive queue marker preserving withdrawal history or a pending repair; genuine reasks reactivate it |
+| `version_repair` | obligation stored atomically with a version answer/withdrawal: unique token, unordered members, current/reopen mode, due time and last error |
+
+Publication-version queue projection resolves aliases across original rows, so
+an old skipped source does not gain an unskipped canonical duplicate. New human
+answers/withdrawals take precedence without copying actor/time into another row;
+`seen_at` never changes human recency. A global event counter orders publication-version
+human actions even in one BSON millisecond or across clock rollback. New ordered
+actions outrank historical timestamp-only rows; an ambiguous legacy timestamp tie
+favors withdrawal. Restore `review_event_counters` together with `review_pairs`
+during selective recovery, and upgrade every writer together. The successful LLM
+verdict cache retains separate timestamp-based selection and cannot confirm a pair.
+Repair intents are also used by version relationship overrides. Worker polling
+rediscovers them independently of jobs; token-CAS acknowledgement happens after
+graph and questions both succeed. Sparse deadline indexes support this polling.
+All API, CLI and worker writers must be upgraded together: an old writer that
+does not advance review tokens defeats CAS assumptions. Legacy tokenless rows
+are supported and acquire tokens lazily; person/GitHub transitions are unchanged.
 
 An answer and its application are different things and live in different
 fields. Applying changes the graph once; the answer keeps all later runs in
@@ -238,27 +277,23 @@ repair and validated closure are separate from this queue.
 
 ## PDFs: on disk, Mongo holds only a pointer (`pdf.py::PdfStore`)
 
-`pauk/pipeline/stages/code_links.py` reads and writes PDFs through
-`PdfStore(db, pdf_dir)`. The bytes are a plain file
-`<pdf_dir>/<publication_id>.pdf` (`Settings.pdf_dir`, default `data/pdf/`),
-flat with no per-group folder: like the publication itself, a PDF is tied to
-the global id. Mongo stores only a pointer: collection `pdfs`, one document
-per id, `{fetched_at}`. The path is not stored; it is derived from the id.
+`PdfStore(db, pdf_dir)` stores PDF bytes on disk and pointers in MongoDB.
+A stage download uses `<record-key hash>-<content digest>.pdf`. The stage
+atomically writes the file, checks its inputs again and updates the pointer
+conditionally. Readers verify the input fingerprint and digest. Files stay
+on disk when a pointer changes or a concurrent write wins.
 
-The cache is checked on disk, not in Mongo: `PdfStore.exists(id)` is
-`path.exists()`, with no database query. If the file is missing it is
-downloaded and written atomically (`atomic_write_bytes`), and only after the
-write succeeds is the pointer upserted. The order matters: if the process dies
-in between, a file may exist without a pointer, but a pointer never promises a
-file that is not there.
-
-`PdfStore.read()` is a single `path.read_bytes()` call, so no file handle
-outlives it (important on Windows, where an open file cannot be deleted).
-`_extract_pdf()` takes `bytes`, not a path.
+`PdfStore.exists(record_key)` resolves the stored filename before checking
+the disk, keeping resolved paths (including symlinks) bounded inside `pdf_dir`.
+Legacy pointers, OpenAlex `W….pdf` files, publication source-record aliases, and
+URL-keyed `sources/<sha256(identity)>.pdf` caches remain readable.
+`cache_identity()` identifies the resolved physical file so aliases do not
+cause duplicate parsing. `PdfStore.read()` closes the file before returning the
+bytes to the parser.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 
-The full request and response of every LLM call goes into a separate
+The prompt and final provider response of each LLM assessment go into a separate
 collection **per use case**, not one shared collection with a tag:
 `llm_logs_link_relevance` for link classification and `llm_logs_author_names`
 for name splitting. New call sites should get their own collections the same
@@ -276,9 +311,9 @@ llm_log.record(
 )
 ```
 
-Every call is logged in full, with no diff filter (unlike prepared
-versioning): each LLM call is a real event on its own. `author_names` writes a
-separate document for the corrective semantic retry too; its number is in
+In `link_relevance`, the reply that stops the stage for a quota or login
+error is also logged. `author_names` writes a separate document for each
+corrective semantic retry. Its number is in
 `context.response_attempt`. `OpenRouterClient.last_response`
 (`pauk/sources/llm.py`) is the raw OpenRouter body of the latest
 `chat_json()`, alongside `last_usage`.

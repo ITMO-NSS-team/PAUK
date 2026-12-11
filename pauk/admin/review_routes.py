@@ -14,7 +14,8 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
-from neo4j.exceptions import AuthError, ServiceUnavailable
+from neo4j.exceptions import AuthError, ServiceUnavailable, SessionExpired
+from pymongo.errors import PyMongoError
 
 from pauk.admin.deps import (
     CsrfChecked,
@@ -35,8 +36,13 @@ from pauk.graph.mutations import (
     read_node,
 )
 from pauk.graph.unmerge import NothingToRebuild, rebuildable, split_person
+from pauk.graph.version_link import reconcile_version_pair
+from pauk.graph.version_repair import apply_pending_version_repair_locked
+from pauk.jobs import store
+from pauk.jobs.locks import Busy, held
+from pauk.jobs.models import GRAPH, JobKind, JobState, VersionRepairRef
 from pauk.pipeline.stages.dedup import merge_rank
-from pauk.storage import review
+from pauk.storage import review, version_repair
 
 logger = logging.getLogger("pauk.admin")
 
@@ -51,6 +57,20 @@ TABS = {
     "disputed": {"disputed": True},
     "skipped": {"skipped": True, "answered": False},
     "answered": {"answered": True},
+    "versions": {"kind": review.PUB_VERSION, "answered": False, "skipped": False},
+}
+
+#: Version buckets in the words the page uses.
+BUCKETS = {
+    "MISSED_BY_NORM": "одинаковый заголовок, разные DOI",
+    "DOI_SIBLING": "DOI отличается суффиксом версии",
+    "PREPRINT_PUBLISHED": "препринт и публикация",
+    "RU_EN_TRANSLATION": "перевод",
+    "STRONG_FUZZY": "очень похожий заголовок, общие авторы",
+    "MEDIUM_FUZZY": "похожий заголовок, LLM не спрашивали",
+    "MEDIUM_FUZZY_STRONG": "похожий заголовок и аннотация или препринт",
+    "MEDIUM_FUZZY_LLM_SAME": "похожий заголовок, LLM: одна работа",
+    "MEDIUM_FUZZY_CONF_JOURNAL": "доклад и журнальная статья, LLM: разные",
 }
 
 #: Rules in the words the page uses.
@@ -124,6 +144,8 @@ def _asks(row: dict) -> str:
         return "аккаунт GitHub"
     if kind == review.STAFF:
         return "запись каталога"
+    if kind in {review.PUB_VERSION, review.PUBLICATION}:
+        return "две публикации"
     return "две записи"
 
 
@@ -145,15 +167,18 @@ def _people(row: dict, evidence: dict, back: str = "") -> list[dict]:
         name = names[index] if index < len(names) else None
         account = row["kind"] == review.GITHUB and member == login
         record = row["kind"] == review.STAFF and member != person
+        publication = row["kind"] in {review.PUB_VERSION, review.PUBLICATION}
+        label = "Publication" if publication else "Person"
         shown.append({
             "id": member,
             "name": name or member,
             # The card carries the way back; the search is the only other exit.
             "href": None if record else
                     (evidence.get("url") if account
-                     else f"/nodes/Person/{quote(member)}?back={quote(back, safe='')}"),
+                     else f"/nodes/{label}/{quote(member)}?back={quote(back, safe='')}"),
             "account": account,
             "record": record,
+            "publication": publication,
             # A person's facts come from the graph; an account's from its profile.
             "facts": (evidence.get("profile") or {}) if account else {},
             "signals": [SIGNALS.get(name, name) for name in signals.get(member, [])],
@@ -173,6 +198,9 @@ def _shown(row: dict, back: str = "") -> dict:
     if row["kind"] == review.GITHUB and row.get("login") and not evidence.get("login"):
         # A choice can be recorded before a run supplies any evidence.
         evidence = {**evidence, "login": row["login"]}
+    shared_coauthors = evidence.get("shared_coauthors")
+    if shared_coauthors is None and "shared_authors" in evidence:
+        shared_coauthors = len(evidence["shared_authors"])
     return {
         "id": row["_id"],
         # Colons do not belong in a fragment, and a question id is built of them.
@@ -187,6 +215,14 @@ def _shown(row: dict, back: str = "") -> dict:
         "operation": evidence.get("operation"),
         "is_github": row["kind"] == review.GITHUB,
         "is_staff": row["kind"] == review.STAFF,
+        "is_version": row["kind"] == review.PUB_VERSION,
+        "is_publication": row["kind"] == review.PUBLICATION,
+        "bucket": BUCKETS.get(evidence.get("bucket"), evidence.get("bucket")),
+        # By position, like `members`: a missing venue must not shift the other one.
+        "venues": [evidence.get("venue_a"), evidence.get("venue_b")],
+        "title_sim": evidence.get("title_sim"),
+        "abstract_sim": evidence.get("abstract_sim"),
+        "llm_reason": evidence.get("llm_reason"),
         "is_choice": _is_choice(row),
         "chosen": row.get("chosen"),
         "login": evidence.get("login"),
@@ -200,8 +236,15 @@ def _shown(row: dict, back: str = "") -> dict:
         # A degree is what tells two namesakes apart.
         "degrees": dict(zip(evidence.get("records") or [],
                             evidence.get("record_degrees") or [], strict=False)),
-        "reasons": [_reason_words(reason) for reason in evidence.get("held_because", [])],
-        "shared_coauthors": evidence.get("shared_coauthors"),
+        "reasons": [
+            _reason_words(reason)
+            for reason in (
+                [evidence.get("held_because")]
+                if isinstance(evidence.get("held_because"), str)
+                else evidence.get("held_because") or []
+            )
+        ],
+        "shared_coauthors": shared_coauthors,
         "shared_departments": evidence.get("shared_departments"),
         "shared_fields": evidence.get("shared_fields") or [],
         "input_route": evidence.get("input_route"),
@@ -234,15 +277,27 @@ def queue(request: Request, user: CurrentUser, session: Session, db: Db,
     if tab not in TABS:
         tab = "pressing"
     page = max(page, 1)
-    total = review.count(db, **TABS[tab])
+    aliases = {}
+    if graph is not None and hasattr(graph, "fetch_merged_id_map"):
+        try:
+            aliases = graph.fetch_merged_id_map("Publication")
+        except (ServiceUnavailable, SessionExpired, AuthError):
+            logger.warning("version aliases unavailable while showing review queue")
+    queue_options = {}
+    if aliases:
+        queue_options["active_version_ids"] = {
+            row["_id"] for row in review.version_queue_state(review.version_snapshot(db), aliases).values()
+        }
+    counts = {name: review.count(db, **filters, **queue_options) for name, filters in TABS.items()}
+    total = counts[tab]
     back = f"/review?tab={tab}&page={page}"
     return templates.TemplateResponse(request, "review.html", {
         "user": user, "csrf": session["csrf"], "tab": tab, "page": page,
         "pages": max((total + PAGE - 1) // PAGE, 1), "total": total,
         "rows": _with_facts(graph, _splittable(db, [
             _shown(row, back) for row in
-            review.questions(db, limit=PAGE, skip=(page - 1) * PAGE, **TABS[tab])])),
-        "counts": {name: review.count(db, **filters) for name, filters in TABS.items()},
+            review.questions(db, limit=PAGE, skip=(page - 1) * PAGE, **TABS[tab], **queue_options)])),
+        "counts": counts,
     })
 
 
@@ -254,7 +309,7 @@ def _with_facts(graph, rows: list[dict]) -> list[dict]:
     if graph is None:
         return rows
     wanted = sorted({person["id"] for row in rows for person in row["people"]
-                     if not person["account"] and not person["record"]})
+                     if not person["account"] and not person["record"] and not person["publication"]})
     try:
         facts = person_facts(graph, wanted)
     except (ServiceUnavailable, AuthError) as error:
@@ -287,12 +342,25 @@ def _fold_now(graph, db, members: list[str], actor: str) -> str:
     so the answer simply waits. A pair held by the graph-wide pass names two
     live nodes and is merged now.
 
+    Under the graph lock, so the fold does not land in the middle of a
+    publish or a graph-wide dedup that read both nodes before it.
+
     Returns:
-        "merged", or "waiting" when the graph cannot do it now. Either way
-        the decision is already stored and the next run applies it.
+        "merged", or "waiting" when the graph cannot do it now or is held.
+        Either way the decision is already stored and the next run applies
+        it.
     """
     if graph is None:
         return "waiting"
+    try:
+        with held(db, GRAPH):
+            return _fold_held(graph, db, members, actor)
+    except Busy as error:
+        logger.info("fold of %s waits for the graph: %s", members, error)
+        return "waiting"
+
+
+def _fold_held(graph, db, members: list[str], actor: str) -> str:
     try:
         rows = {node_id: read_node(graph, "Person", node_id) for node_id in members}
     except NotFound:
@@ -311,6 +379,58 @@ def _fold_now(graph, db, members: list[str], actor: str) -> str:
     review.mark_applied(db, review.PAIR, members)
     logger.info("%s folded %s into %s from the review queue", actor, duplicate, canonical)
     return "merged"
+
+
+def _version_answer_to_graph(graph, db, members: list[str], actor: str) -> str:
+    source_id = review.question_id(review.PUB_VERSION, members)
+    try:
+        source = db[review.COLLECTION].find_one({"_id": source_id}) or {}
+    except PyMongoError:
+        return "version_waiting"
+    intent = source.get(version_repair.FIELD)
+    if graph is not None:
+        try:
+            with held(db, GRAPH):
+                if intent:
+                    done, result = apply_pending_version_repair_locked(
+                        graph, db, review.COLLECTION, source_id, intent["token"],
+                    )
+                    if result.get("version_repairs_pending") or result.get("version_repairs_obsolete"):
+                        _queue_version_pair(db, members, actor)
+                        return "version_waiting"
+                else:
+                    done, _, _ = reconcile_version_pair(graph, db, members, reopen=True)
+            return done
+        except Busy:
+            _queue_version_pair(db, members, actor)
+            return "version_busy"
+        except (ServiceUnavailable, SessionExpired, AuthError, PyMongoError, MutationError) as error:
+            logger.warning("version answer for %s saved; projection pending: %s", members, error)
+    _queue_version_pair(db, members, actor)
+    return "version_waiting"
+
+
+def _queue_version_pair(db, members: list[str], actor: str) -> None:
+    members = sorted(members)
+    try:
+        source_id = review.question_id(review.PUB_VERSION, members)
+        source = db[review.COLLECTION].find_one({"_id": source_id}) or {}
+        intent = source.get(version_repair.FIELD)
+        if intent:
+            repair = VersionRepairRef(collection_name=review.COLLECTION, document_id=source_id, token=intent["token"])
+            if not store.has_live_version_repair(db, repair):
+                store.enqueue(db, JobKind.VERSIONS,
+                              {"members": members, "mode": intent["mode"], "repair": repair.model_dump()}, actor=actor)
+            return
+        queued = db[store.COLLECTION].find_one({
+            "kind": str(JobKind.VERSIONS), "state": str(JobState.QUEUED), "payload.members": members,
+        }, {"_id": 1})
+        if queued is None:
+            store.enqueue(db, JobKind.VERSIONS, {"members": members}, actor=actor)
+    except PyMongoError:
+        # New actions already own an atomic source intent; worker polling repairs
+        # even the gap where enqueue never reached Mongo.
+        logger.warning("version decision saved; worker will rediscover its pending repair")
 
 
 @router.post("/review/answer")
@@ -390,6 +510,8 @@ async def answer(request: Request, user: Editor, db: Db, graph: MaybeGraph,
     done = ""
     if verdict == review.SAME and kind == review.PAIR:
         done = _fold_now(graph, db, members, user.actor)
+    elif verdict in review.VERDICTS and kind == review.PUB_VERSION:
+        done = _version_answer_to_graph(graph, db, members, user.actor)
     return RedirectResponse(f"/review?tab={tab}&done={done}" if done else f"/review?tab={tab}",
                             status_code=status.HTTP_303_SEE_OTHER)
 
@@ -447,20 +569,27 @@ async def split_back(request: Request, user: Editor, db: Db, graph: MaybeGraph,
 
 
 @router.post("/review/withdraw")
-async def withdraw(request: Request, user: Editor, db: Db, _: CsrfChecked, __: StoresReady):
+async def withdraw(request: Request, user: Editor, db: Db, graph: MaybeGraph,
+                   _: CsrfChecked, __: StoresReady):
     """Take an answer back, leaving the question in the queue.
 
-    The question stays because a real run asked it.
+    A version answer has already reached its edge, so withdrawing it also
+    reconciles the pair. Confident pairs return to automatic acceptance;
+    candidates still requiring a human remain in the queue.
     """
     form = await request.form()
     kind = str(form.get("kind", review.PAIR))
     members = [part for part in str(form.get("members", "")).split(",") if part]
     try:
-        dropped = review.withdraw(db, kind, members)
+        dropped = review.withdraw(db, kind, members, actor=user.actor)
     except review.ReviewError as error:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from None
     if not dropped:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "такого вопроса нет")
     logger.info("%s withdrew the answer about %s %s", user.actor, kind, members)
-    return RedirectResponse(f"/review?tab={_tab(form.get('tab'), 'answered')}",
-                            status_code=status.HTTP_303_SEE_OTHER)
+    tab = _tab(form.get("tab"), "answered")
+    if kind == review.PUB_VERSION:
+        done = _version_answer_to_graph(graph, db, members, user.actor)
+        return RedirectResponse(f"/review?tab={tab}&done={done}",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(f"/review?tab={tab}", status_code=status.HTTP_303_SEE_OTHER)

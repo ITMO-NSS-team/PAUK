@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -24,6 +25,8 @@ class JobKind(StrEnum):
     MAP = "map"
     PRUNE = "prune"
     HEALTH = "health"
+    #: IS_VERSION edges between publications, `pauk versions link`.
+    VERSIONS = "versions"
     #: Collect, publish, rebuild the map: one job, since publishing needs a group.
     PIPELINE = "pipeline"
 
@@ -71,6 +74,7 @@ class CollectPayload(BaseModel):
     running the pipeline, and a path from a browser reads unrelated files."""
 
     group: str
+    source: str = "openalex"
     work_id: str | None = None
     date_from: str | None = None
     date_to: str | None = None
@@ -92,6 +96,30 @@ class PublishPayload(BaseModel):
 
 class DedupPayload(BaseModel):
     """Nothing to choose: dedup runs over every published group."""
+
+
+class VersionRepairRef(BaseModel):
+    """One generation of a durable obligation, not a saved graph decision."""
+
+    collection_name: Literal["graph_overrides", "review_pairs"]
+    document_id: str = Field(min_length=1)
+    token: str = Field(min_length=1)
+
+
+class VersionsPayload(BaseModel):
+    """A full pass, a legacy pair reopen, or a durable repair reference."""
+
+    llm: bool = False
+    members: tuple[str, str] | None = None
+    mode: Literal["current", "reopen"] = "reopen"
+    repair: VersionRepairRef | None = None
+
+    @field_validator("members")
+    @classmethod
+    def _pair(cls, value: tuple[str, str] | None) -> tuple[str, str] | None:
+        if value is not None and (not all(value) or value[0] == value[1]):
+            raise ValueError("a version pair needs two distinct publication IDs")
+        return value
 
 
 class HealthPayload(BaseModel):
@@ -128,6 +156,7 @@ PAYLOADS: dict[JobKind, type[BaseModel]] = {
     JobKind.MAP: MapPayload,
     JobKind.PRUNE: PrunePayload,
     JobKind.HEALTH: HealthPayload,
+    JobKind.VERSIONS: VersionsPayload,
     JobKind.PIPELINE: PipelinePayload,
 }
 

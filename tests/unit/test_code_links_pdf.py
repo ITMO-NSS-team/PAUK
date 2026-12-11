@@ -1,10 +1,16 @@
+import tempfile
 import unittest
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import fitz
+import mongomock
 
-from pauk.models import CodeLink, LinkOccurrence, Publication, RepoLink
+from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
+from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.stages.code_links import (
+    CodeLinksStage,
     _collect_occurrences,
     _extract_pdf,
     _link_reference_contexts,
@@ -12,6 +18,8 @@ from pauk.pipeline.stages.code_links import (
     _pdf_page_occurrences,
     _preserve_pdf_occurrences,
 )
+from pauk.settings import Settings
+from pauk.storage import PdfStore, PreparedStore, RawStore
 
 
 def _make_pdf_bytes(text: str) -> bytes:
@@ -403,6 +411,54 @@ class ExtractPdfTest(unittest.TestCase):
 
 
 class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
+    def test_reviewed_arxiv_native_source_uses_verified_redirect_and_source_key(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient().pauk
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        url = "https://arxiv.org/pdf/2501.12345v1"
+        key = "openalex:W123"
+        publication = Publication(
+            id="pub_existing", schema_version=2, title="Reviewed native PDF",
+            source_records=[{"source": "openalex", "source_id": "W123", "key": key, "pdf_urls": [url]}],
+        )
+        prepared.write_models("publications", [publication])
+        record_override(db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        pdf = _make_pdf_bytes("https://github.com/org/native")
+        with (patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url", return_value=(pdf, url)) as fetch,
+              patch("pauk.pipeline.stages.code_links.download_public_pdf") as extra):
+            CodeLinksStage(prepared, raw, config=config).run()
+            deactivate_override(db, "Publication", key)
+            CodeLinksStage(prepared, raw, config=config).run()
+        fetch.assert_called_once_with(url, config.request_timeout)
+        extra.assert_not_called()
+        [row] = prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([o.pdf_id for link in row.links for o in link.occurrences], [key])
+
+    def test_withdrawn_legacy_cache_is_not_read_through_source_record_alias(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient().pauk
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        prepared.write_models("publications", [Publication(
+            id="pub_existing", schema_version=2, title="Legacy approval",
+            source_records=[{"source": "openalex", "source_id": "W123"}],
+            full_text="withdrawn", processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED)},
+        )])
+        record_override(db, "Publication", "W123", SET, append_fields={"pdf_urls": ["https://publisher.org/work.pdf"]})
+        PdfStore(db, config.pdf_dir).save("W123", _make_pdf_bytes("https://github.com/org/withdrawn"))
+        deactivate_override(db, "Publication", "W123")
+        CodeLinksStage(prepared, raw, config=config).run()
+        [row] = prepared.read_models("repo_links", RepoLink)
+        [pub] = prepared.read_models("publications", Publication)
+        self.assertEqual(row.links, [])
+        self.assertIsNone(pub.full_text)
+        self.assertIn("openalex:W123", row.revoked_pdf_ids)
+
     def test_graph_only_alias_supplies_approved_pdf_and_later_withdrawal(self) -> None:
         import tempfile
         from pathlib import Path
@@ -648,17 +704,17 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
                 first = CodeLinksStage(prepared, RawStore(db, "sample"), config=config).run()
                 self.assertEqual(first["publications"], 3)
                 called_urls = [c.args[0] for c in download.call_args_list]
-                self.assertEqual(
+                self.assertCountEqual(
                     called_urls,
                     ["https://arxiv.org/pdf/2501.00001.pdf", "https://arxiv.org/pdf/2501.00003.pdf",
                      "https://arxiv.org/pdf/2501.00004.pdf"],
                 )
-                self.assertTrue(pdf_store.exists(_approved_pdf_id(called_urls[0])))
+                self.assertTrue(pdf_store.exists(_approved_pdf_id("https://arxiv.org/pdf/2501.00001.pdf")))
                 self.assertFalse(pdf_store.exists("W1"))
                 self.assertFalse(pdf_store.exists("W3"))
                 pubs_after_full = {p.id: p for p in prepared.read_models("publications", Publication)}
                 self.assertEqual(pubs_after_full["W1"].pdf_urls, [])
-                self.assertNotIn("link_relevance", pubs_after_full["W4"].processing)
+                self.assertEqual(pubs_after_full["W4"].processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
                 self.assertIn("Cached version text", pubs_after_full["W4"].full_text)
                 links_by_pub = {r.publication_id: r for r in prepared.read_models("repo_links", RepoLink)}
                 self.assertEqual(
@@ -686,6 +742,472 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
                 self.assertEqual(links["W4"].links, [])
                 self.assertEqual(pubs["W4"].full_text.strip(), "Cached version text")
                 download.assert_not_called()
+
+
+class CodeLinkDurabilityTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = Settings(data_dir=Path(tmp.name), pdf_crawler_url="")
+        self.db = mongomock.MongoClient()["pauk_test"]
+        self.prepared = PreparedStore(self.db, "sample")
+        self.raw = RawStore(self.db, "sample")
+
+    def test_automatic_retries_preserve_independent_positive_links_after_rediscovery(self):
+        manual = CodeLink(url="http://github.com/Org/Manual.git/", is_relevant=True,
+                          llm_reason="manual", llm_confidence=1.0, availability="available")
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Test paper", abstract="https://github.com/org/manual and https://github.com/org/current",
+            processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED),
+                        "link_relevance": ProcessingState(status=ProcessingStatus.COMPLETED)},
+        )])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            manual, CodeLink(url="https://github.com/org/stale", is_relevant=True,
+                             occurrences=[LinkOccurrence(source="abstract", context="old")]),
+        ])])
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+        links = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual([link.url for link in links], [manual.url, "https://github.com/org/current"])
+        expected_manual = manual.model_copy(update={"repository_history_pending": True})
+        self.assertEqual(links[0], expected_manual)
+        self.assertEqual(links[1].classification_status, ClassificationStatus.PENDING)
+        self.assertEqual(links[1].availability, "unchecked")
+        self.assertTrue(links[1].occurrences)
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
+        publication.abstract = None
+        publication.processing["code_links"].status = ProcessingStatus.FAILED
+        self.prepared.upsert_models("publications", [publication])
+
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+
+        links = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(links, [expected_manual])
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].result_count, 1)
+
+    def test_uuid_source_cache_replaces_prior_evidence_once_across_source_and_legacy_aliases(self):
+        source_key = "openalex:W1"
+        publication_id = "pub_existing"
+        self.prepared.write_models("publications", [Publication(
+            id=publication_id, title="Source-backed publication", schema_version=2,
+            source_keys=[source_key], source_records=[{"key": source_key, "source": "openalex", "source_id": source_key.split(":", 1)[1]}],
+            merged_ids=["W1"], versions=[{"openalex_id": "W1"}], full_text="Old full text",
+            processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
+        )])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id=publication_id, links=[
+            CodeLink(url="https://github.com/org/stale", occurrences=[LinkOccurrence(
+                source="pdf_text", pdf_id=source_key, page_number=1, context="Old source evidence",
+            )]),
+            CodeLink(url="https://github.com/org/stale-alias", occurrences=[LinkOccurrence(
+                source="pdf_text", pdf_id="W1", page_number=1, context="Old legacy alias evidence",
+            )]),
+        ])])
+        pdf = _make_pdf_bytes("Fresh source code https://github.com/org/current")
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(source_key, pdf)
+        self.assertEqual(store.cache_identity("W1"), store.cache_identity(source_key))
+        with patch("pauk.pipeline.stages.code_links._extract_pdf", wraps=_extract_pdf) as extract, patch(
+            "pauk.pipeline.stages.code_links.HttpClient.get_bytes", side_effect=AssertionError("no download expected"),
+        ) as download:
+            stage = CodeLinksStage(self.prepared, self.raw, self.config)
+            stage.run()
+        extract.assert_called_once_with(pdf)
+        download.assert_not_called()
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertIsNone(publication.processing["code_links"].error)
+        self.assertEqual(publication.full_text, "Fresh source code https://github.com/org/current\n")
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(link.url, "https://github.com/org/current")
+        self.assertEqual([(occurrence.pdf_id, occurrence.page_number) for occurrence in link.occurrences],
+                         [(source_key, 1)])
+
+    def test_distinct_source_cache_is_parsed_once_and_missing_source_stays_failed(self):
+        self.prepared.write_models("publications", [Publication(
+            id="pub_existing", title="Two source PDFs", schema_version=2,
+            source_records=[{"source": "openalex", "source_id": "W1"}, {"source": "openalex", "source_id": "W2"}],
+            merged_ids=["W1", "W2"],
+        )])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        for source_key, name in (("openalex:W1", "primary"), ("openalex:W2", "second")):
+            store.save(source_key, _make_pdf_bytes(f"Source code https://github.com/org/{name}"))
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="pub_existing", links=[
+            CodeLink(url="https://github.com/org/missing", occurrences=[LinkOccurrence(
+                source="pdf_text", pdf_id="openalex:W3", page_number=2, context="Missing source evidence",
+            )]),
+        ])])
+        with patch("pauk.pipeline.stages.code_links._extract_pdf", wraps=_extract_pdf) as extract:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        self.assertEqual(extract.call_count, 2)
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.FAILED)
+        self.assertIn("openalex:W3", publication.processing["code_links"].error)
+        links = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertCountEqual([(link.url, [occurrence.pdf_id for occurrence in link.occurrences]) for link in links], [
+            ("https://github.com/org/primary", ["openalex:W1"]),
+            ("https://github.com/org/second", ["openalex:W2"]),
+            ("https://github.com/org/missing", ["openalex:W3"]),
+        ])
+
+    def test_corrupt_source_cache_is_recovered_from_its_own_record_before_aggregate_urls(self):
+        first_url = "https://example.org/w1.pdf"
+        second_url = "https://example.org/w2.pdf"
+        for native_doi in (False, True):
+            with self.subTest(native_doi=native_doi):
+                publication_id = f"pub_source_{native_doi}"
+                first_key = f"openalex:W1{int(native_doi)}"
+                second_key = f"openalex:W2{int(native_doi)}"
+                self.prepared.write_models(
+                    "publications",
+                    [
+                        Publication(
+                            id=publication_id,
+                            title="Two sources",
+                            schema_version=2,
+                            pdf_urls=[second_url, first_url],
+                            doi="10.1234/journal",
+                            source_records=[
+                                {
+                                    "key": first_key, "source": "openalex", "source_id": first_key.split(":", 1)[1],
+                                    "pdf_urls": [] if native_doi else [first_url],
+                                    "doi": "10.48550/arXiv.2401.12345" if native_doi else None,
+                                },
+                                {"key": second_key, "source": "openalex", "source_id": second_key.split(":", 1)[1], "pdf_urls": [second_url], "doi": "10.1234/journal"},
+                            ],
+                        )
+                    ],
+                )
+                store = PdfStore(self.db, self.config.pdf_dir)
+                store.save(first_key, b"broken primary PDF")
+                current = _make_pdf_bytes("Recovered W1 code https://github.com/org/current")
+                request = "get_bytes_with_url" if native_doi else "get_bytes"
+                response = (current, "https://arxiv.org/pdf/2401.12345") if native_doi else current
+                with patch(f"pauk.pipeline.stages.code_links.HttpClient.{request}", return_value=response) as download:
+                    CodeLinksStage(self.prepared, self.raw, self.config).run()
+                download.assert_called_once()
+                self.assertEqual(
+                    download.call_args.args,
+                    ("https://arxiv.org/pdf/2401.12345" if native_doi else first_url,),
+                )
+                self.assertEqual(store.read(first_key), current)
+                self.assertFalse(store.exists(second_key))
+                publication = next(self.prepared.read_models("publications", Publication))
+                self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+                [link] = next(self.prepared.get_models("repo_links", [publication_id], RepoLink)).links
+                self.assertEqual([occurrence.pdf_id for occurrence in link.occurrences], [first_key])
+
+    def test_other_source_fallback_keeps_failed_owners_cache_and_evidence_until_recovery(self):
+        first_key, second_key = "openalex:W1", "openalex:W2"
+        first_url, second_url = "https://example.org/w1.pdf", "https://example.org/w2.pdf"
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_existing",
+                    title="Two same-DOI sources",
+                    schema_version=2,
+                    pdf_urls=[second_url, first_url],
+                    doi="10.1234/same",
+                    source_records=[
+                        {"key": first_key, "source": "openalex", "source_id": first_key.split(":", 1)[1], "pdf_urls": [first_url], "doi": "10.1234/same"},
+                        {"key": second_key, "source": "openalex", "source_id": second_key.split(":", 1)[1], "pdf_urls": [second_url], "doi": "10.1234/same"},
+                    ],
+                    full_text="Previous W1 text",
+                    processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
+                )
+            ],
+        )
+        old = LinkOccurrence(source="pdf_text", pdf_id=first_key, page_number=2, context="Previous W1 evidence")
+        self.prepared.write_models(
+            "repo_links",
+            [
+                RepoLink(
+                    publication_id="pub_existing",
+                    links=[
+                        CodeLink(url="https://github.com/org/stale", occurrences=[old]),
+                    ],
+                )
+            ],
+        )
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(first_key, b"broken W1 PDF")
+        second_pdf = _make_pdf_bytes("W2 code https://github.com/org/second")
+
+        def unavailable_owner(url, **_):
+            if url == first_url:
+                raise RuntimeError("W1 unavailable")
+            self.assertEqual(url, second_url)
+            return second_pdf
+
+        for attempt in (1, 2):
+            with (
+                self.subTest(attempt=attempt),
+                patch(
+                    "pauk.pipeline.stages.code_links.HttpClient.get_bytes",
+                    side_effect=unavailable_owner,
+                ) as download,
+            ):
+                stage = CodeLinksStage(self.prepared, self.raw, self.config)
+                stage.run()
+                self.assertEqual(
+                    [call.args[0] for call in download.call_args_list],
+                    [first_url, second_url] if attempt == 1 else [first_url],
+                )
+                self.assertEqual(store.read(first_key), b"broken W1 PDF")
+                self.assertEqual(store.read(second_key), second_pdf)
+                publication = next(self.prepared.read_models("publications", Publication))
+                self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.FAILED)
+                self.assertIn("W1 unavailable", publication.processing["code_links"].error)
+                self.assertEqual(publication.full_text, "Previous W1 text")
+                links = next(self.prepared.read_models("repo_links", RepoLink)).links
+                self.assertCountEqual(
+                    [(link.url, [occurrence.pdf_id for occurrence in link.occurrences]) for link in links],
+                    [
+                        ("https://github.com/org/second", [second_key]),
+                        ("https://github.com/org/stale", [first_key]),
+                    ],
+                )
+                stale_link = next(link for link in links if link.url == "https://github.com/org/stale")
+                self.assertEqual(stale_link.occurrences, [old])
+        first_pdf = _make_pdf_bytes("W1 recovered https://github.com/org/first")
+        with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=first_pdf) as download:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args, (first_url,))
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        links = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertCountEqual(
+            [(link.url, [occurrence.pdf_id for occurrence in link.occurrences]) for link in links],
+            [
+                ("https://github.com/org/first", [first_key]),
+                ("https://github.com/org/second", [second_key]),
+            ],
+        )
+
+    def test_cached_other_pdf_does_not_block_retrying_missing_primary_with_saved_evidence(self):
+        first_key, second_key = "openalex:W1", "openalex:W2"
+        first_url, other_url = "https://example.org/w1.pdf", "https://example.org/other.pdf"
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_retry_primary",
+                    title="Primary temporarily unavailable",
+                    schema_version=2,
+                    pdf_urls=[first_url, other_url],
+                    source_records=[
+                        {"key": first_key, "source": "openalex", "source_id": "W1", "pdf_urls": [first_url]},
+                        {"key": second_key, "source": "openalex", "source_id": "W2", "pdf_urls": [other_url]},
+                    ],
+                    processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
+                )
+            ],
+        )
+        old = LinkOccurrence(source="pdf_text", pdf_id=first_key, page_number=1, context="Saved W1 evidence")
+        self.prepared.write_models(
+            "repo_links",
+            [
+                RepoLink(
+                    publication_id="pub_retry_primary",
+                    links=[CodeLink(url="https://github.com/org/stale", occurrences=[old])],
+                )
+            ],
+        )
+        other_pdf = _make_pdf_bytes("Other PDF https://github.com/org/other")
+        first_pdf = _make_pdf_bytes("Recovered W1 https://github.com/org/first")
+        store = PdfStore(self.db, self.config.pdf_dir)
+        self.assertFalse(store.exists(first_key))
+
+        def first_run(url, **_):
+            if url == first_url:
+                raise RuntimeError("w1.pdf temporarily unavailable")
+            self.assertEqual(url, other_url)
+            return other_pdf
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", side_effect=first_run) as download:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        self.assertEqual([call.args[0] for call in download.call_args_list], [first_url, other_url])
+        self.assertFalse(store.exists(first_key))
+        self.assertTrue(store.exists(second_key))
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.FAILED)
+
+        # Second run: w1.pdf is available again; cached other.pdf must not block retrying w1.pdf.
+        with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=first_pdf) as download:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args, (first_url,))
+        self.assertTrue(store.exists(first_key))
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        links = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertCountEqual(
+            [(link.url, [occurrence.pdf_id for occurrence in link.occurrences]) for link in links],
+            [
+                ("https://github.com/org/first", [first_key]),
+                ("https://github.com/org/other", [second_key]),
+            ],
+        )
+
+    def test_unattributed_aggregate_fallback_uses_its_url_not_the_broken_source_key(self):
+        url = "https://example.org/other.pdf"
+        source_key = "openalex:W1"
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_existing",
+                    title="Source with incomplete metadata",
+                    schema_version=2,
+                    source_records=[{"key": source_key, "source": "openalex", "source_id": source_key.split(":", 1)[1]}],
+                    pdf_urls=[url],
+                )
+            ],
+        )
+        store = PdfStore(self.db, self.config.pdf_dir)
+        store.save(source_key, b"broken source cache")
+        pdf = _make_pdf_bytes("Other PDF https://github.com/org/other")
+        with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=pdf) as download:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args, (url,))
+        self.assertEqual(store.read(source_key), b"broken source cache")
+        self.assertEqual(store.read("pub_existing"), pdf)
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual([occurrence.pdf_id for occurrence in link.occurrences], ["pub_existing"])
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.FAILED)
+
+    def test_previous_url_identity_recovers_a_source_subdirectory_cache_across_groups(self):
+        url = "https://arxiv.org/pdf/2401.12345"
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="pub_existing",
+                    title="Old arXiv extraction",
+                    full_text="Stale text",
+                    processing={"code_links": ProcessingState(status=ProcessingStatus.FAILED)},
+                )
+            ],
+        )
+        other = PreparedStore(self.db, "other")
+        other.write_models(
+            "repo_links",
+            [
+                RepoLink(
+                    publication_id="pub_existing",
+                    links=[
+                        CodeLink(
+                            url="https://github.com/org/stale",
+                            occurrences=[
+                                LinkOccurrence(
+                                    source="pdf_text",
+                                    pdf_id=url,
+                                    page_number=2,
+                                    context="Old URL-keyed evidence",
+                                )
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        path = self.config.pdf_dir / "sources" / f"{sha256(url.encode()).hexdigest()}.pdf"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"corrupt legacy PDF")
+        with patch(
+            "pauk.pipeline.stages.code_links.HttpClient.get_bytes", side_effect=AssertionError("cache only")
+        ) as download:
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            publication = next(self.prepared.read_models("publications", Publication))
+            self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.FAILED)
+            self.assertIn(url, publication.processing["code_links"].error)
+            [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+            self.assertEqual(link.url, "https://github.com/org/stale")
+            self.assertEqual(link.occurrences[0].pdf_id, url)
+            path.write_bytes(_make_pdf_bytes("Restored arXiv code https://github.com/org/current"))
+            stage = CodeLinksStage(self.prepared, self.raw, self.config)
+            stage.run()
+        download.assert_not_called()
+        publication = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(publication.full_text, "Restored arXiv code https://github.com/org/current\n")
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(link.url, "https://github.com/org/current")
+        self.assertEqual([(occurrence.pdf_id, occurrence.page_number) for occurrence in link.occurrences], [(url, 1)])
+        self.assertCountEqual(self.db.repo_links.find_one({"_id": "pub_existing"})["groups"], ["sample", "other"])
+
+    def test_native_arxiv_doi_is_a_direct_pdf_candidate_without_urls_or_crawler(self):
+        for doi in ("10.48550/arXiv.2401.12345", "https://doi.org/10.48550/arxiv.2401.12345"):
+            with self.subTest(doi=doi):
+                publication_id = "W1" if doi.startswith("10.") else "W2"
+                self.prepared.write_models(
+                    "publications", [Publication(id=publication_id, title="arXiv paper", doi=doi)]
+                )
+                pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
+                with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
+                           return_value=(pdf, "https://arxiv.org/pdf/2401.12345")) as download:
+                    CodeLinksStage(self.prepared, self.raw, self.config).run()
+                download.assert_called_once()
+                self.assertEqual(download.call_args.args, ("https://arxiv.org/pdf/2401.12345",))
+                publication = next(self.prepared.read_models("publications", Publication))
+                self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+                self.assertEqual(PdfStore(self.db, self.config.pdf_dir).read(publication_id), pdf)
+                [link] = next(self.prepared.get_models("repo_links", [publication_id], RepoLink)).links
+                self.assertEqual(link.url, "https://github.com/org/native")
+                self.assertEqual(link.occurrences[0].pdf_id, publication_id)
+
+    def test_native_arxiv_download_and_parse_failures_remain_retryable_without_crawler(self):
+        self.prepared.write_models(
+            "publications",
+            [
+                Publication(
+                    id="W1",
+                    title="arXiv paper",
+                    doi="10.48550/arXiv.2401.12345",
+                    abstract="See https://github.com/org/abstract",
+                )
+            ],
+        )
+        pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
+        with patch(
+            "pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
+            side_effect=[
+                RuntimeError("arXiv unavailable"),
+                (b"<html>not a PDF</html>", "https://arxiv.org/pdf/2401.12345"),
+                (pdf, "https://arxiv.org/pdf/2401.12345"),
+            ],
+        ) as download:
+            for attempt in (1, 2, 3):
+                CodeLinksStage(self.prepared, self.raw, self.config).run()
+                publication = next(self.prepared.read_models("publications", Publication))
+                state = publication.processing["code_links"]
+                self.assertEqual(state.attempts, attempt)
+                self.assertEqual(state.status, ProcessingStatus.COMPLETED if attempt == 3 else ProcessingStatus.FAILED)
+                self.assertEqual(PdfStore(self.db, self.config.pdf_dir).exists("W1"), attempt == 3)
+                links = next(self.prepared.read_models("repo_links", RepoLink)).links
+                self.assertEqual(
+                    [link.url for link in links],
+                    ["https://github.com/org/abstract"] + (["https://github.com/org/native"] if attempt == 3 else []),
+                )
+        self.assertEqual([call.args[0] for call in download.call_args_list], ["https://arxiv.org/pdf/2401.12345"] * 3)
+
+    def test_retry_reads_independent_links_by_id_without_replacing_other_groups(self):
+        manual = CodeLink(url="https://github.com/org/manual", is_relevant=True, llm_reason="manual")
+        other = PreparedStore(self.db, "other")
+        other.write_models("repo_links", [RepoLink(publication_id="W1", links=[manual]),
+                                         RepoLink(publication_id="W3")])
+        self.prepared.write_models("publications", [Publication(id="W1", title="Another group touched this paper")])
+        self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), [])
+
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+
+        self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links, [manual])
+        self.assertCountEqual(self.db.repo_links.find_one({"_id": "W1"})["groups"], ["sample", "other"])
+        self.assertEqual(self.db.repo_links.find_one({"_id": "W3"})["groups"], ["other"])
 
 
 if __name__ == "__main__":

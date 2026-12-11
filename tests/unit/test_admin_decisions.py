@@ -4,8 +4,11 @@ from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
+from neo4j.exceptions import ServiceUnavailable
+from pymongo.errors import AutoReconnect
 
-from pauk.admin import decisions, deps, feed
+from pauk.abstracts import semantic_abstract_provenance
+from pauk.admin import decision_routes, decisions, deps, feed
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.aliases import flatten_merges
@@ -18,11 +21,16 @@ from pauk.graph.overrides import (
     apply_overrides,
     record_override,
     record_relationship_override,
+    relationship_override_id,
     tombstoned_ids,
     tombstoned_relationships,
 )
+from pauk.jobs.locks import acquire, release
+from pauk.jobs.models import GRAPH
+from pauk.jobs.worker import Worker
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, link_suggestions
+from pauk.storage import PreparedStore, link_suggestions, review, version_repair
+from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_admin_nodes import FakePanelGraph
 
 
@@ -104,6 +112,27 @@ class ConflictTest(unittest.TestCase):
                      actor="user:roman", source="admin-ui")
         self.assertEqual(decisions.conflicts(self.db), [])
 
+    def test_cli_edits_do_not_dispute_their_own_manual_decision(self):
+        source_wrote(self.db, "Person", "A1", "name_ru", "Иван", "Пётр",
+                     actor="user:roman", source="admin-cli")
+        self.assertEqual(decisions.conflicts(self.db), [])
+
+    def test_a_real_source_change_after_a_cli_edit_is_still_disputed(self):
+        source_wrote(self.db, "Person", "A1", "name_ru", "Иван", "Пётр",
+                     actor="user:roman", source="admin-cli")
+        source_wrote(self.db, "Person", "A1", "name_ru", "Пётр", "Иван Петров", after_hours=2)
+        (conflict,) = decisions.conflicts(self.db)
+        self.assertEqual(conflict["now"], "Иван Петров")
+        self.assertEqual(conflict["ours"], "Пётр")
+
+    def test_json_formatting_changes_are_not_a_new_source_opinion(self):
+        automatic = '[\n  {"grant_id":"42", "funder":"Фонд"}\n]'
+        record_override(self.db, "Publication", "W9", "set", {"funding": [{"grant_id": "99"}]},
+                        auto_value={"funding": automatic})
+        source_wrote(self.db, "Publication", "W9", "funding", automatic,
+                     '[{"funder":"Фонд","grant_id":"42"}]')
+        self.assertFalse([row for row in decisions.conflicts(self.db) if row["target_id"] == "W9"])
+
     def test_writes_from_before_the_decision_are_ignored(self):
         # Deliberately a value that differs from auto_value: otherwise the
         # row would be dropped for repeating itself and the test would pass
@@ -170,19 +199,20 @@ class DecisionsPageTest(unittest.TestCase):
         self.assertIn("Расхождения 1", " ".join(self.client.get("/overrides").text.split()))
 
     def test_undoing_stops_applying_the_decision(self):
-        csrf = self.sign_in()
-        response = self.client.post("/overrides/undo", data={
-            "csrf": csrf, "kind": "node", "label": "Person", "target_id": "A1"})
+        self.sign_in()
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A1")
+        response = self.client.post(form["action"], data=form["fields"])
         self.assertEqual(response.status_code, 303)
         self.assertEqual(active_overrides(self.db), [])
 
-    def test_undoing_a_link_decision_restores_it_on_the_next_publish(self):
+    def test_undoing_a_link_decision_restores_it_at_once(self):
         record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W1",
                                      actor="user:roman")
-        csrf = self.sign_in()
-        self.client.post("/overrides/undo", data={
-            "csrf": csrf, "kind": "rel", "src_label": "Person", "rel_type": "AUTHORED",
-            "tgt_label": "Publication", "src_id": "A1", "target_id": "W1"})
+        self.graph.add("Publication", "W1")
+        self.sign_in()
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", kind="rel")
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        self.assertIn(("Person", "AUTHORED", "Publication", "A1", "W1"), self.graph.relationships)
         self.assertNotIn("rel", {row.get("kind") for row in active_overrides(self.db)})
 
     def test_a_viewer_sees_the_list_but_no_undo(self):
@@ -250,46 +280,318 @@ class UndoRestoresTest(unittest.TestCase):
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
         self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
 
+    def undo(self, target_id):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=target_id)
+        return self.client.post(form["action"], data=form["fields"])
+
+    def test_failed_node_withdrawal_removes_the_restored_node(self):
+        with patch.object(decision_routes, "deactivate_override", side_effect=AutoReconnect("before commit")):
+            response = self.undo("D1")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(("Department", "D1"), self.graph.nodes)
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "D1"})["active"])
+
+    def test_failed_relationship_withdrawal_removes_the_restored_edge(self):
+        with patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("before commit")):
+            response = self.undo("W1")
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(self.graph.relationships)
+        self.assertTrue(self.db["graph_overrides"].find_one({"kind": "rel"})["active"])
+
+    def test_missing_endpoint_preserves_the_relationship_decision(self):
+        del self.graph.nodes["Publication", "W1"]
+        self.assertEqual(self.undo("W1").status_code, 400)
+        self.assertTrue(self.db["graph_overrides"].find_one({"kind": "rel"})["active"])
+
+    def test_a_stale_relationship_form_keeps_the_new_decision(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", kind="rel")
+        record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W1",
+                                     snapshot={"is_corresponding": True})
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(self.graph.relationships)
+        self.assertTrue(self.db["graph_overrides"].find_one({"kind": "rel"})["active"])
+
+    def test_a_recreated_node_is_not_replaced_by_the_old_snapshot(self):
+        self.graph.add("Department", "D1", name_ru="Newer data")
+        self.assertEqual(self.undo("D1").status_code, 303)
+        self.assertEqual(self.graph.nodes["Department", "D1"]["name_ru"], "Newer data")
+
+    def test_a_recreated_edge_is_not_replaced_by_the_old_snapshot(self):
+        edge = ("Person", "AUTHORED", "Publication", "A1", "W1")
+        self.graph.relationships[edge] = {"is_corresponding": True}
+        self.assertEqual(self.undo("W1").status_code, 303)
+        self.assertEqual(self.graph.relationships[edge], {"is_corresponding": True})
+
+    def test_a_legacy_relationship_decision_without_a_write_token_can_be_undone(self):
+        key = relationship_override_id("Person", "AUTHORED", "Publication", "A1", "W1")
+        self.db["graph_overrides"].update_one({"_id": key}, {"$unset": {"write_id": ""}})
+        self.assertEqual(self.undo("W1").status_code, 303)
+
     def test_undoing_a_deleted_node_brings_it_back_with_its_fields(self):
         # Lifting the ban alone leaves the graph unchanged: the record would
         # reappear only at the next publish, and the button would look broken.
-        response = self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "node", "op": "delete",
-            "label": "Department", "target_id": "D1"})
+        response = self.undo("D1")
         self.assertEqual(response.status_code, 303)
         self.assertEqual(self.graph.nodes[("Department", "D1")]["name_ru"], "Кафедра")
 
     def test_undoing_an_unlinked_relationship_links_it_again(self):
-        response = self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "rel", "op": "delete", "src_label": "Person",
-            "rel_type": "AUTHORED", "tgt_label": "Publication",
-            "src_id": "A1", "target_id": "W1"})
+        response = self.undo("W1")
         self.assertEqual(response.status_code, 303)
         self.assertIn(("Person", "AUTHORED", "Publication", "A1", "W1"),
                       self.graph.relationships)
 
     def test_the_page_says_what_came_back(self):
-        response = self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "node", "op": "delete",
-            "label": "Department", "target_id": "D1"})
+        response = self.undo("D1")
         self.assertIn("undone=node", response.headers["location"])
 
     def test_undoing_a_field_edit_puts_the_source_value_back(self):
         record_override(self.db, "Person", "A1", "set", {"name_ru": "Пётр"},
                         actor="user:roman", auto_value={"name_ru": "Иван"})
-        response = self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "node", "op": "set",
-            "label": "Person", "target_id": "A1"})
+        response = self.undo("A1")
         self.assertIn("undone=field", response.headers["location"])
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иван")
 
     def test_a_deletion_the_feed_cannot_describe_says_so_instead(self):
         record_override(self.db, "Person", "A9", "delete", actor="user:roman")
-        response = self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "node", "op": "delete",
-            "label": "Person", "target_id": "A9"})
+        response = self.undo("A9")
         self.assertIn("undone=1", response.headers["location"])
         self.assertNotIn(("Person", "A9"), self.graph.nodes)
+
+
+class VersionDeletionUndoTest(unittest.TestCase):
+    """Removing a version tombstone must not restore yesterday's acceptance."""
+
+    def setUp(self):
+        self.db = mongomock.MongoClient().pauk_test
+        create_user(self.db, "roman", "hunter2", role="editor")
+        self.graph = FakePanelGraph()
+        for work_id, day in (("W1", "2024-01-01"), ("W2", "2024-06-01")):
+            self.graph.add(
+                "Publication", work_id, title="Robust neural network classification method",
+                doi=f"10.1/{work_id}", publication_date=day,
+                authors=[{"person_id": "A1"}],
+            )
+        self.edge = ("Publication", "IS_VERSION", "Publication", "W2", "W1")
+        self.snapshot = {
+            "bucket": "MISSED_BY_NORM", "mergeable": True, "title_sim": 1.0,
+            "status": "same", "confirmation_source": "auto", "confirmation_policy": "rules-v1",
+        }
+        record_relationship_override(self.db, *self.edge, actor="user:roman", snapshot=self.snapshot)
+        self.document_id = relationship_override_id(*self.edge)
+        app = build(Settings(), self.db)
+        app.dependency_overrides[deps.graph_for] = lambda: self.graph
+        app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
+        self.client = TestClient(app, follow_redirects=False)
+        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+
+    def undo(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", kind="rel")
+        return self.client.post(form["action"], data=form["fields"])
+
+    def deletion_active(self):
+        return self.db.graph_overrides.find_one({"_id": self.document_id})["active"]
+
+    def test_old_auto_confirmation_is_recomputed_and_held_question_is_created(self):
+        self.assertEqual(self.undo().status_code, 303)
+        self.assertFalse(self.deletion_active())
+        edges = self.graph.fetch_version_edges(("W1", "W2"))
+        self.assertEqual(len(edges), 1)
+        props = next(iter(edges.values()))
+        self.assertEqual(props["status"], "held")
+        self.assertNotIn("confirmation_source", props)
+        self.assertNotIn("confirmation_policy", props)
+        question = self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION})
+        self.assertIsNotNone(question)
+        self.assertNotIn("verdict", question)
+
+    def test_qualifying_content_is_reconfirmed_under_current_policy(self):
+        abstract = (
+            "We evaluate convolutional networks for retinal image classification using independently labelled "
+            "photographs collected across several clinical centres. Patient level separation prevents leakage "
+            "between training and evaluation cohorts. The proposed calibration procedure improves sensitivity "
+            "while preserving specificity under camera changes. External validation measures confidence "
+            "intervals, subgroup performance, and robustness against illumination artefacts in diabetic screening."
+        )
+        for work_id in ("W1", "W2"):
+            self.graph.nodes["Publication", work_id].update(
+                abstract=abstract, abstract_provenance=semantic_abstract_provenance(abstract)
+            )
+        self.assertEqual(self.undo().status_code, 303)
+        props = next(iter(self.graph.fetch_version_edges(("W1", "W2")).values()))
+        self.assertEqual(props["status"], "same")
+        self.assertEqual(props["confirmation_source"], "auto")
+        self.assertEqual(props["confirmation_policy"], "rules-v3")
+        self.assertFalse(self.db[review.COLLECTION].find_one())
+
+    def test_new_human_same_uses_review_provenance(self):
+        review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.SAME)
+        self.assertEqual(self.undo().status_code, 303)
+        props = next(iter(self.graph.fetch_version_edges(("W1", "W2")).values()))
+        self.assertEqual(props["status"], "same")
+        self.assertEqual(props["confirmation_source"], "review")
+        self.assertNotIn("confirmation_policy", props)
+        self.assertFalse(self.deletion_active())
+
+    def test_new_human_different_prevents_resurrection(self):
+        review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.DIFFERENT)
+        self.assertEqual(self.undo().status_code, 303)
+        self.assertFalse(self.graph.fetch_version_edges(("W1", "W2")))
+        self.assertFalse(self.deletion_active())
+
+    def test_disappeared_candidate_is_not_restored_from_snapshot(self):
+        self.graph.nodes["Publication", "W2"].update(
+            title="Unrelated chemical synthesis under pressure", authors=[{"person_id": "A2"}]
+        )
+        self.assertEqual(self.undo().status_code, 303)
+        self.assertFalse(self.graph.fetch_version_edges(("W1", "W2")))
+        self.assertFalse(self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION}))
+        self.assertFalse(self.deletion_active())
+
+    def test_human_same_can_restore_saved_evidence_after_candidate_disappears(self):
+        self.graph.nodes["Publication", "W2"]["title"] = "Unrelated chemical synthesis under pressure"
+        review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.SAME)
+        self.assertEqual(self.undo().status_code, 303)
+        props = next(iter(self.graph.fetch_version_edges(("W1", "W2")).values()))
+        self.assertEqual(props["status"], "same")
+        self.assertEqual(props["confirmation_source"], "review")
+        self.assertNotIn("confirmation_policy", props)
+
+    def test_recreated_edge_is_not_overwritten_with_snapshot_custom_fields(self):
+        current_edge = ("Publication", "IS_VERSION", "Publication", "W1", "W2")
+        self.graph.relationships[current_edge] = {**self.snapshot, "context": "newer metadata"}
+        self.assertEqual(self.undo().status_code, 303)
+        self.assertEqual(self.graph.relationships[current_edge]["context"], "newer metadata")
+        self.assertEqual(self.graph.relationships[current_edge]["status"], "held")
+
+    def test_another_direction_tombstone_is_not_ignored(self):
+        reverse = ("Publication", "IS_VERSION", "Publication", "W1", "W2")
+        record_relationship_override(self.db, *reverse)
+        row = self.db.graph_overrides.find_one({"_id": self.document_id})
+        session = self.db[SESSIONS].find_one()
+        response = self.client.post("/overrides/undo", data={
+            "csrf": session["csrf"], "kind": "rel", "src_label": "Publication",
+            "rel_type": "IS_VERSION", "tgt_label": "Publication", "src_id": "W2",
+            "target_id": "W1", "op": "delete", "seen_write": row["write_id"],
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertFalse(self.graph.fetch_version_edges(("W1", "W2")))
+        self.assertTrue(self.db.graph_overrides.find_one({"_id": relationship_override_id(*reverse)})["active"])
+
+    def test_missing_endpoint_preserves_the_tombstone(self):
+        del self.graph.nodes["Publication", "W1"]
+        self.assertEqual(self.undo().status_code, 400)
+        self.assertTrue(self.deletion_active())
+        self.assertFalse(self.graph.relationships)
+
+    def test_busy_graph_keeps_both_stores_unchanged(self):
+        self.assertTrue(acquire(self.db, GRAPH, "another-writer"))
+        try:
+            self.assertEqual(self.undo().status_code, 409)
+        finally:
+            release(self.db, GRAPH, "another-writer")
+        self.assertTrue(self.deletion_active())
+        self.assertFalse(self.graph.relationships)
+        self.assertFalse(self.db[review.COLLECTION].find_one())
+
+    def test_failed_mongo_withdrawal_leaves_graph_and_questions_untouched(self):
+        with patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("offline")):
+            self.assertEqual(self.undo().status_code, 503)
+        self.assertTrue(self.deletion_active())
+        self.assertFalse(self.graph.relationships)
+        self.assertFalse(self.db[review.COLLECTION].find_one())
+
+    def test_partially_failed_projection_is_retryable_without_snapshot_rollback(self):
+        original = self.graph.upsert_relationships_batch
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", kind="rel")
+
+        def fail_after_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise ServiceUnavailable("lost graph reply")
+
+        with patch.object(self.graph, "upsert_relationships_batch", side_effect=fail_after_write):
+            response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("undone=pending", response.headers["location"])
+        self.assertFalse(self.deletion_active())
+        source = self.db.graph_overrides.find_one({"_id": self.document_id})
+        self.assertIn(version_repair.FIELD, source)
+        self.assertEqual(next(iter(self.graph.relationships.values()))["status"], "held")
+        retry = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(retry.status_code, 303)
+        self.assertNotIn("pending", retry.headers["location"])
+        self.assertNotIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": self.document_id}))
+        self.assertIsNotNone(self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION}))
+
+    def test_failed_withdrawal_leaves_a_preexisting_edge_untouched(self):
+        before = {"bucket": "MISSED_BY_NORM", "status": "held", "context": "current metadata"}
+        self.graph.relationships[self.edge] = before.copy()
+        with patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("offline")):
+            self.assertEqual(self.undo().status_code, 503)
+        self.assertEqual(self.graph.relationships[self.edge], before)
+        self.assertTrue(self.deletion_active())
+
+    def test_failed_commit_never_runs_destructive_snapshot_compensation(self):
+        with (
+            patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("offline")),
+            patch.object(self.graph, "delete_relationships_batch", side_effect=ServiceUnavailable("must not run")) as delete,
+        ):
+            self.assertEqual(self.undo().status_code, 503)
+            delete.assert_not_called()
+        self.assertTrue(self.deletion_active())
+        self.assertFalse(self.graph.relationships)
+
+    def test_queue_failure_is_rediscovered_and_completed_by_the_worker(self):
+        with patch.object(review, "record_held", side_effect=AutoReconnect("queue unavailable")):
+            response = self.undo()
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("undone=pending", response.headers["location"])
+        self.assertFalse(self.deletion_active())
+        props = next(iter(self.graph.fetch_version_edges(("W1", "W2")).values()))
+        self.assertEqual(props["status"], "held")
+        self.assertNotIn("confirmation_source", props)
+        self.assertIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": self.document_id}))
+        self.db.graph_overrides.update_one({"_id": self.document_id}, {
+            "$set": {f"{version_repair.FIELD}.next_attempt_at": datetime.min.replace(tzinfo=UTC)},
+        })
+        with patch("pauk.graph.version_repair.audited_client", return_value=self.graph):
+            self.assertTrue(Worker(Settings(), self.db, name="repair-test").run_once())
+        self.assertNotIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": self.document_id}))
+        question = self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION})
+        self.assertIsNotNone(question)
+        self.assertNotIn("verdict", question)
+
+    def test_offline_graph_saves_a_pending_undo_without_touching_the_graph(self):
+        self.client.app.dependency_overrides[deps.graph_if_up] = lambda: None
+        response = self.undo()
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("undone=pending", response.headers["location"])
+        self.assertFalse(self.deletion_active())
+        self.assertFalse(self.graph.relationships)
+        self.assertIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": self.document_id}))
+
+    def test_pending_undo_stays_visible_and_can_be_retried_without_original_form(self):
+        self.client.app.dependency_overrides[deps.graph_if_up] = lambda: None
+        self.assertEqual(self.undo().status_code, 303)
+        page = self.client.get("/overrides")
+        self.assertIn("Ожидает согласования версий", page.text)
+        retry = RenderedForms(page.text).with_button("повторить согласование")
+        self.client.app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
+        response = self.client.post(retry["action"], data=retry["fields"])
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("repair=applied", response.headers["location"])
+        self.assertNotIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": self.document_id}))
+        self.assertIsNotNone(self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION}))
+        stale = self.client.post(retry["action"], data=retry["fields"])
+        self.assertEqual(stale.status_code, 409)
+
+    def test_a_new_decision_prevents_retry_of_an_old_undo_form(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", kind="rel")
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        record_relationship_override(self.db, *self.edge)
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(self.deletion_active())
 
 
 class SnapshotTest(unittest.TestCase):
@@ -441,9 +743,128 @@ class UndoRestoresFieldTest(unittest.TestCase):
         self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
 
     def undo(self):
-        return self.client.post("/overrides/undo", data={
-            "csrf": self.csrf, "kind": "node", "op": "set",
-            "label": "Person", "target_id": "A1"})
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        return self.client.post(form["action"], data=form["fields"])
+
+    def test_a_graph_failure_keeps_the_manual_decision_active(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        with patch.object(self.graph, "update_node_properties", side_effect=ServiceUnavailable("offline")):
+            response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Пётр Иванов")
+
+    def test_a_stale_form_cannot_undo_a_newer_edit(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        self.graph.nodes["Person", "A1"]["name_ru"] = "New editor"
+        record_override(self.db, "Person", "A1", "set", {"name_ru": "New editor"}, actor="other")
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "New editor")
+
+    def test_failed_withdrawal_restores_the_graph_value(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        with patch.object(decision_routes, "deactivate_override", side_effect=AutoReconnect("before commit")):
+            response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Пётр Иванов")
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+
+    def test_an_old_form_without_a_version_requests_a_reload(self):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+        del form["fields"]["seen_write"]
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+
+    def test_an_orphaned_field_decision_can_be_withdrawn_without_recreating_the_node(self):
+        del self.graph.nodes["Person", "A1"]
+        self.assertEqual(self.undo().status_code, 303)
+        self.assertNotIn(("Person", "A1"), self.graph.nodes)
+        self.assertFalse(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+
+    def test_withdrawing_one_decision_does_not_reapply_unrelated_decisions(self):
+        self.graph.add("Person", "A2", name_ru="Source")
+        record_override(self.db, "Person", "A2", "set", {"name_ru": "Other manual"})
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A1")
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        self.assertEqual(self.graph.nodes["Person", "A2"]["name_ru"], "Source")
+
+    def test_compensation_cannot_overwrite_a_concurrent_edit(self):
+        original = decision_routes.deactivate_override
+
+        def edit_before_withdrawal(*args, **kwargs):
+            self.graph.add("Person", "A1", name_ru="Concurrent edit")
+            record_override(self.db, "Person", "A1", "set", {"name_ru": "Concurrent edit"}, actor="other")
+            return original(*args, **kwargs)
+
+        with patch.object(decision_routes, "deactivate_override", edit_before_withdrawal):
+            response = self.undo()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Concurrent edit")
+        row = self.db["graph_overrides"].find_one({"target_id": "A1"})
+        self.assertTrue(row["active"])
+        self.assertEqual(row["fields"]["name_ru"], "Concurrent edit")
+
+    def test_a_lost_withdrawal_reply_can_confirm_the_commit(self):
+        collection = self.db["graph_overrides"]
+        original = collection.find_one_and_update
+
+        def commit_without_reply(*args, **kwargs):
+            original(*args, **kwargs)
+            raise AutoReconnect("reply lost")
+
+        with patch.object(collection, "find_one_and_update", commit_without_reply):
+            self.assertEqual(self.undo().status_code, 303)
+        self.assertFalse(collection.find_one({"target_id": "A1"})["active"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Иван Петров")
+
+    def test_an_unconfirmed_withdrawal_does_not_roll_back_the_graph(self):
+        collection = self.db["graph_overrides"]
+        original_write, original_read = collection.find_one_and_update, collection.find_one
+        written = False
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+
+        def lose_reply(*args, **kwargs):
+            nonlocal written
+            original_write(*args, **kwargs)
+            written = True
+            raise AutoReconnect("reply lost")
+
+        def readback(*args, **kwargs):
+            if written:
+                raise AutoReconnect("cannot verify")
+            return original_read(*args, **kwargs)
+
+        with (patch.object(collection, "find_one_and_update", lose_reply),
+              patch.object(collection, "find_one", readback)):
+            response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("не подтвердила", response.json()["detail"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Иван Петров")
+
+    def test_a_driver_failure_during_compensation_is_reported_as_incomplete(self):
+        original = self.graph.update_node_properties
+        writes = 0
+
+        def update(*args, **kwargs):
+            nonlocal writes
+            writes += 1
+            if writes == 2:
+                raise ServiceUnavailable("graph went offline")
+            return original(*args, **kwargs)
+
+        with (patch.object(self.graph, "update_node_properties", update),
+              patch.object(decision_routes, "deactivate_override", side_effect=AutoReconnect("before commit"))):
+            response = self.undo()
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("не откатилась", response.json()["detail"])
+        self.assertTrue(self.db["graph_overrides"].find_one({"target_id": "A1"})["active"])
+
+    def test_a_legacy_node_decision_without_a_write_token_can_be_undone(self):
+        self.db["graph_overrides"].update_one({"target_id": "A1"}, {"$unset": {"write_id": ""}})
+        self.assertEqual(self.undo().status_code, 303)
 
     def test_the_field_goes_back_at_once(self):
         # Waiting for a publish is not enough: apply_overrides applies what
@@ -536,10 +957,10 @@ class UndoingADeletionKeepsTheEditTest(unittest.TestCase):
 
     def take_it_back(self, how):
         if how == "undo":
-            return self.client.post("/overrides/undo", data={
-                "csrf": self.csrf, "kind": "node", "op": "delete",
-                "label": "Person", "target_id": "A1"})
-        return self.client.post("/nodes/Person/restore/A1", data={"csrf": self.csrf})
+            form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
+            return self.client.post(form["action"], data=form["fields"])
+        form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Восстановить")
+        return self.client.post(form["action"], data=form["fields"])
 
     def publish(self):
         load_prepared_rows(
@@ -626,22 +1047,25 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
         self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
 
+    def post_undo(self, data: dict):
+        decision = self.db["graph_overrides"].find_one({
+            "_id": f"node:Publication:{data['target_id']}",
+        })
+        return self.client.post("/overrides/undo", data={**data, "seen_write": decision["write_id"]})
+
     def test_additive_override_renders_and_undo_strips_only_added_url(self) -> None:
         rows = decisions.in_force(self.db)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["pairs"], [("pdf_urls (+)", None, ["https://arxiv.org/pdf/2501.00001.pdf"])])
         self.assertEqual(decisions.conflicts(self.db), [])
 
-        resp = self.client.post(
-            "/overrides/undo",
-            data={
-                "csrf": self.csrf,
-                "kind": "node",
-                "op": "set",
-                "label": "Publication",
-                "target_id": "W1",
-            },
-        )
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(
             self.graph.nodes[("Publication", "W1")]["pdf_urls"],
@@ -660,16 +1084,13 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
             auto_value={"title": "Original Title"},
         )
         self.graph.nodes[("Publication", "W1")]["title"] = "Manual Title"
-        resp = self.client.post(
-            "/overrides/undo",
-            data={
-                "csrf": self.csrf,
-                "kind": "node",
-                "op": "set",
-                "label": "Publication",
-                "target_id": "W1",
-            },
-        )
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["title"], "Original Title")
         self.assertEqual(
@@ -695,16 +1116,13 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         )
         self.publish_pdfs([already, pipeline_new])
 
-        resp = self.client.post(
-            "/overrides/undo",
-            data={
-                "csrf": self.csrf,
-                "kind": "node",
-                "op": "set",
-                "label": "Publication",
-                "target_id": "W1",
-            },
-        )
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [already, pipeline_new])
         self.assertEqual(active_overrides(self.db), [])
@@ -734,16 +1152,13 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
             [discovered_url, manual_url],
         )
 
-        resp = self.client.post(
-            "/overrides/undo",
-            data={
-                "csrf": self.csrf,
-                "kind": "node",
-                "op": "set",
-                "label": "Publication",
-                "target_id": "W1",
-            },
-        )
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [discovered_url])
 
@@ -781,7 +1196,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         canonical = self.graph.nodes[("Publication", "W3")]
         self.assertCountEqual(canonical["pdf_urls"], [native_pdf, old_pdf, new_pdf])
 
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
         })
         self.assertEqual(response.status_code, 303)
@@ -799,12 +1214,12 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
 
         form = {"csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication"}
         with patch.object(self.graph, "update_node_properties", wraps=self.graph.update_node_properties) as write:
-            self.assertEqual(self.client.post("/overrides/undo", data={**form, "target_id": "W2"}).status_code, 303)
+            self.assertEqual(self.post_undo({**form, "target_id": "W2"}).status_code, 303)
             write.assert_not_called()
         canonical = self.graph.nodes[("Publication", "W3")]
         self.assertEqual(canonical["pdf_urls"], [native, reviewed])
 
-        self.assertEqual(self.client.post("/overrides/undo", data={**form, "target_id": "W3"}).status_code, 303)
+        self.assertEqual(self.post_undo({**form, "target_id": "W3"}).status_code, 303)
         self.assertEqual(canonical["pdf_urls"], [native])
 
     def test_undo_for_folded_id_keeps_pdf_published_by_survivor(self) -> None:
@@ -814,7 +1229,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         self.publish_rows([{"id": "W3", "merged_ids": ["W2"], "pdf_urls": []}])
         self.publish_rows([{"id": "W3", "pdf_urls": [reviewed]}])
 
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
         })
         self.assertEqual(response.status_code, 303)
@@ -838,7 +1253,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         self.assertEqual(decision["source_value"]["pdf_urls"], [reviewed, other_native])
         self.assertIn(other_native, canonical["pdf_urls"])
 
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
         })
         self.assertEqual(response.status_code, 303)
@@ -857,7 +1272,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
 
         decision, = active_overrides(self.db)
         self.assertEqual(decision["source_value"]["pdf_urls"], [])
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
         })
         self.assertEqual(response.status_code, 303)
@@ -877,7 +1292,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         self.publish_rows([{"id": "W3", "pdf_urls": []}])
 
         self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [manual, later])
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
         })
         self.assertEqual(response.status_code, 303)
@@ -899,7 +1314,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         ])
 
         self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [other])
-        response = self.client.post("/overrides/undo", data={
+        response = self.post_undo({
             "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
         })
         self.assertEqual(response.status_code, 303)

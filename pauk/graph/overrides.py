@@ -15,16 +15,21 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
+from neo4j.exceptions import DriverError, Neo4jError
 from neo4j.time import DateTime
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from pauk.storage import version_repair
 
 from .mutations import (
     MutationError,
     UnknownEntity,
     delete_node,
     delete_relationship,
+    field_values_equal,
+    normalize_fields,
     read_node,
     update_node,
     validate_fields,
@@ -43,6 +48,7 @@ DELETE = "delete"
 CREATE = "create"
 LINK = "link"
 OPERATIONS = (SET, DELETE, CREATE)
+VERSION_RELATIONSHIP = ("Publication", "IS_VERSION", "Publication")
 
 
 class DecisionWriteUncertain(PyMongoError):
@@ -51,6 +57,24 @@ class DecisionWriteUncertain(PyMongoError):
 
 class DecisionWriteConflict(PyMongoError):
     """A decision changed state or exhausted its bounded write attempts."""
+
+
+class DecisionRollbackFailed(MutationError):
+    """The graph could not be restored after a confirmed decision-write failure."""
+
+
+def persist_decision(undo: Callable, write: Callable) -> None:
+    """Compensate a graph change only when the decision write definitely failed."""
+    try:
+        write()
+    except DecisionWriteUncertain:
+        raise
+    except PyMongoError:
+        try:
+            undo()
+        except (MutationError, Neo4jError, DriverError) as error:
+            raise DecisionRollbackFailed(f"graph rollback failed: {error}") from error
+        raise
 
 
 def _write_decision(db: Database, document_id: str,
@@ -111,6 +135,30 @@ def _made_by_hand(row: dict | None) -> bool:
 def override_id(label: str, target_id: str) -> str:
     """Deterministic key, so editing the same node twice updates one document."""
     return f"node:{label}:{target_id}"
+
+
+def version_relationship_overrides(db, aliases, scope=None, *, ignore_delete_id: str | None = None):
+    """Read active version claims and deletions using canonical publication IDs."""
+    query = {"active": True, "kind": "rel", "rel_type": "IS_VERSION",
+             "src_label": "Publication", "tgt_label": "Publication"}
+    if scope is not None:
+        left, right = scope
+        query["_id"] = {"$in": [
+            relationship_override_id("Publication", "IS_VERSION", "Publication", src, tgt)
+            for a in left for b in right for src, tgt in ((a, b), (b, a))
+        ]}
+    claims = {}
+    deleted = set()
+    for row in db.graph_overrides.find(query).sort([("updated_at", 1), ("_id", 1)]):
+        direction = tuple(aliases.get(row[key], row[key]) for key in ("src_id", "target_id"))
+        pair = frozenset(direction)
+        if len(pair) == 2:
+            if row["op"] == DELETE:
+                if row["_id"] != ignore_delete_id:
+                    deleted.add(pair)
+            elif row["op"] == LINK:
+                claims[pair] = direction
+    return claims, deleted
 
 
 def relationship_override_id(src_label: str, rel_type: str, tgt_label: str,
@@ -248,8 +296,7 @@ def record_override(db: Database, label: str, target_id: str, op: str,
                 isinstance(item, (str, int, float, bool)) for item in value
             ) else [item for i, item in enumerate(value) if item not in value[:i]]
     if op in (SET, CREATE):
-        if fields:
-            validate_fields(label, fields)
+        fields = normalize_fields(label, fields)
         if normalized_append:
             validate_fields(label, normalized_append)
         if op == SET and not fields and not normalized_append:
@@ -355,12 +402,21 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                 else {}
             )
         )
-        update = {"$set": {
+        fields = {
             "kind": "rel", "src_label": src_label, "rel_type": rel_type,
             "tgt_label": tgt_label, "src_id": src_id, "target_id": tgt_id,
             "op": op, "snapshot": preserved_snapshot if op == DELETE else {},
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
-        }, "$setOnInsert": {"created_at": _now()}}
+        }
+        update = {"$set": fields, "$setOnInsert": {"created_at": _now()}}
+        if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
+            fields["manual_exists"] = bool(op == LINK or existing.get("manual_exists")
+                                           or (existing.get("active") and existing.get("op") == LINK))
+            if fields["manual_exists"]:
+                fields["manual_direction"] = [src_id, tgt_id]
+            fields[version_repair.FIELD] = version_repair.make_intent((src_id, tgt_id))
+            update["$unset"] = {"version_undo_from": "", "version_undo_intent": "",
+                                "version_repair_completed": ""}
         _set_suggestion_sources(
             update, existing, applied_suggestion_id,
             same_effect=bool(existing.get("active")) and existing.get("op") == op,
@@ -376,7 +432,7 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
 
 def deactivate_relationship_override(db: Database, src_label: str, rel_type: str, tgt_label: str,
                                      src_id: str, tgt_id: str,
-                                     only_op: str | None = None) -> bool:
+                                     only_op: str | None = None, *, expected_write_id: str | None = None) -> bool:
     """Stop keeping a relationship unlinked; the next publish restores it.
 
     Args:
@@ -384,13 +440,29 @@ def deactivate_relationship_override(db: Database, src_label: str, rel_type: str
             document id, so "restore the link somebody removed" would
             otherwise withdraw the claim on a link somebody added and
             report that a publish will rebuild it.
+        expected_write_id: Refuse if the decision changed after it was read.
     """
     document_id = relationship_override_id(src_label, rel_type, tgt_label, src_id, tgt_id)
 
     def build(existing: dict) -> dict | None:
+        version_edge = (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP
+        if (version_edge and expected_write_id is not None
+                and existing.get("version_undo_from") == expected_write_id
+                and existing.get("version_undo_intent")):
+            return None
+        if expected_write_id is not None and (existing.get("write_id") or "") != expected_write_id:
+            raise DecisionWriteConflict("the relationship decision changed")
         if not existing.get("active") or (only_op is not None and existing.get("op") != only_op):
             return None
-        return {"$set": {"active": False}}
+        fields: dict = {"active": False}
+        if version_edge and existing.get("op") == DELETE:
+            intent = version_repair.make_intent((src_id, tgt_id))
+            fields.update({version_repair.FIELD: intent,
+                           "version_undo_from": existing.get("write_id") or "",
+                           "version_undo_intent": intent["token"]})
+            if existing.get("manual_exists"):
+                fields.update(op=LINK, active=True)
+        return {"$set": fields}
 
     return _write_decision(db, document_id, build) is not None
 
@@ -415,7 +487,7 @@ def tombstoned_relationships(db: Database) -> set[tuple[str, str, str, str, str]
 
 
 def deactivate_override(db: Database, label: str, target_id: str,
-                        only_op: str | None = None) -> bool:
+                        only_op: str | None = None, *, expected_write_id: str | None = None) -> bool:
     """Stop applying an override without losing the record of it.
 
     Undoing an edit is switching this off and reapplying, not deleting the
@@ -435,6 +507,7 @@ def deactivate_override(db: Database, label: str, target_id: str,
             a node by hand withdraws the tombstone that would delete it
             again, and nothing else. Left unset, the decision is withdrawn
             whatever it says.
+        expected_write_id: Refuse if the decision changed after it was read.
 
     Returns:
         Whether anything was withdrawn.
@@ -442,6 +515,8 @@ def deactivate_override(db: Database, label: str, target_id: str,
     document_id = override_id(label, target_id)
 
     def build(row: dict) -> dict | None:
+        if expected_write_id is not None and (row.get("write_id") or "") != expected_write_id:
+            raise DecisionWriteConflict("the node decision changed")
         if not row.get("active") or (only_op is not None and row.get("op") != only_op):
             return None
         update: dict = {"$set": {"generation": row.get("generation", 0) + 1,
@@ -457,8 +532,11 @@ def deactivate_override(db: Database, label: str, target_id: str,
     return _write_decision(db, document_id, build) is not None
 
 
-def active_overrides(db: Database) -> list[dict]:
-    return list(db[COLLECTION].find({"active": True}))
+def active_overrides(db: Database, *, document_id: str | None = None) -> list[dict]:
+    query: dict = {"active": True}
+    if document_id is not None:
+        query["_id"] = document_id
+    return list(db[COLLECTION].find(query))
 
 
 def appended_field_values(db: Database, label: str, field: str) -> dict[str, list[Any]]:
@@ -493,11 +571,6 @@ def tombstoned_ids(db: Database, label: str) -> set[str]:
     }
 
 
-def _needs_write(current: dict, fields: dict[str, Any]) -> bool:
-    """Skip matching values so reapplying a decision produces no redundant audit entry."""
-    return any(current.get(name) != value for name, value in fields.items())
-
-
 def _is_pdf_append(override: dict) -> bool:
     return (override.get("kind") == "node" and override.get("label") == "Publication"
             and override.get("op") in (SET, CREATE)
@@ -526,6 +599,7 @@ def pdf_source_urls(override: dict) -> list[str]:
 def apply_overrides(
     client, db: Database, *, published_pdf_urls: dict[str, list[str]] | None = None,
     publications_with_replaced_pdf_urls: set[str] | None = None,
+    document_id: str | None = None,
 ) -> dict[str, int]:
     """Reapply every active manual decision to the graph.
 
@@ -540,13 +614,14 @@ def apply_overrides(
         published_pdf_urls: Prepared source lists from published publication families, keyed by surviving id.
         publications_with_replaced_pdf_urls: Publications whose lists were overwritten by a prepared row.
             Omit to treat all supplied source lists as replacements.
+        document_id: Apply only this decision; omitted for a full publish.
 
     Returns:
         Counts: how many overrides were applied, how many were already in
         place, and how many targets no longer exist.
     """
     applied = unchanged = missing = 0
-    overrides = active_overrides(db)
+    overrides = active_overrides(db, document_id=document_id)
     implements_deletions = any(map(_is_implements_deletion, overrides))
     aliases = client.fetch_merged_id_map("Publication") if implements_deletions or any(map(_is_pdf_append, overrides)) else {}
     repository_aliases = client.fetch_merged_id_map("Repository") if implements_deletions else {}
@@ -595,11 +670,16 @@ def apply_overrides(
                 continue
 
             # A hand-made record carries the same kind of row as a hand edit.
-            fields = override.get("fields") or {}
+            fields = {}
+            if target_id == recorded_id:
+                for name, value in (override.get("fields") or {}).items():
+                    try:
+                        fields.update(normalize_fields(label, {name: value}))
+                    except MutationError:
+                        fields.update(normalize_fields(label, {name: value}, from_snapshot=True))
             append_fields = override.get("append_fields") or {}
             if target_id != recorded_id:
                 # Only reviewed PDF additions follow a folded publication.
-                fields = {}
                 append_fields = {"pdf_urls": append_fields["pdf_urls"]}
             desired = dict(fields)
             source_updates: dict[str, Any] = {}
@@ -631,7 +711,7 @@ def apply_overrides(
                 desired[name] = base_list
             source_updates.update(
                 (name, current.get(name)) for name, value in fields.items()
-                if current.get(name) != value
+                if not field_values_equal(name, current.get(name), value)
             )
             stated = override.get("source_value") or {}
             changed_sources = {
@@ -643,10 +723,12 @@ def apply_overrides(
                     {"_id": override["_id"], "write_id": override.get("write_id"), "active": True},
                     {"$set": changed_sources},
                 )
-            if not desired or not _needs_write(current, desired):
+            changed = {name: value for name, value in desired.items()
+                       if not field_values_equal(name, current.get(name), value)}
+            if not changed:
                 unchanged += 1
                 continue
-            update_node(client, label, target_id, desired)
+            update_node(client, label, target_id, changed, from_snapshot=True)
             applied += 1
         except MutationError as error:
             logger.warning("override %s skipped: %s", override["_id"], error)

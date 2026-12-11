@@ -22,15 +22,17 @@ messages.
 ## `run` / `collect`
 
 ```
-pauk run     --work <id> | --works-file <file> | --from <date> --to <date>  [--name <name>]
-pauk collect --work <id> | --works-file <file> | --from <date> --to <date>  [--name <name>]
+pauk run     [--source openalex] --id <id> | --ids-file <file> | --from <date> --to <date>  [--name <name>]
+pauk collect [--source openalex] --id <id> | --ids-file <file> | --from <date> --to <date>  [--name <name>]
 ```
 
 `run` is `collect`, `normalize` and `enrich` (all stages) in one call. It
 does **not** include `publish graph`: loading into the shared Neo4j stays a
 separate manual step (`PipelineRunner.run()`). `--work`, `--works-file` and
 `--from` + `--to` are alternative ways to select works; `--name` overrides
-the generated group name.
+the generated group name. `--work` and `--works-file` remain aliases for
+`--id` and `--ids-file`. Collection is implemented only for OpenAlex in this
+release; the selector names are source-neutral for future adapters.
 
 Before collecting new works, `collect` repairs stored records whose author
 list was cut off by the OpenAlex list endpoint limit
@@ -39,13 +41,13 @@ list was cut off by the OpenAlex list endpoint limit
 ## `normalize`
 
 ```
-pauk normalize --group <group>
+pauk normalize --group <group> [--source openalex]
 ```
 
 Parses the raw MongoDB collection (`raw`, filtered by `group`) into the
-prepared collections. Re-running on the same group is safe: it keeps
-enrichment data and `_processing` already on existing rows and merges them
-with the refreshed raw content (`OpenAlexNormalizer.run()`). Entities in
+prepared collections through the adapter/identity/aggregate orchestrator.
+Re-running an unchanged record is a no-op; a changed record resets dependent
+enrichment centrally. Entities in
 MongoDB are global: if the same work id already appeared in another group,
 normalization sees its current state by id (`PreparedStore.get_models`), not
 only what this group has accumulated. See [storage.md](storage.md).
@@ -56,8 +58,8 @@ only what this group has accumulated. See [storage.md](storage.md).
 pauk enrich [stage] --group <group> [--input <id-file> --entity <entity>] [--force]
 ```
 
-`stage` is the name of one stage (`persons`, `departments`, `code_links`,
-`link_relevance`, `emails`, `repositories`, `repo_people`, `dedup`,
+`stage` is the name of one stage (`persons`, `departments`, `arxiv_versions`,
+`code_links`, `link_relevance`, `emails`, `repositories`, `repo_people`, `dedup`,
 `github_match`, `author_names`; optionally `social_graph`) or `all` (the
 default: the main stages in the order of `ALL_STAGES` in
 `pipeline/stages/__init__.py`). `social_graph` is in `OPTIONAL_STAGES` and
@@ -104,6 +106,68 @@ graph**, not one group. It is the only way to catch duplicates that reached
 Neo4j from different runs and never sat side by side in one group. It is not
 part of `run`; run it by hand once several groups have accumulated. See
 [pipeline/dedup.md](pipeline/dedup.md).
+
+## `versions link` / `versions report` / `versions split`
+
+```
+pauk versions link [--llm] [--force]
+pauk versions report [--output <path>]
+pauk versions split [--apply | --dry-run] [--from-report <path>] [--report <path>]
+```
+
+`link` and `report` find publication pairs that look like versions of one work under
+different DOIs, which `dedup` keeps as separate nodes (preprint → publication,
+original → translation, conference paper → journal article, a revision under
+its own DOI), plus look-alikes explained by their bucket (an erratum, a cover,
+a series entry). Neither merges anything.
+
+`link` takes the graph lock and writes every pair as an
+`(:Publication)-[:IS_VERSION {bucket, ...}]->(:Publication)` edge, removes
+edges the rules no longer produce, and automatically accepts confident pairs
+under `rules-v3`, requiring case-preserving matching substantive abstracts as well as the
+bucket's title/author/date guards. Missing or inconclusive content stays held;
+a normal rerun also reassesses earlier automatic approvals. All MEDIUM_FUZZY sub-buckets and other mergeable
+pairs that fail the acceptance guards stay in `/review` ("Версии публикаций").
+Old open questions accepted automatically are retired; human answers and
+skipped questions are kept. The result reports `version_auto_confirmed`,
+`version_review_confirmed` and `version_manual_pending`, independently of
+how many edge writes this run needed. `--llm` asks the LLM
+(the standard `PAUK_LLM_MODEL`) about MEDIUM_FUZZY pairs no earlier run asked
+about; `--force` asks again. The admin panel runs it as the `versions` job.
+
+`report` only reads the graph (MongoDB is not needed) and writes the journal
+(by default `data/cache/version_candidates_report.jsonl`, MEDIUM_FUZZY
+unrouted); `link` writes its own routed one to `data/cache/version_candidates.jsonl`.
+See [pipeline/version-candidates.md](pipeline/version-candidates.md).
+
+`split` restores legacy `PublicationVersion` ledger records with different
+nonempty DOIs as separate `Publication` nodes. Same-DOI and DOI-less aliases
+remain folded; finding a version-candidate bucket is not required to restore
+a distinct record. The implementation is `pauk/graph/version_split.py`.
+It needs the original MongoDB raw sources as well as Neo4j, not just a graph dump.
+
+By default (or with `--dry-run`) it validates families and writes
+`<data_dir>/reports/split-publication-versions.json` without changing prepared
+entities or graph data, downloading PDFs or calling an LLM. Operational locks
+and the report are still written. Missing raw sources stay visible in the
+plan and make the command fail instead of producing a misleading empty plan.
+Malformed serialized `merged_ids` are rejected, not iterated as characters.
+
+`--apply` stages source-specific reconstruction before replacing prepared rows
+and incident graph edges; it may download PDFs, query GitHub and classify code
+links through the configured LLM. Back up both databases and keep other writers
+stopped while applying. Graph and affected group locks, source validation,
+manual overrides and checkpointed per-family progress are retained.
+`--from-report` selects or resumes an existing plan; the output defaults to a
+separate `<input-stem>.repair.json`, and `--report` overrides it. Input and
+output cannot be the same file. Repeat the same apply command after an
+interruption, using the same source database and data directory.
+
+Splitting does not declare every restored pair a confirmed version. The scoped
+repair reconciles known `IS_VERSION` pairs using the ordinary rules/review;
+run `versions link` afterwards to discover other pairs, then `cache export`
+and `gui build` to refresh the map. The old script is a compatibility wrapper
+for this command, not another implementation.
 
 ## `admin`: manual graph edits
 

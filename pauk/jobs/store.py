@@ -18,6 +18,7 @@ from pauk.jobs.models import (
     Job,
     JobKind,
     JobState,
+    VersionRepairRef,
     aware,
     now,
     parse_payload,
@@ -76,6 +77,20 @@ def enqueue(db: Database, kind: JobKind, payload: dict | None = None,
     return _as_job(document)
 
 
+def has_live_version_repair(db: Database, repair: VersionRepairRef) -> bool:
+    """Whether this intent generation already has a queued or active attempt.
+
+    Dispatchers may race between this read and enqueue. Duplicate deliveries
+    are safe because the runner checks the source token under the graph lock.
+    """
+    query = {
+        "kind": str(JobKind.VERSIONS),
+        "state": {"$in": [str(JobState.QUEUED), str(JobState.CLAIMED), str(JobState.RUNNING)]},
+        **{f"payload.repair.{name}": value for name, value in repair.model_dump().items()},
+    }
+    return db[COLLECTION].find_one(query, {"_id": 1}) is not None
+
+
 def claim(db: Database, worker: str, busy: set[str] | None = None) -> Job | None:
     """Take the oldest queued job, or None when there is nothing to do.
 
@@ -91,7 +106,9 @@ def claim(db: Database, worker: str, busy: set[str] | None = None) -> Job | None
             runs wanting a different resource entirely.
     """
     moment = now()
-    query: dict = {"state": str(JobState.QUEUED)}
+    query: dict = {"state": str(JobState.QUEUED), "$or": [
+        {"available_at": {"$exists": False}}, {"available_at": {"$lte": moment}},
+    ]}
     if busy:
         query["resource"] = {"$nin": sorted(busy)}
     document = db[COLLECTION].find_one_and_update(
@@ -117,7 +134,7 @@ def start(db: Database, job_id: str) -> bool:
     return result.matched_count > 0
 
 
-def requeue(db: Database, job_id: str) -> bool:
+def requeue(db: Database, job_id: str, *, delay_seconds: int = 0) -> bool:
     """Put a job back because the resource it needs was taken.
 
     Not a failure: the run is still wanted, just not now. Accepts a running
@@ -127,7 +144,8 @@ def requeue(db: Database, job_id: str) -> bool:
     result = db[COLLECTION].update_one(
         {"_id": job_id, "state": {"$in": [str(JobState.CLAIMED), str(JobState.RUNNING)]}},
         {"$set": {"state": str(JobState.QUEUED), "worker": None,
-                  "started_at": None, "heartbeat_at": None}})
+                  "started_at": None, "heartbeat_at": None,
+                  "available_at": now() + timedelta(seconds=delay_seconds)}})
     return result.matched_count > 0
 
 

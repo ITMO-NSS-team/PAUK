@@ -1,12 +1,17 @@
+import json
 import unittest
+from unittest.mock import patch
 
 import mongomock
 
-from pauk.graph.dedup import collect_raw_orcids
+from pauk.graph.dedup import collect_raw_orcids, dedup_graph_persons
+from pauk.graph.person_resolution import Decision
+from pauk.graph.person_resolution_single import SingleVerdict, full_payload
 from pauk.models import Person
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import plan_person_merges
 from pauk.storage import RawStore
+from pauk.storage.person_identity import person_orcid_references
 
 
 class CollectRawOrcidsTest(unittest.TestCase):
@@ -44,6 +49,29 @@ class CollectRawOrcidsTest(unittest.TestCase):
         orcids = collect_raw_orcids(self.db)
         self.assertIsNone(orcids["A1"])
 
+    def test_references_use_source_neutral_ids_and_honor_an_explicit_absence(self):
+        stored, raw = "0000-0002-1825-0097", "0000-0001-5109-3700"
+        people = [
+            Person(id="per_raw", is_itmo=False, orcid=stored, identifiers=[
+                {"scheme": "openalex", "value": "https://openalex.org/a1/"},
+            ]),
+            Person(id="per_empty", is_itmo=False, orcid=stored, identifiers=[
+                {"scheme": "openalex", "value": "A2"},
+            ]),
+            Person(id="per_ambiguous", is_itmo=False, orcid=stored, identifiers=[
+                {"scheme": "openalex", "value": "A1"}, {"scheme": "openalex", "value": "A2"},
+            ]),
+            Person(id="per_primary", is_itmo=False, openalex_id="a1", orcid=stored, identifiers=[
+                {"scheme": "openalex", "value": "A1"}, {"scheme": "openalex", "value": "A2"},
+            ]),
+            Person(id="external_A1", is_itmo=False, orcid=stored),
+            Person(id="per_orcid_only", is_itmo=False, orcid=stored),
+        ]
+        self.assertEqual(person_orcid_references(people, {"A1": raw, "A2": None}), {
+            "per_raw": raw, "per_empty": None, "per_ambiguous": None, "per_primary": raw,
+            "external_A1": raw, "per_orcid_only": stored,
+        })
+
     def test_matching_foreign_references_are_not_trusted_by_either_planner(self):
         foreign_url = "https://example.org/0000-0002-1825-0097"
         for author in ("A1", "A2"):
@@ -72,6 +100,110 @@ class CollectRawOrcidsTest(unittest.TestCase):
         RawStore(self.db, "group-a").append(
             "openalex_works", {"id": "https://openalex.org/W1"}, {})
         self.assertEqual(collect_raw_orcids(self.db), {})
+
+
+class GraphSourceContextTest(unittest.TestCase):
+    def test_rule_only_graph_pass_does_not_fetch_expensive_source_context(self):
+        class Client:
+            def fetch_persons_for_dedup(self):
+                return [{"id": "A1", "name_raw": "Solo Person", "is_itmo": True}]
+
+            def fetch_person_authorships_for_dedup(self):
+                raise AssertionError("context query must not run in rule-only mode")
+
+            def fetch_person_publications_for_dedup(self):
+                return []
+
+        removed, report = dedup_graph_persons(Client(), {})
+        self.assertEqual((removed, report), (0, []))
+
+    def test_graph_authorship_positions_and_affiliations_reach_judge(self):
+        class Client:
+            def fetch_persons_for_dedup(self):
+                return [
+                    {"id": person_id, "name_raw": name, "is_itmo": True,
+                     "publication_ids": ["W1"]}
+                    for person_id, name in (
+                        ("A1", "Nikolay O. Nikitin"), ("A2", "Nikolay Nikitin")
+                    )
+                ]
+
+            def fetch_person_authorships_for_dedup(self):
+                return [
+                    {
+                        "person_id": person_id,
+                        "affiliations": json.dumps([{"name": affiliation, "source": "openalex"}]),
+                        "authorships": [{
+                            "publication_id": "W1", "position": position,
+                            "affiliation": affiliation, "affiliation_source": "openalex",
+                            "is_corresponding": False,
+                        }],
+                    }
+                    for person_id, position, affiliation in (
+                        ("A1", 2, "Lab A"),
+                        ("A2", 2, "Lab B"),
+                    )
+                ]
+
+            def fetch_person_publications_for_dedup(self):
+                return [{"id": "W1", "doi": "10.123/test", "title": "Shared paper", "year": 2025}]
+
+        class Judge:
+            def __init__(self):
+                self.calls = []
+
+            def single_many(self, items):
+                self.calls.extend(items)
+                return {context.pair_id: SingleVerdict(Decision.REVIEW, 0.7, "ambiguous")
+                        for context, _ in items}
+
+        judge = Judge()
+        with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
+            removed, _ = dedup_graph_persons(Client(), {}, models=judge)
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(len(judge.calls), 1)
+        context, evidence = judge.calls[0]
+        source = full_payload(context, evidence)["source_context"]
+        document = source["documents"][0]
+        self.assertEqual(document["a_stored_authorships"][0]["position"], 2)
+        self.assertEqual(document["b_stored_authorships"][0]["position"], 2)
+        self.assertEqual(document["a_stored_authorships"][0]["affiliation"], "Lab A")
+        self.assertEqual(document["b_stored_authorships"][0]["affiliation"], "Lab B")
+        self.assertIsNone(document["a_stored_authorships"][0]["is_corresponding"])
+        self.assertEqual(source["persons"]["a"]["observed_affiliations"][0]["name"], "Lab A")
+        self.assertIn("graph records", source["basis"])
+
+    def test_legacy_graph_rows_do_not_invent_first_author_position(self):
+        class Client:
+            def fetch_persons_for_dedup(self):
+                return [
+                    {"id": person_id, "name_raw": name, "is_itmo": True,
+                     "publication_ids": ["W1"]}
+                    for person_id, name in (
+                        ("A1", "Nikolay O. Nikitin"), ("A2", "Nikolay Nikitin")
+                    )
+                ]
+
+            def fetch_person_publications_for_dedup(self):
+                return []
+
+        class Judge:
+            def __init__(self):
+                self.calls = []
+
+            def single_many(self, items):
+                self.calls.extend(items)
+                return {context.pair_id: SingleVerdict(Decision.REVIEW, 0.7, "ambiguous")
+                        for context, _ in items}
+
+        judge = Judge()
+        with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
+            removed, _ = dedup_graph_persons(Client(), {}, models=judge)
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(len(judge.calls), 1)
+        self.assertIsNone(judge.calls[0][0].source_context)
 
 
 if __name__ == "__main__":

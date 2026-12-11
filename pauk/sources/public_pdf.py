@@ -43,6 +43,11 @@ def _public_socket(host: str, port: int, timeout: float) -> socket.socket:
 
 def download_public_pdf(url: str, timeout: float) -> bytes:
     """Fetch a bounded PDF, validating and pinning each hop before sending HTTP."""
+    return download_public_pdf_with_url(url, timeout)[0]
+
+
+def download_public_pdf_with_url(url: str, timeout: float) -> tuple[bytes, str]:
+    """Return the PDF and the validated final URL used for its HTTP request."""
     for _ in range(_MAX_REDIRECTS + 1):
         checked = safe_evidence_url(url)
         if checked is None:
@@ -70,5 +75,5 @@ def download_public_pdf(url: str, timeout: float) -> bytes:
                 data = response.read(_MAX_BYTES + 1)
                 if len(data) > _MAX_BYTES:
                     raise ValueError("PDF exceeds the download size limit")
-                return data
+                return data, checked
     raise ValueError("Too many PDF redirects")

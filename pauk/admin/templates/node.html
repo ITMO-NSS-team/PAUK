@@ -20,6 +20,7 @@
 {% if request.query_params.get("unchanged") %}<p class="note">Ничего не изменилось.</p>{% endif %}
 {% if request.query_params.get("linked") %}<p class="note">Связь создана.</p>{% endif %}
 {% if request.query_params.get("unlinked") %}<p class="note">Связь удалена. Следующая публикация её не вернёт.</p>{% endif %}
+{% if request.query_params.get("version_pending") %}<p class="note">Решение сохранено; согласование версий и вопросов ожидает воркера.</p>{% endif %}
 
 <form method="post" action="/nodes/{{ label }}/{{ node_id | urlencode }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -36,7 +37,10 @@
       <tr>
         <td>{{ name }}</td>
         <td><input type="text" name="{{ name }}" value="{{ value if value is not none else "" }}"
-                   {% if not user.can_write %}disabled{% endif %}></td>
+                   {% if name in field_hints %}aria-describedby="hint-{{ name }}"{% endif %}
+                   {% if not user.can_write %}disabled{% endif %}>
+          {% if name in field_hints %}<p class="muted field-hint" id="hint-{{ name }}">{{ field_hints[name] }}</p>{% endif %}
+        </td>
       </tr>
       {% endfor %}
       {% for name in reserved %}
@@ -104,7 +108,7 @@
     {% endfor %}
   </table>
   <p class="muted" style="margin:12px 0 0">
-    <a href="/audit?entity_type={{ label }}&entity_id={{ node_id }}">вся история этой записи -></a>
+    <a href="/audit?entity_type={{ label }}&entity_id={{ node_id | urlencode }}">вся история этой записи -></a>
   </p>
   {% else %}<p class="muted">Изменений не было.</p>{% endif %}
 </div>

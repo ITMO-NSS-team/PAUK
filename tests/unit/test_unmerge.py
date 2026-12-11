@@ -8,6 +8,7 @@ to come back is exactly what a real merge takes away.
 
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 import mongomock
 
@@ -71,6 +72,15 @@ class WhatComesBackTest(UnmergeTest):
         split_person(self.graph, self.db, ["A1", "A2"])
         self.assertIn(("Person", "A2"), self.graph.nodes)
         self.assertEqual(self.graph.nodes[("Person", "A2")]["name_raw"], "I. Smirnov")
+
+    def test_completed_checkpoint_is_idempotent_but_does_not_mask_a_new_reverse_fold(self):
+        first = split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(split_person(self.graph, self.db, ["A2", "A1"]), first)
+        self.fold(duplicate="A1", canonical="A2")
+        second = split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual((second["duplicate"], second["canonical"]), ("A1", "A2"))
+        self.assertEqual(self.edges("A1"), {("AUTHORED", "W1")})
+        self.assertEqual(self.edges("A2"), {("AUTHORED", "W2")})
 
     def test_its_work_comes_back_with_it(self):
         split_person(self.graph, self.db, ["A1", "A2"])
@@ -169,6 +179,51 @@ class HandWorkTest(UnmergeTest):
         self.fold()
         split_person(self.graph, self.db, ["A1", "A2"])
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_raw"], "Смирнов Иван")
+
+    def test_manual_claim_on_survivor_keeps_the_claimed_edge(self):
+        record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W2", op="link")
+        self.fold()
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.edges("A1"), {("AUTHORED", "W1"), ("AUTHORED", "W2")})
+        self.assertEqual(self.edges("A2"), {("AUTHORED", "W2")})
+
+    def test_incident_manual_deletion_is_reapplied_without_touching_unrelated_decisions(self):
+        self.fold()
+        self.graph.relationships[("Person", "AUTHORED", "Publication", "A1", "W3")] = {}
+        record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W3")
+        record_override(self.db, "Person", "unrelated", "set", {"name_raw": "Not present"})
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertNotIn(("AUTHORED", "W3"), self.edges("A1"))
+
+    def test_failed_relevant_override_does_not_commit_the_split(self):
+        self.fold()
+        with (
+            patch("pauk.graph.unmerge.apply_overrides", return_value={"overrides_missing": 1}),
+            self.assertRaisesRegex(MutationError, "split remains pending"),
+        ):
+            split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], ["A2"])
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], [])
+
+    def test_retry_accepts_manual_fields_reapplied_before_failed_commit(self):
+        self.fold()
+        record_override(self.db, "Person", "A2", "set", {"name_raw": "Manual returning name"})
+        upsert = self.graph.upsert_nodes_batch
+
+        def interrupted(label, rows):
+            if rows == [("A1", {"merged_ids": []})]:
+                raise RuntimeError("alias commit unavailable")
+            return upsert(label, rows)
+
+        with (
+            patch.object(self.graph, "upsert_nodes_batch", side_effect=interrupted),
+            self.assertRaisesRegex(RuntimeError, "alias commit unavailable"),
+        ):
+            split_person(self.graph, self.db, ["A1", "A2"])
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A2")]["name_raw"], "Manual returning name")
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], [])
 
     def test_an_edge_nobody_claims_stays_where_it_is(self):
         # Added by hand, recorded nowhere: which of the two it was put on is

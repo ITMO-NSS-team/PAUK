@@ -115,6 +115,7 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
         "authors": authors,
         "repos": [_pick(row, REPO_FIELDS) for row in summary["repos"]],
         "pubs": [_pick(row, PUB_FIELDS) for row in summary["pubs"]],
+        "version_edges": [_pick(row, ("s", "t", "bucket")) for row in summary.get("version_edges", [])],
     }
     for edges, ends in AUTHOR_EDGE_ENDS.items():
         public_summary[edges] = [{**edge, **{end: new_key[edge[end]] for end in ends}} for edge in summary[edges]]

@@ -1,20 +1,28 @@
 import re
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
+from neo4j.exceptions import ServiceUnavailable
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import deps
 from pauk.admin.app import build
 from pauk.admin.auth import create_user
-from pauk.admin.review_routes import _reason_words
+from pauk.admin.review_routes import PAGE, TABS, _reason_words, _shown
 from pauk.aliases import MergeAliasConflict, flatten_merges
 from pauk.graph.alias_review import record_alias_conflict
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
+from pauk.graph.overrides import DELETE, record_relationship_override
+from pauk.graph.version_link import run_version_pair
+from pauk.jobs import locks, store
+from pauk.jobs.models import GRAPH, JobKind, JobState
 from pauk.models import GitHubProfile, Person, Publication
 from pauk.pipeline.stages.github_match import GitHubMatchStage, hold_reason
 from pauk.settings import Settings
@@ -22,6 +30,7 @@ from pauk.storage import PreparedStore, RawStore, review
 from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_admin_nodes import FakePanelGraph
 from tests.unit.test_review_store import held_group, held_pair
+from tests.unit.test_version_link import SPIDER_ABSTRACT
 
 
 class AliasIncidentPageTest(unittest.TestCase):
@@ -84,6 +93,24 @@ class ReviewPageTest(unittest.TestCase):
 
     def sign_in(self, login="roman"):
         self.client.post("/login", data={"login": login, "password": "hunter2"})
+
+    def test_unrelated_question_does_not_invent_zero_coauthors(self):
+        row = {
+            "_id": "github_person:A1:ada",
+            "kind": review.GITHUB,
+            "members": ["A1", "ada"],
+            "evidence": {},
+        }
+        self.assertIsNone(_shown(row)["shared_coauthors"])
+
+    def test_explicit_zero_coauthors_is_preserved(self):
+        row = {
+            "_id": "person_pair:A1:A2",
+            "kind": review.PAIR,
+            "members": ["A1", "A2"],
+            "evidence": {"shared_coauthors": 0, "shared_authors": ["A3"]},
+        }
+        self.assertEqual(_shown(row)["shared_coauthors"], 0)
 
     def csrf(self):
         body = self.client.get("/review").text
@@ -379,6 +406,17 @@ class FoldNowTest(unittest.TestCase):
         self.graph.add("Person", "A2")
         self.answer(verdict="different")
         self.assertEqual(set(self.graph.nodes), {("Person", "A1"), ("Person", "A2")})
+
+    def test_a_held_graph_is_not_folded_under_a_running_job(self):
+        # A dedup that read both nodes before the click would write its own
+        # plan for them after it.
+        self.graph.add("Person", "A1", name_raw="Ivan Smirnov")
+        self.graph.add("Person", "A2", name_raw="Ivan Smirnov")
+        locks.acquire(self.db, GRAPH, "dedup-elsewhere")
+        response = self.answer()
+        self.assertIn("done=waiting", response.headers["location"])
+        self.assertEqual(set(self.graph.nodes), {("Person", "A1"), ("Person", "A2")})
+        self.assertEqual(review.decisions(self.db), {frozenset({"A1", "A2"}): review.SAME})
 
 
 class FactsInTheRowTest(unittest.TestCase):
@@ -1373,3 +1411,367 @@ class SplitBackTest(unittest.TestCase):
         self.fold()
         self.db.persons.delete_one({"id": "A2"})
         self.assertNotIn("/review/withdraw", self.body())
+
+
+class VersionQuestionTest(unittest.TestCase):
+    """Two publications the version rules linked: nothing folds, the edge moves."""
+
+    def setUp(self):
+        self.db = mongomock.MongoClient()["pauk_test"]
+        create_user(self.db, "roman", "hunter2", role="editor")
+        review.record_held(self.db, [{
+            "status": "held", "entity": "publication", "bucket": "PREPRINT_PUBLISHED",
+            "mergeable": True, "record_a": "W1", "title_a": "Spider webs, preprint",
+            "record_b": "W2", "title_b": "Spider webs", "venue_a": "arXiv", "venue_b": "Sensors",
+            "title_sim": 0.86, "abstract_sim": None,
+        }])
+        self.graph = FakePanelGraph()
+        self.graph.add("Publication", "W1")
+        self.graph.add("Publication", "W2")
+        self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")] = {
+            "bucket": "PREPRINT_PUBLISHED", "status": "held"}
+        app = build(Settings(), self.db)
+        app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
+        self.client = TestClient(app, follow_redirects=False)
+        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+
+    def body(self, tab="versions"):
+        return self.client.get("/review", params={"tab": tab}).text
+
+    def answer(self, verdict):
+        csrf = self.body().split('name="csrf" value="')[1].split('"')[0]
+        return self.client.post("/review/answer", data={
+            "csrf": csrf, "kind": review.PUB_VERSION, "members": "W1,W2", "verdict": verdict})
+
+    def test_the_tab_shows_both_publications_and_the_bucket(self):
+        body = self.body()
+        self.assertIn("две публикации", body)
+        self.assertIn("/nodes/Publication/W1", body)
+        self.assertIn("препринт и публикация", body)
+        self.assertIn("arXiv", body)
+        self.assertIn("одна работа", body)
+
+    def test_open_queue_preserves_versions_github_choices_and_alias_incidents(self):
+        review.record_held(self.db, [{
+            "status": "held", "login": "coder42", "person": "A1", "name_raw": "Ivan Petrov",
+            "url": "https://github.com/coder42",
+            "candidates": [{"person": "A1", "name_raw": "Ivan Petrov", "signals": ["name_exact"]},
+                           {"person": "A2", "name_raw": "Ivan Petrov", "signals": ["name_exact"]}],
+        }])
+        with self.assertRaises(MergeAliasConflict) as caught:
+            flatten_merges([("A3", "A4"), ("A3", "A5")], label="Person")
+        record_alias_conflict(self.db, caught.exception, "publish:example")
+
+        body = self.body("open")
+        for text in ("две публикации", "/nodes/Publication/W1", "arXiv", "Sensors",
+                     "аккаунт GitHub", 'name="chosen" value="A1"', 'name="chosen" value="A2"',
+                     "имя совпадает целиком", "конфликт алиасов", "A3 → A4", "A3 → A5"):
+            with self.subTest(text=text):
+                self.assertIn(text, body)
+        self.assertEqual(review.count(self.db, answered=False, skipped=False), 3)
+
+    def test_skipped_alias_and_current_duplicate_are_one_effective_question_on_every_tab(self):
+        self.graph.nodes["Publication", "W2"]["merged_ids"] = ["W9"]
+        review.record_held(self.db, [{
+            "status": "held", "entity": "publication", "bucket": "PREPRINT_PUBLISHED",
+            "record_a": "W1", "record_b": "W9", "title_a": "Original first", "title_b": "Original second"}])
+        review.skip(self.db, review.PUB_VERSION, ["W1", "W9"], actor="user:original")
+        source = self.db[review.COLLECTION].find_one({"members": ["W1", "W9"]})
+        response = self.client.get("/review", params={"tab": "versions"})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('id="q-publication_version-W1-W2"', response.text)
+        self.assertEqual(response.context["counts"]["versions"], 0)
+        self.assertEqual(response.context["counts"]["open"], 0)
+        self.assertEqual(response.context["counts"]["skipped"], 1)
+        skipped = self.body("skipped")
+        self.assertIn('id="q-publication_version-W1-W9"', skipped)
+        self.assertIn('name="members" value="W1,W9"', skipped)
+        self.assertIn("отложил user:original", skipped)
+        self.assertEqual(self.db[review.COLLECTION].find_one({"_id": source["_id"]}), source)
+        self.assertNotIn("skipped_by", self.db[review.COLLECTION].find_one({"members": ["W1", "W2"]}))
+
+    def test_without_aliases_the_page_reuses_counts_without_loading_versions(self):
+        for error in (None, ServiceUnavailable("aliases unavailable")):
+            with (
+                self.subTest(error=error),
+                patch.object(self.graph, "fetch_merged_id_map", return_value={}, side_effect=error),
+                patch.object(review, "version_snapshot", wraps=review.version_snapshot) as snapshot,
+                patch.object(review, "version_queue_state", wraps=review.version_queue_state) as projection,
+                patch.object(review, "count", wraps=review.count) as counts,
+            ):
+                response = self.client.get("/review", params={"tab": "versions"})
+                self.assertEqual(response.status_code, 200)
+                snapshot.assert_not_called()
+                projection.assert_not_called()
+                self.assertEqual(counts.call_count, len(TABS))
+                self.assertEqual(response.context["total"], response.context["counts"]["versions"])
+
+    def test_an_empty_version_projection_keeps_other_kinds_in_the_open_queue(self):
+        review.record_held(self.db, [held_pair()])
+        with (
+            patch.object(self.graph, "fetch_merged_id_map", return_value={"W1": "W2"}),
+            patch.object(review, "version_snapshot", wraps=review.version_snapshot) as snapshot,
+            patch.object(review, "version_queue_state", wraps=review.version_queue_state) as projection,
+        ):
+            response = self.client.get("/review", params={"tab": "open"})
+        self.assertEqual(response.status_code, 200)
+        snapshot.assert_called_once_with(self.db)
+        self.assertEqual(projection.call_count, 1)
+        self.assertEqual(response.context["counts"]["versions"], 0)
+        self.assertEqual(response.context["total"], 1)
+        self.assertEqual([row["kind"] for row in response.context["rows"]], [review.PAIR])
+
+    def test_version_pagination_counts_the_effective_alias_question_only_once(self):
+        self.graph.nodes["Publication", "W2"]["merged_ids"] = ["W9"]
+        review.record_held(self.db, [{"status": "held", "entity": "publication",
+                                      "record_a": "W1", "record_b": "W9"}])
+        review.skip(self.db, review.PUB_VERSION, ["W1", "W9"])
+        review.record_held(self.db, [
+            {"status": "held", "entity": "publication", "record_a": f"W{index + 100}",
+             "record_b": f"W{index + 200}"} for index in range(PAGE + 1)
+        ])
+        response = self.client.get("/review", params={"tab": "versions", "page": 2})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["counts"]["versions"], PAGE + 1)
+        self.assertEqual(response.context["total"], PAGE + 1)
+        self.assertEqual(response.context["pages"], 2)
+        self.assertEqual(len(response.context["rows"]), 1)
+        self.assertEqual(response.context["counts"]["skipped"], 1)
+
+    def test_each_tab_reuses_one_version_projection_and_its_pagination_count(self):
+        self.graph.nodes["Publication", "W2"]["merged_ids"] = ["W9"]
+        for tab in TABS:
+            with (
+                self.subTest(tab=tab),
+                patch.object(self.graph, "fetch_merged_id_map", wraps=self.graph.fetch_merged_id_map) as aliases,
+                patch.object(review, "version_snapshot", wraps=review.version_snapshot) as snapshot,
+                patch.object(review, "version_queue_state", wraps=review.version_queue_state) as projection,
+                patch.object(review, "count", wraps=review.count) as counts,
+            ):
+                response = self.client.get("/review", params={"tab": tab})
+                self.assertEqual(response.status_code, 200)
+                aliases.assert_called_once_with("Publication")
+                snapshot.assert_called_once_with(self.db)
+                self.assertEqual(projection.call_count, 1)
+                self.assertEqual(counts.call_count, len(TABS))
+                self.assertEqual(response.context["total"], response.context["counts"][tab])
+                self.assertEqual(response.context["pages"], 1)
+
+    def test_newer_answer_and_withdrawal_do_not_resurface_the_old_alias_skip(self):
+        self.graph.nodes["Publication", "W2"]["merged_ids"] = ["W9"]
+        review.record_held(self.db, [{
+            "status": "held", "entity": "publication", "bucket": "PREPRINT_PUBLISHED",
+            "record_a": "W1", "record_b": "W9"}])
+        with patch.object(review, "_now", return_value=datetime(2026, 1, 1, tzinfo=UTC)):
+            review.skip(self.db, review.PUB_VERSION, ["W1", "W9"], actor="user:older")
+        source = self.db[review.COLLECTION].find_one({"members": ["W1", "W9"]})
+        with patch.object(review, "_now", return_value=datetime(2026, 1, 2, tzinfo=UTC)):
+            self.assertEqual(self.answer("same").status_code, 303)
+        self.assertNotIn('id="q-publication_version-W1-W9"', self.body("skipped"))
+        with patch.object(review, "_now", return_value=datetime(2026, 1, 3, tzinfo=UTC)):
+            self.assertEqual(self.withdraw().status_code, 303)
+        response = self.client.get("/review", params={"tab": "versions"})
+        self.assertIn('id="q-publication_version-W1-W2"', response.text)
+        self.assertNotIn('id="q-publication_version-W1-W9"', response.text)
+        self.assertEqual(response.context["counts"]["versions"], 1)
+        self.assertEqual(response.context["counts"]["skipped"], 0)
+        self.assertEqual(self.db[review.COLLECTION].find_one({"_id": source["_id"]}), source)
+
+    def test_same_confirms_the_edge_and_folds_nothing(self):
+        response = self.answer("same")
+        self.assertIn("done=linked", response.headers["location"])
+        edge = self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")]
+        self.assertEqual(edge["status"], "same")
+        self.assertIn(("Publication", "W1"), self.graph.nodes)
+
+    def test_a_missing_venue_does_not_shift_the_other(self):
+        self.db[review.COLLECTION].update_many({}, {"$unset": {"evidence.venue_a": ""}})
+        body = self.body()
+        self.assertLess(body.index("/nodes/Publication/W2"), body.index("Sensors"))
+
+    def test_same_restores_an_edge_from_the_review_evidence(self):
+        del self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")]
+        response = self.answer("same")
+        self.assertIn("done=linked", response.headers["location"])
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual((edge["bucket"], edge["status"]), ("PREPRINT_PUBLISHED", "same"))
+
+    def test_different_removes_the_edge(self):
+        response = self.answer("different")
+        self.assertIn("done=unlinked", response.headers["location"])
+        self.assertNotIn(("Publication", "IS_VERSION", "Publication", "W1", "W2"),
+                         self.graph.relationships)
+        self.assertEqual(review.version_decisions(self.db), {frozenset(("W1", "W2")): "different"})
+
+    def withdraw(self):
+        csrf = self.body("answered").split('name="csrf" value="')[1].split('"')[0]
+        return self.client.post("/review/withdraw", data={
+            "csrf": csrf, "kind": review.PUB_VERSION, "members": "W1,W2"})
+
+    def _make_auto_pair(self):
+        for work_id in ("W1", "W2"):
+            self.graph.nodes["Publication", work_id].update(
+                {
+                    "title": "Deep learning methods for spider web classification",
+                    "doi": "10.1/" + work_id,
+                    "publication_date": "2026-01-01",
+                    "type": "article",
+                    "authors": [{"person_id": "A1", "name": "Test Author"}],
+                    "abstract": SPIDER_ABSTRACT,
+                    "abstract_provenance": semantic_abstract_provenance(SPIDER_ABSTRACT),
+                }
+            )
+
+    def test_withdrawing_same_from_a_confident_pair_restores_automatic_acceptance(self):
+        self._make_auto_pair()
+        self.answer("same")
+        response = self.withdraw()
+        self.assertIn("done=auto_linked", response.headers["location"])
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual((edge["status"], edge["confirmation_source"]), ("same", "auto"))
+        self.assertEqual(review.count(self.db, answered=False), 0)
+        self.assertEqual(review.version_decisions(self.db), {})
+        self.assertIn("принята автоматически", self.client.get(response.headers["location"]).text)
+        self.assertIn(("Publication", "W1"), self.graph.nodes)
+        self.assertIn(("Publication", "W2"), self.graph.nodes)
+
+    def test_withdrawing_different_from_a_confident_pair_links_it_immediately(self):
+        self._make_auto_pair()
+        self.answer("different")
+        self.assertEqual(self.graph.relationships, {})
+        self.assertIn("done=auto_linked", self.withdraw().headers["location"])
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual((edge["status"], edge["confirmation_source"]), ("same", "auto"))
+        self.assertEqual(review.count(self.db, answered=False), 0)
+
+    def test_deferred_withdrawal_uses_the_same_automatic_policy(self):
+        self._make_auto_pair()
+        self.answer("same")
+        with locks.held(self.db, GRAPH):
+            self.assertIn("done=version_busy", self.withdraw().headers["location"])
+        (job,) = store.recent(self.db, kind=str(JobKind.VERSIONS))
+        with patch("pauk.graph.version_link.audited_client", return_value=self.graph):
+            run_version_pair(Settings(), self.db, tuple(job.payload["members"]))
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual((edge["status"], edge["confirmation_source"]), ("same", "auto"))
+        self.assertEqual(review.count(self.db, answered=False), 0)
+
+    def test_scoped_policy_downgrade_recreates_a_visible_question(self):
+        self._make_auto_pair()
+        self.answer("same")
+        self.withdraw()
+        self.assertEqual(review.count(self.db, answered=False), 0)
+        self.graph.nodes["Publication", "W2"]["abstract"] = None
+        with patch("pauk.graph.version_link.audited_client", return_value=self.graph):
+            run_version_pair(Settings(), self.db, ("W1", "W2"))
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual(edge["status"], "held")
+        self.assertNotIn("confirmation_source", edge)
+        self.assertNotIn("confirmation_policy", edge)
+        self.assertEqual(review.count(self.db, answered=False), 1)
+        self.assertIn("/nodes/Publication/W1", self.body())
+        self.assertIn("одна работа", self.body())
+
+    def _withdraw_diagnostic(self, *, deferred):
+        self._make_auto_pair()
+        self.answer("same")
+        self.graph.nodes["Publication", "W2"]["title"] = (
+            "Front Cover: " + self.graph.nodes["Publication", "W1"]["title"])
+        if deferred:
+            with locks.held(self.db, GRAPH):
+                self.assertIn("done=version_busy", self.withdraw().headers["location"])
+            (job,) = store.recent(self.db, kind=str(JobKind.VERSIONS))
+            with patch("pauk.graph.version_link.audited_client", return_value=self.graph):
+                run_version_pair(Settings(), self.db, tuple(job.payload["members"]))
+        else:
+            self.assertEqual(self.withdraw().status_code, 303)
+        (edge,) = self.graph.relationships.values()
+        self.assertEqual(edge["bucket"], "COVER")
+        self.assertFalse({"status", "confirmation_source", "confirmation_policy"} & edge.keys())
+        self.assertEqual(review.count(self.db, answered=False), 0)
+        self.assertNotIn('action="/review/answer"', self.body())
+
+    def test_withdrawal_to_a_diagnostic_pair_removes_the_question_immediately(self):
+        self._withdraw_diagnostic(deferred=False)
+
+    def test_queued_withdrawal_to_a_diagnostic_pair_removes_the_question(self):
+        self._withdraw_diagnostic(deferred=True)
+
+    def test_withdrawing_same_puts_the_edge_back_on_hold(self):
+        self.answer("same")
+        response = self.withdraw()
+        self.assertIn("done=reopened", response.headers["location"])
+        edge = self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")]
+        self.assertEqual(edge["status"], "held")
+        self.assertIn("/nodes/Publication/W1", self.body())
+        self.assertEqual(review.version_decisions(self.db), {})
+
+    def test_withdrawing_different_waits_for_the_next_link(self):
+        self.answer("different")
+        response = self.withdraw()
+        self.assertIn("done=relink", response.headers["location"])
+        self.assertIn("/nodes/Publication/W1", self.body())
+
+    def test_a_graph_that_is_down_does_not_promise_a_merge(self):
+        self.client.app.dependency_overrides[deps.graph_if_up] = lambda: None
+        response = self.answer("same")
+        self.assertIn("done=version_waiting", response.headers["location"])
+        (job,) = store.recent(self.db, kind=str(JobKind.VERSIONS))
+        self.assertEqual(job.payload["members"], ["W1", "W2"])
+
+    def test_a_held_graph_keeps_the_edge_and_queues_each_decision_generation(self):
+        # A `versions link` holding the graph has read the answers already:
+        # an edge removed now would be written back by its plan.
+        locks.acquire(self.db, GRAPH, "versions-link-elsewhere")
+        response = self.answer("different")
+        self.assertIn("done=version_busy", response.headers["location"])
+        self.assertIn(("Publication", "IS_VERSION", "Publication", "W1", "W2"),
+                      self.graph.relationships)
+        self.assertEqual(review.version_decisions(self.db), {frozenset(("W1", "W2")): "different"})
+        self.answer("same")
+        jobs = store.recent(self.db, kind=str(JobKind.VERSIONS))
+        self.assertEqual(len(jobs), 2)
+        source = self.db[review.COLLECTION].find_one({"members": ["W1", "W2"]})
+        tokens = {job.payload["repair"]["token"] for job in jobs}
+        self.assertEqual(len(tokens), 2)
+        self.assertIn(source["version_repair"]["token"], tokens)
+        for job in jobs:
+            self.assertEqual(job.state, JobState.QUEUED)
+            self.assertFalse(job.payload.get("llm"))
+            self.assertEqual(job.payload["members"], ["W1", "W2"])
+            self.assertEqual(job.payload["mode"], "current")
+
+    def fold_publication(self):
+        old_key = ("Publication", "IS_VERSION", "Publication", "W1", "W2")
+        new_key = ("Publication", "IS_VERSION", "Publication", "W3", "W2")
+        del self.graph.nodes["Publication", "W1"]
+        self.graph.add("Publication", "W3", merged_ids=["W1"])
+        self.graph.relationships[new_key] = self.graph.relationships.pop(old_key)
+        return new_key
+
+    def test_different_removes_the_edge_on_the_survivor(self):
+        new_key = self.fold_publication()
+        self.assertIn("done=unlinked", self.answer("different").headers["location"])
+        self.assertNotIn(new_key, self.graph.relationships)
+        self.assertEqual(review.version_decisions(self.db), {frozenset(("W1", "W2")): "different"})
+
+    def test_same_and_withdraw_update_the_edge_on_the_survivor(self):
+        new_key = self.fold_publication()
+        self.assertIn("done=linked", self.answer("same").headers["location"])
+        self.assertEqual(self.graph.relationships[new_key]["status"], "same")
+        self.assertIn("done=reopened", self.withdraw().headers["location"])
+        self.assertEqual(self.graph.relationships[new_key]["status"], "held")
+
+    def test_folded_members_do_not_create_a_self_loop(self):
+        del self.graph.nodes["Publication", "W1"]
+        self.graph.nodes["Publication", "W2"]["merged_ids"] = ["W1"]
+        self.graph.relationships.clear()
+        self.assertIn("done=version_folded", self.answer("same").headers["location"])
+        self.assertEqual(self.graph.relationships, {})
+
+    def test_same_on_an_edge_deleted_by_hand_says_it_stays_deleted(self):
+        del self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")]
+        record_relationship_override(self.db, "Publication", "IS_VERSION", "Publication",
+                                     "W1", "W2", DELETE)
+        response = self.answer("same")
+        self.assertIn("done=no_edge_deleted", response.headers["location"])

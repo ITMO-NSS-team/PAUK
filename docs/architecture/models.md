@@ -3,7 +3,7 @@
 **What it covers:** which entities and fields exist in the prepared layer
 and what each field means.
 
-**Files:** `pauk/models/publication.py`, `person.py`, `department.py`,
+**Files:** `pauk/models/identity.py`, `publication.py`, `person.py`, `department.py`,
 `organization.py`, `repository.py`, `relations.py`, `processing.py`,
 `__init__.py`.
 
@@ -14,7 +14,12 @@ the relation-like models.
 
 ## `publication.py`
 
-- **`Publication`**: id is the OpenAlex work ID without the URL prefix.
+- **`Publication`**: `id` is an opaque PAUK identity. Existing rows keep their
+  `W…` ids; newly ingested rows use `pub_<uuid4>`.
+  - `identifiers` holds normalized external identifiers. `source_records`
+    keeps every provider-owned bibliographic record; `sources` and
+    `source_keys` are indexed projections of that ledger. `schema_version=2`
+    marks rows governed by this identity model.
   - `type` is the OpenAlex work type (`article`, `preprint`, `software`,
     `dataset`, ...); `code_links.py` uses it, for example, to detect
     archived Zenodo deposits ([pipeline/code-links.md](pipeline/code-links.md)).
@@ -23,19 +28,37 @@ the relation-like models.
   - `full_text` is text extracted from the PDF. It is `None` if no PDF was
     found or it could not be parsed; do not confuse it with `abstract`, which
     comes straight from OpenAlex.
+  - `abstract_provenance` binds the semantic normalization policy to a hash of
+    the exact abstract. Missing or mismatched provenance prevents automatic
+    version confirmation, including for legacy abstracts whose formula markup
+    was flattened. It is published alongside the abstract; it is not a human
+    decision or evidence that two records describe the same work.
   - `mentions_links: list[MentionsLink]` is a parallel representation of code
     links. The path that actually loads `MENTIONS_LINK` relationships into the
     graph goes through `repo_links` (`RepoLink`/`CodeLink`); see
     [neo4j-graph.md](neo4j-graph.md).
   - `versions` and `merged_ids` are the merge ledger (below).
+  - `venue_type` is the OpenAlex source type of the primary venue
+    (`journal`, `conference`, `repository`, ...); the version rules use it
+    to tell a conference paper's journal extension from two talks.
   - `pdf_urls` are unique candidates from `best_oa_location` and `locations`,
-    in load order; they are combined on re-normalization and dedup.
-- **`PublicationVersion`**: one OpenAlex record folded into this publication
-  by dedup: a preprint, a record version, or a duplicate from OpenAlex
-  reindexing. It keeps the title, DOI, journal, date, abstract and authors of
+    in load order, plus any supplemental arXiv URL recorded in `arxiv_sources`;
+    they are combined on re-normalization and dedup.
+- **`arxiv_sources`**: optional per-URL `ArxivSource(url, state)` tracking
+  supplemental arXiv PDFs found by `arxiv_versions`.
+- **`PublicationSourceRecord`** is the source-neutral replacement for the
+  OpenAlex-only version ledger. It owns its title, DOI, venue, type, dates,
+  subjects, PDFs, abstract, authors and metadata. Canonical fields are a
+  deterministic projection of all records.
+- **`PublicationVersion`**: compatibility projection of an OpenAlex record
+  folded into this publication by dedup. A preprint or translation with its
+  own DOI remains a separate `Publication` related by `IS_VERSION`
+  ([pipeline/version-candidates.md](pipeline/version-candidates.md)). It keeps
+  the title, DOI, journal, date, abstract and authors of
   **that specific record**, so merging loses no source; everything stays
   available through `versions` even if the surviving publication took other
-  field values.
+  field values. It is not enough to rebuild the record as a node (no type,
+  fields, funding or departments); the raw OpenAlex payload is.
 - **`VersionAuthor`**: an author of one version as OpenAlex listed them
   (`person_id`, `name`, `position`). It is not the publication's current
   author list, which comes from `Authorship` relations to `Person`.
@@ -48,10 +71,10 @@ the relation-like models.
   platforms (Zenodo, SSRN) often omit a coauthor's affiliation on a given
   work; `PersonsStage` then picks the affiliation for that year from the
   author's own OpenAlex/ORCID records instead of what the work says.
-- **`Person`**: id is normally the bare OpenAlex author ID. When the source
-  has no author ID, normalization uses `orcid_<orcid>` or `name_<hash>` until
-  dedup resolves the identity. ITMO and external authors share the `Person`
-  label; there is no `itmo_*`/`external_*` split.
+- **`Person`**: `id` is opaque. Existing rows keep bare OpenAlex ids; new
+  people use `per_<uuid4>`. `identifiers` owns OpenAlex/ORCID/occurrence
+  identity; `openalex_id` remains a transition compatibility field. ITMO and
+  external authors share the `Person` label.
   - `is_itmo` remains the boolean used by existing consumers. Membership
     status and source-specific evidence explain how it was calculated.
     An explicit institution ROR for this author on a collected work or an
@@ -125,7 +148,10 @@ the relation-like models.
     (before canonicalization); the graph loader uses them to resolve old
     links to this node.
   - `publication_ids` are only the publications whose authors produced the
-    repository; plain mentions stay in `RepoLink`.
+    repository. `automatic_publication_ids` and `curated_publication_ids`
+    track which claims came from link assessment or curated import in MongoDB.
+    Legacy claims with neither marker are kept during reassessment and alias merges.
+    Plain mentions stay in `RepoLink`.
   - `merged_ids` are ids of repositories folded into this one.
 - **`GitHubProfile`**: an account found behind a repository, as its owner or
   commit author (`login` is unique, separate from `id`). Besides the profile's
@@ -153,11 +179,15 @@ the relation-like models.
   occurrences too. The extra fields are optional for legacy prepared rows.
 - **`CodeLink`**: `url`, `host`, `occurrences: list[LinkOccurrence]`,
   `classification_status` (`pending`, `classified`, `failed`),
-  `is_relevant`/`llm_confidence`/`llm_reason` (filled by `link_relevance.py`,
-  except for the deterministic Zenodo archive), and `availability`
-  (`unchecked`, `available`, `not_found`, `failed`). The `url_ambiguous`
-  property is true when every occurrence has more than one candidate URL. See
-  [pipeline/code-links.md](pipeline/code-links.md).
+  `is_relevant`/`llm_confidence`/`llm_reason`, and `availability`
+  (`unchecked`, `available`, `not_found`, `failed`). Model verdicts also
+  store `llm_title_key` in MongoDB. `repository_github_id` records which GitHub
+  repository this publication cites. Both fields are optional.
+  `repository_history_pending` marks a retained GitHub link whose repository ID
+  still needs to be recovered. `repository_candidate_github_id` holds a GitHub
+  lookup result awaiting confirmation against the published graph.
+  `url_ambiguous` is true when every occurrence
+  has more than one candidate URL. See [pipeline/code-links.md](pipeline/code-links.md).
 - **`RepoLink`**: a wrapper `{publication_id, links: list[CodeLink]}`, one
   document per publication in the `repo_links` collection.
 

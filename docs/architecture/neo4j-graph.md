@@ -6,7 +6,7 @@ loading, and graph-level dedup.
 
 **Files:** `pauk/graph/extract.py`, `jsonl_loader.py`, `client.py`,
 `audit.py`, `mutations.py`, `overrides.py`, `schema.py`, `csv_loader.py`,
-`dedup.py`, `load.py`, `pauk/urls.py`.
+`dedup.py`, `load.py`, `version_link.py`, `pauk/urls.py`.
 
 The same schema as a Mermaid diagram:
 [`diagrams/neo4j-schema.md`](../diagrams/neo4j-schema.md). Field-by-field
@@ -22,12 +22,18 @@ publication ID. The source list includes independent prepared versions from
 other groups. Undoing a manual PDF addition preserves URLs the pipeline
 found for those versions.
 
+`Publication.abstract_provenance` binds the semantic normalization policy to
+its exact abstract text. Version auto-confirmation requires a current matching
+marker on both records; unverified legacy text stays held. Publishing an
+abstract without provenance clears a previous marker rather than inheriting
+an unrelated normalization claim.
+
 | Node | Unique key | Labels |
 |---|---|---|
-| Person | `id` (OpenAlex author ID or deterministic local fallback) | `Person` |
+| Person | `id` (opaque PAUK/legacy identity) | `Person` |
 | Department | `id` (the catalog `uid`) | `Department` |
 | Organization | `id` and `name_en` (both unique) | `Organization` |
-| Publication | `id` (bare OpenAlex work ID) | `Publication` |
+| Publication | `id` (opaque PAUK/legacy identity) | `Publication` |
 | Repository | `id` and `url` (both unique) | `Repository` |
 | GitHubProfile | `id` and `login` (both unique) | `GitHubProfile` |
 | LinkCandidate | `id` (the URL itself) | `LinkCandidate` |
@@ -42,6 +48,7 @@ found for those versions.
 
 (:Publication) -[:PRODUCED_BY]->   (:Department)
 (:Publication) -[:MENTIONS_LINK]-> (:Repository | :LinkCandidate)
+(:Publication) -[:IS_VERSION]->    (:Publication)
 
 (:Repository) -[:DEVELOPED_BY]-> (:Department)
 (:Repository) -[:IMPLEMENTS]->   (:Publication)
@@ -65,7 +72,9 @@ Neo4j cannot store `null` inside an array property, so the sentinel is not
 arrays `pdf_id`, `context_source` and `reference_label` (an empty string means
 no value), `is_relevant`, `classification_status`, `llm_confidence` and
 `llm_reason`. `pdf_id` distinguishes PDFs of merged versions: page numbers
-are local to that file. The array is always sent alongside the contexts,
+are local to that file. New occurrences store the source-record key here;
+legacy OpenAlex ids remain readable during the compatibility release. The
+array is always sent alongside the contexts,
 including empty strings for unknown sources, so republishing cannot leave old
 PDF ids attached to new evidence.
 
@@ -76,6 +85,21 @@ remove values; a partial source record cannot erase another merged record's data
 For an ordinary edge with neither endpoint merged, a later source correction
 can change `is_corresponding` from true to false. Duplicate AUTHORED rows within
 one write batch are still combined by OR; graph folds also retain any true value.
+
+`IS_VERSION` points from a version (a preprint, a translation, a conference
+paper, a cover, an erratum) to the work it relates to, and carries `bucket`,
+`mergeable`, `status` (`held`, `same` once accepted by policy or a person,
+absent for a look-alike bucket), `title_sim`, `llm_verdict` and `llm_reason`.
+Confirmed edges also carry `confirmation_source` (`auto` or `review`);
+automatic ones carry `confirmation_policy` (`rules-v3`: case-preserving matching substantive
+abstracts plus the bucket's title/author/date guards). Returning to held
+or an unconfirmed state removes both properties. No publish
+writes it: `pauk versions link` (`version_link.py`) reconciles it with
+current graph data and review decisions, and `GRAPH_OWNED_RELATIONSHIPS` in `extract.py` keeps `pauk admin
+prune` from reading its absence in the prepared rows as staleness; see
+[pipeline/version-candidates.md](pipeline/version-candidates.md).
+`Publication.venue_type` is the OpenAlex source type of the primary venue
+(`journal`, `conference`, `repository`, ...).
 
 For links extracted with line-break alternatives, `MENTIONS_LINK` also
 stores `url_ambiguous`, `candidate_urls` (a flat list of strings) and
@@ -163,8 +187,13 @@ that never touch the network, so they are tested without a live Neo4j
 (`tests/unit/test_graph_extract.py`).
 
 Neo4j cannot store nested maps or lists of maps (`funding`, `versions`,
-`affiliations`, `counts_by_year`) as node properties, so `extract_node`
+`identifiers`, `source_records`, `affiliations`, `counts_by_year`) as node properties, so `extract_node`
 serializes them to JSON text (`JSON_TEXT_FIELDS`).
+
+Publication nodes also carry native string arrays `sources`/`source_keys`.
+`openalex_url` and `versions` remain during the compatibility release. The
+admin editor treats identity and provenance properties as read-only; they
+must enter through the raw/adapter pipeline.
 
 ## `jsonl_loader.py`: load order
 
@@ -173,13 +202,12 @@ relationship refers to a node that does not exist, it is simply not created
 (a warning with the exact count goes to the log). A placeholder node is never
 created; that is deliberate.
 
-`repo_links` is not a node and is handled separately
-(`extract_repo_links()`): each link's URL is compared with known
-`Repository.url` and `cited_urls` values (through `normalize_repo_url`:
-case-insensitive, ignoring `www.`, trailing slash and `.git`, and treating
-HTTP and HTTPS as the same URL). A match gives `MENTIONS_LINK` to the
-`Repository`; otherwise a `LinkCandidate` is created on the fly and the
-link points to it. This is the **actual** path links take into the graph.
+`extract_repo_links()` resolves citations against repositories in the current
+batch and those already published by other groups. It prefers a current URL
+over an old citation or merged ID. A match gives `MENTIONS_LINK` to the
+`Repository`. An unknown URL becomes a `LinkCandidate`. If historical
+aliases match multiple repositories, publishing keeps the existing edges
+until the URL can be resolved.
 `Publication.mentions_links` remains a legacy fallback, but is not used when
 a complete result from successful `code_links` is available.
 
@@ -187,11 +215,18 @@ A `repositories` row whose `repositories` stage ended as `failed` is skipped:
 the `name`/`url` stub from an unsuccessful GitHub API request is not loaded
 until a retry succeeds, and the link to it stays a `LinkCandidate`.
 
-During each load, `promote_link_candidates_batch` handles the case where an
-earlier publish created a `LinkCandidate` while GitHub was unavailable and
-the repository has since resolved: the old relationships move to the
-`Repository` with their properties, and a candidate left with no other links
-is deleted. `fetch_merged_id_map` runs for each label: if this publish brought
+Publishing resolves `MENTIONS_LINK` and `IMPLEMENTS` using each citation's
+GitHub ID. Folded publication versions can cite the same address with
+different GitHub IDs and retain both links. For older citations, publishing can recover the ID from an existing
+`MENTIONS_LINK` or `IMPLEMENTS`. If a reused address still has multiple possible identities,
+publishing and pruning preserve existing edges.
+`promote_link_candidates_batch` moves that
+publication's earlier `LinkCandidate` edge to the `Repository`, keeping its
+properties. The candidate is deleted once no edges reference it.
+Publishing commits moves in dependency order so each URL is free before its
+next occupant takes it, including across groups. Cycles and blocked moves
+keep their published URLs.
+`fetch_merged_id_map` runs for each label: if this publish brought
 an id that graph dedup had already folded into another node, it is folded
 again immediately, without waiting for the next `pauk dedup graph`.
 Folding runs after relationship upserts: deleting an alias earlier would
@@ -204,11 +239,11 @@ the loader does not select a survivor or silently discard the conflicting
 data. Existing alias corruption needs repair before retrying. A review answer
 alone does not rewrite historical `merged_ids`.
 
-`sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges to
-`Repository` and `LinkCandidate` that are absent from the current `RepoLink`.
-Full reconciliation is limited to publications with `code_links=completed/completed_empty`
-and an explicitly provided `RepoLink.links` list (an empty list is a result).
-An absent row, incomplete result or error does not mean deletion. Alias
+`sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges after
+completed extraction with an explicit `RepoLink.links` list, including an
+explicit empty list. When an assessment is in progress or its saved key no
+longer matches, the previous
+verdicts and contexts stay in the graph and cleanup waits. Alias
 results are combined; an incomplete alias blocks cleanup of the folded
 publication. Manual claims (`graph_overrides.op=link`) are preserved; cleanup
 does not delete nodes. Deletions are audited.
@@ -222,12 +257,20 @@ manual claims continues to support the edge.
 
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
-confirmed repositories. Removing stale edges requires a complete
-`link_relevance` result for every version represented by the surviving
-publication. An incomplete result preserves the last confirmed graph
-state. Manual `IMPLEMENTS` claims protect existing edges during automatic
-cleanup. Manual deletions apply to both the recorded edge and the
-surviving edge after publication or repository IDs are folded.
+confirmed repositories. Stale edges are removed only when every publication
+version represented by the surviving node has a `link_relevance` result of
+`completed` or `completed_empty`. A saved key, when present, must match the
+title and link row being published. Pending, failed
+or mismatched assessments preserve the last published code fields and
+block automatic `IMPLEMENTS` upserts. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
+are protected from cleanup, including after publication or repository ids
+are folded. A claim neither recreates an absent edge nor expands the cleanup
+scope. Curated imports and untracked legacy claims recorded in MongoDB are
+also protected, including when their repository belongs to another group.
+Cross-group automatic claims are preserved when the current assessment confirms
+the repository URL or an alias. An already rejected automatic claim is skipped
+even if the repositories stage has yet to refresh its record.
+Manual deletions apply to the recorded and surviving pairs when IDs are folded.
 
 Classified mention occurrences carry their own relevance verdict through
 publication and repository folds. When a withdrawn PDF supplied the last
@@ -264,7 +307,10 @@ leaves the evidence from other versions on the surviving edge.
 
 Node fields go through Python logic in `_merge_duplicate_properties` (lists
 are unioned preserving order, booleans OR-ed, JSON lists unpacked, unioned and
-repacked), then the duplicate is `DETACH DELETE`d. Node properties cannot be
+repacked), then the duplicate is `DETACH DELETE`d. An edge between the
+duplicate and the canonical node (an `IS_VERSION` between the two halves of a
+fold) is not moved: it would become a loop, so it goes with the duplicate.
+Node properties cannot be
 merged directly in Cypher with the same trick: it would briefly set
 `canonical.id` to the duplicate's id while the duplicate still exists, and
 fail on the uniqueness constraint.
@@ -323,6 +369,23 @@ module: the `pauk admin` commands and the panel's routes. Callers keep only
 argument parsing and `actor_context`; what counts as a valid edit is defined
 here and nowhere else.
 
+`normalize_fields` also handles `Publication.code_url`: a single URL or list
+becomes JSON text. Node mutations and saved overrides use the same conversion;
+form comparisons use it before deciding which fields changed.
+List fields are derived from the existing model annotations. String lists
+accept one element or JSON; structured lists accept one JSON object or a list.
+`as_stored` uses the loader's `JSON_TEXT_FIELDS` to serialize nested values.
+`field_values_equal` ignores JSON formatting and object-key order, so these
+alone do not create edits or source disagreements.
+Rollback and undo use `from_snapshot=True` to preserve legacy values.
+Saved decisions are normalized where possible and retain legacy values otherwise.
+The field whitelist, audit and version checks still apply; new input remains validated.
+Unchanged legacy fields that fail validation do not block editing other fields.
+`persist_decision` is shared by the panel and CLI: a confirmed write failure
+compensates the graph mutation, while an uncertain commit does not trigger rollback.
+Withdrawal can require the decision's write token, rejecting changes made since
+the form was rendered. `apply_overrides(document_id=...)` limits an undo to its target.
+
 Why a separate layer instead of calling `Neo4jClient` from a handler:
 
 - **Labels and relationship types reach Cypher by interpolation.** They are
@@ -330,9 +393,13 @@ Why a separate layer instead of calling `Neo4jClient` from a handler:
   `f"MERGE (n:{label} ...)"` as a string. While the source of those strings
   is our own literals, that is fine; once the source is an HTTP request,
   the lack of a whitelist becomes an injection. The whitelists (`NODE_FIELDS`,
-  `RELATIONSHIPS`) are derived from `extract.py::NODE_REGISTRY` rather than
-  rewritten beside it: a field the loader does not publish cannot be set by
-  hand either.
+  `NODE_SNAPSHOT_FIELDS`, `RELATIONSHIPS`) are derived from
+  `extract.py::NODE_REGISTRY` rather than rewritten beside it. `NODE_FIELDS`
+  contains only properties an operator may edit. `NODE_SNAPSHOT_FIELDS`
+  additionally contains pipeline-owned identity and provenance properties,
+  so deleting and restoring a node preserves them without making them
+  manually editable. A field the loader does not publish cannot be set by
+  hand or restored from an untrusted snapshot.
 - **The same rules for all callers.** A CLI and a web form, each with its own
   validation, would drift apart.
 - **Concurrent editors.** `update_node` accepts the `updated_at` the editor
@@ -358,6 +425,12 @@ uses a repository's `id`, while `MENTIONS_LINK` uses its `url`. Edge properties
 are preserved except DB-owned timestamps. The panel keeps this snapshot in
 memory and restores the node before reconnecting its edges if Mongo fails.
 
+New `Publication` nodes cannot be created in the graph editor: they must enter
+through raw data, an adapter and identity resolution. Restoration is a separate
+operation and remains available for a publication deleted in the editor; it
+recreates the node from the audited tombstone rather than inventing identity or
+provenance.
+
 `merge_nodes` appends `merged_ids` to the canonical node **before** folding:
 without that, `fetch_merged_id_map` cannot hold the duplicate down, and the
 next publish would create it again. The operation is irreversible: the
@@ -381,7 +454,9 @@ Publishing normally adds and updates records. Exceptions are the
 duplicate folding and reapplication of manual deletions. Mongo cleans itself
 (a row no group claims is deleted), so `pauk admin prune` ([cli.md](cli.md))
 reconciles the rest of the display copy with the source as a separate,
-on-demand step.
+on-demand step. It preserves citation edges and their endpoints while the
+assessment is pending or the repository is ambiguous. Explicit deletions
+still apply.
 
 So a manual edit is stored as a **decision**, not only as a value in the
 graph: one document per target in the `graph_overrides` collection, and the
@@ -394,7 +469,7 @@ decisions are reapplied after every publish and every graph dedup.
 | `fields` | what to set; **merged** with what is already stored, not replacing it |
 | `created` | the record was created by hand; unlike `op`, a delete does not overwrite it, and restoring uses it to bring the claim back |
 | `auto_value` | what the field held before the first edit, for the conflicts screen |
-| `snapshot` | for a deletion, every field the node carried, so restoring does not depend on the audit feed |
+| `snapshot` | for a deletion, every restorable field the node carried, including read-only identity and provenance, so restoring does not depend on the audit feed |
 | `active` | cleared on undo; the document stays so the panel can show that an edit existed |
 | `write_id` | unique token for a complete decision change; detects concurrent writes and confirms a commit after a lost reply |
 | `graph_version` | latest graph edit represented in the decision; orders actor and note |
@@ -451,6 +526,15 @@ Editing a field of a hand-made record keeps it a claim (`op` is not
 overwritten with `set`); otherwise undoing the edit would drop the claim and
 the next reconciliation would delete the record.
 
+`IS_VERSION` has an explicit existence owner: `versions link` also enumerates
+active LINK-only pairs and can recreate their unconfirmed edges. Version
+relationship overrides preserve `manual_exists`/`manual_direction` through a
+DELETE, and undo restores the LINK claim even for a bare edge with no snapshot
+properties. This does not preserve old automatic confirmation: latest human
+answers and acceptance policy derive status independently. Legacy DELETE alone
+is not proof of manual origin. Other relationship claims keep the existing
+protect-only behavior.
+
 **Relationships.** Deleting an edge is recorded as an instruction (`kind:
 "rel"`, `op: "delete"`): a deleted edge would be recreated by `MERGE` from the
 same prepared row, so `load_prepared_rows` accepts a set
@@ -461,8 +545,11 @@ the loader looks it up by: `url` for a repository, `login` for a GitHub
 profile.
 
 The panel also saves the deleted relationship's properties in `snapshot`.
-Both compensation after a Mongo write failure and the later undo button pass
-them back to `create_relationship`. `created_at` and `updated_at` are excluded:
+For non-version relationships, compensation after a Mongo write failure and
+the later undo button pass them back to `create_relationship`. Version undo
+instead commits a durable repair obligation and derives current status; it
+never treats snapshot confirmation fields as authority. `created_at` and
+`updated_at` are excluded:
 the graph assigns new timestamps on recreation. Legacy decisions without a
 snapshot restore a bare edge until publishing supplies its properties again.
 

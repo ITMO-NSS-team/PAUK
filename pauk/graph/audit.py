@@ -25,7 +25,7 @@ from pymongo.database import Database
 
 from pauk.settings import Settings
 
-from .client import Neo4jClient
+from .client import CandidatePromotion, Neo4jClient
 
 logger = logging.getLogger(__name__)
 
@@ -508,10 +508,10 @@ class AuditedNeo4jClient:
         self._emit_diffs("delete_relationships", entity_type, before, after)
         return removed
 
-    def promote_link_candidates_batch(self, candidates: list[tuple[str, str]]) -> None:
+    def promote_link_candidates_batch(self, candidates: list[CandidatePromotion]) -> None:
         if not candidates:
             return
-        ids = [c for c, _ in candidates]
+        ids = list(dict.fromkeys(row[0] for row in candidates))
         before = self._fetch_node_props("LinkCandidate", ids)
         self._client.promote_link_candidates_batch(candidates)
         after = self._fetch_node_props("LinkCandidate", ids)  # candidates that were promoted vanish -> "deleted"

@@ -4,7 +4,8 @@
 repositories, and how dedup within a group differs from dedup across the whole
 graph.
 
-**Files involved:** `pauk/pipeline/stages/dedup.py`, `pauk/graph/dedup.py`.
+**Files involved:** `pauk/pipeline/stages/dedup.py`, `pauk/graph/dedup.py`,
+`pauk/pipeline/publication_components.py`.
 
 Collapses prepared-layer records that describe the same real entity: a person,
 a publication or a repository. It runs after every stage that loads anything,
@@ -48,12 +49,38 @@ names into one Latin string, and common surnames (Smirnov, Novikov, Ivanov)
 collide inside one university's author pool. An audit of name-only merging
 found a real case: "I. V. Smirnov", a reviewer on medical anthropology, merged
 with "I. V. Smirnov" the chemist. An explicitly different identity field
-(ORCID, email, GitHub login, Google Scholar id, staff record) keeps a pair
+(ORCID, GitHub login, Google Scholar id, staff record) keeps a pair
 apart for good, even if everything else matches. Pairs with weak evidence (a
 variant without a shared coauthor, a namesake outside ITMO, a single-token
 name, an identical name with no corroboration) are never merged automatically.
 They go into the journal with a reason and stay separate until someone confirms
 them by hand.
+
+Different email addresses are not an identity conflict: one person may have
+several addresses over time. A shared address also does not establish a match
+by itself. This applies to both pair decisions and conflict checks on a
+proposed merge group.
+When contact addresses are disjoint and the only corroboration is a shared
+department or broad field, the pair is held for review. A matching trusted
+identifier or independent coauthor evidence can still support merging.
+Both paths use the primary `email` and additional `emails` together.
+They resolve raw OpenAlex ORCID references through the person's external
+identifiers. An explicitly empty raw reference clears a stale card value.
+Independent coauthor evidence excludes shared works after resolving valid
+normalized DOIs, recorded publication folds and confirmed version links.
+A preprint and its final article remain separate nodes. A collaborator listed
+on both versions supplies no independent evidence. For source-neutral data,
+coauthorship requires both people to appear in the same source record. The graph pass uses
+`IS_VERSION` edges with status `same`; the prepared pass uses confirmed review
+answers and respects active manual edge deletions.
+Publication and person passes share DOI normalization, including a trailing
+slash. The prepared person pass looks up authored publications across groups
+in batches, including merged IDs, without expanding the set of people to merge.
+Conflicting or cyclic publication aliases fail before person merges; titles
+alone do not establish work identity for this check.
+An uncorroborated third record with no address cannot bridge two such
+records into one merge group. If a larger group remains ambiguous, directly
+verified ORCID, staff or manual subgroups are retained for merging.
 
 **Candidate generation.** Surname-aware blocking handles token order,
 transliteration and compound names. Given names and initials alone are not
@@ -110,6 +137,43 @@ transliteration similarity, identifiers, catalog status, publications,
 collaborators and institutional context. The single Qwen request includes
 both researcher contexts and computed name facts, without the LogReg score or
 a previous model verdict. It returns `merge`, `separate` or `review`.
+
+For unresolved pairs, the request also includes bounded publication evidence:
+DOI, title, year, stored author positions and affiliations, plus the specific
+works linking up to three shared collaborators to each side outside the pair's
+shared-work set.
+Prepared-data and graph runs use their own stored authorships; missing source
+fields remain missing, and the payload marks source ownership and publication
+version families as unverified. These details inform the judge but do not
+create an automatic merge rule. The extra evidence is assembled only for
+pairs routed to the model, with no database query per pair.
+Grouped documents retain their source record IDs and each stored authorship's
+original publication ID. Years from different source records remain separate:
+each person's observed year range uses their own authored record IDs. After a
+publication fold, version-ledger authors identify the source records for each
+person; an empty ledger is not filled from the merged author union.
+Conflicting historical records cannot supply a year and an author from different
+versions; their provenance remains unknown and is flagged in the model context.
+Documents expose source years and conflict flags instead of assigning the first
+record's year to both people.
+Missing historical years remain unknown. Graph reads include the stored
+publication version ledger in both rule-only and model passes. The graph loads
+publication metadata once per work in a bulk query; person and
+authorship rows carry work IDs and relationship data, without repeating the
+publication ledger. The same bulk result supplies research fields.
+Both paths read source records by schema. V2 uses provider-scoped
+`source_records` for historical DOIs, authors and years, even when the internal
+publication ID differs from the external ID. In legacy data only the
+publication's own ID or a recorded merged ID can contribute a historical DOI.
+Live source records take precedence over copied ledger entries, and conflicting
+historical candidates cannot establish a DOI match. Malformed ledger entries
+without a source ID are omitted. Invalid optional metadata does
+not discard a valid historical DOI or source author ID. Individual version
+authors without a valid ID are filtered independently:
+an invalid author entry does not remove other confirmed authors of that version.
+Invalid author positions
+become unknown and malformed affiliation years are omitted with a warning.
+This does not rewrite the stored graph data.
 
 Role alignment prefers explicit and primary readings over alphabetical order.
 Unresolved reversed names use the more frequent surname interpretation; missing
@@ -170,17 +234,26 @@ repair this diagnostic.
 Before prepared-person merges, complete source rows are preserved in
 `person_merge_sources`. Failure to preserve any participant aborts before the
 merge writes. Unmerge uses these durable copies when live rows were removed or
-already aggregate the returning person, and restores prepared rows as well as
-the graph so the next publish keeps the split.
+already aggregate the returning person. It restores the prepared rows before
+changing the graph, gives exclusive `identity_keys` back to the returning
+person and repairs `person_id` in publication source/version author ledgers.
+The next normalize or publish therefore keeps the split instead of immediately
+folding the person back into the survivor. Graph restoration keeps the folded
+id on the survivor until the returning node, its edges and manual overrides
+are restored; that final marker write makes an interrupted split resumable.
 
 ## Publications
 
-One work reaches OpenAlex by several routes: a preprint and a version of
-record, a dataset or software deposit, a re-indexed duplicate of one DOI. Rows
-sharing a DOI or a title are one publication. The merge is lossless: each
-record is folded into `versions` (`PublicationVersion`: the title, DOI,
-journal, date, abstract and authors of that particular record), so every place
-the work appeared stays available on the surviving row.
+One work can reach PAUK through several source records: a preprint and a
+version of record, a dataset or software deposit, or a re-indexed duplicate.
+Rows sharing a normalized DOI are merged automatically. Title matching is an
+automatic rule only for legacy schema-v1 rows; schema-v2 rows with the same
+title and a shared author are written to `review_pairs` and remain separate.
+The source-neutral ledger is `source_records`; OpenAlex entries are also
+dual-written to legacy `versions` for the transition release.
+Records with different DOI values remain separate even when their titles are
+similar; `pauk versions link` can relate them with `IS_VERSION`
+([version-candidates.md](version-candidates.md)).
 
 The representative of the surviving row: `article` > other types (including a
 missing type) > `preprint`; on a tie, the newer date, then more authors, then
@@ -197,21 +270,51 @@ When publications merge, `Publication.code_url` is combined alongside
 equal normalized URLs become one `CodeLink` whose occurrences are the
 deduplicated union of all versions' `LinkOccurrence` entries. A preprint's
 context therefore survives even when the journal record is canonical.
-Matching classifications are retained; contradictory verdicts reset the
-combined `CodeLink` to `pending` and clear the publication's `link_relevance`
-processing state so the next run judges all contexts together. The last fully
+An automatic verdict is reused when it covers all merged occurrences and
+agrees with any other verdict. Otherwise the combined `CodeLink` becomes
+`pending` and `link_relevance` judges the evidence together. The last fully
 calculated `code_url` and `Repository.publication_ids` are kept until the
 retry succeeds, as they are on a transient LLM failure.
+
+### Versions under their own DOI
+
+Two records of one work with different DOIs stay separate publications,
+whether the title is the same or edited (a preprint whose title was polished
+for the journal, a translation into another language, a revision under its
+own DOI). The heuristic search that relates them is a separate graph-level
+command; see [version-candidates.md](version-candidates.md). Records the
+older title rule had folded are taken apart by `pauk versions split`
+(`pauk/graph/version_split.py`), preview-only unless `--apply` is given.
+The old script delegates to the same command.
+
+Publication planning in both dedup layers validates the combined historical
+alias map before writes and keeps its terminal existing owner authoritative,
+even if a resurrected alias now ranks higher by date/type. Ambiguous survivors
+and cycles are errors. Eligible saved `publication_pair` SAME decisions also
+join records whose current titles differ; distinct-DOI and DIFFERENT guards
+apply to the whole proposed component, including transitive joins. Saved
+refusals still veto folds through aliases. Neither kind is reinterpreted as a
+`publication_version` answer. When the preferred record has no full text, a removed duplicate's
+text is retained rather than inheriting a completed extraction state with no
+text; its ID and PDF provenance remain in the ledger.
+
+### Manual publication decisions
+
+Manual publication answers are folded with their negative constraints. If
+`A=B` and `B=C` but `A!=C`, the second positive edge is not allowed to create
+an `A-B-C` component. After any person fold, both global `identity_keys` and
+person ids embedded in publication source/version author ledgers are repointed
+to the survivor.
 
 ## Repositories
 
 The same `github_id` means the same repository even if the URLs have diverged
 (rename or ownership transfer). For rows whose `github_id` is not known yet
 (the `repositories` stage did not finish or failed), the fallback is a match on
-the normalized `url`. Also, a URL cited by two different rows signals a rename
-between runs: the old row holds the citation under the old name, and the new
-one was created under the URL already canonicalized by the server. Every URL
-under which a repository was ever cited accumulates in `cited_urls`.
+the normalized `url`. A shared citation can also identify an old address.
+When the same address connects distinct GitHub IDs, both repositories stay
+separate. Any row without a GitHub ID in that component stays separate until
+its identity is known. Every cited address is recorded in `cited_urls`.
 
 ## The journal: nothing is lost, nothing is trusted blindly
 

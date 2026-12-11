@@ -15,9 +15,8 @@ from pauk.jobs.locks import Busy
 from pauk.logging import configure_logging
 from pauk.pipeline.collect import Collector
 from pauk.pipeline.enrich import Enricher
-from pauk.pipeline.normalize import OpenAlexNormalizer
 from pauk.pipeline.runner import PipelineRunner
-from pauk.pipeline.selectors import PeriodSelector, WorkSelector, WorksFileSelector
+from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.settings import settings
@@ -32,13 +31,13 @@ _LLM_COMMANDS = ("run", "enrich", "dedup")
 
 
 def _selector(args):
-    if args.work:
-        return WorkSelector(args.work)
-    if args.works_file:
-        return WorksFileSelector(Path(args.works_file))
+    if args.record_id:
+        return IdSelector(args.record_id)
+    if args.ids_file:
+        return IdsFileSelector(Path(args.ids_file))
     if args.date_from and args.date_to:
         return PeriodSelector(args.date_from, args.date_to)
-    raise SystemExit("provide --work, --works-file, or both --from and --to")
+    raise SystemExit("provide --id/--work, --ids-file/--works-file, or both --from and --to")
 
 
 def _group(args) -> str:
@@ -81,13 +80,15 @@ def _add_pipeline_parsers(sub: argparse._SubParsersAction) -> None:
     """Register the pipeline subcommands: run, collect, normalize, enrich, publish, dedup."""
     for name in ("run", "collect"):
         p = sub.add_parser(name)
-        p.add_argument("--work")
-        p.add_argument("--works-file")
+        p.add_argument("--source", default="openalex")
+        p.add_argument("--id", "--work", dest="record_id")
+        p.add_argument("--ids-file", "--works-file", dest="ids_file")
         p.add_argument("--from", dest="date_from")
         p.add_argument("--to", dest="date_to")
         p.add_argument("--name")
     p = sub.add_parser("normalize")
     p.add_argument("--group", required=True)
+    p.add_argument("--source", default="openalex")
     p = sub.add_parser("enrich")
     p.add_argument("stage", nargs="?", default="all")
     p.add_argument(
@@ -172,6 +173,29 @@ def _add_gui_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--seed", type=int, default=42, help="ForceAtlas2 layout seed")
 
 
+def _add_versions_parsers(sub: argparse._SubParsersAction) -> None:
+    """Register version reports, links, and source-based splits of legacy folds."""
+    p = sub.add_parser("versions")
+    versions_sub = p.add_subparsers(dest="versions_command", required=True)
+    p = versions_sub.add_parser("report", help="report candidate version pairs the dedup stage did not catch")
+    p.add_argument("--output", type=Path, help="default: cache_dir/version_candidates_report.jsonl")
+    p = versions_sub.add_parser("link", help="write candidate version pairs into the graph as IS_VERSION")
+    p.add_argument("--llm", action="store_true",
+                   help="ask the LLM about MEDIUM_FUZZY pairs no earlier run asked about")
+    p.add_argument("--force", action="store_true", help="with --llm: ask again about every MEDIUM_FUZZY pair")
+    p = versions_sub.add_parser(
+        "split", help="restore legacy PublicationVersion records with distinct DOIs as separate nodes",
+        description="Rebuild legacy folded publications from MongoDB raw sources. "
+        "Dry run by default; --apply rebuilds prepared data and graph edges and may download PDFs or call an LLM.",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="rebuild and write prepared rows and graph nodes")
+    mode.add_argument("--dry-run", dest="apply", action="store_false", help="only validate and report (default)")
+    p.set_defaults(apply=False)
+    p.add_argument("--from-report", type=Path, help="repair or resume the pairs in this JSON report")
+    p.add_argument("--report", type=Path, help="output JSON report (default: data_dir/reports/split-publication-versions.json)")
+
+
 def _add_reports_parsers(sub: argparse._SubParsersAction) -> None:
     """Register `reports build`: OSA PDF reports on the snapshot's repositories, for the site."""
     from pauk.reports.settings import reports_settings
@@ -192,6 +216,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_pipeline_parsers(sub)
     _add_cache_parsers(sub)
     _add_gui_parsers(sub)
+    _add_versions_parsers(sub)
     _add_reports_parsers(sub)
     admin_cli.add_parser(sub)
     return parser
@@ -200,11 +225,15 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args) -> None:
     with _mongo_db() as db:
         group = _group(args)
-        _log_result("run", group, PipelineRunner(settings, group, db).run(_selector(args)))
+        _log_result("run", group, PipelineRunner(settings, group, db).run(
+            _selector(args), source=args.source,
+        ))
 
 
 def _cmd_collect(args) -> None:
     with _mongo_db() as db:
+        if args.source != "openalex":
+            raise SystemExit(f"collection is not implemented for source {args.source!r}")
         group = _group(args)
         count = Collector(
             OpenAlexClient(settings.request_timeout, settings.openalex_api_key,
@@ -216,7 +245,9 @@ def _cmd_collect(args) -> None:
 def _cmd_normalize(args) -> None:
     with _mongo_db() as db:
         group = validate_group(args.group)
-        result = OpenAlexNormalizer(RawStore(db, group), PreparedStore(db, group)).run()
+        from pauk.ingest.normalizer import PublicationNormalizer
+
+        result = PublicationNormalizer(RawStore(db, group), PreparedStore(db, group)).run(args.source)
         _log_result("normalize", group, result)
 
 
@@ -298,6 +329,36 @@ def _cmd_gui(args, parser: argparse.ArgumentParser) -> None:
     write_site_data(path, args.out_dir or settings.gui_dir, args.seed)
 
 
+def _cmd_versions(args) -> None:
+    if args.versions_command == "split":
+        from pauk.graph.version_split import run_version_split
+
+        try:
+            with _mongo_db() as db:
+                result = run_version_split(
+                    settings, db, apply=args.apply, from_report=args.from_report, report_path=args.report,
+                )
+        except ServerSelectionTimeoutError:
+            raise SystemExit("versions split requires MongoDB with the original raw/prepared data; cannot connect") from None
+        except (OSError, ValueError) as error:
+            raise SystemExit(str(error)) from None
+        _log_result("versions split", None, result)
+        if result["split_failed"]:
+            raise SystemExit("some publication families could not be rebuilt; see the split report")
+        return
+    if args.versions_command == "link":
+        from pauk.graph.version_link import run_version_link
+
+        with _mongo_db() as db:
+            _log_result("versions link", None, run_version_link(settings, db, args.llm, args.force))
+        return
+    # Read-only against Neo4j: no Mongo connection, no lock. The journal path
+    # is logged by run_version_report itself.
+    from pauk.graph.version_candidates import run_version_report
+
+    run_version_report(settings, args.output)
+
+
 def _cmd_reports(args, parser: argparse.ArgumentParser) -> None:
     if args.reports_command != "build":
         parser.error(f"unknown reports command: {args.reports_command}")
@@ -358,11 +419,13 @@ def _interrupt_on_termination() -> None:
             signal.signal(received, interrupt)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     configure_logging(args.verbose)
-    if args.command in _LLM_COMMANDS:
+    if args.command in _LLM_COMMANDS or (
+        args.command == "versions" and args.versions_command == "split" and args.apply
+    ):
         _interrupt_on_termination()
     try:
         _dispatch(args, parser)
@@ -398,6 +461,8 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         _cmd_cache(args, parser)
     elif args.command == "gui":
         _cmd_gui(args, parser)
+    elif args.command == "versions":
+        _cmd_versions(args)
     elif args.command == "reports":
         _cmd_reports(args, parser)
     elif args.command == "admin":
