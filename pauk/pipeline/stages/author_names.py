@@ -17,14 +17,15 @@ name second name" string per language, matching gui/nodes.py's author_label()).
 2. LLM name split. Each person needing a fresh attempt is sent to an LLM
    (self.config.llm_model) with name_raw, name_variants and every catalog row
    sharing a folded surname token, a broader net than the strict match so the
-   model can disambiguate namesakes. The reply is checked for types and the
-   candidate index, then three deterministic guards run before the four
+   model can disambiguate namesakes. The reply is checked for types and for
+   catalog matches that contradict the source, then name guards run before the four
    mandatory name parts are checked: _guard_invented_second_name drops a
    patronymic invented from a bare initial; _guard_misclassified_second_name
    folds a second_name that does not look like a patronymic back into
    first_name (e.g. Spanish "Pedro Luis González"); _guard_broken_transliteration
    fixes or drops a *_ru field that is not in Cyrillic. An incomplete reply gets
-   one corrective retry. A failed call or an invalid second reply falls back to
+   one corrective retry. A catalog conflict gets a retry without the catalog,
+   even if the usual retry was already spent. An exhausted or failed call falls back to
    reverse transliteration (to_cyrillic) for name_ru only, is marked FAILED and
    is retried on the next run without overwriting an earlier complete split.
    This runs for external persons too; the graph carries their split.
@@ -569,8 +570,8 @@ Russian and in English.
 
 STRICT rules - follow exactly, do not deviate:
 1. Check the candidate list FIRST, before anything else. If a candidate is plausibly this
-   same person (surname matches and nothing about the first name/second name contradicts
-   it), set matched_candidate to its index and copy its surname/name/patronymic verbatim
+   same person (surname and full given name or given initial match, and the patronymic does
+   not contradict it), set matched_candidate to its index and copy its surname/name/patronymic verbatim
    into the *_ru fields - the directory is ground truth. Do not retype, correct, or
    rephrase them.
 2. If several candidates could plausibly be this person and you cannot tell which, set
@@ -624,6 +625,74 @@ Reply with STRICT valid JSON only, no markdown, no text outside the JSON:
 """
 
 
+_DOTTED_INITIALS = {
+    "kh", "shch", "yo", "jo", "yu", "ju", "ya", "ja",
+    *(part for part in _CYR_TO_LAT.values() if len(part) > 1),
+}
+
+
+def _is_source_initial(value: str) -> bool:
+    return _is_bare_initial(value) or (
+        value.endswith(".") and value[:-1].casefold() in _DOTTED_INITIALS
+    )
+
+
+def source_name_parts(name: str) -> tuple[str, list[str]]:
+    """Split citation spellings while keeping periods on initials such as Yu."""
+    if "," in name:
+        surname, _, given_names = name.partition(",")
+        return _fold(surname), re.findall(r"[^\s.,]+\.?", given_names)
+
+    tokens = re.findall(r"[^\s.]+\.?", name)
+    if not tokens:
+        return "", []
+    if len(tokens) > 1 and all(map(_is_source_initial, tokens[1:])):
+        return _fold(tokens[0]), tokens[1:]
+    return _fold(tokens[-1]), tokens[:-1]
+
+
+def _is_full_surname_first(folded_name: str, row: dict) -> bool:
+    """Recognize a comma-free surname-first full name using the exact catalog key."""
+    parts = [_fold(row.get(field) or "") for field in ("surname", "name", "patronymic")]
+    return all(parts) and folded_name == " ".join(parts)
+
+
+def _catalog_source_name_parts(name: str, candidates: list[dict]) -> tuple[str, list[str]]:
+    folded = _fold(name)
+    for row in candidates:
+        if _is_full_surname_first(folded, row):
+            return _fold(row["surname"]), row["name"].split()
+    return source_name_parts(name)
+
+
+def catalog_given_name_matches(
+    name_raw: str | None, variants: list[str], row: dict, *,
+    raw_parts: tuple[str, list[str]] | None = None,
+) -> bool:
+    """Check that the spelling supports this surname and given name together."""
+    surname = _fold(row.get("surname") or "")
+    given_name = (row.get("name") or "").strip()
+    given_tokens = _fold(given_name).split()
+    if not surname or not given_tokens:
+        return False
+
+    def matches(tokens: list[str]) -> bool:
+        if not tokens:
+            return False
+        if _is_source_initial(tokens[0]):
+            return _fold(tokens[0]) in RussianNamesCatalog._initials(given_name, given_tokens[0])
+        return [_fold(token) for token in tokens[:len(given_tokens)]] == given_tokens
+
+    raw_surname, raw_given = raw_parts or _catalog_source_name_parts(name_raw or "", [row])
+    if raw_surname == surname and raw_given:
+        return matches(raw_given)
+    for variant in variants:
+        variant_surname, variant_given = _catalog_source_name_parts(variant, [row])
+        if variant_surname == surname and matches(variant_given):
+            return True
+    return False
+
+
 def _name_split_candidates(catalog: RussianNamesCatalog, person: Person) -> list[dict]:
     """Every catalog row sharing a folded surname with any known spelling of this person.
 
@@ -631,12 +700,18 @@ def _name_split_candidates(catalog: RussianNamesCatalog, person: Person) -> list
     degree): the LLM does the namesake disambiguation that match() declines.
     Uses catalog.by_surname to avoid scanning thousands of rows per person.
     """
-    surnames = {
-        _fold(token)
-        for name in (person.name_raw, *person.name_variants)
-        if name
-        for token in name.replace(",", " ").split()
-    }
+    surnames = set()
+    for name in (person.name_raw, *person.name_variants):
+        if not name:
+            continue
+        folded = _fold(name)
+        row = catalog.by_key.get(folded)
+        exact_rows = (row,) if row is not None else catalog.namesakes_by_key.get(folded, ())
+        exact_surnames = {
+            _fold(candidate["surname"]) for candidate in exact_rows
+            if _is_full_surname_first(folded, candidate)
+        }
+        surnames.update(exact_surnames or (source_name_parts(name)[0],))
     seen: set[tuple] = set()
     candidates: list[dict] = []
     # Sorted so the candidate indices matched_candidate refers to are stable
@@ -870,16 +945,47 @@ def _validate_required_name_fields(parsed: dict) -> None:
 
 
 def _validate_name_split_response(
-    person: Person, parsed: dict, candidates: list[dict]
+    person: Person, parsed: dict, candidates: list[dict], *, catalog_in_prompt: bool,
 ) -> tuple[dict, bool]:
-    normalized = _normalize_name_split_response(parsed, len(candidates))
+    normalized = _normalize_name_split_response(parsed, len(candidates) if catalog_in_prompt else 0)
+    compatible = _compatible_catalog_rows(person, normalized, candidates)
     before_second_names = (normalized.get("second_name_ru"), normalized.get("second_name_en"))
-    normalized = _guard_invented_second_name(person, normalized, candidates)
+    normalized = _guard_invented_second_name(person, normalized, compatible if catalog_in_prompt else [])
     normalized = _guard_misclassified_second_name(normalized)
     normalized = _guard_broken_transliteration(normalized)
     _validate_required_name_fields(normalized)
     corrected = (normalized.get("second_name_ru"), normalized.get("second_name_en")) != before_second_names
     return normalized, corrected
+
+
+class _CatalogMatchError(ValueError):
+    """The model attached a catalog name unsupported by the source."""
+
+
+def _compatible_catalog_rows(person: Person, parsed: dict, candidates: list[dict]) -> list[dict]:
+    """Reject explicit matches and unmarked copies of incompatible catalog names."""
+    matched = parsed.get("matched_candidate")
+    response_names = {
+        (_fold(parsed.get(f"surname_{language}") or ""),
+         _fold(parsed.get(f"first_name_{language}") or ""))
+        for language in ("ru", "en")
+    }
+    raw_parts = _catalog_source_name_parts(person.name_raw or "", candidates)
+    compatible = []
+    for index, row in enumerate(candidates):
+        catalog_name = (_fold(row.get("surname") or ""), _fold(row.get("name") or ""))
+        if catalog_given_name_matches(person.name_raw, person.name_variants, row, raw_parts=raw_parts):
+            if index == matched and any(
+                actual and actual != expected
+                for response_name in response_names
+                for actual, expected in zip(response_name, catalog_name, strict=True)
+            ):
+                raise _CatalogMatchError("the returned surname or given name disagrees with the selected catalog record")
+            compatible.append(row)
+            continue
+        if index == matched or (all(catalog_name) and catalog_name in response_names):
+            raise _CatalogMatchError("the catalog surname and given name do not agree with the source")
+    return compatible
 
 
 def _semantic_retry_prompt(prompt: str, error: str) -> str:
@@ -903,18 +1009,23 @@ class AuthorNamesStage(EnrichmentStage):
         prompt: str,
     ) -> tuple[dict | None, bool, str | None]:
         request_prompt = prompt
+        catalog_in_prompt = True
         last_error = None
-        for response_attempt in range(1, _SEMANTIC_ATTEMPTS + 1):
+        for response_attempt in range(1, _SEMANTIC_ATTEMPTS + 2):
             raw_parsed = client.chat_json(request_prompt)
             corrected = False
             validated = None
+            retry_without_catalog = False
             if raw_parsed is None:
                 last_error = getattr(client, "last_error", None) or "no response"
             else:
                 try:
                     validated, corrected = _validate_name_split_response(
-                        person, raw_parsed, candidates
+                        person, raw_parsed, candidates, catalog_in_prompt=catalog_in_prompt,
                     )
+                except _CatalogMatchError as exc:
+                    retry_without_catalog = catalog_in_prompt
+                    last_error = str(exc)
                 except ValueError as exc:
                     last_error = str(exc)
                 else:
@@ -938,9 +1049,12 @@ class AuthorNamesStage(EnrichmentStage):
                 response_attempt,
                 last_error,
             )
-            if raw_parsed is None or response_attempt == _SEMANTIC_ATTEMPTS:
+            if raw_parsed is None or (response_attempt >= _SEMANTIC_ATTEMPTS and not retry_without_catalog):
                 break
-            request_prompt = _semantic_retry_prompt(prompt, last_error or "the response was invalid")
+            if retry_without_catalog:
+                catalog_in_prompt = False
+            retry_base = prompt if catalog_in_prompt else _build_name_split_prompt(person, [])
+            request_prompt = _semantic_retry_prompt(retry_base, last_error or "the response was invalid")
         return None, False, last_error
 
     def run(self) -> dict[str, int]:
