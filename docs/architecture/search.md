@@ -146,7 +146,7 @@ Questions and gold answers are stored in `data/search/validation/`.
 
 The CURRENT dataset is labelled against the FOLLOWING Neo4j DUMP:
 
-`2026-10-16-114952-neo4j/neo4j.dump`
+`20261206T205301Z-aaffb7/neo4j.dump`
 
 To reproduce the experimental results, use this EXACT snapshot.
 
@@ -248,47 +248,49 @@ pool construction.
 
 #### Experimental results
 
+These results use the Neo4j snapshot from 2026-12-06.
+
 | Question category | Questions | Mean score | Strict pass rate | Pipeline error rate |
 |---|---:|---:|---:|---:|
-| Graph | 38 | 0.561 | 52.6% | 23.7% |
-| Mixed | 24 | 0.614 | 4.2% | 25.0% |
-| RAG | 89 | 0.572 | 5.6% | 4.5% |
-| No answer | 29 | 0.862 | 86.2% | 17.2% |
-| Overall | 180 | 0.652 | 28.3% | 13.3% |
+| Graph | 38 | 0.588 | 55.3% | 18.4% |
+| Mixed | 24 | 0.667 | 4.2% | 25.0% |
+| RAG | 89 | 0.633 | 5.6% | 6.7% |
+| No answer | 29 | 0.828 | 82.8% | 17.2% |
+| Overall | 180 | 0.679 | 28.3% | 13.3% |
 
 The table reports Luna-based evaluation. The overall score
 is a macro-average across the four question categories;
 the overall strict pass rate is calculated across all questions.
 
 With Qwen50 judgments for RAG questions, the RAG score is
-0.578, the RAG strict pass rate is 10.1%, and the overall
-macro score is 0.654.
+0.627, the RAG strict pass rate is 11.2%, and the overall
+macro score is 0.677.
 
 **Error distribution:**
 
 | Error class | Graph | Mixed | RAG | No answer | Total |
 |---|---:|---:|---:|---:|---:|
-| 1 — Invalid plan | 1 | 0 | 0 | 1 | 2 |
+| 1 — Invalid plan | 0 | 0 | 0 | 1 | 1 |
 | 2 — Wrong question type | 0 | 0 | 4 | 0 | 4 |
-| 3 — Wrong entity | 8 | 1 | 0 | 2 | 11 |
-| 4 — Wrong RAG targets | 0 | 5 | 0 | 2 | 7 |
+| 3 — Wrong entity | 7 | 1 | 0 | 2 | 10 |
+| 4 — Wrong RAG targets | 0 | 5 | 2 | 2 | 9 |
 | 5 — Cypher rejected | 0 | 0 | 0 | 0 | 0 |
 | 6 — Neo4j failure | 0 | 0 | 0 | 0 | 0 |
-| No classified error | 29 | 18 | 85 | 24 | 156 |
+| No classified error | 31 | 18 | 83 | 24 | 156 |
 
 **Computational cost per question:**
 
 | Metric | Median | p95 |
 |---|---:|---:|
-| LLM tokens | 3,874.5 | 3,997.15 |
-| Processing time, s | 3.045 | 9.915 |
+| LLM tokens | 3,933.5 | 4,056.05 |
+| Processing time, s | 3.370 | 14.015 |
 
 **Main findings and limitations:**
 
 - Entity resolution is the main source of classified errors
-  (11 out of 24), followed by incorrect RAG targets (7 out of 24).
-- No Cypher rejection or Neo4j execution failures were
-  recorded in this run.
+  (10 out of 24), followed by incorrect RAG targets (9 out of 24).
+- Both rejected Cypher queries had an earlier entity-resolution error.
+  The table reports the first error for each question.
 - Low strict pass rates for RAG and mixed questions indicate
   that retrieval quality remains a major limitation.
 - Successful pipeline execution does not guarantee a correct
@@ -321,13 +323,13 @@ Required:
 Check RAG indexes:
 
 ```bash
-uv run pauk rag profiles
+uv run --extra rag pauk rag profiles
 ```
 
 Build search indexes if missing:
 
 ```bash
-uv run pauk search build-index
+uv run --extra rag pauk search build-index
 ```
 
 #### Commands
@@ -335,13 +337,13 @@ uv run pauk search build-index
 Smoke test on a single question, without retrieval pools:
 
 ```bash
-uv run pauk search t2c-run --run smoke --ids q101t1 --no-pool
+uv run --extra rag pauk search t2c-run --run smoke --ids q101t1 --no-pool
 ```
 
 Full validation run:
 
 ```bash
-uv run pauk search t2c-run --run <name> 2>&1 | tee <name>.log
+uv run --extra rag pauk search t2c-run --run <name> 2>&1 | tee <name>.log
 ```
 
 Approximate runtime: 30 minutes on GPU, 1.5 hours on CPU.
@@ -349,7 +351,7 @@ Approximate runtime: 30 minutes on GPU, 1.5 hours on CPU.
 Calculate metrics:
 
 ```bash
-uv run pauk search t2c-metrics --run <name>
+uv run --extra rag pauk search t2c-metrics --run <name>
 ```
 
 Optional `t2c-run` arguments:
@@ -461,15 +463,14 @@ flowchart TD
     TYPE -- "8–10" --> MIXED["Retrieve publication candidates and apply graph constraints"]
     LEGACY --> RANK["Subgraph extraction and ranking"]
     MIXED --> RANK
-    RANK --> ANSWER["Optional LLM answer composition"]
+    RANK -- "Text requested" --> ANSWER["Compose text with the LLM"]
 
     POST --> RESULT([Return results])
+    RANK -- "Text skipped" --> RESULT
     ANSWER --> RESULT
 ```
 
-During batch evaluation, the predicted template ID is
-additionally checked against the labelled template ID.
-A **mismatch** terminates question processing.
+The expected template is checked only for batch CSV rows with a not-null `type`.
 
 ### Template-based query planning
 
@@ -517,8 +518,11 @@ For graph templates (1–5), a predefined Cypher query is
 selected based on the template, subtype and resolved entities.
 The query is executed through `GraphReader`.
 
-Additional filtering, grouping and counting are performed
-on the returned data in Python.
+Python filters the returned rows, assembles entities and their links, and
+computes metrics before applying the requested ordering and limit.
+
+For `ratio`, `filters` define the denominator and `ratio_filters` select the
+numerator from it, with `null` returned for an empty denominator.
 
 Templates 6–10 start with semantic retrieval and use the same subgraph ranking
 (`retrieval.py`, `ranking.py`). Templates 8–10 constrain the retrieved
@@ -528,13 +532,12 @@ and repository filters, with an optional department constraint. Template 10
 restricts the publication period. Templates 9 and 10 work without a named
 entity. Templates 6–10 were outside the reported graph-template experiment.
 
-During batch evaluation, a mismatch between the predicted
-and expected template terminates question processing.
+The response contains retrieval candidates in `entry_points` and ranked
+results limited by `--top` in `sections`, including with `--no-llm-answer`.
 
 ### Preliminary results
 
-The experiment was conducted on 120 questions covering
-graph templates 1–5.
+The 16.10.2026 experiment covered 120 questions for graph templates 1–5.
 
 44 questions resulted in errors (36.7% of the test set).
 
