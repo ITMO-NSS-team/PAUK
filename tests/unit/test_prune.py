@@ -20,7 +20,9 @@ from pauk.graph.unmerge import split_person
 from pauk.jobs import locks
 from pauk.jobs.models import PrunePayload
 from pauk.jobs.worker import _prune
-from pauk.models import GitHubProfile, Person, Publication, Repository
+from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Publication, RepoLink, Repository
+from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from tests.unit.test_admin_nodes import FakePanelGraph
@@ -67,6 +69,24 @@ class PruneTest(unittest.TestCase):
 
 
 class NothingToDoTest(PruneTest):
+    def test_preview_keeps_the_older_citation_to_a_reused_address(self):
+        old_url = "https://github.com/lab/old"
+        new_url = "https://github.com/lab/new"
+        old = repository("github_lab_new", new_url, ["W1"])
+        old.github_id = 1
+        old.cited_urls.append(old_url)
+        old.automatic_publication_ids = ["W1"]
+        current = repository("github_lab_old", old_url)
+        current.github_id = 2
+        work = Publication(id="W1", title="Work")
+        link = RepoLink(publication_id="W1", links=[{"url": old_url}])
+        self.write(publications=[work], repositories=[old], repo_links=[link])
+        self.publish()
+        self.write(repositories=[old, current])
+
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", new_url), self.graph.relationships)
+        self.assertEqual(self.plan().edges, {})
+
     def test_a_graph_that_matches_its_rows_is_left_alone(self):
         self.write(persons=[person("A1", "Ivan", ["W1"])],
                    publications=[Publication(id="W1", title="One")])
@@ -74,6 +94,149 @@ class NothingToDoTest(PruneTest):
         plan = self.plan()
         self.assertEqual((plan.nodes, plan.edges), ({}, {}))
         self.assertEqual(plan.total(), 0)
+
+    def test_preview_does_not_apply_a_pending_github_withdrawal(self):
+        author = person("A1", "Ivan")
+        apply_matches(author, [GitHubMatchResult(
+            login="coder42", contributed_to=[Contribution(repository_id="R1", role="owner")])])
+        self.write(persons=[author], repositories=[repository("R1", "https://github.com/lab/tool")])
+        self.publish()
+        retract_matches(author)
+        apply_matches(author, [])
+        self.write(persons=[author])
+        before = dict(self.graph.relationships)
+
+        planned = self.plan()
+
+        self.assertEqual(self.graph.relationships, before)
+        self.assertEqual(planned.edges, {("Person", "CONTRIBUTED_TO", "Repository"): [("A1", "R1")]})
+
+    def test_preview_does_not_call_the_graphs_implements_synchronizer(self):
+        self.write(publications=[Publication(id="W1", title="Work")],
+                   repositories=[repository("R1", "https://github.com/lab/tool", ["W1"])])
+        self.publish()
+        work = Publication(id="W1", title="Work", processing={"link_relevance": {"status": "completed_empty"}})
+        self.write(publications=[work], repositories=[repository("R1", "https://github.com/lab/tool")])
+        with patch.object(self.graph, "sync_implements_relationships_batch", create=True,
+                          side_effect=AssertionError("graph write")):
+            planned = self.plan()
+        self.assertEqual(planned.edges, {("Repository", "IMPLEMENTS", "Publication"): [("R1", "W1")]})
+
+    def test_preview_does_not_call_the_graphs_mentions_synchronizer(self):
+        url = "https://github.com/lab/tool"
+        self.write(publications=[Publication(id="W1", title="Work", mentions_links=[
+            {"target_kind": "repository", "repository_url": url}])], repositories=[repository("R1", url)])
+        self.publish()
+        self.write(publications=[Publication(id="W1", title="Work", processing={
+            "code_links": {"status": "completed_empty"}})])
+        self.prepared.write_rows("repo_links", [{"publication_id": "W1", "links": []}])
+        with patch.object(self.graph, "sync_mentions_links_batch", create=True,
+                          side_effect=AssertionError("graph write")):
+            planned = self.plan()
+        self.assertEqual(planned.edges, {("Publication", "MENTIONS_LINK", "Repository"): [("W1", url)]})
+
+    def test_pending_reassessment_preserves_a_candidate_and_its_edge(self):
+        url = "https://github.com/lab/candidate"
+        work = Publication(id="W1", title="Work")
+        row = RepoLink(publication_id="W1", links=[{"url": url, "classification_status": "classified"}])
+        self.write(publications=[work], repo_links=[row])
+        self.publish()
+        triple = ("Publication", "MENTIONS_LINK", "LinkCandidate")
+        self.assertIn((*triple, "W1", url), self.graph.relationships)
+
+        row.links.clear()
+        work.processing["code_links"] = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)
+        work.processing["link_relevance"] = ProcessingState()
+        self.write(publications=[work], repo_links=[row])
+        pending = self.plan()
+        self.assertEqual((pending.nodes, pending.edges), ({}, {}))
+
+        record_relationship_override(self.db, *triple, "W1", url)
+        explicit = self.plan()
+        self.assertEqual(explicit.edges, {triple: [("W1", url)]})
+        self.assertEqual(explicit.nodes, {"LinkCandidate": [url]})
+
+    def test_pending_reassessment_preserves_a_repository_after_its_prepared_row_is_removed(self):
+        url = "https://github.com/lab/tool"
+        work = Publication(id="W1", title="Work")
+        row = RepoLink(publication_id="W1", links=[{"url": url, "is_relevant": True}])
+        repo = repository("R1", url, ["W1"])
+        repo.automatic_publication_ids = ["W1"]
+        self.write(publications=[work], repositories=[repo], repo_links=[row])
+        self.publish()
+        mention = ("Publication", "MENTIONS_LINK", "Repository")
+        implementation = ("Repository", "IMPLEMENTS", "Publication")
+        self.assertIn((*mention, "W1", url), self.graph.relationships)
+        self.assertIn((*implementation, "R1", "W1"), self.graph.relationships)
+
+        work.invalidate_link_relevance()
+        row.links.clear()
+        self.write(publications=[work], repositories=[], repo_links=[row])
+        pending = self.plan()
+        self.assertEqual((pending.nodes, pending.edges), ({}, {}))
+        self.assertEqual(prune.apply(self.graph, pending), {"pruned_relationships": 0, "pruned_nodes": 0})
+
+        survivor = Publication(id="W2", title="Work", merged_ids=["W1"], processing=work.processing)
+        self.write(publications=[survivor], repo_links=[RepoLink(publication_id="W2")])
+        pending_fold = self.plan()
+        self.assertEqual((pending_fold.nodes, pending_fold.edges), ({}, {}))
+
+        record_override(self.db, "Repository", "R1", "delete", {}, actor="user:roman")
+        explicit = self.plan()
+        self.assertEqual(explicit.edges, {mention: [("W1", url)], implementation: [("R1", "W1")]})
+        self.assertEqual(explicit.nodes, {"Repository": ["R1"]})
+
+    def test_preview_keeps_legacy_address_history_that_survives_only_in_the_graph(self):
+        cited, moved = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        former = repository("R1", moved)
+        former.github_id = 1
+        former.cited_urls.append(cited)
+        self.write(publications=[Publication(id="W1", title="Work")], repositories=[former], repo_links=[
+            RepoLink(publication_id="W1", links=[{"url": cited, "availability": "available"}]),
+        ])
+        self.publish()
+        self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", moved), self.graph.relationships)
+
+        occupant = repository("R2", cited)
+        occupant.github_id = 2
+        self.write(repositories=[occupant])
+        pending = self.plan()
+        self.assertEqual((pending.nodes, pending.edges), ({}, {}))
+
+    def test_preview_refuses_to_forward_an_unknown_write(self):
+        with self.assertRaises(AttributeError):
+            prune._WouldWrite(self.graph).delete_nodes_batch("Person", ["A1"])
+
+    def test_a_manual_claim_on_an_alias_is_kept_after_a_withdrawal(self):
+        author = person("A1", "Ivan")
+        apply_matches(author, [GitHubMatchResult(
+            login="coder42", contributed_to=[Contribution(repository_id="R1", role="owner")])])
+        survivor = person("A3", "Ivan")
+        self.write(persons=[author, survivor], repositories=[repository("R1", "https://github.com/lab/tool")])
+        self.publish()
+        record_relationship_override(self.db, "Person", "CONTRIBUTED_TO", "Repository", "A1", "R1", op="link")
+        merge_nodes(self.graph, "Person", "A1", "A3")
+        retract_matches(author)
+        apply_matches(author, [])
+        self.write(persons=[author, survivor])
+
+        planned = self.plan()
+
+        self.assertEqual(planned.edges, {})
+        self.assertEqual(planned.kept_by_hand, 1)
+        self.assertEqual(self.links("CONTRIBUTED_TO"), [("A3", "R1")])
+
+
+class GraphOwnedTest(PruneTest):
+    def test_a_version_link_no_row_asks_for_is_kept(self):
+        # `pauk versions link` writes IS_VERSION from the graph itself; a
+        # publish never would, and that is not staleness.
+        self.write(publications=[Publication(id="W1", title="One"), Publication(id="W2", title="Two")])
+        self.publish()
+        self.graph.upsert_relationships_batch("Publication", "Publication", "IS_VERSION",
+                                              [("W1", "W2", {"bucket": "STRONG_FUZZY"})])
+        self.assertEqual(self.links("IS_VERSION"), [("W1", "W2")])
+        self.assertEqual(self.plan().total(), 0)
 
 
 class RetractedClaimTest(PruneTest):

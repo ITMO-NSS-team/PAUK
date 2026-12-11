@@ -18,11 +18,12 @@ The "Writes" column is the one thing worth knowing before you run a script.
 
 | Script | What it does | Writes |
 |---|---|---|
-| `deploy.sh` | Builds the site locally from the current branch, rsyncs it to the server and restarts the `screen` session that serves it. It does **not** regenerate the map data and does no `git pull` on the server; see [deploy.md](deploy.md) | server |
-| `serve_static.py` | Serves the site on the server: `http.server` plus ready-made `.gz` files for browsers that accept gzip. Started by `deploy.sh` | no |
-| `mongo-up.sh` | Idempotent (re)start of the `pauk-mongo` container on the server | server |
-| `systemd/` | Unit files `pauk-admin.service` (admin panel) and `pauk-worker.service` (`pauk admin worker`); installation is in [../admin-panel.md](../admin-panel.md) | no |
-| `snapshot_mongo.py` | Dumps prepared collections to Extended JSON, one file per collection, with a manifest and sha256 | no, read-only |
+| `publish_pages.sh` | Validates public map data, uploads the `pages-data` release asset and waits for the Pages workflow; see [ops.md](ops.md) | GitHub release and deployment |
+| `deploy.sh` | Legacy screen-based publication to `~/pauk-gui`; does not update the Compose site. Do not use for the active deployment; see [deploy.md](deploy.md) | server |
+| `serve_static.py` | Legacy static server used by `deploy.sh`; the active site uses nginx | no |
+| `mongo-up.sh` | Legacy standalone Mongo container manager; do not run alongside the active Compose Mongo service | server |
+| `systemd/` | Legacy panel/worker units; not used by the Compose deployment | no |
+| `snapshot_mongo.py` | Reads prepared collections into Extended JSON with a manifest and sha256; not a full MongoDB backup | output files only |
 
 `snapshot_mongo.py` is the rollback point. Take a snapshot before any
 operation that overwrites prepared data; it also prepares the input for the
@@ -44,6 +45,56 @@ which a process started before `usermod -aG docker` does not have.
 
 ## Manual data additions
 
+- `index_videos.py <directory>` rebuilds the static publication video index from
+  the MP4 filenames. See [Publication videos](deploy.md#publication-videos).
+
+`reassess_membership.py` prepares a reviewable membership correction plan and
+can explicitly apply it to MongoDB. It accepts either a complete local JSONL
+snapshot (`--snapshot-dir`, containing `persons`, `publications`,
+`person_merge_sources`, and `raw`) or an explicit Mongo connection (`--mongo-uri`
+and `--db`). It reads all source groups and writes proposed `persons.jsonl`,
+original `originals.jsonl`, `summary.json` and a checksummed `manifest.json` to
+a new `--out` directory. Connection defaults are never read from `.env`.
+
+Stop collectors, enrichment, merges, admin edits and publication for the entire
+plan/review/apply window; take a backup first. A standalone Mongo deployment
+cannot atomically freeze all source collections. Planning refuses a detected
+concurrent change, and apply checks source fingerprints before and after writing.
+
+From the repository root, with an explicitly selected database and connection:
+
+```bash
+uv run python -m scripts.reassess_membership --mongo-uri "$MONGO_URI" --db pauk --out data/reports/membership-plan
+```
+
+Review `persons.jsonl` and `summary.json`, then copy the summary's `plan_id` into
+`PLAN_ID`. Validate without writes, then apply the same reviewed plan:
+
+```bash
+uv run python -m scripts.reassess_membership --mongo-uri "$MONGO_URI" --db pauk --apply-plan data/reports/membership-plan --plan-id "$PLAN_ID"
+uv run python -m scripts.reassess_membership --mongo-uri "$MONGO_URI" --db pauk --apply-plan data/reports/membership-plan --plan-id "$PLAN_ID" --apply
+```
+
+Apply refuses modified plan files, changed source collections, or stale person
+rows before writing. It updates only membership and its source metadata, keeps
+groups and unrelated fields, and increments `_version` once per changed person.
+Every changed row has a durable original in `membership_reassessments` and a
+normal `revisions` entry. Per-person compare-and-set prevents overwriting a
+concurrent edit. An interrupted run may already have applied earlier rows;
+repeat the exact command to finish pending revisions and remaining rows without
+duplicating revisions or version increments. A source-change error requires
+stopping writers and generating/reviewing a new plan before publication.
+
+This command does not write Neo4j. After successful apply, publish every affected
+group with the existing `pauk publish graph --group <group>` command. Keep the
+reviewed plan and backup until the graph has been checked. Do not import
+`persons.jsonl` with `write_models`: it would redefine group membership.
+
+Reassessment is a later correction, not an undo of a merge. Splitting a merged
+person may therefore refuse to restore older source snapshots until that
+correction is reconciled with the originals; it must not resurrect withdrawn
+membership evidence. The refusal leaves both stores unchanged.
+
 | Script | What it does | Writes |
 |---|---|---|
 | `import_curated_repos.py` | Imports a human-labelled `title,repo_url` list into `Repository.publication_ids`, that is, into `IMPLEMENTS`. Two steps: `plan` only reads and saves its decision as JSON; `apply` writes exactly the reviewed plan | `apply`: Mongo |
@@ -55,16 +106,24 @@ which a process started before `usermod -aG docker` does not have.
 `import_curated_repos.py`: a verifier that shares logic with its subject
 cannot catch a bug in that logic.
 
-A repository row is keyed by the canonical id from the GitHub response, not
-by the cited link. If a row was found only under an old id (the repository was
-renamed), `plan` marks it `superseded_id`, puts the old id into the winner's
-`merged_ids`, and `apply` deletes the original document after writing.
-Without the deletion there would be two rows for one url, exactly the
-duplicate that canonical keying exists to prevent and that the graph rejects
-through its uniqueness constraint.
+The import matches existing rows by GitHub ID. When a reused address still
+belongs to another repository in prepared data, refresh its address in
+`repositories` before importing. If the stored identity or address changes
+after planning, `apply` rejects the stale plan. For a legacy rename that
+changes the PAUK key, `apply` transfers group memberships before retiring
+the superseded row.
 
 Order for a curated list: `plan`, review the report, `apply`,
 `harvest_orphan_repos.py`, `pauk publish graph`, `verify_curated_repos.py`.
+The verifier flags reused addresses with multiple matches because the CSV
+only carries a URL.
+
+When a reviewed plan was applied before curated claim tracking existed, run
+`uv run python scripts/import_curated_repos.py backfill --plan <path>`.
+Use the plan's original apply group (`--group` if it was overridden).
+The command marks existing selected pairs in that group, including pairs
+already present before import. It resolves GitHub IDs and unverified legacy
+aliases, and reports pairs that need a fresh plan.
 
 The list itself is not in the repository: it is kept by whoever maintains
 it, and its path is passed with `--csv`. The flag's default
@@ -75,9 +134,15 @@ to the checkout.
 
 | Script | What it does | Writes |
 |---|---|---|
-| `repair_implements.py` | Removes historical `IMPLEMENTS` claims if every link to the repository is classified and none has `is_relevant=true`; leaves `pending`/`failed` alone. Dry run by default, `--apply` writes | Mongo |
+| `repair_implements.py` | Removes tracked automatic `IMPLEMENTS` when every citation to that repository was classified and none confirmed it. Ambiguous addresses, unfinished assessments, curated and untracked claims are preserved. Dry run by default, `--apply` writes | Mongo |
+| `migrate_source_neutral.py` | Plans/backfills source records (including legacy authors from prepared authorships), identity keys, DOI/person components, references and PDF pointers. It also imports legacy graph-only publications and people into the `legacy-graph` prepared group, then repoints source-record authors through existing graph aliases. Only source-owned raw OpenAlex ORCIDs or existing explicit identifiers become identity keys; enriched `Person.orcid` values are not migration evidence, and conflicting trusted ORCIDs block apply. Dry run by default; `--apply` is resumable and refuses to start while a worker or job is active. During DOI and person-identity folding the complete survivor is persisted before references are repointed and each duplicate is removed, so an interrupted phase can be replayed without losing the duplicate's data. The plan reads Neo4j even with `--mongo-only`, because graph aliases and graph-only rows are migration inputs. Without `--mongo-only`, apply republishes groups, reapplies overrides through the normal graph loader, exports the cache and rebuilds the GUI. Heuristic graph dedup remains a separate explicit command | `--apply`: Mongo, Neo4j and derived files |
 | `plan_author_names_repair.py` | Finds `author_names=completed` rows with empty required name parts and builds a manifest plus per-group id files (unique across groups) for a targeted `--force` rerun; does not change Mongo | only `data/reports/` |
 | `prune_stranger_profiles.py` | Deletes GitHub profiles harvested only from repositories nobody implements. Dry run by default, `--apply` writes | Mongo |
+| `split_publication_versions.py` | Rebuilds publications folded under different DOIs from their own sources and reconciles their prepared rows and incident graph edges. Dry run by default. `--apply` writes. `--from-report PATH` repairs a legacy split or resumes from a saved checkpoint. | Mongo, Neo4j |
+
+Publication repair preserves the GitHub ID recorded for each citation when
+rebuilding `IMPLEMENTS` and `MENTIONS_LINK`. Repository moves use the same
+dependency order as ordinary publishing.
 
 ## Catalogs and quality measurement
 
@@ -85,11 +150,11 @@ to the checkout.
 |---|---|---|
 | `build_department_catalog.py` | One-off generation of a draft catalog of ITMO units from the structure page: faculties, institutes, centers, laboratories | draft in `data/static/` |
 | `export_link_labels.py` | Exports links (or whole papers) to CSV for manual labelling; the only tooling in the repository for measuring precision and recall of link extraction | no |
-| `mass_launch_osa_tool.py` | Batch launch of the external `osa_tool` over a list of repositories | external tool |
 
 `export_link_labels.py` has two modes: `links` measures precision over links
 already extracted, and `papers` measures recall, which cannot be seen from the
 extracted set. In `papers` mode the links PAUK found are hidden by default:
 showing them to the annotator would turn an independent search into a
 confirmation and inflate recall. The `pdf_urls` column in `papers` mode holds
-all PDF links separated by spaces.
+all PDF links separated by spaces. `local_pdf` points to a cache file only
+after its source inputs and recorded digest have been checked.

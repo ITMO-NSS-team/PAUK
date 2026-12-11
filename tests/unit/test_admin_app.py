@@ -1,15 +1,23 @@
+import re
 import struct
 import threading
 import unittest
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
+from neo4j.exceptions import AuthError as Neo4jAuthError
+from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
+from neo4j.time import DateTime
+from pymongo.errors import AutoReconnect, ExecutionTimeout
 
 from pauk.admin import app as app_module
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key, set_active
+from pauk.admin.deps import stamp
 from pauk.settings import Settings
+from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 class PanelTest(unittest.TestCase):
@@ -114,6 +122,14 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.client.get("/assets/icons/pauk-frame.png").status_code, 200)
         self.assertEqual(self.client.get("/favicon.ico").status_code, 200)
 
+    def test_every_asset_a_page_asks_for_is_served(self):
+        # A file left out of a commit still renders the page, only without the picture.
+        self.sign_in()
+        assets = set(re.findall(r"/assets/[\w./-]+", self.client.get("/").text))
+        self.assertTrue(assets)
+        for path in sorted(assets):
+            self.assertEqual(self.client.get(path).status_code, 200, path)
+
     def test_the_admin_port_serves_nothing_else_from_the_map(self):
         # Only the two asset paths are mounted. Mounting the whole web
         # directory would put the map's data dump on the admin port too.
@@ -180,8 +196,15 @@ class PanelTest(unittest.TestCase):
         self.assertIn('class="pulse"', body)
         self.assertIn("пересборка карты", body)
         self.assertIn("вопрос ждёт ответа", body)
-        self.assertIn('class="tally bad"', body)
         self.assertNotIn("воркер не работает", body)
+
+    def test_checks_that_did_not_run_are_not_reported_as_fine(self):
+        from pauk.admin import health
+        health.save(self.db, {"checks": [{"status": "error"}, {"status": "ok"}]})
+        self.sign_in()
+        card = self.client.get("/").text.split('class="card" href="/health"')[1].split("</a>")[0]
+        self.assertIn('<b class="headline">1</b>', card)
+        self.assertNotIn("всё в порядке", card)
 
     def test_and_says_when_nobody_is_running_anything(self):
         self.sign_in()
@@ -229,6 +252,78 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ServiceErrorsTest(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient()["pauk_test"]
+        create_user(self.db, "roman", "hunter2", role="admin")
+        self.app = build(Settings(neo4j_password="test"), self.db)
+        self.graph = FakePanelGraph()
+        self.client = TestClient(self.app, follow_redirects=False)
+        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.graph_patch = patch.object(self.app.state.graph, "audited", return_value=self.graph)
+        self.graph_patch.start()
+        self.addCleanup(self.graph_patch.stop)
+
+    def test_missing_audit_permissions_show_an_explanation(self):
+        with patch.object(self.app.state.graph, "audited",
+                          side_effect=PermissionError("/private/internal/audit")):
+            response = self.client.get("/nodes/Person", headers={"accept": "text/html"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("журнал", response.text)
+        self.assertNotIn("/private/internal/audit", response.text)
+
+    def test_graph_failure_during_a_read_is_a_503_response(self):
+        for error in (ServiceUnavailable, SessionExpired, TransientError, Neo4jAuthError):
+            with (self.subTest(error=error.__name__),
+                  patch.object(self.graph, "list_nodes", side_effect=error("private details"))):
+                response = self.client.get("/nodes/Person", headers={"accept": "text/html"})
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("Neo4j", response.text)
+                self.assertNotIn("private details", response.text)
+
+    def test_mongo_failure_on_each_tab_does_not_leak_an_internal_error(self):
+        for path, target in (("/audit", "pauk.admin.feed.entries"),
+                             ("/overrides", "pauk.admin.decisions.count_in_force"),
+                             ("/review", "pauk.storage.review.count"),
+                             ("/health", "pauk.admin.health.latest"),
+                             ("/jobs", "pauk.jobs.store.count")):
+            with self.subTest(path=path), patch(target, side_effect=AutoReconnect("private details")):
+                response = self.client.get(path, headers={"accept": "text/html"})
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("MongoDB", response.text)
+                self.assertNotIn("private details", response.text)
+
+    def test_a_tab_recovers_after_a_temporary_read_failure(self):
+        with patch("pauk.admin.feed.entries", side_effect=AutoReconnect("temporary")):
+            self.assertEqual(self.client.get("/audit").status_code, 503)
+        self.assertEqual(self.client.get("/audit").status_code, 200)
+
+    def test_an_unreachable_mongo_during_error_rendering_still_returns_a_page(self):
+        with (patch("pauk.admin.feed.entries", side_effect=ExecutionTimeout("private details")),
+              patch("pauk.admin.app.read_session", side_effect=AutoReconnect("still down"))):
+            response = self.client.get("/audit", headers={"accept": "text/html"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("MongoDB", response.text)
+        self.assertNotIn("private details", response.text)
+
+    def test_non_browser_clients_get_a_json_error(self):
+        with patch.object(self.graph, "list_nodes", side_effect=ServiceUnavailable("private details")):
+            response = self.client.get("/nodes/Person", headers={"accept": "application/json"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Neo4j", response.json()["detail"])
+        self.assertNotIn("private details", response.text)
+
+    def test_missing_audit_permissions_do_not_close_mongo_only_review(self):
+        with patch.object(self.app.state.graph, "audited", side_effect=PermissionError("audit")):
+            response = self.client.get("/review")
+        self.assertEqual(response.status_code, 200)
+
+    def test_unexpected_programming_errors_are_not_reported_as_an_outage(self):
+        with (patch("pauk.admin.feed.entries", side_effect=TypeError("bad application code")),
+              self.assertRaisesRegex(TypeError, "bad application code")):
+            self.client.get("/audit")
+
+
 class GraphUnavailableTest(unittest.TestCase):
     """What the panel does when Neo4j is not configured or not running."""
 
@@ -247,7 +342,7 @@ class GraphUnavailableTest(unittest.TestCase):
     def test_a_browser_is_told_what_is_wrong_in_words(self):
         response = self.client.get("/nodes/Person", headers={"accept": "text/html"})
         self.assertEqual(response.status_code, 503)
-        self.assertIn("База графа не отвечает", response.text)
+        self.assertIn("Сервис временно недоступен", response.text)
         self.assertIn("NEO4J_PASSWORD", response.text)
 
     def test_the_parts_that_do_not_need_the_graph_keep_working(self):
@@ -270,7 +365,7 @@ class OverviewTest(unittest.TestCase):
         # Counting needs Neo4j; the page must not depend on it.
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("не отвечает", response.text)
+        self.assertIn("Граф не отвечает", response.text)
 
     def test_labels_are_listed_and_link_to_their_search(self):
         body = self.client.get("/").text
@@ -305,6 +400,12 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(plural(11, "узел", "узла", "узлов"), "узлов")
         self.assertEqual(plural(21, "узел", "узла", "узлов"), "узел")
 
+    def test_a_graph_timestamp_reads_as_a_date(self):
+        moment = datetime(2026, 9, 23, 18, 23, 56, tzinfo=UTC)
+        self.assertEqual(stamp(DateTime.from_native(moment)), f"{moment.astimezone():%d.%m.%Y %H:%M}")
+        self.assertEqual(stamp("A5000009339"), "A5000009339")
+        self.assertEqual(stamp(None), "")
+
     def test_the_overview_asks_the_driver_not_to_wait_or_retry(self):
         # Retries suit a batch job: the driver backs off for tens of seconds
         # on an unreachable host, and a page rendered for a person cannot.
@@ -317,7 +418,16 @@ class OverviewTest(unittest.TestCase):
                                side_effect=OSError("no route to host")):
             response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("не отвечает", response.text)
+        self.assertIn("Граф не отвечает", response.text)
+
+    def test_a_graph_that_answers_raises_no_alarm(self):
+        from unittest import mock
+
+        from pauk.graph.mutations import NODE_FIELDS
+        with mock.patch.object(self.client.app.state.graph, "audited"), \
+             mock.patch("pauk.admin.app.count_nodes", return_value=dict.fromkeys(NODE_FIELDS, 0)):
+            body = self.client.get("/").text
+        self.assertNotIn("Граф не отвечает", body)
 
     def test_the_logo_is_the_only_way_home(self):
         # A "Граф" item beside it repeated the same action and read as
@@ -404,14 +514,12 @@ class StylesheetVersionTest(unittest.TestCase):
         self.assertRegex(body, r'href="/static/panel\.css\?v=\d+"')
 
     def test_the_versioned_address_is_served(self):
-        import re
         body = self.client.get("/").text
         href = re.search(r'href="(/static/panel\.css\?v=\d+)"', body).group(1)
         self.assertEqual(self.client.get(href).status_code, 200)
 
     def test_the_version_follows_the_file(self):
         import pathlib
-        import re
 
         from pauk.admin.app import build as build_app
         css = pathlib.Path("pauk/admin/static/panel.css")

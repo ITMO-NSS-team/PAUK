@@ -5,7 +5,6 @@ import { localize, t, type Lang } from "../../core/i18n";
 
 const DEPT_KEY_PREFIX = "dept:";
 
-/** Departments have only a numeric id, while SearchHit.key is a string. */
 export function deptHitKey(deptId: number): string {
   return `${DEPT_KEY_PREFIX}${deptId}`;
 }
@@ -41,8 +40,8 @@ export function buildSearchIndex(
       author.label_en,
       authorDetails.get(author.key)?.name_ru,
       authorDetails.get(author.key)?.name_en,
-      ...(authorDetails.get(author.key)?.name_variants.openalex ?? []),
-      ...(authorDetails.get(author.key)?.name_variants.orcid ?? []),
+      ...(authorDetails.get(author.key)?.name_variants?.openalex ?? []),
+      ...(authorDetails.get(author.key)?.name_variants?.orcid ?? []),
     ]),
   }));
 
@@ -77,7 +76,6 @@ export function buildSearchIndex(
   return [...authorHits, ...repoHits, ...pubHits, ...deptHits];
 }
 
-/** An empty query returns nothing, not everything. */
 export function searchHits(index: SearchHit[], query: string): SearchHit[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];

@@ -10,6 +10,8 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import os
+from contextlib import suppress
 
 from pymongo.database import Database
 
@@ -19,14 +21,20 @@ from pauk.graph import prune
 from pauk.graph.audit import actor_context, audited_client
 from pauk.graph.mutations import (
     NODE_FIELDS,
+    NODE_SCALAR_FIELDS,
     RELATIONSHIPS,
     MutationError,
+    NotFound,
     create_node,
     create_relationship,
     delete_node,
     delete_relationship,
     merge_nodes,
     read_node,
+    read_relationship,
+    restore_node,
+    snapshot_fields,
+    snapshot_relationships,
     update_node,
 )
 from pauk.graph.overrides import (
@@ -37,6 +45,8 @@ from pauk.graph.overrides import (
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
+    override_generation,
+    persist_decision,
     record_override,
     record_relationship_override,
 )
@@ -60,13 +70,18 @@ def _parse_value(raw: str):
         return raw
 
 
-def _parse_assignments(pairs: list[str] | None) -> dict:
+def _parse_assignments(pairs: list[str] | None, *, label: str | None = None) -> dict:
     fields = {}
     for pair in pairs or []:
         name, separator, value = pair.partition("=")
         if not separator:
             raise SystemExit(f"--set expects field=value, got {pair!r}")
-        fields[name.strip()] = _parse_value(value)
+        name = name.strip()
+        parsed = _parse_value(value)
+        scalar = NODE_SCALAR_FIELDS.get(label, {}).get(name) if label else None
+        if scalar and scalar[0] is str and parsed is not None and not isinstance(parsed, str):
+            parsed = value
+        fields[name] = parsed
     return fields
 
 
@@ -75,7 +90,7 @@ def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("admin", help="edit the graph by hand")
     parser.add_argument("--actor", default=None,
                         help="who is making the change; recorded in the audit log "
-                             "(default: the OS user)")
+                             "(default: the OS user or numeric UID)")
     commands = parser.add_subparsers(dest="admin_command", required=True)
 
     node = commands.add_parser("node", help="nodes").add_subparsers(
@@ -178,6 +193,10 @@ def add_parser(subparsers) -> None:
         "--apply", action="store_true",
         help="delete them; without it the counts are printed and nothing changes")
 
+    serve = commands.add_parser("serve", help="run the panel's web server")
+    serve.add_argument("--host", default="0.0.0.0", help="address to listen on (default: 0.0.0.0)")
+    serve.add_argument("--port", type=int, default=8505, help="port to listen on (default: 8505)")
+
     worker = commands.add_parser(
         "worker", help="perform the scheduled runs, one at a time")
     worker.add_argument("--once", action="store_true",
@@ -211,6 +230,14 @@ def _print_schema() -> None:
               f"{RELATIONSHIPS[(source, rel_type, target)]}")
 
 
+def _default_actor() -> str:
+    """Identify the OS user, including container UIDs without a passwd entry."""
+    try:
+        return f"user:{getpass.getuser()}"
+    except (KeyError, OSError):
+        return f"user:uid-{os.getuid()}"
+
+
 def run(args, config: Settings, db: Database | None) -> None:
     """Execute one `pauk admin` command.
 
@@ -234,12 +261,16 @@ def run(args, config: Settings, db: Database | None) -> None:
         _run_trim(args, db)
         return
 
+    if args.admin_command == "serve":
+        _run_serve(args)
+        return
+
     # The worker opens its own connections per job: one held for hours dies.
     if args.admin_command == "worker":
         _run_worker(args, config, db)
         return
 
-    actor = args.actor or f"user:{getpass.getuser()}"
+    actor = args.actor or _default_actor()
     client = audited_client(config, db)
     try:
         with actor_context(actor, source="admin-cli"):
@@ -251,6 +282,17 @@ def run(args, config: Settings, db: Database | None) -> None:
         raise SystemExit(str(error)) from None
     finally:
         client.close()
+
+
+def _run_serve(args) -> None:
+    """Serve the panel with the same log lines as the rest of PAUK.
+
+    uvicorn is told to leave logging alone, so its access and error loggers
+    reach the handlers `configure_logging` installed.
+    """
+    import uvicorn
+
+    uvicorn.run("pauk.admin.app:build", factory=True, host=args.host, port=args.port, log_config=None)
 
 
 def _run_worker(args, config: Settings, db: Database) -> None:
@@ -369,12 +411,14 @@ def _run_node(args, client, db, actor: str) -> None:
         print(json.dumps(read_node(client, args.label, args.id),
                          ensure_ascii=False, indent=2, default=str))
     elif args.node_command == "create":
-        fields = _parse_assignments(args.assignments)
+        fields = _parse_assignments(args.assignments, label=args.label)
         node = create_node(client, args.label, args.id, fields)
         # Claimed, not reapplied: a prune would take it for a leftover.
         if db is not None and not args.once:
-            record_override(db, args.label, args.id, CREATE, fields, actor=actor,
-                            note=args.note or "")
+            persist_decision(
+                undo=lambda: delete_node(client, args.label, args.id),
+                write=lambda: record_override(db, args.label, args.id, CREATE, fields, actor=actor,
+                                              note=args.note or ""))
         logger.info("created %s %s%s", args.label, args.id,
                     "" if db is not None and not args.once else " (not recorded as a decision)")
         print(json.dumps(node, ensure_ascii=False, indent=2, default=str))
@@ -392,15 +436,20 @@ def _set_fields(args, client, db, actor: str) -> dict:
     so the conflict screen can show what the source now claims. The graph is
     written first because it is the step that can be refused.
     """
-    fields = _parse_assignments(args.assignments)
+    fields = _parse_assignments(args.assignments, label=args.label)
     before = read_node(client, args.label, args.id)
+    generation = (override_generation(db, args.label, args.id)
+                  if db is not None and not args.once else None)
     # Graph first: it is the step that can be refused.
     node = update_node(client, args.label, args.id, fields,
                        expected_updated_at=args.expect_updated_at)
     if db is not None and not args.once:
-        record_override(db, args.label, args.id, "set", fields, actor=actor,
-                        note=args.note or "",
-                        auto_value={name: before.get(name) for name in fields})
+        persist_decision(
+            undo=lambda: update_node(client, args.label, args.id, {name: before.get(name) for name in fields},
+                                     expected_updated_at=node["updated_at"], from_snapshot=True),
+            write=lambda: record_override(db, args.label, args.id, "set", fields, actor=actor,
+                                          note=args.note or "", auto_value={name: before.get(name) for name in fields},
+                                          graph_updated_at=node["updated_at"], expected_generation=generation))
     logger.info("updated %s %s%s", args.label, args.id,
                 "" if db is not None and not args.once else " (not recorded as an override)")
     return node
@@ -410,11 +459,19 @@ def _delete(args, client, db, actor: str) -> None:
     """Remove a node, and tombstone it so publishing does not bring it back."""
     # Snapshot first: afterwards there is nothing left to read.
     snapshot = read_node(client, args.label, args.id)
+    kept = snapshot_fields(args.label, snapshot)
+    relationships = (snapshot_relationships(client, args.label, args.id, snapshot)
+                     if args.cascade and db is not None and not args.once else [])
     removed = delete_node(client, args.label, args.id, cascade=args.cascade)
     if db is not None and not args.once:
-        record_override(db, args.label, args.id, "delete", actor=actor, note=args.note or "",
-                        snapshot={name: value for name, value in snapshot.items()
-                                  if name in NODE_FIELDS[args.label] and value is not None})
+        def undo():
+            restore_node(client, args.label, args.id, kept)
+            for relationship in relationships:
+                create_relationship(client, **relationship)
+
+        persist_decision(undo=undo,
+                         write=lambda: record_override(db, args.label, args.id, "delete", actor=actor,
+                                                       note=args.note or "", snapshot=kept))
     logger.info("deleted %d node(s)", removed)
 
 
@@ -454,14 +511,36 @@ def _run_overrides(args, client, db) -> None:
 
 
 def _run_relationship(args, client, db, actor: str) -> None:
+    fields = _parse_assignments(args.assignments) if args.rel_command == "add" else {}
+    before = None
+    if db is not None and not args.once:
+        with suppress(NotFound):
+            before = read_relationship(client, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id)
+
+    def undo():
+        if before is not None and args.rel_command == "add":
+            properties = {name: before.get(name) for name in before.keys() | fields.keys()
+                          if name not in ("created_at", "updated_at")}
+            match_prop = RELATIONSHIPS[(args.src_label, args.rel_type, args.tgt_label)]
+            # Reusing upsert would preserve merged flags and leave newly added properties.
+            restored = client.set_relationship_properties_batch(
+                args.src_label, args.tgt_label, args.rel_type, [(args.src_id, args.tgt_id, properties)], match_prop)
+            if not restored:
+                raise NotFound("the relationship disappeared before rollback")
+        elif before is not None:
+            create_relationship(client, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id, before)
+        else:
+            delete_relationship(client, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id)
+
     if args.rel_command == "add":
         # Claimed, not reapplied: a prune would take it for a leftover.
         create_relationship(client, args.src_label, args.rel_type, args.tgt_label,
-                            args.src_id, args.tgt_id, _parse_assignments(args.assignments))
+                            args.src_id, args.tgt_id, fields)
         if db is not None and not args.once:
-            record_relationship_override(db, args.src_label, args.rel_type, args.tgt_label,
-                                         args.src_id, args.tgt_id, op=LINK, actor=actor,
-                                         note=args.note or "")
+            persist_decision(undo=undo,
+                             write=lambda: record_relationship_override(
+                                 db, args.src_label, args.rel_type, args.tgt_label,
+                                 args.src_id, args.tgt_id, op=LINK, actor=actor, note=args.note or ""))
         logger.info("linked (%s %s)-[:%s]->(%s %s)%s", args.src_label, args.src_id,
                     args.rel_type, args.tgt_label, args.tgt_id,
                     "" if db is not None and not args.once else " (not recorded as a decision)")
@@ -471,8 +550,10 @@ def _run_relationship(args, client, db, actor: str) -> None:
     removed = delete_relationship(client, args.src_label, args.rel_type, args.tgt_label,
                                   args.src_id, args.tgt_id)
     if db is not None and not args.once:
-        record_relationship_override(db, args.src_label, args.rel_type, args.tgt_label,
-                                     args.src_id, args.tgt_id, actor=actor, note=args.note or "")
+        persist_decision(undo=undo,
+                         write=lambda: record_relationship_override(
+                             db, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id,
+                             actor=actor, note=args.note or "", snapshot=before))
     logger.info("removed %d relationship(s)%s", removed,
                 "" if db is not None and not args.once else " (not recorded as an override)")
 

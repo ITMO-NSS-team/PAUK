@@ -1,10 +1,18 @@
 import unittest
+from unittest import mock
 
 import mongomock
 
-from pauk.models import Publication
+from pauk.models import GitHubMatchResult, Person, Publication
+from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.storage import PreparedStore
-from pauk.storage.prepared import REVISIONS, trim_revisions
+from pauk.storage.prepared import (
+    REVISIONS,
+    PreparedRowMissing,
+    PreparedWriteConflict,
+    PreparedWriteRejected,
+    trim_revisions,
+)
 
 
 class PreparedStoreTest(unittest.TestCase):
@@ -38,6 +46,74 @@ class PreparedStoreTest(unittest.TestCase):
     def test_get_models_skips_unknown_ids_without_erroring(self):
         store = PreparedStore(self.db, "sample")
         self.assertEqual(list(store.get_models("publications", ["ghost"], Publication)), [])
+
+    def test_conditional_edit_retries_without_erasing_a_new_independent_source(self):
+        author = Person(id="A1", is_itmo=True)
+        apply_matches(author, [GitHubMatchResult(login="coder42", email="account@lab.test")])
+        PreparedStore(self.db, "original").write_models("persons", [author])
+        collection = self.db.persons
+        update = collection.update_one
+        collided = False
+
+        def concurrent_source(query, change, **kwargs):
+            nonlocal collided
+            if "_version" in query and not collided:
+                collided = True
+                update({"_id": author.id}, {"$set": {"email": "independent@lab.test", "orcid": "ORCID-new"},
+                                           "$inc": {"_version": 1}})
+            return update(query, change, **kwargs)
+
+        with mock.patch.object(collection, "update_one", side_effect=concurrent_source):
+            result = PreparedStore(self.db, "handoff").modify_model(
+                "persons", author.id, Person, lambda person: withdraw_matches(person, {"coder42"}))
+
+        self.assertIsNone(result.github)
+        self.assertEqual(result.email, "independent@lab.test")
+        self.assertEqual(result.orcid, "ORCID-new")
+        saved = collection.find_one({"_id": author.id})
+        self.assertEqual(set(saved["groups"]), {"original", "handoff"})
+        self.assertEqual(saved["_version"], 3)
+        (revision,) = self.db[REVISIONS].find({})
+        self.assertEqual(revision["snapshot"]["email"], "independent@lab.test")
+
+    def test_conditional_edit_does_not_recreate_a_deleted_person(self):
+        store = PreparedStore(self.db, "sample")
+        with self.assertRaises(PreparedWriteConflict):
+            store.modify_model("persons", "missing", Person, lambda person: None)
+        self.assertEqual(self.db.persons.count_documents({}), 0)
+
+    def test_a_noop_conditional_edit_claims_the_group_without_an_extra_revision(self):
+        author = Person(id="A1", is_itmo=True)
+        PreparedStore(self.db, "original").write_models("persons", [author])
+
+        result = PreparedStore(self.db, "context").modify_model("persons", author.id, Person, lambda person: None)
+
+        self.assertEqual(result, author)
+        saved = self.db.persons.find_one({"_id": author.id})
+        self.assertEqual(set(saved["groups"]), {"original", "context"})
+        self.assertEqual(saved["_version"], 1)
+        self.assertEqual(self.db[REVISIONS].count_documents({}), 0)
+
+    def test_a_conditional_edit_cannot_overwrite_another_identity(self):
+        store = PreparedStore(self.db, "sample")
+        store.write_models("persons", [Person(id=pid, is_itmo=True) for pid in ("A1", "A2")])
+        before = list(self.db.persons.find({}).sort("_id"))
+
+        with self.assertRaisesRegex(ValueError, "identity"):
+            store.modify_model("persons", "A1", Person, lambda person: setattr(person, "id", "A2"))
+
+        self.assertEqual(list(self.db.persons.find({}).sort("_id")), before)
+
+    def test_merged_id_lookup_returns_the_survivor_without_adding_it_to_the_group(self):
+        owner = Person(id="A2", is_itmo=True, merged_ids=["A1"])
+        PreparedStore(self.db, "other").write_models("persons", [owner])
+        store = PreparedStore(self.db, "sample")
+        before = self.db.persons.find_one({"id": "A2"})
+
+        self.assertEqual(list(store.get_models("persons", ["A1"], Person)), [])
+        self.assertEqual(list(store.get_models("persons", ["A1", "A2"], Person, include_merged=True)), [owner])
+        self.assertEqual(list(store.read_models("persons", Person)), [])
+        self.assertEqual(self.db.persons.find_one({"id": "A2"}), before)
 
     def test_second_group_writing_a_row_adds_provenance_without_hiding_it_from_the_first(self):
         PreparedStore(self.db, "group-a").write_models(
@@ -129,6 +205,69 @@ class PreparedStoreTest(unittest.TestCase):
         store.write_models("publications", [Publication(id="W1", title="Paper")])
         [row] = list(store.read_rows("publications"))
         self.assertNotIn("_version", row)
+
+    def test_conditional_insert_merges_with_a_concurrent_insert(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        insert = self.db.publications.insert_one
+
+        def insert_second_first(row):
+            second.upsert_models("publications", [Publication(id="W1", title="Published")])
+            return insert(row)
+
+        with mock.patch.object(self.db.publications, "insert_one", side_effect=insert_second_first):
+            pub = first.modify_model("publications", "W1", Publication,
+                                     lambda row: setattr(row, "year", 2026), create=Publication(id="W1", title="Seed"))
+        self.assertEqual(pub.title, "Published")
+        self.assertEqual(pub.year, 2026)
+        self.assertCountEqual(self.db.publications.find_one({"_id": "W1"})["groups"], ["first", "second"])
+
+    def test_conditional_group_edit_detects_membership_removed_after_read(self):
+        first = PreparedStore(self.db, "first")
+        pub = Publication(id="W1", title="Published")
+        first.upsert_models("publications", [pub])
+        PreparedStore(self.db, "second").upsert_models("publications", [pub])
+
+        def detach_then_edit(row):
+            first.write_models("publications", [])
+            row.title = "Not in scope"
+
+        with self.assertRaises(PreparedRowMissing):
+            first.modify_model("publications", "W1", Publication, detach_then_edit, in_group=True)
+        current = self.db.publications.find_one({"_id": "W1"})
+        self.assertEqual(current["title"], "Published")
+        self.assertEqual(current["groups"], ["second"])
+
+    def test_rejected_edit_restores_existing_values_and_preserves_group_claims(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        third = PreparedStore(self.db, "third")
+        pub = Publication(id="W1", title="Published")
+        second.upsert_models("publications", [pub])
+
+        def verify(written):
+            third.upsert_models("publications", [written])
+            return False
+
+        with self.assertRaises(PreparedWriteRejected):
+            first.modify_model("publications", "W1", Publication, lambda row: setattr(row, "year", 2026), confirm=verify)
+        current = self.db.publications.find_one({"_id": "W1"})
+        self.assertNotIn("year", current)
+        self.assertCountEqual(current["groups"], ["second", "third"])
+
+    def test_rejected_edit_cannot_revert_a_more_recent_edit(self):
+        first = PreparedStore(self.db, "first")
+        second = PreparedStore(self.db, "second")
+        first.upsert_models("publications", [Publication(id="W1", title="Published")])
+
+        def verify(_written):
+            second.modify_model("publications", "W1", Publication, lambda row: setattr(row, "title", "New"))
+            return False
+
+        with self.assertRaisesRegex(PreparedWriteConflict, "before the edit could be reverted"):
+            first.modify_model("publications", "W1", Publication, lambda row: setattr(row, "title", "Old"), confirm=verify)
+        [current] = first.read_models("publications", Publication)
+        self.assertEqual(current.title, "New")
 
 
 class TrimRevisionsTest(unittest.TestCase):

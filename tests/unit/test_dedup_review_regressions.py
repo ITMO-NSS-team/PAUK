@@ -39,11 +39,11 @@ class DedupReviewRegressionTest(unittest.TestCase):
                 self.assertEqual(list(candidate_person_pairs(people, None)), [])
 
     def test_connected_ambiguous_bridges_remain_separate(self):
-        for field in ("orcid", "email"):
+        for field in ("orcid", "github", "google_scholar"):
             with self.subTest(field=field):
                 people = {identifier: Person(id=identifier, is_itmo=True) for identifier in ("A", "B", "M", "N")}
-                setattr(people["A"], field, "one")
-                setattr(people["B"], field, "two")
+                setattr(people["A"], field, "0000-0002-1825-0097" if field == "orcid" else "one")
+                setattr(people["B"], field, "0000-0001-5109-3700" if field == "orcid" else "two")
                 edges = [("A", "M"), ("M", "B"), ("A", "N"), ("N", "B"), ("M", "N")]
                 rules = {frozenset(edge): "qwen_second_merge" for edge in edges}
                 orcids = {identifier: person.orcid for identifier, person in people.items()}
@@ -72,7 +72,7 @@ class DedupReviewRegressionTest(unittest.TestCase):
         }
         client = Mock()
         client.fetch_persons_for_dedup.return_value = [{"id": "A", "name_raw": "Ivanov Petr Sergeevich", **fields}]
-        client.fetch_publication_fields.return_value = {}
+        client.fetch_person_publications_for_dedup.return_value = []
         with patch("pauk.graph.dedup.plan_person_merges_resolved", return_value=([], [])) as planner:
             dedup_graph_persons(client, {}, models=Mock())
         person = planner.call_args.args[0][0]

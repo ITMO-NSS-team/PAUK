@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, replace
+from typing import Any
 
 from pauk.graph.person_resolution import (
     DEFAULT_POLICY,
@@ -14,6 +16,8 @@ from pauk.graph.person_resolution import (
     ResolverPolicy,
     SecondStageContext,
     _identifier_relation,
+    _normalize_orcid,
+    _orcid_relation,
     _surname,
     _tokens,
     apply_first_verdict,
@@ -27,6 +31,8 @@ from pauk.graph.person_resolution_single import SingleVerdict, apply_verdict
 from pauk.models import Person
 from pauk.pipeline.person_name_blocking import NAME_RESCUE_TEAM_LIMIT
 from pauk.pipeline.person_name_facts import name_comparison_facts
+from pauk.pipeline.publication_identity import publication_identity_map
+from pauk.pipeline.work_authorships import WorkAuthorships
 
 SAME = "same"
 DIFFERENT = "different"
@@ -38,6 +44,10 @@ def plan_person_merges_resolved(
     *,
     in_scope: set[str] | None = None,
     fields_of: dict[str, set[str]] | None = None,
+    publication_details: Mapping[str, Mapping[str, Any]] | None = None,
+    confirmed_versions: Iterable[Iterable[str]] = (),
+    publication_context_source: str = "prepared",
+    person_affiliations: Mapping[str, list[Mapping[str, Any]] | None] | None = None,
     staff_ids: dict[str, str] | None = None,
     decisions: dict[frozenset[str], str] | None = None,
     models=None,
@@ -48,6 +58,7 @@ def plan_person_merges_resolved(
     # Imported lazily to avoid a module cycle: DedupStage calls this adapter,
     # and these helpers are the shared candidate generation and component safety checks.
     from pauk.pipeline.stages.dedup import (
+        _disjoint_contact_emails,
         _finalize_person_merge_groups,
         _initials_conflict,
         _is_pooled_record,
@@ -56,30 +67,67 @@ def plan_person_merges_resolved(
     )
 
     by_id = {person.id: person for person in people}
+    trusted_orcid = {
+        person.id: _normalize_orcid(trusted_orcid.get(person.id, person.orcid)) or None
+        for person in people
+    }
     fields_of = fields_of or {}
     staff_ids = staff_ids or {}
     decisions = decisions or {}
-    publication_ids = {person.id: {authorship.publication_id for authorship in person.authored} for person in people}
+    work_identity = publication_identity_map(
+        (entry.publication_id for person in people for entry in person.authored), publication_details,
+        confirmed_versions=confirmed_versions,
+    )
+    authorships = WorkAuthorships(people, work_identity, publication_details)
+    publication_ids = authorships.families
+    source_work_ids: dict[str, list[str]] = defaultdict(list)
+    for source_id, identity in sorted(work_identity.items()):
+        if not (publication_details or {}).get(source_id, {}).get("source_record_container"):
+            source_work_ids[identity].append(source_id)
+    identity_details: dict[str, dict[str, Any]] = {}
+    identity_fields: dict[str, set[str]] = defaultdict(set)
+    source_years: dict[str, int | None] = {}
+    source_owners: dict[str, set[str]] = {}
+    historical_records: set[str] = set()
+    conflicted_identities: set[str] = set()
+    identity_years: dict[str, set[int]] = defaultdict(set)
+    # Prefer the stored publication's display metadata over its source snapshots.
+    for source_id, identity in sorted(
+        work_identity.items(), key=lambda item: (item[0] not in authorships.record_authors, item[0]),
+    ):
+        identity_fields[identity].update(fields_of.get(source_id, ()))
+        target = identity_details.setdefault(identity, {})
+        source_details = (publication_details or {}).get(source_id, {})
+        if source_details.get("source_record_conflict") is True:
+            conflicted_identities.add(identity)
+        owners = source_details.get("source_person_ids")
+        if "source_person_ids" in source_details:
+            historical_records.add(source_id)
+            source_owners[source_id] = {
+                owner for owner in owners if isinstance(owner, str) and owner
+            } if isinstance(owners, (list, tuple)) else set()
+        aliases = source_details.get("merged_ids")
+        if isinstance(aliases, (list, tuple)) and aliases:
+            historical_records.add(source_id)
+        year = source_details.get("year")
+        source_years[source_id] = year if type(year) is int and year > 0 else None
+        if source_years[source_id] is not None:
+            identity_years[identity].add(source_years[source_id])
+        for key, value in source_details.items():
+            if value is not None and key not in target:
+                target[key] = value
+    fields_of = identity_fields
     publication_authors: dict[str, set[str]] = defaultdict(set)
-    for person in people:
-        for publication_id in publication_ids[person.id]:
-            publication_authors[publication_id].add(person.id)
-
-    def all_coauthors(
-        person_id: str, excluded_works: set[str] | None = None, *, small_team_only: bool = False
-    ) -> set[str]:
-        found: set[str] = set()
-        for publication_id in publication_ids[person_id] - (excluded_works or set()):
-            authors = publication_authors.get(publication_id, set())
-            if not small_team_only or len(authors) <= NAME_RESCUE_TEAM_LIMIT:
-                found |= authors
-        found.discard(person_id)
-        return found
+    for person_id, families in publication_ids.items():
+        for family in families:
+            publication_authors[family].add(person_id)
+    all_coauthors = authorships.coauthors
 
     def corroborating_coauthors(first_id: str, second_id: str, *, small_team_only: bool = False) -> set[str]:
         together = publication_ids[first_id] & publication_ids[second_id]
-        shared = all_coauthors(first_id, together, small_team_only=small_team_only) & all_coauthors(
-            second_id, together, small_team_only=small_team_only
+        team_limit = NAME_RESCUE_TEAM_LIMIT if small_team_only else None
+        shared = all_coauthors(first_id, together, team_limit=team_limit) & all_coauthors(
+            second_id, together, team_limit=team_limit
         )
         return shared - {first_id, second_id}
 
@@ -95,6 +143,7 @@ def plan_person_merges_resolved(
     pair_data: dict[int, tuple[Person, Person, PairEvidence, set[str], set[str]]] = {}
     merge_pairs: list[tuple[str, str]] = []
     pair_rules: dict[frozenset[str], str] = {}
+    pair_details: dict[frozenset[str], dict] = {}
     report: list[dict] = []
     pending_first: list[tuple[int, PairEvidence]] = []
     input_routes: dict[int, str] = {}
@@ -114,7 +163,7 @@ def plan_person_merges_resolved(
             }
         )
 
-    def plan_merge(first: Person, second: Person, route: str) -> None:
+    def plan_merge(first: Person, second: Person, route: str, **details) -> None:
         pair = tuple(sorted((first.id, second.id)))
         if decisions.get(frozenset(pair)) == DIFFERENT:
             report.append(
@@ -130,6 +179,9 @@ def plan_person_merges_resolved(
             return
         merge_pairs.append(pair)
         pair_rules[frozenset(pair)] = route
+        pair_details[frozenset(pair)] = {
+            "person_a": first.id, "person_b": second.id, "route": route, **details
+        }
 
     def hold(
         first: Person,
@@ -176,8 +228,24 @@ def plan_person_merges_resolved(
                 row["model_verdicts"] = {"single": asdict(single_verdict) if single_verdict is not None else None}
         report.append(row)
 
+    def weak_contact_disagreement(first: Person, second: Person, evidence: PairEvidence) -> bool:
+        same_orcid = bool(evidence.orcid_a) and evidence.orcid_a == evidence.orcid_b
+        same_staff = bool(evidence.staff_id_a) and evidence.staff_id_a == evidence.staff_id_b
+        return (
+            _disjoint_contact_emails(first, second)
+            and not (same_orcid or same_staff)
+            and evidence.small_team_shared_coauthors == 0
+        )
+
+    def name_the_model() -> None:
+        model = getattr(models, "model", None)
+        if isinstance(model, str):
+            for row in report:
+                if row.get("route", "").startswith("qwen") or "input_route" in row:
+                    row["model"] = model
+
     single_mode = models is not None and callable(getattr(type(models), "single_many", None))
-    candidates = list(_paired_persons(people, in_scope, staff_ids))
+    candidates = list(_paired_persons(people, in_scope, staff_ids, trusted_orcid))
     seen = {frozenset((first.id, second.id)) for first, second in candidates}
     for members, verdict in decisions.items():
         if verdict != SAME or len(members) != 2:
@@ -234,7 +302,14 @@ def plan_person_merges_resolved(
         pair_data[pair_id] = (first, second, evidence, shared_coauthors, shared_fields)
         resolution = resolve_pair(evidence, policy, logreg_model)
         if resolution.decision is Decision.MERGE:
-            plan_merge(first, second, resolution.route)
+            if weak_contact_disagreement(first, second, evidence):
+                hold(first, second, evidence, shared_fields, "weak_contact_review",
+                     "distinct contact emails without independent corroboration")
+            else:
+                plan_merge(
+                    first, second, resolution.route, reason=resolution.reason,
+                    logreg_probability=round(resolution.probability, 6),
+                )
         elif resolution.decision is Decision.SEPARATE:
             separate(first, second, resolution)
         elif resolution.decision is Decision.FIRST_MODEL:
@@ -262,6 +337,170 @@ def plan_person_merges_resolved(
     first_verdicts: dict[int, ModelVerdict] = {}
 
     context_cache: dict[str, ResearcherContext] = {}
+    authorship_cache: dict[str, dict[str, list[Any]]] = {}
+    year_source_cache: dict[tuple[str, str], list[tuple[str, int | None]]] = {}
+
+    def year_sources(person: Person, source_id: str) -> list[tuple[str, int | None]]:
+        """Recover per-author years after a fold without borrowing the survivor's year."""
+        key = (person.id, source_id)
+        if key not in year_source_cache:
+            if source_id in historical_records:
+                owner_ids = {person.id, *person.merged_ids}
+                details = (publication_details or {}).get(source_id, {})
+                records = details.get("source_record_ids")
+                if records is None:
+                    aliases = details.get("merged_ids")
+                    records = [source_id, *(aliases if isinstance(aliases, (list, tuple)) else ())]
+                record_ids = sorted({
+                    record_id for record_id in records
+                    if source_owners.get(record_id, set()) & owner_ids
+                })
+            else:
+                record_ids = [source_id]
+            year_source_cache[key] = [(record_id, source_years[record_id]) for record_id in record_ids]
+        return year_source_cache[key]
+
+    def authored_on(person: Person, work_id: str) -> list[Any]:
+        if person.id not in authorship_cache:
+            by_work: dict[str, list[Any]] = defaultdict(list)
+            for authorship in person.authored:
+                by_work[work_identity[authorship.publication_id]].append(authorship)
+            authorship_cache[person.id] = by_work
+        return authorship_cache[person.id].get(work_id, [])
+
+    def source_context(first: Person, second: Person, shared_coauthors: set[str]) -> dict[str, Any] | None:
+        if publication_details is None:
+            return None
+        shared_works = publication_ids[first.id] & publication_ids[second.id]
+        selected = set(sorted(shared_works)[:3])
+        for person in (first, second):
+            selected.update(sorted(publication_ids[person.id] - shared_works)[:2])
+        collaborator_options = []
+        small_team = corroborating_coauthors(first.id, second.id, small_team_only=True)
+        for coauthor_id in sorted(
+            shared_coauthors, key=lambda identifier: (identifier not in small_team, identifier)
+        )[:3]:
+            path_options = {}
+            for side, person in (("a", first), ("b", second)):
+                path_options[side] = sorted({
+                    family for family, authors in authorships.collaborations(person.id, shared_works)
+                    if coauthor_id in authors
+                })[:2]
+            required = {path_options[side][0] for side in ("a", "b") if path_options[side]}
+            if not all(path_options.values()):
+                continue
+            if len(selected | required) > 10:
+                continue
+            selected.update(required)
+            collaborator_options.append((coauthor_id, path_options))
+        for _, path_options in collaborator_options:
+            for side in ("a", "b"):
+                if len(path_options[side]) > 1 and len(selected) < 10:
+                    selected.add(path_options[side][1])
+        collaborators = [
+            {
+                "id": coauthor_id,
+                "name": (by_id[coauthor_id].name_raw or "")[:120] if coauthor_id in by_id else None,
+                "a_work_ids": [work_id for work_id in path_options["a"] if work_id in selected],
+                "b_work_ids": [work_id for work_id in path_options["b"] if work_id in selected],
+            }
+            for coauthor_id, path_options in collaborator_options
+        ]
+
+        def clipped(value: Any, limit: int) -> str | None:
+            return value[:limit] if isinstance(value, str) else None
+
+        persons = {}
+        for side, person in (("a", first), ("b", second)):
+            years = sorted({
+                year
+                for row in person.authored
+                for _, year in year_sources(person, row.publication_id)
+                if year is not None
+            })
+            affiliations = (
+                person_affiliations.get(person.id)
+                if person_affiliations is not None
+                else [item.model_dump() for item in person.affiliations]
+            )
+            shown_affiliations = None if affiliations is None else [
+                {
+                    "name": clipped(item.get("name"), 160),
+                    "ror": clipped(item.get("ror"), 120),
+                    "years": [year for year in item.get("years") or () if type(year) is int][:4],
+                    "source": clipped(item.get("source"), 80),
+                }
+                for item in affiliations[:8] if isinstance(item, Mapping)
+            ]
+            persons[side] = {
+                "observed_work_year_range": [years[0], years[-1]] if years else [],
+                "observed_affiliations": shown_affiliations,
+                "affiliations_total": len(affiliations) if affiliations is not None else None,
+                "orcid_owner_verified": None,
+                "original_authorship_raw_name": None,
+                "original_authorship_raw_orcid": None,
+            }
+
+        documents = []
+        for work_id in sorted(selected):
+            details = identity_details.get(work_id, {})
+            years = identity_years[work_id]
+            shown_sources = source_work_ids[work_id][:10]
+            document = {
+                "id": work_id,
+                "source_record_ids": shown_sources,
+                "source_records_available": len(source_work_ids[work_id]),
+                "source_record_years": [
+                    {"publication_id": source_id, "year": source_years[source_id]}
+                    for source_id in shown_sources
+                ],
+                "doi": clipped(details.get("doi"), 120),
+                "title": clipped(details.get("title"), 180),
+                "year": next(iter(years)) if len(years) == 1 and work_id not in conflicted_identities else None,
+                "year_conflict": len(years) > 1,
+                "source_record_conflict": work_id in conflicted_identities,
+                "observed_team_size": len(publication_authors.get(work_id, ())),
+                "source_team_complete": None,
+            }
+            for side, person in (("a", first), ("b", second)):
+                records = sorted(
+                    authored_on(person, work_id),
+                    key=lambda row: (row.position is None, row.position or 0, row.affiliation or ""),
+                )
+                stored_authorships = []
+                for row in records[:3]:
+                    original_records = year_sources(person, row.publication_id)
+                    original_years = {year for _, year in original_records if year is not None}
+                    stored_authorships.append({
+                        "publication_id": row.publication_id,
+                        "publication_year": next(iter(original_years)) if len(original_years) == 1 else None,
+                        "source_records": [
+                            {"publication_id": record_id, "year": year}
+                            for record_id, year in original_records[:10]
+                        ],
+                        "source_records_available": len(original_records),
+                        "position": row.position,
+                        "affiliation": clipped(row.affiliation, 160),
+                        "affiliation_source": clipped(row.affiliation_source, 80),
+                        "is_corresponding": True if row.is_corresponding else None,
+                    })
+                document[f"{side}_stored_authorships"] = stored_authorships
+                document[f"{side}_authorships_available"] = len(records)
+            documents.append(document)
+        return {
+            "basis": f"{publication_context_source} records; observed authorships and known publication families",
+            "original_source_team_completeness_verified": False,
+            "publication_version_families_verified": False,
+            "work_identity_basis": "validated source records, normalized DOI, merged IDs or confirmed publication versions",
+            "nonshared_work_collaborator_paths": collaborators,
+            "collaborators_available": len(shared_coauthors),
+            "collaborators_shown": len(collaborators),
+            "document_selection": "Up to 3 shared works, 2 separate works per side, and 2 per side for 3 shared collaborators; 10 works total",
+            "documents": documents,
+            "documents_shown": len(documents),
+            "documents_available": len(publication_ids[first.id] | publication_ids[second.id]),
+            "persons": persons,
+        }
 
     def researcher_context(person: Person) -> ResearcherContext:
         if person.id in context_cache:
@@ -269,13 +508,8 @@ def plan_person_merges_resolved(
         field_counts = Counter(
             field for publication_id in publication_ids[person.id] for field in fields_of.get(publication_id, ())
         )
-        coauthor_counts = Counter()
-        small_team_counts = Counter()
-        for publication_id in publication_ids[person.id]:
-            for coauthor in publication_authors.get(publication_id, ()) - {person.id}:
-                coauthor_counts[coauthor] += 1
-                if len(publication_authors[publication_id]) <= NAME_RESCUE_TEAM_LIMIT:
-                    small_team_counts[coauthor] += 1
+        coauthor_counts = authorships.collaborator_counts(person.id)
+        small_team_counts = authorships.collaborator_counts(person.id, team_limit=NAME_RESCUE_TEAM_LIMIT)
         context = ResearcherContext(
             person_id=person.id,
             name=person.name_raw or "",
@@ -291,10 +525,10 @@ def plan_person_merges_resolved(
                     "id": coauthor_id,
                     "name": by_id[coauthor_id].name_raw if coauthor_id in by_id else "",
                     "shared_works": count,
-                    "small_team_shared_works": small_team_counts[coauthor_id],
+                    "small_team_shared_works": small_team_counts.get(coauthor_id, 0),
                 }
                 for coauthor_id, count in sorted(
-                    coauthor_counts.items(), key=lambda item: (-small_team_counts[item[0]], -item[1], item[0])
+                    coauthor_counts.items(), key=lambda item: (-small_team_counts.get(item[0], 0), -item[1], item[0])
                 )[:12]
             ),
         )
@@ -325,7 +559,7 @@ def plan_person_merges_resolved(
                 pair_id=pair_id,
                 researcher_a=researcher_context(first),
                 researcher_b=researcher_context(second),
-                trusted_orcid_relation=_identifier_relation(evidence.orcid_a, evidence.orcid_b),
+                trusted_orcid_relation=_orcid_relation(evidence.orcid_a, evidence.orcid_b),
                 staff_identity_relation=_identifier_relation(evidence.staff_id_a, evidence.staff_id_b),
                 shared_work_ids=tuple(sorted(publication_ids[first.id] & publication_ids[second.id])[:12]),
                 shared_coauthors=tuple(
@@ -355,6 +589,7 @@ def plan_person_merges_resolved(
                     "shared_neighbors": len(coauthors_a & coauthors_b),
                     "potential_cross_neighbor_pairs": len(coauthors_a - coauthors_b) * len(coauthors_b - coauthors_a),
                 },
+                source_context=source_context(first, second, shared_coauthors),
             )
         )
 
@@ -386,7 +621,25 @@ def plan_person_merges_resolved(
                 verdict,
             )
         if resolution.decision is Decision.MERGE:
-            plan_merge(first, second, resolution.route)
+            if weak_contact_disagreement(first, second, evidence):
+                hold(
+                    first, second, evidence, shared_fields, "weak_contact_review",
+                    "distinct contact emails without independent corroboration", verdict.confidence,
+                    input_route=input_routes[pair_id],
+                    first_verdict=first_verdicts.get(pair_id),
+                    second_verdict=None if single_mode else verdict,
+                    single_verdict=verdict if single_mode else None,
+                )
+            else:
+                plan_merge(
+                    first, second, resolution.route,
+                    reason=resolution.reason, model_confidence=verdict.confidence,
+                    logreg_probability=round(resolution.probability, 6),
+                    input_route=input_routes[pair_id],
+                    model_verdicts={"single": asdict(verdict)} if single_mode else {
+                        "first": asdict(first_verdicts[pair_id]), "second": asdict(verdict)
+                    },
+                )
         elif resolution.decision is Decision.SEPARATE:
             separate(
                 first,
@@ -420,5 +673,25 @@ def plan_person_merges_resolved(
         staff_ids,
         decisions,
     )
+    # Keep the actual pair verdicts, including the edges of a transitive fold.
+    # A decision about A/B must never be attributed to an unasked A/C pair.
+    component_evidence: dict[str, list[dict]] = {}
+    component_of: dict[str, str] = {}
+    for canonical, duplicates in groups:
+        component_evidence[canonical.id] = []
+        for person in (canonical, *duplicates):
+            component_of[person.id] = canonical.id
+    for detail in pair_details.values():
+        canonical_id = component_of.get(detail["person_a"])
+        if canonical_id is not None and component_of.get(detail["person_b"]) == canonical_id:
+            component_evidence[canonical_id].append(detail)
+    for row in group_report:
+        if row.get("status") != "merged":
+            continue
+        direct = pair_details.get(frozenset((row["person_a"], row["person_b"])))
+        if direct:
+            row.update({key: value for key, value in direct.items() if key not in {"person_a", "person_b", "route"}})
+        row["merge_evidence"] = component_evidence[row["merged_into"]]
     report.extend(group_report)
+    name_the_model()
     return groups, report

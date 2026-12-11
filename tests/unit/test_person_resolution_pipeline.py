@@ -13,7 +13,7 @@ from pauk.graph.person_resolution import (
 )
 from pauk.models import Person
 from pauk.pipeline.person_resolution import (
-    OpenRouterResolutionModels,
+    ResolutionModels,
     _Request,
     _Result,
 )
@@ -26,6 +26,7 @@ from pauk.pipeline.stages.dedup import (
     DedupStage,
     _finalize_person_merge_groups,
     _group_conflict,
+    _profiles_conflict,
 )
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
@@ -79,6 +80,31 @@ class PersonResolutionPipelineTest(unittest.TestCase):
         self.assertEqual(report[-1]["rules"], ["qwen_second_merge"])
         self.assertEqual(len(models.first_calls), 1)
         self.assertEqual(len(models.second_calls), 1)
+
+    def test_two_positive_models_cannot_merge_weak_namesakes_with_disjoint_emails(self):
+        people = [person("A1", "Ivan Petrov"), person("A2", "Ivan Petrov")]
+        people[0].email, people[1].email = "one@itmo.ru", "two@itmo.ru"
+        people[0].department_ids = ["D"]
+        people[1].department_ids = ["D"]
+        models = FakeModels(ModelVerdict(True, 0.99, "same name"), ModelVerdict(True, 0.99, "same department"))
+
+        groups, report = plan_person_merges_resolved(people, {}, models=models)
+
+        self.assertEqual(groups, [])
+        self.assertEqual(report[0]["status"], "held")
+        self.assertEqual(report[0]["route"], "weak_contact_review")
+
+    def test_matching_orcid_can_merge_despite_disjoint_emails(self):
+        people = [
+            person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097"),
+            person("A2", "Ivan Petrov", orcid="0000-0002-1825-0097"),
+        ]
+        people[0].email, people[1].email = "one@itmo.ru", "two@itmo.ru"
+
+        groups, report = plan_person_merges_resolved(people, {}, models=FakeModels())
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(report[-1]["status"], "merged")
 
     def test_two_negative_verdicts_separate_without_review(self):
         models = FakeModels(ModelVerdict(False, 0.8), ModelVerdict(False, 0.8))
@@ -207,21 +233,21 @@ class PersonResolutionPipelineTest(unittest.TestCase):
 
     def test_conflicted_component_keeps_exact_orcid_subgroups(self):
         people = [
-            person("A1", "Sergey Makarov", orcid="0000-0001"),
-            person("A2", "S. Makarov", orcid="0000-0001"),
+            person("A1", "Sergey Makarov", orcid="0000-0002-1825-0097"),
+            person("A2", "S. Makarov", orcid="0000-0002-1825-0097"),
             person("B", "Sergey Makarov"),
-            person("C1", "Sergey Makarov", orcid="0000-0002"),
-            person("C2", "S. Makarov", orcid="0000-0002"),
+            person("C1", "Sergey Makarov", orcid="0000-0001-5109-3700"),
+            person("C2", "S. Makarov", orcid="0000-0001-5109-3700"),
         ]
 
         groups, report = plan_person_merges_resolved(
             people,
             {
-                "A1": "0000-0001",
-                "A2": "0000-0001",
+                "A1": "0000-0002-1825-0097",
+                "A2": "0000-0002-1825-0097",
                 "B": None,
-                "C1": "0000-0002",
-                "C2": "0000-0002",
+                "C1": "0000-0001-5109-3700",
+                "C2": "0000-0001-5109-3700",
             },
             decisions={
                 frozenset(("A2", "B")): SAME,
@@ -248,7 +274,7 @@ class ConflictedComponentPartitionTest(unittest.TestCase):
         # back in the bucket it was supposed to leave, and the stage died of
         # a RecursionError instead of folding two obvious duplicates.
         people = [
-            person("A1", "Sergey Makarov", orcid="0000-0001"),
+            person("A1", "Sergey Makarov", orcid="0000-0002-1825-0097"),
             person("A2", "S. Makarov", orcid=""),
         ]
         people[0].email = "makarov@itmo.ru"
@@ -268,12 +294,12 @@ class ConflictedComponentPartitionTest(unittest.TestCase):
 
     def test_identityless_records_follow_the_unique_nearest_identity(self):
         people = [
-            person("A1", "Sergey Makarov", orcid="0000-0001"),
-            person("A2", "S. Makarov", orcid="0000-0001"),
+            person("A1", "Sergey Makarov", orcid="0000-0002-1825-0097"),
+            person("A2", "S. Makarov", orcid="0000-0002-1825-0097"),
             person("X", "Sergey Makarov"),
             person("Y", "Sergey Makarov"),
-            person("C1", "Sergey Makarov", orcid="0000-0002"),
-            person("C2", "S. Makarov", orcid="0000-0002"),
+            person("C1", "Sergey Makarov", orcid="0000-0001-5109-3700"),
+            person("C2", "S. Makarov", orcid="0000-0001-5109-3700"),
         ]
         pairs = [
             ("A1", "A2"),
@@ -300,9 +326,9 @@ class ConflictedComponentPartitionTest(unittest.TestCase):
 
     def test_equal_distance_identityless_record_stays_for_review(self):
         people = [
-            person("A", "Sergey Makarov", orcid="0000-0001"),
+            person("A", "Sergey Makarov", orcid="0000-0002-1825-0097"),
             person("X", "Sergey Makarov"),
-            person("C", "Sergey Makarov", orcid="0000-0002"),
+            person("C", "Sergey Makarov", orcid="0000-0001-5109-3700"),
         ]
         pairs = [("A", "X"), ("X", "C")]
 
@@ -317,13 +343,13 @@ class ConflictedComponentPartitionTest(unittest.TestCase):
         conflict = next(row for row in report if row.get("route") == "component_conflict")
         self.assertEqual(conflict["persons"], ["A", "C", "X"])
 
-    def test_partition_repeats_for_a_second_identity_conflict(self):
-        first = person("A1", "Sergey Makarov", orcid="0000-0001")
-        second = person("A2", "S. Makarov", orcid="0000-0001")
-        other = person("B", "Sergey Makarov", orcid="0000-0001")
-        first.email = "one@example.org"
-        second.email = "one@example.org"
-        other.email = "two@example.org"
+    def test_partition_repeats_for_a_second_profile_conflict(self):
+        first = person("A1", "Sergey Makarov", orcid="0000-0002-1825-0097")
+        second = person("A2", "S. Makarov", orcid="0000-0002-1825-0097")
+        other = person("B", "Sergey Makarov", orcid="0000-0002-1825-0097")
+        first.github = "one"
+        second.github = "one"
+        other.github = "two"
         people = [first, second, other]
         pairs = [("A1", "A2"), ("A2", "B")]
 
@@ -365,30 +391,146 @@ class ConflictedComponentPartitionTest(unittest.TestCase):
         self.assertEqual(report[-1]["route"], "component_conflict")
 
     def test_exact_identifier_does_not_override_another_profile_conflict(self):
-        first = person("A1", "Sergey Makarov", orcid="0000-0001")
-        second = person("A2", "S. Makarov", orcid="0000-0001")
-        other = person("C", "Sergey Makarov", orcid="0000-0002")
-        first.email = "first@example.org"
-        second.email = "second@example.org"
+        first = person("A1", "Sergey Makarov", orcid="0000-0002-1825-0097")
+        second = person("A2", "S. Makarov", orcid="0000-0002-1825-0097")
+        other = person("C", "Sergey Makarov", orcid="0000-0001-5109-3700")
+        first.github = "first"
+        second.github = "second"
         pairs = [("A1", "A2"), ("A2", "C")]
 
         groups, report = _finalize_person_merge_groups(
             pairs,
             {frozenset(pair): "manual" for pair in pairs},
             {value.id: value for value in (first, second, other)},
-            {"A1": "0000-0001", "A2": "0000-0001", "C": "0000-0002"},
+            {"A1": "0000-0002-1825-0097", "A2": "0000-0002-1825-0097", "C": "0000-0001-5109-3700"},
         )
 
         self.assertEqual(groups, [])
         self.assertEqual(report[-1]["persons"], ["A1", "A2", "C"])
 
+    def test_different_primary_emails_are_not_a_pair_or_group_veto(self):
+        first = person("A1", "Sergey Makarov")
+        second = person("A2", "Sergey Makarov")
+        first.email = "old@example.org"
+        first.emails = ["old@example.org", "shared@example.org"]
+        second.email = "new@example.org"
+        second.emails = ["new@example.org", "shared@example.org"]
+        by_id = {value.id: value for value in (first, second)}
+
+        self.assertFalse(_profiles_conflict(first, second))
+        self.assertIsNone(_group_conflict(["A1", "A2"], by_id, {}))
+
+    def test_disjoint_addresses_are_not_a_hard_veto_but_not_a_merge_reason(self):
+        first = person("A1", "Sergey Makarov")
+        second = person("A2", "Sergey Makarov")
+        first.email, first.emails = "old@example.org", ["old@example.org"]
+        second.email, second.emails = "new@example.org", ["new@example.org"]
+        by_id = {value.id: value for value in (first, second)}
+
+        self.assertFalse(_profiles_conflict(first, second))
+        self.assertIsNone(_group_conflict(["A1", "A2"], by_id, {}))
+        groups, _report = _finalize_person_merge_groups(
+            [("A1", "A2")], {frozenset(("A1", "A2")): "qwen_merge"}, by_id, {},
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual({groups[0][0].id, *(value.id for value in groups[0][1])}, {"A1", "A2"})
+
+    def test_email_bridge_preserves_a_verified_orcid_subgroup(self):
+        first = person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        middle = person("A2", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        third = person("A3", "Ivan Petrov")
+        first.email, third.email = "one@itmo.ru", "two@itmo.ru"
+        groups, report = _finalize_person_merge_groups(
+            [("A1", "A2"), ("A2", "A3")],
+            {frozenset(("A1", "A2")): "same_orcid", frozenset(("A2", "A3")): "same_name"},
+            {value.id: value for value in (first, middle, third)},
+            {"A1": first.orcid, "A2": middle.orcid},
+        )
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual({groups[0][0].id, groups[0][1][0].id}, {"A1", "A2"})
+        self.assertTrue(any(row.get("route") == "component_conflict" for row in report))
+
+    def test_hard_identifier_conflict_precedes_email_ambiguity(self):
+        first = person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        middle = person("A2", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        third = person("A3", "Ivan Petrov", orcid="0000-0001-5109-3700")
+        first.email, third.email = "one@itmo.ru", "two@itmo.ru"
+        groups, report = _finalize_person_merge_groups(
+            [("A1", "A2"), ("A2", "A3")],
+            {frozenset(("A1", "A2")): "same_orcid", frozenset(("A2", "A3")): "manual"},
+            {value.id: value for value in (first, middle, third)},
+            {"A1": first.orcid, "A2": middle.orcid, "A3": third.orcid},
+        )
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual({groups[0][0].id, groups[0][1][0].id}, {"A1", "A2"})
+        self.assertTrue(any("ORCID" in row.get("reason", "") for row in report))
+
+    def test_contact_ambiguity_does_not_discard_strong_identifier_fold(self):
+        first = person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        middle = person("A2", "Ivan Petrov", orcid="0000-0002-1825-0097")
+        third = person("A3", "Ivan Petrov")
+        first.email, middle.email, third.email = "one@itmo.ru", "three@itmo.ru", "two@itmo.ru"
+        groups, _report = _finalize_person_merge_groups(
+            [("A1", "A2"), ("A2", "A3")],
+            {frozenset(("A1", "A2")): "same_orcid", frozenset(("A2", "A3")): "name_variant"},
+            {value.id: value for value in (first, middle, third)},
+            {"A1": first.orcid, "A2": middle.orcid},
+        )
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual({groups[0][0].id, groups[0][1][0].id}, {"A1", "A2"})
+
+    def test_transitive_confirmed_identity_overrides_email_ambiguity(self):
+        people = [person(f"A{i}", "Ivan Petrov") for i in range(1, 4)]
+        for index, value in enumerate(people):
+            value.email = f"mail-{index}@itmo.ru"
+        by_id = {value.id: value for value in people}
+        pairs = [("A1", "A2"), ("A2", "A3")]
+
+        manual_groups, _ = _finalize_person_merge_groups(
+            pairs,
+            {frozenset(pair): "manual" for pair in pairs},
+            by_id,
+            {},
+            decisions={frozenset(pair): SAME for pair in pairs},
+        )
+        self.assertEqual(len(manual_groups), 1)
+        self.assertEqual({manual_groups[0][0].id, *(value.id for value in manual_groups[0][1])}, set(by_id))
+
+        by_id["A1"].orcid = by_id["A2"].orcid = "0000-0002-1825-0097"
+        strong_groups, _ = _finalize_person_merge_groups(
+            pairs,
+            {frozenset(pairs[0]): "same_orcid", frozenset(pairs[1]): "same_staff"},
+            by_id,
+            {"A1": by_id["A1"].orcid, "A2": by_id["A2"].orcid},
+            {"A2": "staff-1", "A3": "staff-1"},
+        )
+        self.assertEqual(len(strong_groups), 1)
+        self.assertEqual({strong_groups[0][0].id, *(value.id for value in strong_groups[0][1])}, set(by_id))
+
+    def test_other_profile_identifier_conflicts_remain_hard_vetoes(self):
+        first = person("A1", "Sergey Makarov")
+        second = person("A2", "Sergey Makarov")
+        first.email, second.email = "old@example.org", "new@example.org"
+        for field in ("github", "google_scholar"):
+            with self.subTest(field=field):
+                setattr(first, field, "one")
+                setattr(second, field, "two")
+                self.assertTrue(_profiles_conflict(first, second))
+                self.assertEqual(_group_conflict(["A1", "A2"], {"A1": first, "A2": second}, {}),
+                                 (field, {"one", "two"}))
+                setattr(first, field, None)
+                setattr(second, field, None)
+
     def test_partition_is_independent_of_pair_order(self):
         people = [
-            person("A1", "One", orcid="0000-0001"),
-            person("A2", "One alt", orcid="0000-0001"),
+            person("A1", "One", orcid="0000-0002-1825-0097"),
+            person("A2", "One alt", orcid="0000-0002-1825-0097"),
             person("B", "Bridge"),
-            person("C1", "Two", orcid="0000-0002"),
-            person("C2", "Two alt", orcid="0000-0002"),
+            person("C1", "Two", orcid="0000-0001-5109-3700"),
+            person("C2", "Two alt", orcid="0000-0001-5109-3700"),
         ]
         pairs = [("A1", "A2"), ("A2", "B"), ("B", "C1"), ("C1", "C2")]
         by_id = {value.id: value for value in people}
@@ -473,7 +615,7 @@ class DedupStageWiringTest(unittest.TestCase):
             ],
         )
 
-    @patch("pauk.pipeline.person_resolution.OpenRouterResolutionModels")
+    @patch("pauk.pipeline.person_resolution.ResolutionModels")
     def test_pipeline_uses_the_resolver_and_merges_two_positive_verdicts(self, model_factory):
         model_factory.return_value = FakeModels(ModelVerdict(True, 0.9), ModelVerdict(True, 0.9))
 
@@ -482,7 +624,7 @@ class DedupStageWiringTest(unittest.TestCase):
         self.assertEqual(result["dedup_merged"], 1)
         self.assertEqual(review.questions(self.db), [])
 
-    @patch("pauk.pipeline.person_resolution.OpenRouterResolutionModels")
+    @patch("pauk.pipeline.person_resolution.ResolutionModels")
     def test_pipeline_accepts_a_rejected_pair_without_review(self, model_factory):
         model_factory.return_value = FakeModels(ModelVerdict(False, 0.9, "different people"), ModelVerdict(False, 0.9))
 
@@ -494,7 +636,7 @@ class DedupStageWiringTest(unittest.TestCase):
 
     def _assert_pipeline_persists_disagreement(self, first):
         self.assertEqual(review.questions(self.db), [])
-        with patch("pauk.pipeline.person_resolution.OpenRouterResolutionModels") as model_factory:
+        with patch("pauk.pipeline.person_resolution.ResolutionModels") as model_factory:
             model_factory.return_value = FakeModels(
                 ModelVerdict(first, 0.9, "first reason"), ModelVerdict(not first, 0.8, "second reason")
             )
@@ -518,8 +660,8 @@ class DedupStageWiringTest(unittest.TestCase):
 
     def test_conflicting_orcid_never_reaches_a_model_or_queue(self):
         people = [
-            person("A1", "Ivan Petrov", orcid="0000-0001"),
-            person("A2", "Ivan Petrov", orcid="0000-0002"),
+            person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097"),
+            person("A2", "Ivan Petrov", orcid="0000-0001-5109-3700"),
         ]
         models = FakeModels(
             ModelVerdict(True, 1.0),
@@ -528,7 +670,7 @@ class DedupStageWiringTest(unittest.TestCase):
 
         groups, report = plan_person_merges_resolved(
             people,
-            {"A1": "0000-0001", "A2": "0000-0002"},
+            {"A1": "0000-0002-1825-0097", "A2": "0000-0001-5109-3700"},
             models=models,
         )
 
@@ -545,9 +687,11 @@ class ResolverCacheTest(unittest.TestCase):
     the number they were handed this run."""
 
     def setUp(self):
-        self.config = Settings(openrouter_api_key="test-key")
+        self.config = Settings(
+            openrouter_api_key="test-key", person_resolution_provider="openrouter", person_resolution_batch_size=1
+        )
         self.db = mongomock.MongoClient()["pauk_test"]
-        self.models = OpenRouterResolutionModels(self.config, self.db, "sample")
+        self.models = ResolutionModels(self.config, self.db, "sample")
 
     def evidence(self):
         return PairEvidence(
@@ -588,15 +732,49 @@ class ResolverCacheTest(unittest.TestCase):
 
         self.assertEqual(len(keys), 2)
 
+    def test_cache_only_reuses_hits_without_requesting_or_logging_misses(self):
+        calls = []
+
+        def chat_json(self_client, prompt, **kwargs):
+            calls.append(prompt)
+            return self.answer(7)
+
+        with patch("pauk.sources.OpenRouterClient.chat_json", chat_json, create=True):
+            stored = self.models.first_many([(7, self.evidence())])
+        logs_before = self.db["llm_logs_person_resolution"].count_documents({})
+        cache_only = ResolutionModels(self.config, self.db, "migration", cache_only=True)
+        other = PairEvidence(person_a="B1", name_a="Anna Volkova", person_b="B2", name_b="A. Volkova")
+
+        with patch(
+            "pauk.sources.OpenRouterClient.chat_json",
+            side_effect=AssertionError("cache-only resolution made an external request"),
+        ):
+            hit = cache_only.first_many([(19, self.evidence())])
+            miss = cache_only.first_many([(20, other)])
+
+        self.assertTrue(stored[7].duplicate)
+        self.assertTrue(hit[19].duplicate)
+        self.assertIsNone(miss[20])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            self.db["llm_logs_person_resolution"].count_documents({}),
+            logs_before,
+        )
+
 
 class ResolverBatchingTest(unittest.TestCase):
     """The pool is fed in blocks, so every request must still be answered
     and counted exactly once across block boundaries."""
 
     def models(self, workers):
-        config = Settings(openrouter_api_key="test-key", person_resolution_concurrency=workers)
+        config = Settings(
+            openrouter_api_key="test-key",
+            person_resolution_concurrency=workers,
+            person_resolution_provider="openrouter",
+            person_resolution_batch_size=1,
+        )
         db = mongomock.MongoClient()["pauk_test"]
-        return OpenRouterResolutionModels(config, db, "sample")
+        return ResolutionModels(config, db, "sample")
 
     def evidence(self, number):
         return PairEvidence(
@@ -618,7 +796,7 @@ class ResolverBatchingTest(unittest.TestCase):
             raise KeyboardInterrupt
 
         with (
-            patch.object(OpenRouterResolutionModels, "_invoke", side_effect=invoke, autospec=False),
+            patch.object(ResolutionModels, "_invoke", side_effect=invoke, autospec=False),
             self.assertRaises(KeyboardInterrupt),
         ):
             models.first_many(items)
@@ -634,7 +812,7 @@ class ResolverBatchingTest(unittest.TestCase):
             seen.append(request.pair_id)
             return _Result(request, ModelVerdict(True, 0.9, "same"), None, None, None, None, False)
 
-        with patch.object(OpenRouterResolutionModels, "_invoke", side_effect=invoke, autospec=False):
+        with patch.object(ResolutionModels, "_invoke", side_effect=invoke, autospec=False):
             verdicts = models.first_many(items)
 
         self.assertEqual(sorted(verdicts), [number for number, _ in items])

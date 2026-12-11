@@ -9,9 +9,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
+from itertools import zip_longest
 from typing import Any
 
 from pauk.graph.person_resolution_model import LogisticModel, load_logistic_model
+from pauk.models.identity import ORCID_ID_PATTERN, normalize_orcid_reference
 from pauk.person_resolution_defaults import MERGE_FROM, SEPARATE_BELOW
 
 MODEL_NAME = "qwen/qwen3-next-80b-a3b-instruct"
@@ -232,6 +234,7 @@ class SecondStageContext:
     impact_not_identity_evidence: Mapping[str, int] | None = None
     collaboration_evidence: Mapping[str, int] | None = None
     identity_facts: Mapping[str, Any] | None = None
+    source_context: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         valid_relations = {"same", "conflict", "one_missing", "both_missing"}
@@ -273,6 +276,8 @@ class SecondStageContext:
         payload = self.as_payload()
         for field in ("first_stage", "logreg_probability", "impact_not_identity_evidence"):
             payload.pop(field, None)
+        if self.source_context is not None:
+            payload["source_context"] = dict(self.source_context)
         return payload
 
 
@@ -377,7 +382,18 @@ BASE_FEATURES = (
 
 
 def _normalize_orcid(value: str | None) -> str:
-    return (value or "").strip().removeprefix("https://orcid.org/")
+    return normalize_orcid_reference(value)
+
+
+def _unverified_orcid_reference(value: str) -> bool:
+    return re.fullmatch(ORCID_ID_PATTERN, value) is None
+
+
+def _orcid_relation(first: str | None, second: str | None) -> str:
+    first, second = _normalize_orcid(first), _normalize_orcid(second)
+    if any(value and _unverified_orcid_reference(value) for value in (first, second)):
+        return "unverified"
+    return _identifier_relation(first, second)
 
 
 def _identifier_relation(first: str | None, second: str | None) -> str:
@@ -577,7 +593,7 @@ def shared_identity_facts(evidence: PairEvidence) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "name_alignment": dict(evidence.name_facts) if evidence.name_facts is not None else None,
-        "orcid_relation": _identifier_relation(_normalize_orcid(evidence.orcid_a), _normalize_orcid(evidence.orcid_b)),
+        "orcid_relation": _orcid_relation(evidence.orcid_a, evidence.orcid_b),
         "staff_relation": _identifier_relation(evidence.staff_id_a, evidence.staff_id_b),
         "observed_initial_conflict": evidence.initials_conflict,
         "observed_profile_conflict": evidence.profile_conflict,
@@ -592,11 +608,14 @@ def shared_identity_facts(evidence: PairEvidence) -> dict[str, Any]:
     }
 
 
-def first_stage_payload(pair_id: int, evidence: PairEvidence) -> dict[str, Any]:
+def first_stage_payload(
+    pair_id: int, evidence: PairEvidence, model: LogisticModel | None = None
+) -> dict[str, Any]:
     """Build the compact evidence object used by the first Qwen pass."""
-    features = {name.removeprefix("roles_v2__"): value for name, value in feature_vector(evidence).items()}
-    orcid_a = _normalize_orcid(evidence.orcid_a)
-    orcid_b = _normalize_orcid(evidence.orcid_b)
+    features = {
+        name.removeprefix("roles_v2__"): value
+        for name, value in feature_vector(evidence, model.surname_counts if model is not None else None).items()
+    }
     return {
         "pairs": [
             {
@@ -614,7 +633,7 @@ def first_stage_payload(pair_id: int, evidence: PairEvidence) -> dict[str, Any]:
                     "catalog_status": evidence.catalog_status_b,
                     "fallback_record": evidence.person_b.startswith(("name_", "orcid_")),
                 },
-                "orcid": _identifier_relation(orcid_a, orcid_b),
+                "orcid": _orcid_relation(evidence.orcid_a, evidence.orcid_b),
                 "staff_identity": _identifier_relation(evidence.staff_id_a, evidence.staff_id_b),
                 "shared_coauthors": evidence.shared_coauthors,
                 "small_team_shared_coauthors": evidence.small_team_shared_coauthors,
@@ -659,7 +678,7 @@ def _hard_veto(evidence: PairEvidence) -> str | None:
         return "no comparable name"
     orcid_a = _normalize_orcid(evidence.orcid_a)
     orcid_b = _normalize_orcid(evidence.orcid_b)
-    if orcid_a and orcid_b and orcid_a != orcid_b:
+    if _orcid_relation(orcid_a, orcid_b) == "conflict":
         return "conflicting ORCID"
     if evidence.staff_id_a and evidence.staff_id_b and evidence.staff_id_a != evidence.staff_id_b:
         return "conflicting staff identity"
@@ -706,6 +725,17 @@ def _resolve_pair(
 ) -> Resolution:
     """Apply vetoes, trusted identifiers and configurable confidence zones."""
     probability = logistic_probability(evidence, model)
+    orcid_a = _normalize_orcid(evidence.orcid_a)
+    orcid_b = _normalize_orcid(evidence.orcid_b)
+    if _orcid_relation(orcid_a, orcid_b) == "conflict":
+        return Resolution(Decision.SEPARATE, "hard_veto", probability, "conflicting ORCID")
+    if evidence.staff_id_a and evidence.staff_id_b and evidence.staff_id_a != evidence.staff_id_b:
+        return Resolution(Decision.SEPARATE, "hard_veto", probability, "conflicting staff identity")
+    if _orcid_relation(orcid_a, orcid_b) == "unverified":
+        return Resolution(
+            Decision.REVIEW, "invalid_orcid_reference", probability,
+            "unverified ORCID reference cannot establish identity or conflict",
+        )
     if is_multi_person_name(evidence.name_a) or is_multi_person_name(evidence.name_b):
         return Resolution(Decision.REVIEW, "multiple_people_record", probability, "record contains multiple people")
     if reason := _hard_veto(evidence):
@@ -778,12 +808,42 @@ def merge_review_reason(evidence: PairEvidence) -> str | None:
     return None
 
 
+def _short_surname_role_loss(evidence: PairEvidence) -> bool:
+    from pauk.pipeline.person_name_blocking import name_tokens, parse_name
+    from pauk.pipeline.person_name_facts import _component_relation
+
+    forms = [
+        {form for form in parse_name(name, preserve_short=True) if form.explicit or form.contextual}
+        for name in (evidence.name_a, evidence.name_b)
+    ]
+    for first in forms[0]:
+        for second in forms[1]:
+            if first.surname != second.surname or not first.given or not second.given:
+                continue
+            normalized = name_tokens(first.surname)
+            if len(first.surname) != 2 or len(normalized) != 1 or len(normalized[0]) != 1:
+                continue
+            if all(
+                _component_relation(left, right) not in {"different_initials", "different_full_tokens"}
+                for left, right in zip_longest(first.given, second.given)
+            ):
+                return True
+    return False
+
+
 def resolve_pair(
     evidence: PairEvidence,
     policy: ResolverPolicy = DEFAULT_POLICY,
     model: LogisticModel | None = None,
 ) -> Resolution:
     resolution = _resolve_pair(evidence, policy, model)
+    # Keep the fitted normalization unchanged, but do not turn its loss of a
+    # complete short surname into evidence that compatible names are different.
+    if resolution.route == "logreg_low" and _short_surname_role_loss(evidence):
+        return replace(
+            resolution, decision=Decision.FIRST_MODEL, route="short_surname_role_loss",
+            reason="fitted name normalization loses a compatible complete short surname",
+        )
     if resolution.decision is Decision.MERGE and (reason := merge_review_reason(evidence)):
         return replace(resolution, decision=Decision.REVIEW, route="merge_safety_review", reason=reason)
     independent_coauthors = (

@@ -35,15 +35,16 @@ KINDS = {
     JobKind.PIPELINE: "весь конвейер",
     JobKind.COLLECT: "сбор",
     JobKind.PUBLISH: "публикация",
-    JobKind.DEDUP: "дедуп",
+    JobKind.DEDUP: "дедупликация",
     JobKind.MAP: "пересборка карты",
     JobKind.PRUNE: "сверка с источником",
     JobKind.HEALTH: "проверки по графу",
+    JobKind.VERSIONS: "версии публикаций",
 }
 
 STATES = {
     JobState.QUEUED: "в очереди",
-    JobState.CLAIMED: "принята",
+    JobState.CLAIMED: "взята воркером",
     JobState.RUNNING: "идёт",
     JobState.DONE: "готово",
     JobState.FAILED: "ошибка",
@@ -84,7 +85,7 @@ PAYLOAD_WORDS = {
     "date_from": "с",
     "date_to": "по",
     "work_id": "одна работа",
-    "seed": "зерно раскладки",
+    "seed": "вариант раскладки карты",
 }
 
 
@@ -92,8 +93,13 @@ def _payload_lines(kind, payload: dict) -> list[str]:
     """What a run was started with, one line per setting; empty fields are left out."""
     if JobKind(kind) is JobKind.PRUNE:
         # "apply=False" would read as "found nothing", not "left it alone".
-        return ["убрать найденное" if payload.get("apply")
-                else "только посчитать, ничего не удалять"]
+        return ["удалить найденное" if payload.get("apply")
+                else "только показать список, ничего не удалять"]
+    if JobKind(kind) is JobKind.VERSIONS:
+        if members := payload.get("members"):
+            return ["сверка пары " + " / ".join(members)]
+        return ["со спорными парами к LLM" if payload.get("llm")
+                else "без LLM, только известные вердикты"]
     lines = []
     for name, value in sorted(payload.items()):
         if value is None or value == "":
@@ -166,7 +172,7 @@ def _collect_payload(form) -> dict:
     date_to = str(form.get("date_to", "")).strip()
     if work_id and (date_from or date_to):
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            "выберите либо одну работу, либо период — не оба сразу")
+                            "выберите либо одну работу, либо период – не оба сразу")
     if not work_id and not date_from and not date_to:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "укажите период или одну работу по идентификатору")
@@ -180,7 +186,7 @@ def _collect_payload(form) -> dict:
                 date.fromisoformat(value)
             except ValueError:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                    f"{what} периода — не дата: {value!r}") from None
+                                    f"{what} периода – не дата: {value!r}") from None
         try:
             # The ordering rule stays in the selector; only the wording is here.
             PeriodSelector(date_from, date_to)
@@ -193,7 +199,11 @@ def _collect_payload(form) -> dict:
                                           date_to=date_to or None))
     except ValueError as error:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from None
-    return {"group": group, "work_id": work_id or None,
+    source = str(form.get("source", "openalex")).strip().casefold()
+    if source != "openalex":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"сбор из источника {source!r} пока не реализован")
+    return {"group": group, "source": source, "work_id": work_id or None,
             "date_from": date_from or None, "date_to": date_to or None}
 
 
@@ -216,6 +226,8 @@ def _payload_from(kind: JobKind, db, form) -> dict:
     if kind is JobKind.PRUNE:
         # An unticked checkbox sends nothing, which is the counting run.
         return {"apply": bool(form.get("apply"))}
+    if kind is JobKind.VERSIONS:
+        return {"llm": bool(form.get("llm"))}
     return {}
 
 

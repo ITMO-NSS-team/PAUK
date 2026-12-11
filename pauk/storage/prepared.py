@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import TypeVar
 
 from pydantic import BaseModel
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from pauk.urls import github_repo_id, normalize_repo_url
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +18,19 @@ M = TypeVar("M", bound=BaseModel)
 #: Where a replaced row's previous version is filed. One collection for
 #: every entity, like `raw`.
 REVISIONS = "revisions"
+MAX_MODEL_UPDATE_ATTEMPTS = 5
+
+
+class PreparedWriteConflict(PyMongoError):
+    """A prepared row disappeared or kept changing during a conditional edit."""
+
+
+class PreparedRowMissing(PreparedWriteConflict):
+    """A row was deleted or left the group before an edit."""
+
+
+class PreparedWriteRejected(PreparedWriteConflict):
+    """A dependent write was rejected and the provisional edit was reverted."""
 
 
 def trim_revisions(db: Database, before: str, apply: bool = False) -> dict[str, int]:
@@ -102,27 +118,58 @@ class PreparedStore:
         for row in self.read_rows(entity):
             yield model.model_validate(row)
 
-    def get_rows(self, entity: str, ids: Iterable[str]) -> Iterator[dict]:
+    def get_rows(self, entity: str, ids: Iterable[str], *, include_merged: bool = False,
+                 in_group: bool = False, include_version: bool = False) -> Iterator[dict]:
         """Look up specific rows by their key field, across every group.
 
         Unlike read_rows, this isn't scoped to self.group - it's for a
         stage that needs the current global state of a row it already
         knows the id of (see OpenAlexNormalizer), not "everything my group
         has touched".
+        include_merged also matches ids preserved in merged_ids by dedup.
+        in_group restricts the lookup to existing group members.
+        include_version returns the version needed for conditional removal.
         """
         ids = [i for i in ids if i]
         if not ids:
             return
-        key_field = self._key_field(entity)
-        cursor = self._collection(entity).find(
-            {key_field: {"$in": ids}},
-            {"_id": False, "groups": False, "_version": False},
-        )
+        query = {"_id": {"$in": ids}}
+        if include_merged:
+            query = {"$or": [query, {"merged_ids": {"$in": ids}}]}
+        if in_group:
+            query["groups"] = self.group
+        projection = {"_id": False, "groups": False}
+        if not include_version:
+            projection["_version"] = False
+        cursor = self._collection(entity).find(query, projection)
         yield from cursor
 
-    def get_models(self, entity: str, ids: Iterable[str], model: type[M]) -> Iterator[M]:
-        for row in self.get_rows(entity, ids):
+    def get_models(self, entity: str, ids: Iterable[str], model: type[M], *,
+                   include_merged: bool = False, in_group: bool = False) -> Iterator[M]:
+        for row in self.get_rows(entity, ids, include_merged=include_merged, in_group=in_group):
             yield model.model_validate(row)
+
+    def repository_history(self, urls: set[str]) -> Iterator[dict]:
+        """Find current and historical repository addresses across groups by normalized URL."""
+        if not urls:
+            return
+        ids = {key for url in urls if (key := github_repo_id(url))}
+        fields = {"_id": False, "id": True, "url": True, "cited_urls": True, "merged_ids": True, "github_id": True}
+        for row in self._collection("repositories").find({"url": {"$type": "string"}}, fields):
+            if row["id"] in ids or ids.intersection(row.get("merged_ids") or ()):
+                yield row
+                continue
+            addresses = (row["url"], *(row.get("cited_urls") or ()))
+            for address in addresses:
+                if not isinstance(address, str):
+                    continue
+                try:
+                    key = normalize_repo_url(address)
+                except ValueError:
+                    continue
+                if key in urls:
+                    yield row
+                    break
 
     def write_rows(self, entity: str, rows: Iterable[dict]) -> None:
         """Set this group's complete state for `entity` to exactly `rows`.
@@ -171,16 +218,103 @@ class PreparedStore:
         for row in rows:
             self._upsert_row(entity, row, collection, revisions)
 
-    def _upsert_row(self, entity: str, row: dict, collection, revisions) -> None:
+    def detach_row(self, entity: str, identifier: str, version: int | None) -> None:
+        """Release a folded row only if it still has the version carried into its replacement."""
+        collection = self._collection(entity)
+        query = {"_id": identifier, "_version": version if version is not None else {"$exists": False}}
+        if collection.update_one({**query, "groups": self.group}, {"$pull": {"groups": self.group}}).matched_count:
+            collection.delete_one({**query, "groups": {"$size": 0}})
+
+    def modify_model(self, entity: str, identifier: str, model: type[M], change: Callable[[M], None],
+                     *, create: M | None = None, in_group: bool = False,
+                     confirm: Callable[[M], bool] | None = None) -> M:
+        """Apply an edit to the latest row and claim it for this group.
+
+        Retry on a concurrent version change so cross-group edits do not
+        replace unrelated enrichment with an earlier snapshot. A create seed
+        lets the same edit run on a new row or on a concurrently inserted row.
+        in_group requires the row to remain a member of this group.
+        A false confirmation reverts only the version written by this edit.
+        """
+        collection = self._collection(entity)
+        key_field = self._key_field(entity)
+        query = {"_id": identifier}
+        if in_group:
+            query["groups"] = self.group
+        for _ in range(MAX_MODEL_UPDATE_ATTEMPTS):
+            before = collection.find_one(query)
+            if before is None:
+                if in_group or create is None:
+                    raise PreparedRowMissing(f"{entity} {identifier} no longer exists in scope")
+                current = create.model_copy(deep=True)
+            else:
+                current = model.model_validate(before)
+            change(current)
+            row = current.model_dump(mode="json", by_alias=True)
+            if row[key_field] != identifier:
+                raise ValueError("a conditional edit cannot change the row's identity")
+            if before is None:
+                try:
+                    collection.insert_one({
+                        **{key: value for key, value in row.items() if value is not None},
+                        "_id": identifier, "_version": 1, "groups": [self.group],
+                    })
+                except DuplicateKeyError:
+                    continue
+                version = 1
+            else:
+                version = self._upsert_row(entity, row, collection, self.db[REVISIONS],
+                                           before=before, check_version=True, in_group=in_group)
+                if version is None:
+                    continue
+            if confirm is None or confirm(current):
+                return current
+            self._revert_edit(entity, identifier, collection, before, row, version)
+            raise PreparedWriteRejected(f"{entity} {identifier} no longer matches its inputs")
+        raise PreparedWriteConflict(f"{entity} {identifier} kept changing; retry the stage")
+
+    def _revert_edit(self, entity: str, identifier: str, collection, before: dict | None,
+                     row: dict, version: int) -> None:
+        query = {
+            "_id": identifier,
+            "_version": version,
+            **{key: {"$exists": False} if value is None else {"$eq": value} for key, value in row.items()},
+        }
+        if before is None:
+            removed = collection.delete_one({**query, "groups": [self.group]})
+            if removed.deleted_count:
+                return
+        else:
+            update: dict = {}
+            if version != before.get("_version"):
+                previous = {key: before[key] for key in row if key in before}
+                update["$set"] = {**previous, "_version": version + 1}
+                absent = {key for key, value in row.items() if key not in before and value is not None}
+                if absent:
+                    update["$unset"] = dict.fromkeys(absent, "")
+            if self.group not in before.get("groups", []):
+                update["$pull"] = {"groups": self.group}
+            if not update or collection.update_one(query, update).matched_count:
+                return
+        raise PreparedWriteConflict(f"{entity} {identifier} changed before the edit could be reverted")
+
+    def _upsert_row(self, entity: str, row: dict, collection, revisions, *,
+                    before: dict | None = None, check_version: bool = False, in_group: bool = False) -> int | None:
         key_field = self._key_field(entity)
         row_id = row[key_field]
-        before = collection.find_one({"_id": row_id})
+        if not check_version:
+            before = collection.find_one({"_id": row_id})
+        query = {"_id": row_id}
+        if check_version:
+            query["_version"] = before.get("_version", {"$exists": False})
+        if in_group:
+            query["groups"] = self.group
         before_content = {k: v for k, v in (before or {}).items() if k not in ("_id", "groups", "_version")}
         row_content = {k: v for k, v in row.items() if v is not None}
         content_changed = before is None or before_content != row_content
         if not content_changed and before is not None and "_version" in before:
-            collection.update_one({"_id": row_id}, {"$addToSet": {"groups": self.group}})
-            return
+            matched = collection.update_one(query, {"$addToSet": {"groups": self.group}}).matched_count
+            return before["_version"] if matched else None
         new_version = (before or {}).get("_version", 0) + 1
         update: dict = {
             "$set": {**row_content, "_version": new_version},
@@ -189,7 +323,9 @@ class PreparedStore:
         unset_fields = {k for k, v in row.items() if v is None}
         if unset_fields:
             update["$unset"] = dict.fromkeys(unset_fields, "")
-        collection.update_one({"_id": row_id}, update, upsert=True)
+        result = collection.update_one(query, update, upsert=not check_version)
+        if check_version and not result.matched_count:
+            return None
         if content_changed and before is not None:
             revisions.insert_one(
                 {
@@ -201,3 +337,4 @@ class PreparedStore:
                     "replaced_at": datetime.now(UTC).isoformat(),
                 }
             )
+        return new_version

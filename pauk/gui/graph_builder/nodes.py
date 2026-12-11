@@ -36,12 +36,7 @@ PUB_TITLE_MAX_LEN = 200
 
 
 def _parse_json_list(text: str | None) -> list:
-    """Parses a JSON-text snapshot field into a list.
-
-    Covers `funding`/`versions`/`affiliations`/`code_url`, see `JSON_TEXT_FIELDS`
-    in `pauk/graph/extract.py`. Missing or broken data gives an empty list: it's
-    not worth failing the whole generation over.
-    """
+    """Read JSON-text lists, wrapping single values from legacy snapshots."""
     if not text:
         return []
     try:
@@ -56,17 +51,10 @@ def _initial(value: str) -> str:
     return f"{value[0].upper()}."
 
 
-def _fmt_part(value: str, *, force_initial: bool) -> str:
-    """Formats one part of a name (given name or patronymic) for the label.
-
-    Collapses to an initial for the public display, or when the part sits next
-    to another part. Otherwise left as the author gave it, except that a bare
-    initial (some LLM/catalog data) always gets a period.
-    """
-    stripped = value.rstrip(".")
-    if force_initial or len(stripped) == 1:
-        return _initial(stripped)
-    return value
+def _mask_surname(surname: str) -> str:
+    """First two letters and an ellipsis ("Иванов" -> "Ив…"); one letter for a surname of three or fewer."""
+    letters = surname.strip()
+    return f"{letters[: 1 if len(letters) <= 3 else 2]}…"
 
 
 def author_label(
@@ -75,7 +63,9 @@ def author_label(
     """One format for any author: surname first, then initials.
 
     Takes the three name parts of one language; a label per language is
-    assembled separately. There is no fallback to a raw combined string:
+    assembled separately. `public=True` is the GitHub Pages form: the surname
+    is cut to its first letters and every given name and patronymic becomes an
+    initial ("Ив… И. И."), so no full name reaches the public files. There is no fallback to a raw combined string:
     guessing surname/given-name/patronymic by word order is what the LLM step in
     author_names.py replaced. An empty surname returns "", and the caller picks
     the fallback.
@@ -83,15 +73,11 @@ def author_label(
     surname, first, second = surname or "", first or "", second or ""
     if not surname:
         return ""
-    if public and len(surname) > 3:
-        surname = surname[:3] + ".."
-    if first and second:
-        return f"{surname} {_fmt_part(first, force_initial=True)}{_fmt_part(second, force_initial=True)}"
-    if second:  # only the patronymic survived - treat it as the initial
-        return f"{surname} {_fmt_part(second, force_initial=True)}"
-    if first:
-        return f"{surname} {_fmt_part(first, force_initial=public)}"
-    return surname
+    initials = [_initial(part) for part in (first.strip(" ."), second.strip(" .")) if part]
+    if public:
+        surname = _mask_surname(surname)
+    formatted = (" " if public else "").join(initials)
+    return f"{surname} {formatted}" if formatted else surname
 
 
 def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[str]]:
@@ -149,9 +135,9 @@ class AuthorNodeBuilder:
 
         Returns:
             `(summary, detail)` - `summary` goes into `graph-data.json`,
-            `detail` into `authors-detail.json`. Privacy is decided by which
-            folder `write_site_data()` puts the file in, not by trimming
-            fields here. The map label is the full "Surname I.O." form,
+            `detail` into `authors-detail.json`. These are the private rows;
+            `public.py::to_public` derives the published ones from them. The
+            map label is the full "Surname I.O." form,
             `author_label(..., public=False)`.
         """
         # set() because a data mismatch could count a publication twice.
@@ -333,6 +319,22 @@ class PubNodeBuilder:
             title = row["title"] or ""
             if len(title) > PUB_TITLE_MAX_LEN:
                 title = title[: PUB_TITLE_MAX_LEN - 1] + "…"  # -1 keeps the ellipsis within the limit
+            source_records = _parse_json_list(row.get("source_records"))
+            source_links = [
+                {
+                    "source": record.get("source") or "source",
+                    "key": record.get("key") or "",
+                    "url": record.get("source_url") or "",
+                }
+                for record in source_records
+                if record.get("source_url")
+            ]
+            if not source_links and row.get("openalex_url"):
+                source_links = [{
+                    "source": "openalex",
+                    "key": "",
+                    "url": row["openalex_url"],
+                }]
             detail.append(
                 {
                     "key": row["id"],
@@ -346,6 +348,9 @@ class PubNodeBuilder:
                     "fields": row.get("fields") or [],
                     "funding": _parse_json_list(row.get("funding")),
                     "versions": _parse_json_list(row.get("versions")),
+                    "sources": row.get("sources") or [],
+                    "source_keys": row.get("source_keys") or [],
+                    "source_links": source_links,
                     "openalex_url": row.get("openalex_url") or "",
                     "abstract": row.get("abstract") or "",
                 }

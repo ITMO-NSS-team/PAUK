@@ -1,8 +1,10 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import fitz
@@ -35,7 +37,9 @@ from pauk.pipeline.stages.link_relevance import (
 from pauk.pipeline.stages.repo_people import RepoPeopleStage, _is_person
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, RawStore
+from pauk.sources.base import HttpRequestError
+from pauk.sources.llm import SubscriptionLimitError
+from pauk.storage import PdfStore, PreparedStore, RawStore
 
 
 def _make_pdf_bytes(pages_text: list[str]) -> bytes:
@@ -77,14 +81,45 @@ class StagesTest(unittest.TestCase):
         valid_pdf = _make_pdf_bytes(["https://github.com/org/repo"])
         http_client.return_value.get_bytes.return_value = valid_pdf
         CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
-        http_client.return_value.get_bytes.assert_called_once_with("https://example.org/paper.pdf")
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+        http_client.return_value.get_bytes.assert_called_once_with(
+            "https://example.org/paper.pdf", retries=config.pdf_retries,
+            timeout=(config.pdf_connect_timeout, config.pdf_read_timeout),
+            deadline=config.pdf_download_deadline, max_wait=config.pdf_max_retry_wait, state=ANY)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_source_key_and_legacy_id_do_not_parse_the_same_pdf_twice(self):
+        config = Settings(data_dir=self.root / "data", pdf_crawler_url="")
+        config.pdf_dir.mkdir(parents=True)
+        (config.pdf_dir / "W1.pdf").write_bytes(
+            _make_pdf_bytes(["Code: https://github.com/org/repo"]),
+        )
+        prepared = PreparedStore(self.db, "sample")
+        prepared.write_models("publications", [Publication(
+            id="W1",
+            title="Paper",
+            schema_version=2,
+            merged_ids=["W1"],
+            source_records=[{
+                "source": "openalex",
+                "source_id": "W1",
+                "pdf_urls": ["https://example.org/paper.pdf"],
+            }],
+        )])
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as client:
+            CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
+            client.return_value.get_bytes.assert_not_called()
+
+        publication = next(prepared.read_models("publications", Publication))
+        [link] = next(prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(publication.full_text.count("https://github.com/org/repo"), 1)
+        self.assertEqual([occurrence.pdf_id for occurrence in link.occurrences], ["openalex:W1"])
 
     def test_code_links_marks_empty_and_found_results(self):
         prepared = PreparedStore(self.db, "sample")
@@ -105,6 +140,46 @@ class StagesTest(unittest.TestCase):
         link = links["W1"].links[0]
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertIsNone(link.is_relevant)
+
+    def test_code_links_keeps_both_positions_in_a_short_abstract(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        url = "https://github.com/org/repo"
+        abstract = f"Implementation: {url}. Dataset: {url}."
+        prepared.write_models("publications", [Publication(id="W1", title="Paper", abstract=abstract)])
+
+        for force in (False, True, False):
+            CodeLinksStage(prepared, raw, config=config, force=force).run()
+            [link] = next(prepared.read_models("repo_links", RepoLink)).links
+            self.assertEqual(link.url, url)
+            positions = [abstract.index(url), abstract.rindex(url)]
+            self.assertEqual(
+                [(item.text_start, item.text_end) for item in link.occurrences],
+                [(start, start + len(url) + 1) for start in positions],
+            )
+            self.assertEqual([item.context for item in link.occurrences], [abstract, abstract])
+
+    def test_code_links_retry_replaces_old_abstract_positions_with_the_same_context(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        url = "https://github.com/org/repo"
+        abstract = f"Code: {url}."
+        publication = Publication(id="W1", title="Paper", abstract=abstract)
+        prepared.write_models("publications", [publication])
+        CodeLinksStage(prepared, raw, config=config).run()
+
+        shifted = f"  {abstract}"
+        for _ in range(2):
+            publication = next(prepared.read_models("publications", Publication))
+            publication.abstract = shifted
+            publication.processing["code_links"] = ProcessingState(status=ProcessingStatus.FAILED)
+            prepared.upsert_models("publications", [publication])
+            CodeLinksStage(prepared, raw, config=config).run()
+
+            [link] = next(prepared.read_models("repo_links", RepoLink)).links
+            self.assertEqual([item.text_start for item in link.occurrences], [shifted.index(url)])
 
     def test_code_links_strips_sentence_ending_period_from_url(self):
         prepared = PreparedStore(self.db, "sample")
@@ -149,6 +224,7 @@ class StagesTest(unittest.TestCase):
     ):
         github_client.return_value.get_repository.return_value = {
             "html_url": "https://github.com/org/repo",
+            "id": 123,
             "name": "repo",
             "owner": {"login": "org", "type": "Organization"},
         }
@@ -184,6 +260,7 @@ class StagesTest(unittest.TestCase):
             name="repo",
             url="https://github.com/org/repo",
             publication_ids=["W1", "W-outside-this-group"],
+            automatic_publication_ids=["W1", "W-outside-this-group"],
             processing={
                 "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
             },
@@ -292,7 +369,7 @@ class StagesTest(unittest.TestCase):
         CodeLinksStage(prepared, raw).run()
 
         publication = next(prepared.read_models("publications", Publication))
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
 
     def test_legacy_link_with_an_explicit_uncertain_verdict_is_classified(self):
         classified = CodeLink.model_validate({
@@ -306,13 +383,44 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(classified.classification_status, ClassificationStatus.CLASSIFIED)
         self.assertEqual(pending.classification_status, ClassificationStatus.PENDING)
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_classifies_pending_links(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_a_subscription_limit_keeps_the_verdicts_already_paid_for(self, llm_client):
+        answer = {"is_authors_artifact": True, "confidence": 0.9, "reason": "own code"}
+        llm_client.return_value.chat_json.side_effect = [answer, SubscriptionLimitError("limit reached")]
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.last_error = None
+        llm_client.return_value.model = "test-model"
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        prepared.write_models("publications", [
+            Publication(id="W1", title="first", abstract="https://github.com/org/one"),
+            Publication(id="W2", title="second", abstract="https://github.com/org/two"),
+        ])
+        CodeLinksStage(prepared, raw).run()
+
+        with self.assertRaises(SubscriptionLimitError):
+            LinkRelevanceStage(prepared, raw).run()
+
+        rows = {row.publication_id: row for row in prepared.read_models("repo_links", RepoLink)}
+        statuses = sorted(row.links[0].classification_status for row in rows.values())
+        self.assertIn(ClassificationStatus.CLASSIFIED, statuses)
+        finished = [row for row in rows.values() if row.links[0].llm_reason == "own code"]
+        self.assertEqual(len(finished), 1)
+        publications = {row.id: row for row in prepared.read_models("publications", Publication)}
+        self.assertEqual(
+            publications[finished[0].publication_id].processing["link_relevance"].status,
+            ProcessingStatus.COMPLETED,
+        )
+
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_classifies_pending_links(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": True, "confidence": 0.9, "reason": "authors say so",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -391,13 +499,14 @@ class StagesTest(unittest.TestCase):
         self.assertFalse(publication.has_code)
         self.assertIsNone(publication.code_url)
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_sends_every_occurrence_in_one_prompt(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_sends_every_occurrence_in_one_prompt(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": True, "confidence": 0.9, "reason": "later context confirms it",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -418,7 +527,7 @@ class StagesTest(unittest.TestCase):
 
         LinkRelevanceStage(prepared, raw).run()
 
-        [call] = openrouter_client.return_value.chat_json.call_args_list
+        [call] = llm_client.return_value.chat_json.call_args_list
         prompt = call.args[0]
         self.assertIn("We use this library as a dependency.", prompt)
         self.assertIn("Our complete implementation is available here.", prompt)
@@ -455,13 +564,14 @@ class StagesTest(unittest.TestCase):
         self.assertIn("PDF visible text", formatted)
         self.assertIn("PDF clickable region", formatted)
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_keeps_an_explicit_uncertain_verdict(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_keeps_an_explicit_uncertain_verdict(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": None, "confidence": 0.3, "reason": "insufficient context",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -480,13 +590,14 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.llm_confidence, 0.3)
         self.assertEqual(link.llm_reason, "insufficient context")
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_rejects_a_non_boolean_verdict(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_rejects_a_non_boolean_verdict(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": "false", "confidence": 0.8, "reason": "wrong JSON type",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -504,13 +615,14 @@ class StagesTest(unittest.TestCase):
         [log] = list(self.db["llm_logs_link_relevance"].find({}))
         self.assertEqual(log["error"], "is_authors_artifact must be true, false, or null")
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_logs_every_llm_call(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_logs_every_llm_call(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": True, "confidence": 0.9, "reason": "authors say so",
         }
-        openrouter_client.return_value.last_response = {"choices": [{"message": {"content": "..."}}]}
-        openrouter_client.return_value.last_usage = {"total_tokens": 42}
+        llm_client.return_value.last_response = {"choices": [{"message": {"content": "..."}}]}
+        llm_client.return_value.last_usage = {"total_tokens": 42}
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -528,8 +640,8 @@ class StagesTest(unittest.TestCase):
         self.assertIsNone(log["error"])
         self.assertEqual(log["context"], {"publication_id": "W1", "url": "https://github.com/org/repo"})
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_reuses_already_classified_links_without_an_llm_call(self, openrouter_client):
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_reuses_already_classified_links_without_an_llm_call(self, llm_client):
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -540,18 +652,19 @@ class StagesTest(unittest.TestCase):
         ])
         result = LinkRelevanceStage(prepared, raw).run()
         self.assertEqual(result["publications"], 1)
-        openrouter_client.return_value.chat_json.assert_not_called()
+        llm_client.return_value.chat_json.assert_not_called()
         publication = next(prepared.read_models("publications", Publication))
         self.assertTrue(publication.has_code)
         self.assertEqual(json.loads(publication.code_url), ["https://github.com/asl/BandageNG"])
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_force_rejudges_llm_verdicts_but_not_the_archived_deposit(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_force_rejudges_llm_verdicts_but_not_the_archived_deposit(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": False, "confidence": 0.5, "reason": "re-judged",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -564,19 +677,20 @@ class StagesTest(unittest.TestCase):
             ]),
         ])
         LinkRelevanceStage(prepared, raw, force=True).run()
-        self.assertEqual(openrouter_client.return_value.chat_json.call_count, 1)
+        self.assertEqual(llm_client.return_value.chat_json.call_count, 1)
         links = {link.url: link for link in next(prepared.read_models("repo_links", RepoLink)).links}
         self.assertEqual(links["https://github.com/asl/BandageNG"].llm_reason,
                           "repository_archived_by_this_deposit")
         self.assertEqual(links["https://github.com/org/repo"].llm_reason, "re-judged")
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_skips_ambiguous_url_and_rejudges_confirmed_url(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = {
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_skips_ambiguous_url_and_rejudges_confirmed_url(self, llm_client):
+        llm_client.return_value.chat_json.return_value = {
             "is_authors_artifact": True, "confidence": 0.9, "reason": "authors say so",
         }
-        openrouter_client.return_value.last_response = {"choices": []}
-        openrouter_client.return_value.last_usage = None
+        llm_client.return_value.last_response = {"choices": []}
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         short_url = "https://github.com/KseniiaCheloshkina/cancer_"
@@ -613,8 +727,8 @@ class StagesTest(unittest.TestCase):
 
         LinkRelevanceStage(prepared, raw, force=True).run()
 
-        openrouter_client.return_value.chat_json.assert_called_once()
-        prompt = openrouter_client.return_value.chat_json.call_args.args[0]
+        llm_client.return_value.chat_json.assert_called_once()
+        prompt = llm_client.return_value.chat_json.call_args.args[0]
         self.assertIn(f"URL: {full_url}", prompt)
         self.assertNotIn(f"URL: {short_url}\n", prompt)
         links = {link.url: link for link in next(
@@ -630,11 +744,12 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(json.loads(publication.code_url), [full_url])
         self.assertEqual(self.db["llm_logs_link_relevance"].count_documents({}), 1)
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_marks_failed_when_the_llm_call_fails(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = None
-        openrouter_client.return_value.last_response = None
-        openrouter_client.return_value.last_usage = None
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_marks_failed_when_the_llm_call_fails(self, llm_client):
+        llm_client.return_value.chat_json.return_value = None
+        llm_client.return_value.last_response = None
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(id="W1", title="paper")])
@@ -648,12 +763,13 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.classification_status, ClassificationStatus.FAILED)
         self.assertIsNone(link.is_relevant)
 
-    @patch("pauk.pipeline.stages.link_relevance.OpenRouterClient")
-    def test_link_relevance_force_failure_clears_the_stale_verdict_for_retry(self, openrouter_client):
-        openrouter_client.return_value.chat_json.return_value = None
-        openrouter_client.return_value.last_response = None
-        openrouter_client.return_value.last_usage = None
-        openrouter_client.return_value.last_error = "temporary failure"
+    @patch("pauk.pipeline.stages.link_relevance.llm_client")
+    def test_link_relevance_force_failure_clears_the_stale_verdict_for_retry(self, llm_client):
+        llm_client.return_value.chat_json.return_value = None
+        llm_client.return_value.last_response = None
+        llm_client.return_value.last_usage = None
+        llm_client.return_value.model = "test-model"
+        llm_client.return_value.last_error = "temporary failure"
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
         prepared.write_models("publications", [Publication(
@@ -700,8 +816,8 @@ class StagesTest(unittest.TestCase):
         for crawler, responses in [
             (False, [RuntimeError("403"), valid_pdf]),
             (False, [b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", RuntimeError("timeout")]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", valid_pdf]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", RuntimeError("timeout")]),
         ]:
             with self.subTest(crawler=crawler, failure=isinstance(responses[-1], Exception)):
                 self.db.drop_collection("publications")
@@ -718,18 +834,20 @@ class StagesTest(unittest.TestCase):
                     http_client.return_value.get_bytes.side_effect = responses
                     CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
                     calls = http_client.return_value.get_bytes.call_args_list
-                    direct = calls[1:] if crawler else calls
-                    self.assertEqual(direct[0].args[0], "https://example.org/first.pdf")
-                    self.assertEqual(direct[1].args[0], "https://example.org/second.pdf")
+                    self.assertEqual(calls[0].args[0], "https://example.org/first.pdf")
+                    self.assertEqual(calls[1].args[0], "https://example.org/second.pdf")
                     self.assertEqual(len(calls), len(responses))
+                    if crawler:
+                        self.assertEqual(calls[2].args[0], "http://crawler/api/health")
+                        self.assertTrue(calls[3].args[0].startswith("http://crawler/api/download?"))
                     [pub] = list(prepared.read_models("publications", Publication))
                     if isinstance(responses[-1], Exception):
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)
-                        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+                        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
                         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
                     else:
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
-                        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+                        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_extracts_from_pdf_and_caches_the_download(self, http_client):
@@ -754,7 +872,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.occurrences[0].page_number, 2)
         assert link.occurrences[0].context is not None
         self.assertIn("github.com/org/repo", link.occurrences[0].context)
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), pdf_bytes)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), pdf_bytes)
         self.assertIsNotNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # Cached on disk: a forced re-run must not download again.
@@ -842,7 +960,7 @@ class StagesTest(unittest.TestCase):
         self.assertIn("403", state.error)
         links = [link for row in prepared.read_models("repo_links", RepoLink) for link in row.links]
         self.assertEqual([link.url for link in links], ["https://github.com/org/repo"])
-        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # FAILED is retried on the next run even without --force (base.needs_attempt).
@@ -870,7 +988,7 @@ class StagesTest(unittest.TestCase):
             status=ProcessingStatus.COMPLETED,
         )
         prepared.write_models("publications", publications)
-        (config.pdf_dir / "W1.pdf").unlink()
+        Path(PdfStore(self.db, config.pdf_dir).cache_identity("W1")).unlink()
         self.db.pdfs.delete_one({"_id": "W1"})
         http_client.return_value.get_bytes.side_effect = RuntimeError("temporary PDF failure")
 
@@ -881,7 +999,7 @@ class StagesTest(unittest.TestCase):
             publication.processing["code_links"].status,
             ProcessingStatus.FAILED,
         )
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         [link] = next(prepared.read_models("repo_links", RepoLink)).links
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertEqual([occ.page_number for occ in link.occurrences], [1])
@@ -893,10 +1011,13 @@ class StagesTest(unittest.TestCase):
     def test_code_links_falls_back_to_crawler_when_no_pdf_urls(self, http_client):
         pdf_bytes = _make_pdf_bytes(["From the crawler: https://github.com/org/repo"])
 
-        def get_bytes(url, retries=3, timeout=None):
+        def get_bytes(url, retries=3, timeout=None, deadline=None, max_wait=None, state=None):
             self.assertTrue(url.startswith("http://crawler.local/api/v1/"))
             if url.endswith("/health"):
                 return b"ok"
+            self.assertEqual(retries, 0)
+            self.assertEqual(timeout, (config.pdf_connect_timeout, 180))
+            self.assertEqual(deadline, 180)
             query = parse_qs(urlparse(url).query)
             self.assertEqual(query["url"], ["https://doi.org/10.1234/abc"])
             return pdf_bytes
@@ -955,7 +1076,9 @@ class HarvestAccountsTest(unittest.TestCase):
         github_client.return_value.has_readme.return_value = True
         github_client.return_value.contributors.return_value = list(contributors)
         github_client.return_value.commits.return_value = list(commits)
-        github_client.return_value.get_user.side_effect = lambda login: (users or {}).get(login, {})
+        github_client.return_value.get_users.side_effect = lambda logins: {
+            login: (users or {}).get(login, {"login": login}) for login in logins
+        }
         db = mongomock.MongoClient()["pauk_test"]
         prepared = PreparedStore(db, "sample")
         raw = RawStore(db, "sample")
@@ -1033,13 +1156,13 @@ class HarvestAccountsTest(unittest.TestCase):
         with patch("pauk.pipeline.stages.repositories.GitHubClient") as client, \
                 patch("pauk.pipeline.stages.repo_people.GitHubClient", client):
             client.return_value.get_repository.side_effect = lambda owner, name: {
-                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
                 "owner": {"login": "alice", "type": "User"}}
             client.return_value.has_readme.return_value = True
             client.return_value.contributors.return_value = []
             client.return_value.commits.side_effect = lambda owner, name, pages: [
                 self.commit("alice", f"alice@{name}.org", "Alice Ivanova")]
-            client.return_value.get_user.return_value = {"name": "Alice Ivanova"}
+            client.return_value.get_users.return_value = {"alice": {"name": "Alice Ivanova"}}
             RepositoriesStage(prepared, raw).run()
             RepoPeopleStage(prepared, raw).run()
         profile = {p.login: p for p in prepared.read_models("github_profiles", GitHubProfile)}["alice"]
@@ -1101,7 +1224,7 @@ class AccountTypeSpellingTest(unittest.TestCase):
         client = Mock()
         client.contributors.return_value = []
         client.commits.return_value = []
-        client.get_user.return_value = {"login": "alice", "type": "User"}
+        client.get_users.return_value = {"alice": {"login": "alice", "type": "User"}}
         # The type is read off the stored profile rather than passed in.
         profiles = {"github_alice": GitHubProfile(id="github_alice", login="alice",
                                                   type="user")}
@@ -1124,7 +1247,9 @@ class OrganizationOwnerProfileTest(unittest.TestCase):
         github_client.return_value.has_readme.return_value = True
         github_client.return_value.contributors.return_value = []
         github_client.return_value.commits.return_value = []
-        github_client.return_value.get_user.return_value = user_payload or {}
+        github_client.return_value.get_users.side_effect = lambda logins: {
+            login: user_payload or {} for login in logins
+        }
         db = mongomock.MongoClient()["pauk_test"]
         prepared = PreparedStore(db, "sample")
         prepared.write_models("repo_links", [
@@ -1152,15 +1277,57 @@ class OrganizationOwnerProfileTest(unittest.TestCase):
     def test_the_organization_is_fetched_once_however_many_repositories(self, github_client):
         client, _ = self.run_stage(github_client, "Organization", repos=3,
                                    user_payload={"name": "Some Lab"})
-        self.assertEqual(client.get_user.call_count, 1)
+        client.get_users.assert_called_once()
+        self.assertEqual(list(client.get_users.call_args.args[0]), ["some-lab"])
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_organization_batch_retries_only_the_unfilled_owner(self, github_client):
+        db = mongomock.MongoClient()["pauk_test"]
+        prepared, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
+        owners = ["first-lab", "second-lab", "first-lab"]
+        prepared.write_models("repo_links", [
+            RepoLink(publication_id=f"W{i}", links=[CodeLink(url=f"https://github.com/{owner}/tool{i}")])
+            for i, owner in enumerate(owners)
+        ])
+        client = github_client.return_value
+        client.get_repository.side_effect = [
+            {"html_url": f"https://github.com/{owner}/tool{i}", "name": f"tool{i}", "id": i + 1,
+             "owner": {"login": owner, "type": "Organization"}}
+            for i, owner in enumerate(owners)
+        ]
+        client.has_readme.return_value = True
+        failure = HttpRequestError("POST", "https://api.github.com/graphql", status_code=502)
+        requested = []
+
+        def profiles(logins):
+            requested.append(list(logins))
+            return ({"first-lab": {"name": "First Lab"}, "second-lab": failure}
+                    if len(requested) == 1 else {"second-lab": {"name": "Second Lab"}})
+
+        client.get_users.side_effect = profiles
+        stage = RepositoriesStage(prepared, raw)
+        with self.assertLogs("pauk.pipeline.stages.repositories", level="WARNING"):
+            stage.run()
+        before = {row.login: row for row in prepared.read_models("github_profiles", GitHubProfile)}
+        self.assertTrue(before["first-lab"].profile_fetched)
+        self.assertFalse(before["second-lab"].profile_fetched)
+
+        stage.run()
+
+        self.assertEqual(requested, [["first-lab", "second-lab"], ["second-lab"]])
+        self.assertEqual(client.get_repository.call_count, 3)
+        after = {row.login: row for row in prepared.read_models("github_profiles", GitHubProfile)}
+        self.assertTrue(after["second-lab"].profile_fetched)
+        self.assertEqual(after["second-lab"].name, "Second Lab")
+        self.assertEqual(len(list(raw.read("github_user"))), 2)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_a_personal_owner_is_left_to_the_harvest(self, github_client):
         # Only organizations are fetched here. A user owning the repository is
         # a contributor candidate, and RepoPeopleStage fetches them with
-        # everyone else - this stage does not call get_user for them at all.
+        # everyone else.
         client, _ = self.run_stage(github_client, "User")
-        self.assertEqual([call.args for call in client.get_user.call_args_list], [])
+        client.get_users.assert_not_called()
 
 
 class OwnerProfileIsFetchedTest(unittest.TestCase):
@@ -1196,9 +1363,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.contributors.return_value = [
                 {"login": "alice", "type": "User"}]
             client.return_value.commits.return_value = []
-            client.return_value.get_user.return_value = self.USER
+            client.return_value.get_users.return_value = {"alice": self.USER}
             RepoPeopleStage(self.prepared, self.raw).run()
-            calls = client.return_value.get_user.call_count
+            calls = client.return_value.get_users.call_count
         return calls, {p.login: p
                        for p in self.prepared.read_models("github_profiles", GitHubProfile)}
 
@@ -1238,7 +1405,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.commits.return_value = [
                 {"author": {"login": "alice"},
                  "commit": {"author": {"name": "Alice", "email": "alice@example.org"}}}]
-            client.return_value.get_user.side_effect = RuntimeError("502")
+            client.return_value.get_users.return_value = {
+                "alice": HttpRequestError("POST", "https://api.github.com/graphql", status_code=502),
+            }
             RepoPeopleStage(self.prepared, self.raw).run()
         profiles = {p.login: p
                     for p in self.prepared.read_models("github_profiles", GitHubProfile)}
@@ -1251,9 +1420,9 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             client.return_value.contributors.return_value = [
                 {"login": "alice", "type": "User"}]
             client.return_value.commits.return_value = []
-            client.return_value.get_user.return_value = self.USER
+            client.return_value.get_users.return_value = {"alice": self.USER}
             RepoPeopleStage(self.prepared, self.raw).run()
-            client.return_value.get_user.assert_called_once_with("alice")
+            self.assertEqual(list(client.return_value.get_users.call_args.args[0]), ["alice"])
         profiles = {p.login: p
                     for p in self.prepared.read_models("github_profiles", GitHubProfile)}
         self.assertTrue(profiles["alice"].profile_fetched)
@@ -1426,6 +1595,30 @@ class CollectOccurrencesTest(unittest.TestCase):
 
 
 class GithubUrlRegexTest(unittest.TestCase):
+    def test_long_owner_without_repo_does_not_backtrack(self):
+        script = (
+            "from pauk.pipeline.stages.code_links import GITHUB_URL; "
+            "assert GITHUB_URL.search('github.com/' + 'a' * 200000 + ' end') is None"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=10, capture_output=True)
+
+    def test_long_owner_only_urls_do_not_block_later_repository_links(self):
+        # A subprocess bounds a regex hang without leaving the test runner blocked.
+        script = (
+            "import json\n"
+            "from pauk.pipeline.stages.code_links import _occurrences_in_text\n"
+            "owners = ['a' * 4096, 'a' * 4096 + '-\\n' + 'b' * 4096, 'a_' * 2048]\n"
+            "print(json.dumps([list(_occurrences_in_text(\n"
+            "    'https://github.com/' + owner + '\\nhttps://github.com/org/repo', None\n"
+            ")) for owner in owners]))\n"
+        )
+        try:
+            result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                                    check=True, timeout=10, cwd=Path(__file__).resolve().parents[2])
+        except subprocess.TimeoutExpired:
+            self.fail("GitHub URL matching hung on an owner-only URL")
+        self.assertEqual(json.loads(result.stdout), [["https://github.com/org/repo"]] * 3)
+
     def test_matches_bare_domain_without_scheme(self):
         found = _occurrences_in_text("code at github.com/org/repo, see paper", None)
         self.assertEqual(list(found), ["https://github.com/org/repo"])
@@ -1633,6 +1826,28 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertIn("https://github.com/org/Curated", row.cited_urls)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_confirmed_link_survives_folding_into_an_imported_repository(self, github_client):
+        self._client(github_client)
+        url = self.PAYLOAD["html_url"]
+        self.prepared.write_models("repositories", [
+            Repository(id="curated_1", name="curated", url=url, github_id=7, owner_login="org",
+                       publication_ids=["imported"], processing={
+                           "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
+                       }),
+            Repository(id="github_org_curated", name="curated", url=url),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(url=url, is_relevant=True)]),
+        ])
+        RepositoriesStage(self.prepared, self.raw, force=True).run()
+
+        [repo] = self._row().values()
+        self.assertEqual(repo.id, "github_org_curated")
+        self.assertCountEqual(repo.publication_ids, ["imported", "W1"])
+        self.assertIn("curated_1", repo.merged_ids)
+        self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_a_folded_row_never_lists_the_id_it_ends_up_with(self, github_client):
         """The loser can be keyed by the very id canonicalization then hands
         the winner; a row listing itself as merged away would confuse the
@@ -1697,6 +1912,7 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         selection = PreparedSelection(entity="repositories", ids={"github_org_curated"})
         RepositoriesStage(self.prepared, self.raw, selection=selection).run()
         self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+        self.assertEqual(list(github_client.return_value.prefetch_repositories.call_args.args[0]), [("org", "curated")])
 
 
 class RepoPeopleStageTest(unittest.TestCase):
@@ -1721,6 +1937,9 @@ class RepoPeopleStageTest(unittest.TestCase):
         client.return_value.contributors.return_value = [{"login": "bob", "type": "User"}]
         client.return_value.commits.return_value = []
         client.return_value.get_user.side_effect = lambda login: (users or {}).get(login, {})
+        client.return_value.get_users.side_effect = lambda logins: {
+            login: (users or {}).get(login, {"login": login}) for login in logins
+        }
         return client
 
     def _profiles(self):
@@ -1775,12 +1994,13 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(people_client, users=users)
         RepositoriesStage(self.prepared, self.raw).run()
         RepoPeopleStage(self.prepared, self.raw).run()
-        self.assertEqual(people_client.return_value.get_user.call_count, 2)
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
+        self.assertEqual(list(people_client.return_value.get_users.call_args.args[0]), ["alice", "bob"])
         self.assertEqual(self._profiles()["bob"].name, "Bob")
 
         RepoPeopleStage(self.prepared, self.raw, force=True).run()
         # Forced: the profiles are re-read, but only because they were asked for.
-        self.assertEqual(people_client.return_value.get_user.call_count, 4)
+        self.assertEqual(people_client.return_value.get_users.call_count, 2)
 
     @patch("pauk.pipeline.stages.repo_people.GitHubClient")
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
@@ -1789,7 +2009,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -1801,9 +2021,13 @@ class RepoPeopleStageTest(unittest.TestCase):
         RepoPeopleStage(self.prepared, self.raw).run()
         # bob is credited on both repositories; his profile is fetched once.
         self.assertEqual(people_client.return_value.contributors.call_count, 2)
-        self.assertEqual(people_client.return_value.get_user.call_count, 1)
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
         self.assertEqual(sorted(self._profiles()["bob"].repos),
                          ["https://github.com/org/first", "https://github.com/org/second"])
+        people_client.return_value.get_users.reset_mock()
+        RepoPeopleStage(self.prepared, self.raw, force=True).run()
+        self.assertEqual(people_client.return_value.get_users.call_count, 1)
+        self.assertEqual(people_client.return_value.contributors.call_count, 4)
 
     @patch("pauk.pipeline.stages.repo_people.GitHubClient")
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
@@ -1819,7 +2043,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -1842,7 +2066,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users={})
         self._client(people_client, users={})
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
