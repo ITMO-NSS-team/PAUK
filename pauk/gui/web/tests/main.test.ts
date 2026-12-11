@@ -79,6 +79,14 @@ class FakeSigma extends FakeEmitter {
     };
   }
 
+  getCanvases(): Record<string, HTMLCanvasElement | undefined> {
+    return {};
+  }
+
+  getSettings(): Record<string, unknown> {
+    return {};
+  }
+
   setSetting(name: string, value: unknown): void {
     this.settings.set(name, value);
   }
@@ -210,9 +218,13 @@ function mountMarkup(): void {
       <div id="menu-theme"></div>
     </div>
     <div id="app" hidden>
-      <button id="brand"></button><div id="map"></div><div id="panel"></div>
+      <button id="brand"></button><button id="map-back" hidden></button>
+      <div id="map"></div><div id="panel"></div><div id="detail-errors" hidden></div>
       <div id="tab-buttons"><button data-tab="1"></button><button data-tab="2"></button><button data-tab="3"></button></div>
       <div id="tab-content"></div><div id="filters-section-label"></div><div id="filter-bar"></div>
+      <button id="mobile-list"></button><button id="mobile-details"></button>
+      <button id="mobile-close"></button><div id="mobile-backdrop"></div>
+      <button id="zoom-out"></button><button id="zoom-reset"></button><button id="zoom-in"></button>
     </div>
     <button id="global-search-trigger"></button>
     <div id="global-search" hidden><input id="global-search-input"><div id="global-search-results"></div></div>
@@ -244,6 +256,15 @@ function cleanPage(): void {
 
 async function boot(search: string) {
   vi.resetModules();
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe = vi.fn();
+        disconnect = vi.fn();
+      },
+    );
+  }
   mountMarkup();
   history.replaceState(null, "", `/map/${search}`);
   const graph = deferred<Response>();
@@ -259,6 +280,7 @@ async function boot(search: string) {
     if (url.endsWith("authors-detail.json")) return details.authors.promise;
     if (url.endsWith("repos-detail.json")) return details.repos.promise;
     if (url.endsWith("reports/index.json")) return Promise.resolve(response({}));
+    if (url.endsWith("videos/index.json")) return Promise.resolve(response([]));
     if (url.endsWith("implementation-rates.json")) return Promise.resolve(response([]));
     throw new Error(`Unexpected fetch: ${url}`);
   });
@@ -293,7 +315,7 @@ async function boot(search: string) {
       await flush();
       expect(console.error).not.toHaveBeenCalled();
       expect(element("boot-progress-bar").style.width).toBe("100%");
-      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(fetchMock).toHaveBeenCalledTimes(7);
       expect(push).not.toHaveBeenCalled();
       expect(replace).toHaveBeenCalledTimes(1);
       expect(history.length).toBe(historyLength);
@@ -691,10 +713,11 @@ describe("entrypoint URL hydration", () => {
     expectApp(2, null);
     expect(page.push).toHaveBeenCalledTimes(1);
     expect(location.search).toBe("?tab=repos");
+    const replaceBeforeClick = page.replace.mock.calls.length;
     const edge = renderer().graph.edge("R1", "R2") as string;
     renderer().emit("clickEdge", { edge, event: { x: 0, y: 0 } });
     expectApp(2, { kind: "edge", s: "R1", t: "R2", w: 1 });
-    expect(page.replace).toHaveBeenCalledTimes(2);
+    expect(page.replace).toHaveBeenCalledTimes(replaceBeforeClick + 1);
     expect(history.length).toBe(page.historyLength + 1);
     const repoUrl = location.search;
 
@@ -706,7 +729,7 @@ describe("entrypoint URL hydration", () => {
       history[direction]();
       await popped;
       expect(location.search).toBe(search);
-      expect(page.replace).toHaveBeenCalledTimes(2);
+      expect(page.replace).toHaveBeenCalledTimes(replaceBeforeClick + 1);
       expect(page.push).toHaveBeenCalledTimes(1);
       expect(history.length).toBe(page.historyLength + 1);
     };

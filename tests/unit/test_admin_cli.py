@@ -118,6 +118,41 @@ class RunTest(unittest.TestCase):
                       self.config, None)
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иванов")
 
+    def test_node_edits_keep_text_and_reject_a_boolean_for_an_integer(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", stars_num=5)
+        admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "name=2026"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["name"], "2026")
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
+        with self.assertRaisesRegex(SystemExit, "stars_num"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "stars_num=true"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["stars_num"], 5)
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
+    def test_node_edits_validate_dates_and_membership(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        for name, value in (("membership_status", "true"), ("enriched_at", '"42"')):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, name):
+                admin_cli.run(parse("node", "set", "Person", "A1", "--set", f"{name}={value}"),
+                              self.config, db)
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
+        admin_cli.run(parse("node", "set", "Person", "A1",
+                            "--set", "membership_status=unknown",
+                            "--set", "enriched_at=2026-12-08T10:00:00Z"), self.config, db)
+        self.assertEqual(db[COLLECTION].find_one()["fields"],
+                         {"membership_status": "unknown", "enriched_at": "2026-12-08T10:00:00Z"})
+
+    def test_node_edits_reject_a_quoted_timestamp_for_a_date(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", last_updated="2026-12-08")
+        with self.assertRaisesRegex(SystemExit, "last_updated"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", 'last_updated="0"'),
+                          self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["last_updated"], "2026-12-08")
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)
@@ -187,10 +222,26 @@ class RunTest(unittest.TestCase):
                           self.config, None)
         self.assertEqual((seen["actor"], seen["source"]), ("user:petrov", "admin-cli"))
 
+    def test_an_unavailable_username_falls_back_to_the_uid(self):
+        for error in (KeyError, OSError):
+            with self.subTest(error=error):
+                db = mongomock.MongoClient()["pauk_test"]
+                self.graph.add("Person", "A1", name_en="Ivan Petrov")
+                with (patch("getpass.getuser", side_effect=error),
+                      patch("os.getuid", return_value=1004)):
+                    admin_cli.run(parse("node", "set", "Person", "A1", "--set", "name_ru=Иванов"),
+                                  self.config, db)
+                (decision,) = active_overrides(db)
+                self.assertEqual(decision["actor"], "user:uid-1004")
+
     def test_an_explicit_actor_wins(self):
+        db = mongomock.MongoClient()["pauk_test"]
         args = parse("--actor", "user:ivanova", "node", "set", "Person", "A1",
                      "--set", "name_ru=Иванова")
-        self.assertEqual(args.actor, "user:ivanova")
+        with patch("getpass.getuser", side_effect=AssertionError("must not look up the user")):
+            admin_cli.run(args, self.config, db)
+        (decision,) = active_overrides(db)
+        self.assertEqual(decision["actor"], "user:ivanova")
 
     def test_merging_asks_before_doing_something_irreversible(self):
         self.graph.add("Person", "A2", name_en="I. Petrov")

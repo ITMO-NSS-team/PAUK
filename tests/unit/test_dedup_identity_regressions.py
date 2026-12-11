@@ -86,6 +86,7 @@ class TrustedAuthorIdentityTest(IdentityRegressionTest):
                     {"id": "per_2", "openalex_id": "A2", "orcid": ORCID},
                 ]
                 client.fetch_publication_fields.return_value = {}
+                client.fetch_person_publications_for_dedup.return_value = []
                 with patch(f"pauk.graph.dedup.{planner_name}", return_value=([], [])) as planner:
                     dedup_graph_persons(client, {"A1": None, "A2": OTHER_ORCID}, models=models)
                 self.assertEqual(planner.call_args.args[1], {"per_1": None, "per_2": OTHER_ORCID})
@@ -109,6 +110,7 @@ class TrustedAuthorIdentityTest(IdentityRegressionTest):
             {"id": "per_old", "orcid": ORCID},
         ]
         client.fetch_publication_fields.return_value = {}
+        client.fetch_person_publications_for_dedup.return_value = []
         with patch("pauk.graph.dedup.plan_person_merges", return_value=([], [])) as planner:
             dedup_graph_persons(client, {"A1": None, "A2": OTHER_ORCID}, mongo_db=self.db)
         self.assertEqual(planner.call_args.args[1], {"per_graph": None, "per_old": OTHER_ORCID})
@@ -130,6 +132,7 @@ class TrustedAuthorIdentityTest(IdentityRegressionTest):
             with self.subTest(resolved=models is not None):
                 client = Mock()
                 client.fetch_persons_for_dedup.return_value = [person.model_dump()]
+                client.fetch_person_publications_for_dedup.return_value = []
                 with patch(f"pauk.graph.dedup.{planner_name}") as planner:
                     with self.assertRaisesRegex(ValueError, "Conflicting authoritative OpenAlex author identities"):
                         dedup_graph_persons(client, collect_raw_orcids(self.db), models=models)

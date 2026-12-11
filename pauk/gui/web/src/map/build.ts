@@ -1,6 +1,3 @@
-// GraphData -> graphology graph for Sigma. Each tab draws its own graph:
-// authors, repos or pubs, never all at once.
-
 import type Graph from "graphology";
 import type Sigma from "sigma";
 import type { EdgeDisplayData, NodeDisplayData } from "sigma/types";
@@ -17,15 +14,10 @@ type PubDetailsByKey = Map<string, PubDetail>;
 
 const DEPT_NODE_PREFIX = "dept:";
 
-/**
- * Key of an invisible department anchor node (size 0), used for camera
- * targets and department neighbourhood.
- */
 export function deptNodeKey(deptId: number): string {
   return `${DEPT_NODE_PREFIX}${deptId}`;
 }
 
-/** @returns Department id for an anchor key, otherwise `null`. */
 export function parseDeptNodeKey(key: string): number | null {
   if (!key.startsWith(DEPT_NODE_PREFIX)) return null;
   const id = Number(key.slice(DEPT_NODE_PREFIX.length));
@@ -84,7 +76,6 @@ export function isolatedAuthors(data: GraphData, withExternal: boolean): Set<str
   return isolated;
 }
 
-/** Shared by the map, the tab list and search. */
 export function isAuthorShown(data: GraphData, author: AuthorNode, filters: Filters): boolean {
   if (author.is_itmo === false && !filters.showExternalAuthors) return false;
   return (
@@ -93,28 +84,45 @@ export function isAuthorShown(data: GraphData, author: AuthorNode, filters: Filt
   );
 }
 
-export function visibleAuthors(data: GraphData, filters: Filters): AuthorNode[] {
-  return data.authors.filter((author) => isAuthorShown(data, author, filters));
-}
-
-/** Pubs with an unknown year are never hidden by `yearMax`. */
-export function tabGraphNodes(data: GraphData, tab: TabId, filters: Filters): GraphNode[] {
-  const excludedDept = noDeptId(data);
-  switch (tab) {
-    case 1: {
-      const authors = visibleAuthors(data, filters);
-      return filters.showNoDeptAuthors ? authors : authors.filter((a) => a.dept !== excludedDept);
-    }
-    case 2:
-      return data.repos;
-    case 3: {
-      const pubs = data.pubs.filter((pub) => pub.year === null || pub.year <= filters.yearMax);
-      return filters.showNoDeptPubs ? pubs : pubs.filter((pub) => pub.dept !== excludedDept);
-    }
+export function isNodeShown(
+  data: GraphData,
+  node: GraphNode,
+  filters: Filters,
+  excludedDept = noDeptId(data),
+): boolean {
+  if (node.kind === "author") {
+    return (
+      isAuthorShown(data, node, filters) &&
+      (filters.showNoDeptAuthors || node.dept !== excludedDept)
+    );
   }
+  if (node.kind === "pub") {
+    return (
+      (node.year === null || node.year <= filters.yearMax) &&
+      (filters.showNoDeptPubs || node.dept !== excludedDept)
+    );
+  }
+  return true;
 }
 
-/** Repos have no weight threshold. */
+const NODE_FILTERS = [
+  "yearMax",
+  "showNoDeptAuthors",
+  "showNoDeptPubs",
+  "showExternalAuthors",
+  "showIsolatedAuthors",
+] as const;
+
+export function nodeFiltersChanged(previous: Filters, next: Filters): boolean {
+  return NODE_FILTERS.some((key) => previous[key] !== next[key]);
+}
+
+export function tabGraphNodes(data: GraphData, tab: TabId, filters: Filters): GraphNode[] {
+  const nodes = tab === 1 ? data.authors : tab === 2 ? data.repos : data.pubs;
+  const excludedDept = noDeptId(data);
+  return nodes.filter((node) => isNodeShown(data, node, filters, excludedDept));
+}
+
 function tabGraphEdges(data: GraphData, tab: TabId, filters: Filters): Edge[] {
   switch (tab) {
     case 1:
@@ -140,7 +148,8 @@ export function populateGraph(
 
   const groups = groupsById(data);
 
-  for (const node of tabGraphNodes(data, tab, filters)) {
+  const nodes = tabGraphNodes(data, tab, filters);
+  for (const node of nodes) {
     graph.addNode(node.key, {
       x: node.gx,
       y: node.gy,
@@ -151,7 +160,6 @@ export function populateGraph(
     });
   }
 
-  // hasNode() already reflects the node filters above.
   for (const edge of tabGraphEdges(data, tab, filters)) {
     if (!graph.hasNode(edge.s) || !graph.hasNode(edge.t)) continue;
     // mergeEdge: addEdge throws on a repeated pair.
@@ -161,7 +169,7 @@ export function populateGraph(
     });
   }
 
-  addDeptLabelAnchors(graph, data, tab, filters, lang);
+  addDeptLabelAnchors(graph, groups, nodes, data.dept_edges, lang);
 }
 
 /**
@@ -171,19 +179,17 @@ export function populateGraph(
  */
 function addDeptLabelAnchors(
   graph: Graph,
-  data: GraphData,
-  tab: TabId,
-  filters: Filters,
+  deptById: ReturnType<typeof groupsById>,
+  visibleNodes: GraphNode[],
+  deptEdges: GraphData["dept_edges"],
   lang: Lang,
 ): void {
   const nodesByDept = new Map<number, GraphNode[]>();
-  for (const node of tabGraphNodes(data, tab, filters)) {
+  for (const node of visibleNodes) {
     const list = nodesByDept.get(groupIdOf(node)) ?? [];
     list.push(node);
     nodesByDept.set(groupIdOf(node), list);
   }
-
-  const deptById = groupsById(data);
 
   for (const [deptId, nodes] of nodesByDept) {
     const dept = deptById.get(deptId);
@@ -201,7 +207,7 @@ function addDeptLabelAnchors(
     });
   }
 
-  for (const edge of data.dept_edges) {
+  for (const edge of deptEdges) {
     if (!graph.hasNode(deptNodeKey(edge.s)) || !graph.hasNode(deptNodeKey(edge.t))) continue;
     graph.mergeEdge(deptNodeKey(edge.s), deptNodeKey(edge.t), {
       size: MAP_CONFIG.edge.width,
@@ -210,24 +216,18 @@ function addDeptLabelAnchors(
   }
 }
 
-/**
- * The single node/edge reducer pair: `setSetting` replaces, so two separate
- * reducers would overwrite each other.
- *
- * Selection and hover are independent focus sources: hovering another node
- * does not cancel the selection, and a selection does not block hover
- * previews. Only the selected node grows. Neighbours of the selection, the
- * endpoints of a selected edge and their neighbours get forced labels.
- * Everything else is dimmed, unrelated edges are hidden. Edges also hide above
- * the `edgeZoomThreshold` camera ratio.
- *
- * @returns Setters for hover and camera ratio, called from mountReactiveGraph.
- */
 function applyGraphStyling(
   renderer: Sigma,
   store: Store<AppState>,
   pubDetails: PubDetailsByKey,
-): { setHoveredNode: (key: string | null) => void; setCameraRatio: (ratio: number) => void } {
+  proximitySize: (key: string) => number | undefined,
+  roots: Set<string>,
+  neighborhood: Set<string>,
+  hideUnrelated: () => boolean,
+): {
+  setHoveredNode: (key: string | null, refresh?: boolean) => void;
+  setCameraRatio: (ratio: number) => void;
+} {
   const graph = renderer.getGraph();
   let hoveredNode: string | null = null;
   let cameraRatio = 1;
@@ -272,9 +272,19 @@ function applyGraphStyling(
     );
   }
 
+  function outsideSelection(nodeKey: string): boolean {
+    if (!hideUnrelated()) return false;
+    const selected = selectionFocusKey();
+    return (
+      selected !== null &&
+      selected !== nodeKey &&
+      !neighborhood.has(nodeKey) &&
+      !isNeighborOf(selected, nodeKey)
+    );
+  }
+
   renderer.setSetting("nodeReducer", (nodeKey, data): Partial<NodeDisplayData> => {
-    // Anchors are never drawn; regions draw department names.
-    if (parseDeptNodeKey(nodeKey) !== null) {
+    if (parseDeptNodeKey(nodeKey) !== null || outsideSelection(nodeKey)) {
       return { ...data, hidden: true, label: "", forceLabel: false, highlighted: false };
     }
     const res: Partial<NodeDisplayData> = { ...data };
@@ -288,17 +298,18 @@ function applyGraphStyling(
       res.size = MAP_CONFIG.node.radiusSelected;
     }
 
+    if (roots.has(nodeKey)) res.size = MAP_CONFIG.node.radiusSelected;
+    else if (!isSelected) res.size = proximitySize(nodeKey) ?? data.size;
+
     const selKey = selectionFocusKey();
-    const isNeighborOfSelection = isNeighborOf(selKey, nodeKey);
+    const isNeighborOfSelection = neighborhood.has(nodeKey) || isNeighborOf(selKey, nodeKey);
     const isHoveredNode = hoveredNode !== null && hoveredNode === nodeKey;
     const isNeighborOfHover = isNeighborOf(hoveredNode, nodeKey);
-    // Neighbours of either endpoint of the selected edge stay bright, since
-    // their edges stay visible.
     const isNeighborOfEdgeSelection =
       edgeEndpoints !== null &&
       (isNeighborOf(edgeEndpoints[0], nodeKey) || isNeighborOf(edgeEndpoints[1], nodeKey));
-    // Global: any focus dims every other node.
     const anyFocusActive =
+      roots.size > 0 ||
       selKey !== null ||
       hoveredNode !== null ||
       selection?.kind === "edge" ||
@@ -324,12 +335,15 @@ function applyGraphStyling(
       }
     }
 
+    if (selKey !== null && !isSelected && !isNeighborOfSelection) res.label = "";
     return res;
   });
 
   renderer.setSetting("edgeReducer", (edgeKey, data): Partial<EdgeDisplayData> => {
     const [s, t] = graph.extremities(edgeKey);
-    if (parseDeptNodeKey(s) !== null) return { ...data, hidden: true };
+    if (parseDeptNodeKey(s) !== null || outsideSelection(s) || outsideSelection(t)) {
+      return { ...data, hidden: true };
+    }
 
     if (cameraRatio > store.get().filters.edgeZoomThreshold) return { ...data, hidden: true };
 
@@ -346,15 +360,15 @@ function applyGraphStyling(
       };
     }
 
-    // A selected edge also shows all other edges of its endpoints.
     const selKey = selectionFocusKey();
     const edgeEndpoints = selectionEdgeEndpoints();
-    const touchesSelection = selKey !== null && (s === selKey || t === selKey);
+    const touchesSelection =
+      roots.has(s) || roots.has(t) || (selKey !== null && (s === selKey || t === selKey));
     const touchesEdgeSelectionEndpoint =
       edgeEndpoints !== null && (edgeEndpoints.includes(s) || edgeEndpoints.includes(t));
     const touchesHover = hoveredNode !== null && (s === hoveredNode || t === hoveredNode);
-    // A selected department has no node whose edges could be highlighted.
     const anyFocusActive =
+      roots.size > 0 ||
       selKey !== null ||
       hoveredNode !== null ||
       edgeEndpoints !== null ||
@@ -368,22 +382,26 @@ function applyGraphStyling(
   });
 
   return {
-    setHoveredNode(key) {
+    setHoveredNode(key, refresh = true) {
       if (hoveredNode === key) return;
       hoveredNode = key;
-      renderer.refresh();
+      if (refresh) renderer.refresh({ schedule: true });
     },
     setCameraRatio(ratio) {
       if (cameraRatio === ratio) return;
+      const state = store.get();
+      const threshold = state.filters.edgeZoomThreshold;
+      const edgeVisibilityChanged = cameraRatio > threshold !== ratio > threshold;
       cameraRatio = ratio;
-      // Zoomed out into region mode with the cursor on a node.
-      if (isRegionMode(store.get(), ratio)) hoveredNode = null;
-      renderer.refresh();
+
+      const clearHover = hoveredNode !== null && isRegionMode(state, ratio);
+      if (clearHover) hoveredNode = null;
+      // Sigma renders camera movement itself. Reprocess the graph only when a reducer changes.
+      if (edgeVisibilityChanged || clearHover) renderer.refresh({ schedule: true });
     },
   };
 }
 
-/** Used after a rebuild to drop a selection the new graph no longer has. */
 function selectionExistsIn(graph: Graph, selection: Selection): boolean {
   if (selection === null) return true;
   if (selection.kind === "node") return graph.hasNode(selection.key);
@@ -435,24 +453,101 @@ function flyToSelection(renderer: Sigma, selection: Selection, edgeZoomThreshold
   });
 }
 
-/**
- * Rebuilds the graph on tab, language or filter change and restyles it on
- * selection change. The renderer is passed in so tests can use a fake: Sigma
- * needs WebGL, which jsdom lacks.
- *
- * @returns Unmount function.
- */
+export interface BranchView {
+  roots: string[];
+  hideUnrelated: boolean;
+}
+
 export function mountReactiveGraph(
   renderer: Sigma,
   store: Store<AppState>,
   data: GraphData,
   pubDetails: PubDetailsByKey,
-): () => void {
+  proximitySize: (key: string) => number | undefined = () => undefined,
+) {
   const graph = renderer.getGraph();
-  const { setHoveredNode, setCameraRatio } = applyGraphStyling(renderer, store, pubDetails);
+  const roots = new Set<string>();
+  const neighborhood = new Set<string>();
+  const toggle = document.getElementById("expand-toggle");
+  const clear = document.getElementById("expand-clear");
+  const count = document.getElementById("expand-count");
+  const hideButton = document.getElementById("hide-unrelated");
+  let hideUnrelated = false;
+
+  function syncVisibility(state: AppState): void {
+    const canHide = state.screen === "app" && state.selection?.kind === "node";
+    if (!canHide) hideUnrelated = false;
+    if (!hideButton) return;
+    hideButton.hidden = !canHide;
+    hideButton.textContent = state.lang === "ru" ? "Только связи" : "Connected only";
+    hideButton.setAttribute("aria-pressed", String(hideUnrelated));
+  }
+  function toggleVisibility(): void {
+    hideUnrelated = !hideUnrelated;
+    syncVisibility(store.get());
+    renderer.refresh();
+  }
+  hideButton?.addEventListener("click", toggleVisibility);
+  syncVisibility(store.get());
+
+  function syncExpansion(rebuild: boolean) {
+    const { selection, expandSelection, lang } = store.get();
+    if (!expandSelection || !selection) {
+      roots.clear();
+      neighborhood.clear();
+    }
+    if (rebuild) {
+      neighborhood.clear();
+      for (const key of roots) {
+        if (!graph.hasNode(key)) {
+          roots.delete(key);
+          continue;
+        }
+        neighborhood.add(key);
+        graph.forEachNeighbor(key, (neighbor) => neighborhood.add(neighbor));
+      }
+    }
+    if (
+      expandSelection &&
+      selection?.kind === "node" &&
+      graph.hasNode(selection.key) &&
+      !roots.has(selection.key)
+    ) {
+      if (roots.size && !neighborhood.has(selection.key)) {
+        roots.clear();
+        neighborhood.clear();
+      }
+      roots.add(selection.key);
+      neighborhood.add(selection.key);
+      graph.forEachNeighbor(selection.key, (neighbor) => neighborhood.add(neighbor));
+    }
+    if (toggle) {
+      toggle.textContent = lang === "ru" ? "Сохранять ветви" : "Keep branches";
+      toggle.setAttribute("aria-pressed", String(!!expandSelection));
+    }
+    if (count)
+      count.textContent = expandSelection
+        ? (lang === "ru" ? "Раскрыто: " : "Expanded: ") + roots.size
+        : "";
+    if (clear) {
+      clear.hidden = !roots.size;
+      clear.textContent = lang === "ru" ? "Сбросить" : "Clear";
+    }
+  }
+  if (toggle) toggle.onclick = () => store.set({ expandSelection: !store.get().expandSelection });
+  if (clear) clear.onclick = () => store.set({ selection: null });
+  syncExpansion(false);
+  const { setHoveredNode, setCameraRatio } = applyGraphStyling(
+    renderer,
+    store,
+    pubDetails,
+    proximitySize,
+    roots,
+    neighborhood,
+    () => hideUnrelated,
+  );
 
   function onEnterNode({ node }: { node: string }): void {
-    // In region mode the region under the cursor is highlighted instead.
     if (isRegionMode(store.get(), renderer.getCamera().getState().ratio)) return;
     setHoveredNode(node);
   }
@@ -462,7 +557,6 @@ export function mountReactiveGraph(
   renderer.on("enterNode", onEnterNode);
   renderer.on("leaveNode", onLeaveNode);
 
-  // Read now, not only on the first camera move, so the initial mode is right.
   const camera = renderer.getCamera();
   function onCameraUpdated(state: { ratio: number }): void {
     setCameraRatio(state.ratio);
@@ -470,14 +564,32 @@ export function mountReactiveGraph(
   camera.on("updated", onCameraUpdated);
   setCameraRatio(camera.getState().ratio);
 
+  let detailCount = pubDetails.size;
   let prev = store.get();
   const unsubscribe = store.subscribe((state) => {
     // Tab and selection can change in one patch (global search), so both
     // checks below run.
     const { tab: prevTab, lang: prevLang, filters: prevFilters, selection: prevSelection } = prev;
+    const previousExpansion = prev.expandSelection;
     prev = state;
 
-    if (state.tab !== prevTab || state.lang !== prevLang || state.filters !== prevFilters) {
+    const tabChanged = state.tab !== prevTab;
+    const selectionChanged = state.selection !== prevSelection;
+    const graphChanged =
+      tabChanged ||
+      state.lang !== prevLang ||
+      nodeFiltersChanged(prevFilters, state.filters) ||
+      prevFilters.minCoauth !== state.filters.minCoauth ||
+      prevFilters.minSharedAuthors !== state.filters.minSharedAuthors;
+    if (tabChanged) {
+      roots.clear();
+      neighborhood.clear();
+    }
+    const wasHidden = hideUnrelated;
+    if (tabChanged) hideUnrelated = false;
+
+    if (graphChanged) {
+      setHoveredNode(null, false);
       populateGraph(graph, data, state.lang, state.tab, state.filters, pubDetails);
       // The old selection may not exist in the rebuilt graph, and
       // areNeighbors() would throw on it and freeze the render loop.
@@ -487,48 +599,62 @@ export function mountReactiveGraph(
       }
     }
 
-    if (state.selection !== prevSelection) {
-      renderer.refresh();
-      flyToSelection(renderer, state.selection, state.filters.edgeZoomThreshold);
+    syncVisibility(state);
+    const expansionChanged = state.expandSelection !== previousExpansion;
+    if (graphChanged || selectionChanged || expansionChanged) syncExpansion(graphChanged);
+
+    const detailsChanged = pubDetails.size !== detailCount;
+    if (detailsChanged) {
+      detailCount = pubDetails.size;
+      graph.forEachNode((key) => {
+        const detail = pubDetails.get(key);
+        if (detail)
+          graph.setNodeAttribute(
+            key,
+            "label",
+            truncateLabel(detail.label, MAP_CONFIG.node.labelMaxLength),
+          );
+      });
     }
+
+    const enteredRegionMode =
+      isRegionMode(state, camera.getState().ratio) &&
+      !isRegionMode({ ...state, tab: prevTab, filters: prevFilters }, camera.getState().ratio);
+    if (enteredRegionMode) setHoveredNode(null, false);
+    const edgeVisibilityChanged = state.filters.edgeZoomThreshold !== prevFilters.edgeZoomThreshold;
+    // Node reducers need the completed edge set after a rebuild.
+    if (
+      graphChanged ||
+      enteredRegionMode ||
+      selectionChanged ||
+      expansionChanged ||
+      edgeVisibilityChanged ||
+      detailsChanged ||
+      hideUnrelated !== wasHidden
+    )
+      renderer.refresh();
+    if (selectionChanged)
+      flyToSelection(renderer, state.selection, state.filters.edgeZoomThreshold);
   });
 
-  return () => {
-    renderer.off("enterNode", onEnterNode);
-    renderer.off("leaveNode", onLeaveNode);
-    camera.off("updated", onCameraUpdated);
-    unsubscribe();
-  };
-}
-
-/** Debug readout of `camera.ratio` for tuning zoom thresholds. */
-export function mountZoomDebug(renderer: Sigma): () => void {
-  const el = document.createElement("div");
-  Object.assign(el.style, {
-    position: "absolute",
-    bottom: "12px",
-    left: "12px",
-    // Below #menu (z-index 26), which must cover it.
-    zIndex: "5",
-    padding: "4px 8px",
-    background: "rgba(0, 0, 0, 0.6)",
-    color: "#fff",
-    fontSize: "11px",
-    fontFamily: "monospace",
-    borderRadius: "4px",
-    pointerEvents: "none",
-  });
-  renderer.getContainer().appendChild(el);
-
-  const camera = renderer.getCamera();
-  function render(): void {
-    el.textContent = `zoom ratio: ${camera.getState().ratio.toFixed(3)}`;
-  }
-  camera.on("updated", render);
-  render();
-
-  return () => {
-    camera.off("updated", render);
-    el.remove();
+  return {
+    captureBranches(): BranchView {
+      return { roots: [...roots], hideUnrelated };
+    },
+    restoreBranches(view: BranchView): void {
+      roots.clear();
+      for (const key of view.roots) roots.add(key);
+      hideUnrelated = view.hideUnrelated;
+      syncExpansion(true);
+      syncVisibility(store.get());
+      renderer.refresh();
+    },
+    unmount(): void {
+      hideButton?.removeEventListener("click", toggleVisibility);
+      renderer.off("enterNode", onEnterNode);
+      renderer.off("leaveNode", onLeaveNode);
+      camera.off("updated", onCameraUpdated);
+      unsubscribe();
+    },
   };
 }

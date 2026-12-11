@@ -136,6 +136,30 @@ def override_id(label: str, target_id: str) -> str:
     return f"node:{label}:{target_id}"
 
 
+def version_relationship_overrides(db, aliases, scope=None, *, ignore_delete_id: str | None = None):
+    """Read active version claims and deletions using canonical publication IDs."""
+    query = {"active": True, "kind": "rel", "rel_type": "IS_VERSION",
+             "src_label": "Publication", "tgt_label": "Publication"}
+    if scope is not None:
+        left, right = scope
+        query["_id"] = {"$in": [
+            relationship_override_id("Publication", "IS_VERSION", "Publication", src, tgt)
+            for a in left for b in right for src, tgt in ((a, b), (b, a))
+        ]}
+    claims = {}
+    deleted = set()
+    for row in db.graph_overrides.find(query).sort([("updated_at", 1), ("_id", 1)]):
+        direction = tuple(aliases.get(row[key], row[key]) for key in ("src_id", "target_id"))
+        pair = frozenset(direction)
+        if len(pair) == 2:
+            if row["op"] == DELETE:
+                if row["_id"] != ignore_delete_id:
+                    deleted.add(pair)
+            elif row["op"] == LINK:
+                claims[pair] = direction
+    return claims, deleted
+
+
 def relationship_override_id(src_label: str, rel_type: str, tgt_label: str,
                              src_id: str, tgt_id: str) -> str:
     """Identify an edge by its triple, source id and target match value.

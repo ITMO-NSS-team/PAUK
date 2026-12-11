@@ -20,7 +20,7 @@ from uuid import uuid4
 from pauk.graph.audit import actor_context, audited_client
 from pauk.graph.client import resolve_folded_id
 from pauk.graph.overrides import override_id, tombstoned_ids
-from pauk.graph.publication_repair import apply_graph_repair, known_version_pairs
+from pauk.graph.publication_repair import apply_graph_repair, known_version_pairs, plan_repository_repairs
 from pauk.graph.version_candidates import classify_pair
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
@@ -307,6 +307,7 @@ def _commit_family(mongo, db, client, pairs, state, save_report, config):
             locks.enter_context(held(db, f"group:{group}"))
         locks.enter_context(held(db, GRAPH))
         targets, _ = _validate_family(client, db, pairs, aliases)
+        repository_repairs = plan_repository_repairs(client, db, scratch)
         pdfs = repair_pdf_writes(db, scratch, config, folder, targets | aliases.keys())
         apply_prepared_changes(db, scratch)
         cache = PdfStore(db, config.pdf_dir)
@@ -318,7 +319,8 @@ def _commit_family(mongo, db, client, pairs, state, save_report, config):
         version_pairs = sorted(set(map(tuple, plan["version_pairs"])) | set(current_pairs))
         history = {(src, tgt): props for src, tgt, props in plan["version_edges"]}
         history.update(current_edges)
-        apply_graph_repair(client, db, scratch, targets, aliases, pairs, version_pairs, history)
+        apply_graph_repair(client, db, scratch, targets, aliases, pairs, version_pairs, history,
+                           repository_repairs=repository_repairs)
     state["status"] = "done"
     state.pop("error", None)
     save_report()

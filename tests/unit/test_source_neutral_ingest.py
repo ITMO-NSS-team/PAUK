@@ -228,7 +228,7 @@ class SourceNeutralIngestTest(unittest.TestCase):
         changed = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(changed.title, "New title")
         self.assertFalse(changed.has_code)
-        self.assertEqual(changed.processing, {})
+        self.assertEqual(changed.processing, {"code_links": ProcessingState()})
 
     def test_newer_identical_observation_preserves_completed_enrichment(self):
         self.append("catalog", "P1", title="Same paper", authors=[{"name": "Ada"}])

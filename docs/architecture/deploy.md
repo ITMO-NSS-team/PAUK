@@ -63,6 +63,7 @@ Do not infer a writable quota from `df` free space on the share.
 | `/var/essdata/pauk/runs/itmo/audit/` | admin and worker `/app/data/audit` |
 | `/var/essdata/pauk/runs/itmo/osa/` | OSA clones and logs, worker `/app/data/osa` |
 | `/var/essdata/pauk/reports/itmo/` | worker `/reports`, nginx `/srv/reports` |
+| `/var/essdata/pauk/videos/itmo/` | publication MP4 files and their index, nginx `/srv/videos` |
 | `/var/essdata/pauk/dumps/<stand>/` | Mongo archives and Neo4j database dumps |
 | `/var/essdata/pauk/releases/<stand>/` | stored site builds and public datasets |
 | `/var/essdata/pauk/deployments/<id>/` | source archive and manifest for deployment rollback |
@@ -157,6 +158,35 @@ map rebuild or a queued pipeline job. `OPENROUTER_PROXY_URL` enables OpenRouter
 access from the server; OSA environments are installed by `uvx` in the worker's
 cache. See [reports.md](reports.md). nginx serves prebuilt `.gz` files through
 `gzip_static`; compression must be done as part of preparing the build.
+
+## Publication videos
+
+nginx serves `/videos/` from a shared, read-only mount of
+`${PAUK_ESSDATA}/videos/${PAUK_STAND}` across the lab site slots. Before
+deploying this configuration, create the directory with permissions that let
+nginx traverse it and the operator write to it.
+On the approved rollout, apply the new mount with
+`sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compose.yml up -d --no-deps site`
+from the checkout and publish the updated web build to the target slot.
+
+1. Find the publication in the target site's `pubs-detail.json` by DOI or
+   title. Use the record's canonical `key`: an existing OpenAlex work ID
+   (`W…`) or a source-neutral publication ID (`pub_<uuid>`).
+2. After publication is approved, transfer the MP4 to the video directory
+   under a temporary filename. After the transfer completes, set mode 644 and
+   rename it in place to `<key>.mp4` (for example, `W1234567890.mp4`).
+   Keep source PDFs outside the served directory.
+3. From the checkout, run
+   `uv run python scripts/index_videos.py /var/essdata/pauk/videos/itmo`.
+   The script rebuilds `index.json` from the MP4 filenames and replaces
+   the index atomically. Rerun it after adding or removing a video.
+4. On the target site, check the publication card and request the MP4 with
+   `Range: bytes=0-1023`. nginx should return `206 Partial Content`
+   with `Content-Type: video/mp4`.
+
+Once the updated site is deployed, adding videos only requires updating the
+shared directory and its index. The browser fetches the index when opening the
+map and opens the MP4 only when the reader follows the link.
 
 ## External PDF crawler
 

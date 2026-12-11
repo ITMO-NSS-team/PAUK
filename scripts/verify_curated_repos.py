@@ -51,12 +51,12 @@ def fold(text: str) -> str:
 
 
 def canonical_url(url: str) -> str:
-    return (url or "").strip().rstrip("/").lower()
+    return (url or "").strip().rstrip("/").lower().removesuffix(".git").removeprefix("http://").removeprefix("https://")
 
 
 def load_graph(session) -> tuple[dict, dict, dict, set, set]:
     """Everything the verdicts need, in five lookups instead of one query per row and check."""
-    repos_by_url: dict[str, dict] = {}
+    repos_by_url: dict[str, set[str]] = defaultdict(set)
     repos_by_id: dict[str, dict] = {}
     for record in session.run(
             "MATCH (r:Repository) RETURN r.id AS id, r.url AS url, r.cited_urls AS cited"):
@@ -64,7 +64,7 @@ def load_graph(session) -> tuple[dict, dict, dict, set, set]:
         repos_by_id[record["id"]] = repo
         for url in [record["url"], *(record["cited"] or [])]:
             if url:
-                repos_by_url.setdefault(canonical_url(url), repo)
+                repos_by_url[canonical_url(url)].add(repo["id"])
 
     pubs_by_title: dict[str, list[dict]] = defaultdict(list)
     for record in session.run(
@@ -87,6 +87,19 @@ def load_graph(session) -> tuple[dict, dict, dict, set, set]:
             "RETURN repo.id AS repo, pub.id AS pub")
     }
     return repos_by_url, repos_by_id, pubs_by_title, implements, mentions
+
+
+def find_repository(url: str, repos_by_url: dict, repos_by_id: dict) -> tuple[dict | None, bool]:
+    match = REPO_URL.fullmatch(url)
+    if match is None:
+        return None, False
+    derived = f"github_{match.group(1).lower()}_{match.group(2).lower()}"
+    matches = repos_by_url.get(canonical_url(url), set())
+    if derived in repos_by_id:
+        matches = matches | {derived}
+    if len(matches) == 1:
+        return repos_by_id[next(iter(matches))], False
+    return None, len(matches) > 1
 
 
 def find_publication(title: str, pubs_by_title: dict, keys: list) -> tuple[dict | None, str]:
@@ -150,17 +163,15 @@ def main() -> None:
     out_rows = []
     for row in rows:
         url = (row["repo_url"] or "").strip()
-        match = REPO_URL.match(url)
-        repo = None
-        if match:
-            derived = f"github_{match.group(1).lower()}_{match.group(2).lower()}"
-            repo = repos_by_url.get(canonical_url(url)) or repos_by_id.get(derived)
+        repo, ambiguous = find_repository(url, repos_by_url, repos_by_id)
         pub, how = find_publication(row["title"], pubs_by_title, keys)
         status, reason = verdict(row, repo, pub, implements, mentions)
+        if ambiguous:
+            status, reason = "неоднозначный адрес", "у адреса несколько репозиториев в графе"
 
         linked = bool(repo and pub and (repo["id"], pub["id"]) in implements)
         mentioned = bool(repo and pub and (repo["id"], pub["id"]) in mentions)
-        renamed = bool(repo and match and canonical_url(repo["url"]) != canonical_url(url))
+        renamed = bool(repo and canonical_url(repo["url"]) != canonical_url(url))
         out_rows.append({
             "title": row["title"],
             "repo_url": row["repo_url"],

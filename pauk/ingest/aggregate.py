@@ -6,6 +6,7 @@ from datetime import date
 from pauk.abstracts import has_semantic_abstract
 from pauk.models import Funding, Publication, PublicationSourceRecord
 from pauk.models.identity import merge_identifiers
+from pauk.models.processing import ProcessingState
 
 
 def _record_rank(record: PublicationSourceRecord) -> tuple:
@@ -105,7 +106,13 @@ def build_publication(
             # Every publication enrichment consumes bibliographic data or
             # source PDF evidence, so it must be recomputed after a real
             # source-record change. An identical record never reaches here.
+            had_link_relevance = "link_relevance" in publication.processing
+            had_code_links = "code_links" in publication.processing
             publication.processing.clear()
+            if had_code_links or had_link_relevance:
+                publication.processing["code_links"] = ProcessingState()
+            if had_link_relevance:
+                publication.invalidate_link_relevance()
             publication.arxiv_sources = []
             publication.full_text = None
             publication.mentions_links = []

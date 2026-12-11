@@ -299,6 +299,12 @@ class RecordingNeo4jClient:
         primary = label_str.split(":")[0]
         for node_id, props in nodes:
             clean = {k: v for k, v in props.items() if k not in ("id", "created_at", "updated_at")}
+            if primary == "Repository" and (url := clean.get("url")):
+                previous = self.nodes[primary].get(node_id, {}).get("url")
+                if previous and previous != url:
+                    for edge in list(self.edges):
+                        if edge[1:3] == ("MENTIONS_LINK", "Repository") and edge[4] == previous:
+                            self.edges[(*edge[:4], url)] = self.edges.pop(edge)
             self._set_properties(self.nodes[primary].setdefault(node_id, {}), clean)
 
     def upsert_person_nodes_batch(self, nodes) -> None:
@@ -410,7 +416,7 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.promote_link_candidates_batch: move
         MENTIONS_LINK edges from a LinkCandidate to the now-known Repository
         (matched by url) and delete the candidate node."""
-        for candidate_id, repository_url in candidates:
+        for candidate_id, repository_url, *publication in candidates:
             if candidate_id not in self.nodes.get("LinkCandidate", {}):
                 continue
             repo_exists = any(props.get("url") == repository_url
@@ -420,12 +426,16 @@ class RecordingNeo4jClient:
             moved = {}
             for key, props in list(self.edges.items()):
                 _src, rel_type, tgt_primary, src_id, tgt_id = key
-                if tgt_primary == "LinkCandidate" and tgt_id == candidate_id and rel_type == "MENTIONS_LINK":
-                    del self.edges[key]
-                    moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
+                if tgt_primary != "LinkCandidate" or tgt_id != candidate_id or rel_type != "MENTIONS_LINK":
+                    continue
+                if publication and src_id != publication[0]:
+                    continue
+                del self.edges[key]
+                moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
                 self.edges.setdefault(key, {}).update(props)
-            del self.nodes["LinkCandidate"][candidate_id]
+            if not any(tgt == "LinkCandidate" and node == candidate_id for _, _, tgt, _, node in self.edges):
+                del self.nodes["LinkCandidate"][candidate_id]
 
     def _fold_nodes(self, label: str, merges) -> int:
         """Mirror of Neo4jClient._fold_nodes_batch: move the duplicate node's
@@ -496,6 +506,21 @@ class RecordingNeo4jClient:
             })
         return rows
 
+    def fetch_person_publications_for_dedup(self) -> list[dict]:
+        """Mirror the graph's single bulk publication evidence read."""
+        authored_ids = {
+            target_id for (source_label, relation, _target_label, source_id, target_id) in self.edges
+            if source_label == "Person" and relation == "AUTHORED"
+            and source_id in self.nodes.get("Person", {})
+        }
+        return [
+            {"id": publication_id, **{field: props.get(field) for field in (
+                "doi", "title", "year", "merged_ids", "versions", "schema_version", "source_records", "fields",
+            )}}
+            for publication_id, props in self.nodes.get("Publication", {}).items()
+            if publication_id in authored_ids
+        ]
+
     def fetch_publication_fields(self) -> dict[str, set[str]]:
         """Mirror of Neo4jClient.fetch_publication_fields."""
         return {
@@ -526,6 +551,9 @@ class RecordingNeo4jClient:
                 "authors": authors,
             })
         return rows
+
+    def fetch_confirmed_version_pairs(self):
+        return [pair for pair, props in self.fetch_version_edges().items() if props.get("status") == "same"]
 
     def fetch_version_edges(self, members=None):
         return {(src, tgt): props.copy() for (sl, rel, tl, src, tgt), props in self.edges.items()
@@ -568,10 +596,17 @@ class RecordingNeo4jClient:
                 if rel_type == "IMPLEMENTS" and src_primary == "Repository" and src_id == repository_id),
         } for repository_id, props in self.nodes.get("Repository", {}).items()]
 
-    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id"):
-        """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
+    def fetch_node_ids(self, label: str) -> set[str]:
+        return set(self.nodes.get(label, ()))
+
+    def fetch_repository_references(self) -> list[dict]:
+        return [{"id": repo_id, **props} for repo_id, props in self.nodes.get("Repository", {}).items()
+                if props.get("url")]
+
+    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id", *, source_ids=None):
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
-                if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
+                if (src, rel, tgt) == (src_label, rel_type, tgt_label)
+                and (source_ids is None or src_id in source_ids)}
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

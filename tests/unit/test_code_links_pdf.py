@@ -434,12 +434,13 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         CodeLinksStage(self.prepared, self.raw, self.config).run()
         links = next(self.prepared.read_models("repo_links", RepoLink)).links
         self.assertEqual([link.url for link in links], [manual.url, "https://github.com/org/current"])
-        self.assertEqual(links[0], manual)
+        expected_manual = manual.model_copy(update={"repository_history_pending": True})
+        self.assertEqual(links[0], expected_manual)
         self.assertEqual(links[1].classification_status, ClassificationStatus.PENDING)
         self.assertEqual(links[1].availability, "unchecked")
         self.assertTrue(links[1].occurrences)
         publication = next(self.prepared.read_models("publications", Publication))
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         publication.abstract = None
         publication.processing["code_links"].status = ProcessingStatus.FAILED
         self.prepared.upsert_models("publications", [publication])
@@ -447,7 +448,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         CodeLinksStage(self.prepared, self.raw, self.config).run()
 
         links = next(self.prepared.read_models("repo_links", RepoLink)).links
-        self.assertEqual(links, [manual])
+        self.assertEqual(links, [expected_manual])
         publication = next(self.prepared.read_models("publications", Publication))
         self.assertEqual(publication.processing["code_links"].result_count, 1)
 

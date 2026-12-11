@@ -227,6 +227,7 @@ class StagesTest(unittest.TestCase):
     ):
         github_client.return_value.get_repository.return_value = {
             "html_url": "https://github.com/org/repo",
+            "id": 123,
             "name": "repo",
             "owner": {"login": "org", "type": "Organization"},
         }
@@ -262,6 +263,7 @@ class StagesTest(unittest.TestCase):
             name="repo",
             url="https://github.com/org/repo",
             publication_ids=["W1", "W-outside-this-group"],
+            automatic_publication_ids=["W1", "W-outside-this-group"],
             processing={
                 "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
             },
@@ -370,7 +372,7 @@ class StagesTest(unittest.TestCase):
         CodeLinksStage(prepared, raw).run()
 
         publication = next(prepared.read_models("publications", Publication))
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
 
     def test_legacy_link_with_an_explicit_uncertain_verdict_is_classified(self):
         classified = CodeLink.model_validate({
@@ -1000,7 +1002,7 @@ class StagesTest(unittest.TestCase):
             publication.processing["code_links"].status,
             ProcessingStatus.FAILED,
         )
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         [link] = next(prepared.read_models("repo_links", RepoLink)).links
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertEqual([occ.page_number for occ in link.occurrences], [1])
@@ -1157,7 +1159,7 @@ class HarvestAccountsTest(unittest.TestCase):
         with patch("pauk.pipeline.stages.repositories.GitHubClient") as client, \
                 patch("pauk.pipeline.stages.repo_people.GitHubClient", client):
             client.return_value.get_repository.side_effect = lambda owner, name: {
-                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
                 "owner": {"login": "alice", "type": "User"}}
             client.return_value.has_readme.return_value = True
             client.return_value.contributors.return_value = []
@@ -1827,6 +1829,28 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertIn("https://github.com/org/Curated", row.cited_urls)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_confirmed_link_survives_folding_into_an_imported_repository(self, github_client):
+        self._client(github_client)
+        url = self.PAYLOAD["html_url"]
+        self.prepared.write_models("repositories", [
+            Repository(id="curated_1", name="curated", url=url, github_id=7, owner_login="org",
+                       publication_ids=["imported"], processing={
+                           "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
+                       }),
+            Repository(id="github_org_curated", name="curated", url=url),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(url=url, is_relevant=True)]),
+        ])
+        RepositoriesStage(self.prepared, self.raw, force=True).run()
+
+        [repo] = self._row().values()
+        self.assertEqual(repo.id, "github_org_curated")
+        self.assertCountEqual(repo.publication_ids, ["imported", "W1"])
+        self.assertIn("curated_1", repo.merged_ids)
+        self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_a_folded_row_never_lists_the_id_it_ends_up_with(self, github_client):
         """The loser can be keyed by the very id canonicalization then hands
         the winner; a row listing itself as merged away would confuse the
@@ -1988,7 +2012,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -2022,7 +2046,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -2045,7 +2069,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users={})
         self._client(people_client, users={})
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[

@@ -1,16 +1,20 @@
-// localize() picks a language from bilingual data fields; t() returns
-// static UI strings.
-
 import type { NodeKind } from "../contracts/graph";
 
 export type Lang = "ru" | "en";
 
-/** Falls back to `ru` when there is no `en` variant (e.g. repo names). */
 export function localize(ru: string, en: string | undefined, lang: Lang): string {
   return lang === "en" && en ? en : ru;
 }
 
 export type LocaleKey =
+  | "filter.displayOptions"
+  | "filter.revealed"
+  | "mobile.list"
+  | "mobile.details"
+  | "mobile.close"
+  | "details.failed"
+  | "details.unavailable"
+  | "details.retry"
   | "tab.authors"
   | "tab.repos"
   | "tab.pubs"
@@ -43,6 +47,8 @@ export type LocaleKey =
   | `group.why.${"org" | "field"}`
   | `via.${"pub" | "person" | "coauthor" | "owner"}`
   | "field.report"
+  | "field.video"
+  | "action.watchVideo"
   | "field.openalexId"
   | "field.googleScholar"
   | "field.email"
@@ -101,14 +107,14 @@ export type LocaleKey =
   | "field.corresponding"
   | "field.authorPosition"
   | "section.general"
+  | "section.authorConnections"
   | "section.private"
   | "section.service"
-  | "panel.showMore"
-  | "panel.showLess"
-  | "panel.readMore"
   | "search.placeholder"
   | "search.pubsCountShort"
   | "search.trigger"
+  | "list.showMore"
+  | "list.showLess"
   | "search.browseDepts"
   | "tab.searchPlaceholder"
   | "tab.noResults"
@@ -120,7 +126,12 @@ export type LocaleKey =
   | "filter.showNoDept"
   | "filter.showExternal"
   | "filter.showIsolated"
+  | "filter.showIsolatedHint"
   | "filter.edgeZoom"
+  | "filter.labelZoom"
+  | "map.zoomIn"
+  | "map.zoomOut"
+  | "map.zoomReset"
   | "filter.showRegions"
   | "filter.regionZoom"
   | "filter.regionMinNodes"
@@ -140,6 +151,14 @@ export type LocaleKey =
 
 const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
   ru: {
+    "filter.displayOptions": "Настройки отображения",
+    "filter.revealed": "Фильтры изменены, чтобы показать выбранную запись.",
+    "mobile.list": "Список и фильтры",
+    "mobile.details": "Обзор и карточка",
+    "mobile.close": "Закрыть панель",
+    "details.unavailable": "Подробности недоступны.",
+    "details.failed": "Не удалось загрузить подробности.",
+    "details.retry": "Повторить",
     "tab.authors": "Авторы",
     "tab.repos": "Репозитории",
     "tab.pubs": "Публикации",
@@ -182,6 +201,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.coauthor": "соавтора статей",
     "via.owner": "общего владельца",
     "field.report": "Отчет",
+    "field.video": "Видео",
+    "action.watchVideo": "Смотреть видео",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",
@@ -231,11 +252,9 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "автор для переписки",
     "field.authorPosition": "{n}-й автор",
     "section.general": "Общее",
+    "section.authorConnections": "Связи автора",
     "section.private": "Приватное",
     "section.service": "Служебное",
-    "panel.showMore": "+ ещё {n}",
-    "panel.showLess": "− свернуть",
-    "panel.readMore": "+ читать полностью",
     "overview.title": "Обзор",
     "overview.avgPubsPerAuthor": "Публикаций на автора (среднее)",
     "overview.itmoAuthors": "Из ИТМО",
@@ -247,6 +266,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "search.placeholder": "Поиск по авторам, репозиториям, публикациям, департаментам…",
     "search.pubsCountShort": "публ.",
     "search.trigger": "Поиск по всему",
+    "list.showMore": "Показать еще",
+    "list.showLess": "Свернуть",
     "search.browseDepts": "Департаменты",
     "tab.searchPlaceholder": "Поиск…",
     "tab.noResults": "Ничего не найдено",
@@ -257,8 +278,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.yearMax": "До года",
     "filter.showNoDept": "Показывать без департамента",
     "filter.showExternal": "Показывать внешних авторов",
-    "filter.showIsolated": "Показывать авторов без связей",
+    "filter.showIsolated": "Показывать изолированных авторов",
+    "filter.showIsolatedHint":
+      "Не больше одной публикации, без соавторов и репозиториев. Внешние соавторы учитываются, если включен их показ.",
     "filter.edgeZoom": "Порог показа рёбер",
+    "filter.labelZoom": "Порог показа подписей",
+    "map.zoomIn": "Приблизить",
+    "map.zoomOut": "Отдалить",
+    "map.zoomReset": "Сбросить масштаб",
     "filter.showRegions": "Регионы департаментов",
     "filter.regionZoom": "Порог показа регионов",
     "filter.regionMinNodes": "Мин. узлов в регионе",
@@ -272,8 +299,6 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "start.cta": "Смотреть карту",
     "start.loading": "Загрузка данных…",
     "start.rendering": "Отрисовка графа…",
-    // Deliberately neutral: the boot screen hides at once and the banner
-    // below shows the real cause.
     "start.error": "Ошибка загрузки.",
     "start.errorFetch": "Не удалось загрузить данные графа",
     "start.errorFetchHint":
@@ -282,6 +307,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "Данные графа загрузились, но при отрисовке произошла ошибка. Подробности — в консоли браузера (F12).",
   },
   en: {
+    "filter.displayOptions": "Display settings",
+    "filter.revealed": "Filters changed to show the selected record.",
+    "mobile.list": "List and filters",
+    "mobile.details": "Overview and details",
+    "mobile.close": "Close panel",
+    "details.unavailable": "Details unavailable.",
+    "details.failed": "Could not load details.",
+    "details.retry": "Retry",
     "tab.authors": "Authors",
     "tab.repos": "Repositories",
     "tab.pubs": "Publications",
@@ -323,6 +356,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.coauthor": "a co-author of their papers",
     "via.owner": "a shared owner",
     "field.report": "Report",
+    "field.video": "Video",
+    "action.watchVideo": "Watch video",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",
@@ -372,11 +407,9 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "corresponding",
     "field.authorPosition": "author #{n}",
     "section.general": "General",
+    "section.authorConnections": "Author connections",
     "section.private": "Private",
     "section.service": "Service",
-    "panel.showMore": "+ {n} more",
-    "panel.showLess": "− show less",
-    "panel.readMore": "+ read more",
     "overview.title": "Overview",
     "overview.avgPubsPerAuthor": "Publications per author (avg.)",
     "overview.itmoAuthors": "From ITMO",
@@ -388,6 +421,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "search.placeholder": "Search authors, repositories, publications, departments…",
     "search.pubsCountShort": "pubs",
     "search.trigger": "Search everything",
+    "list.showMore": "Show more",
+    "list.showLess": "Show less",
     "search.browseDepts": "Departments",
     "tab.searchPlaceholder": "Search…",
     "tab.noResults": "No results found",
@@ -398,8 +433,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.yearMax": "Up to year",
     "filter.showNoDept": "Show without department",
     "filter.showExternal": "Show external authors",
-    "filter.showIsolated": "Show authors without links",
+    "filter.showIsolated": "Show isolated authors",
+    "filter.showIsolatedHint":
+      "At most one publication, no co-authors or repositories. External co-authors count when shown.",
     "filter.edgeZoom": "Edge visibility threshold",
+    "filter.labelZoom": "Label visibility threshold",
+    "map.zoomIn": "Zoom in",
+    "map.zoomOut": "Zoom out",
+    "map.zoomReset": "Reset zoom",
     "filter.showRegions": "Department regions",
     "filter.regionZoom": "Region visibility threshold",
     "filter.regionMinNodes": "Min. nodes per region",

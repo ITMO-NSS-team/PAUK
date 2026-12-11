@@ -99,6 +99,11 @@ class Publication(BaseModel):
     merged_ids: list[str] = Field(default_factory=list)
     processing: dict[str, ProcessingState] = Field(default_factory=dict, alias="_processing")
 
+    def invalidate_link_relevance(self) -> None:
+        """Keep link assessment pending until the new evidence is judged."""
+        previous = self.processing.get("link_relevance")
+        self.processing["link_relevance"] = ProcessingState(attempts=previous.attempts if previous else 0)
+
     @model_validator(mode="before")
     @classmethod
     def read_legacy_sources(cls, data: Any) -> Any:
@@ -110,7 +115,7 @@ class Publication(BaseModel):
             record.model_dump(mode="python") if isinstance(record, BaseModel) else record
             for record in (values.get("source_records") or [])
         ]
-        if not records:
+        if not records and values.get("schema_version", 1) in (1, "1"):
             for version in values.get("versions") or []:
                 source_id = version.get("openalex_id") if isinstance(version, dict) else None
                 if not source_id:
