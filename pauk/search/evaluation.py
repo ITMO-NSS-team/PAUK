@@ -45,7 +45,7 @@ ABSTRACT_CHARS = 600
 def _plan_for_pool(result: dict[str, Any]) -> QueryPlan | None:
     """The batch run's plan, widened so every variant returns every judged section."""
     plan = result.get("plan")
-    if not plan or not plan.get("core"):
+    if not isinstance(plan, dict) or not plan.get("core"):
         return None  # a pure profile or count question: retrieval plays no part
     widened = QueryPlan.model_validate(plan)
     return widened.model_copy(update={"expected_values": list(SECTIONS[:4]), "fields": []})
@@ -66,7 +66,11 @@ def build_pool(run_dir: Path, engine: Engine, k: int = K) -> dict[str, Any]:
         entry: dict[str, Any] = {"question": result["question"], "meta": result.get("meta") or {}}
         plan = None if "error" in result else _plan_for_pool(result)
         if plan is None:
-            entry["skipped"] = "нет темы для поиска: вопрос про профиль или подсчёт"
+            entry["skipped"] = (
+                "план сохранён строкой: повторите пакетный прогон"
+                if isinstance(result.get("plan"), str)
+                else "нет темы для поиска: вопрос про профиль или подсчёт"
+            )
             questions.append(entry)
             continue
         rankings: dict[str, dict[str, list[str]]] = {}

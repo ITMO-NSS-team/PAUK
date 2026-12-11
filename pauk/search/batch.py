@@ -1,9 +1,9 @@
 """Run a list of questions through the search and lay the results out for review.
 
-Each run writes, stamped with the questions file and the time,
-`results_<questions>_<time>.jsonl` with every answer in full (plan, entity
+Each run gets a directory named for the questions file and the time, with
+`results.jsonl` containing every answer in full (plan, entity
 candidates, entry points, sections, notes, timings) and
-`review_<questions>_<time>.csv` with one row per question - what the system
+`review.csv` with one row per question - what the system
 understood and the top of each section - plus empty columns for a person to
 mark whether it was right and, if not, at which step it broke. The CSV opens
 in Excel or Google Sheets as is.
@@ -15,18 +15,20 @@ after adding a few questions costs tokens only for the new ones.
 
 from __future__ import annotations
 
-from datetime import datetime
 import csv
 import json
 import logging
 import re
 from dataclasses import asdict
+from datetime import datetime
+from itertools import count
 from pathlib import Path
 from typing import Any
 
 from pauk.settings import Settings
 
 from .pipeline import AskOptions, Engine
+from .plan import QueryPlan
 
 logger = logging.getLogger(__name__)
 
@@ -74,14 +76,36 @@ _STAMP = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"
 
 
 def latest_output(out_dir: Path, kind: str, stem: str, suffix: str) -> Path | None:
-    """The newest `<kind>_<stem>_<time><suffix>` in out_dir, or None.
+    """Find the newest output for this questions stem in either batch layout.
 
     Matched exactly, so the runs of `q.txt` never pick up those of `q_extra.txt`;
     the time stamp sorts as text.
     """
-    pattern = re.compile(rf"{re.escape(kind)}_{re.escape(stem)}_{_STAMP}{re.escape(suffix)}")
-    found = sorted(path for path in out_dir.glob(f"{kind}_*{suffix}") if pattern.fullmatch(path.name))
-    return found[-1] if found else None
+    if not out_dir.is_dir():
+        return None
+    stamp = rf"{re.escape(stem)}_({_STAMP})"
+    legacy = re.compile(rf"{re.escape(kind)}_{stamp}{re.escape(suffix)}")
+    current = re.compile(rf"{stamp}(?:_(\d+))?")
+    found = []
+    for path in out_dir.iterdir():
+        if match := legacy.fullmatch(path.name):
+            if path.is_file():
+                found.append((match[1], -1, path))
+        elif match := current.fullmatch(path.name):
+            output = path / f"{kind}{suffix}"
+            if (path / "results.jsonl").is_file() and output.is_file():
+                found.append((match[1], int(match[2] or 0), output))
+    return max(found)[2] if found else None
+
+
+def _new_run_dir(out_dir: Path, prefix: str) -> Path:
+    for sequence in count():
+        path = out_dir / (f"{prefix}_{sequence:04}" if sequence else prefix)
+        try:
+            path.mkdir()
+        except FileExistsError:
+            continue
+        return path
 
 
 def _load_cached(path: Path, options: AskOptions) -> dict[str, dict[str, Any]]:
@@ -93,7 +117,9 @@ def _load_cached(path: Path, options: AskOptions) -> dict[str, dict[str, Any]]:
         if not line.strip():
             continue
         row = json.loads(line)
-        if row.get("batch_options") == _settings_key(options) and not _transient_failure(row):
+        # Older files serialized the plan as a display string, which cannot be reused as a query plan.
+        if (isinstance(row.get("plan"), dict) and row.get("batch_options") == _settings_key(options)
+                and not _transient_failure(row)):
             cached[row["question"]] = row
     return cached
 
@@ -118,15 +144,13 @@ def run(questions_path: Path, out_dir: Path, options: AskOptions, *, force: bool
     out_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime(TIMESTAMP)
-    file_prefix = f"{questions_path.stem}_{timestamp}"
-    results_path = out_dir / f"results_{file_prefix}.jsonl"
-    review_path = out_dir / f"review_{file_prefix}.csv"
-    log_path = out_dir / f"log_{file_prefix}.log"
-    # The files of this run are new; what to reuse is in the latest earlier run.
     earlier_results = latest_output(out_dir, "results", questions_path.stem, ".jsonl")
     earlier_review = latest_output(out_dir, "review", questions_path.stem, ".csv")
-
     cached = {} if force or earlier_results is None else _load_cached(earlier_results, options)
+    run_dir = _new_run_dir(out_dir, f"{questions_path.stem}_{timestamp}")
+    results_path = run_dir / "results.jsonl"
+    review_path = run_dir / "review.csv"
+    log_path = run_dir / "run.log"
     own_engine = engine is None
     results = []
     root_logger = logging.getLogger()
@@ -140,15 +164,19 @@ def run(questions_path: Path, out_dir: Path, options: AskOptions, *, force: bool
     try:
         for number, meta in enumerate(questions, 1):
             question = meta["question"]
-            expected_template = meta.get("type", "none")
-            if question in cached:
-                result = cached[question]
+            expected_template = meta.get("type") or None
+            cached_result = cached.get(question)
+            if cached_result is not None and (cached_result.get("meta", {}).get("type") or None) == expected_template:
+                result = cached_result
             else:
+                cached.pop(question, None)
                 if engine is None:
                     engine = Engine(config)
                 logger.info("[%d/%d] %s", number, len(questions), question)
                 try:
-                    result = engine.ask(question, expected_template, options)
+                    result = engine.ask(question, options, expected_template=expected_template)
+                    if isinstance(result.get("plan"), QueryPlan):
+                        result["plan"] = result["plan"].model_dump(mode="json")
                 except Exception as exc:  # one broken question must not lose the whole batch
                     logger.exception("question failed: %s", question)
                     result = {"question": question, "error": f"{type(exc).__name__}: {exc}"}
@@ -161,14 +189,18 @@ def run(questions_path: Path, out_dir: Path, options: AskOptions, *, force: bool
         root_logger.removeHandler(file_handler)
         file_handler.close()
 
-    with results_path.open("w", encoding="utf-8") as fh:
+    write_review(results, review_path, marks_from=earlier_review)
+    # Readers use the results file to discover completed runs.
+    pending = results_path.with_suffix(".tmp")
+    with pending.open("w", encoding="utf-8") as fh:
         for result in results:
             fh.write(json.dumps(result, ensure_ascii=False, default=str) + "\n")
-    write_review(results, review_path, marks_from=earlier_review)
+    pending.replace(results_path)
     return {
         "questions": len(results),
         "reused": sum(1 for r in results if r["question"] in cached),
         "errors": sum(1 for r in results if "error" in r),
+        "run_dir": str(run_dir.resolve()),
         "results": str(results_path),
         "review": str(review_path),
         "log": str(log_path),
@@ -192,17 +224,19 @@ def review_row(number: int, result: dict[str, Any]) -> dict[str, Any]:
     if "error" in result:
         row["notes"] = result["error"]
         return row
-    plan = result.get("plan") or {}
+    plan = result.get("plan")
+    if not isinstance(plan, dict):
+        plan = {}
     parse = (result.get("trace") or {}).get("parse") or {}
     # sections = result.get("sections") or {}
     # counts = sections.get("counts") or {}
 
     row.update({
-        "plan_type": plan.type,
-        "template": plan.template,
-        "graph_type": plan.graph_type,
-        "core": " | ".join(plan.core or []),
-        "entities": "; ".join(f"{e.kind}: {e.name}" for e in plan.entities or []),
+        "plan_type": plan.get("type", ""),
+        "template": plan.get("template", ""),
+        "graph_type": plan.get("graph_type", ""),
+        "core": " | ".join(plan.get("core") or []),
+        "entities": "; ".join(f"{e['kind']}: {e['name']}" for e in plan.get("entities") or []),
         # "filter": json.dumps({k: v for k, v in plan.filter.items() if v not in (None)},
         #                  ensure_ascii=False) if plan.filter else "",
         # "sections": ", ".join(plan.expected_values or []),
@@ -226,7 +260,7 @@ def review_row(number: int, result: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-COLUMNS = ("n", "type", "question", "expected", "plan_type", "graph_type", "core", "entities", "filter",
+COLUMNS = ("n", "type", "question", "expected", "plan_type", "template", "graph_type", "core", "entities", "filter",
            "sections", "resolved", "llm_fallback", "top_entry_points", "persons", "departments",
            "publications", "repositories", "counts", "answer", "notes", "seconds", *REVIEW_COLUMNS)
 
@@ -255,7 +289,7 @@ def write_review(results: list[dict[str, Any]], path: Path, marks_from: Path | N
             writer.writerow(row)
 
 
-# --- reading runs back for the review page (pauk/gui/web/review.html) ---------
+# --- reading runs and preserving review marks -------------------------------
 
 CORRECT_VALUES = ("", "да", "частично", "нет")
 MAX_COMMENT = 4000
@@ -265,6 +299,8 @@ def list_runs(search_dir: Path) -> list[dict[str, Any]]:
     """Every batch output under the search dir, newest first."""
     runs = []
     for results in search_dir.glob("**/results.jsonl"):
+        if not results.resolve().is_relative_to(search_dir.resolve()):
+            continue
         run_dir = results.parent
         lines = [line for line in results.read_text(encoding="utf-8").splitlines() if line.strip()]
         runs.append({
@@ -275,12 +311,22 @@ def list_runs(search_dir: Path) -> list[dict[str, Any]]:
     return sorted(runs, key=lambda run: -run["modified"])
 
 
-def resolve_run(search_dir: Path, name: str) -> Path:
-    """The run directory for a name from the page; nothing outside the search dir."""
-    run_dir = (search_dir / name).resolve()
-    if not run_dir.is_relative_to(search_dir.resolve()) or not (run_dir / "results.jsonl").is_file():
-        raise FileNotFoundError(name)
-    return run_dir
+def resolve_run(search_dir: Path, name: str, *, latest: bool = False) -> Path:
+    """Resolve an exact run or, for a batch directory, its latest completed run."""
+    root = search_dir.resolve()
+    run_dir = (root / name).resolve()
+    if run_dir.is_relative_to(root):
+        results = run_dir / "results.jsonl"
+        exact = results.is_file() and results.resolve().is_relative_to(root)
+        if exact and not latest:
+            return run_dir
+        candidates = [p for p in run_dir.glob("*/results.jsonl")
+                      if p.is_file() and p.resolve().is_relative_to(root) and p.parent.resolve().is_relative_to(root)]
+        if exact:
+            candidates.append(results)
+        if candidates:
+            return max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.parent.name)).parent.resolve()
+    raise FileNotFoundError(name)
 
 
 def load_run(run_dir: Path) -> list[dict[str, Any]]:

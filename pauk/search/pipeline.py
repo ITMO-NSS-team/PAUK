@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
 import os
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from datetime import datetime
+from operator import eq, ge, gt, le, lt, ne
 from typing import Any
 
 from pauk.settings import Settings, settings
@@ -22,6 +23,7 @@ from .reader import GraphReader
 from .retrieval import Collection, Embedder, Hit, Mode
 
 logger = logging.getLogger(__name__)
+_COMPARISONS = {"eq": eq, "ne": ne, "gt": gt, "gte": ge, "lt": lt, "lte": le}
 # log_file_path = os.path.join("pauk/search/logs", f"pipeline.log")
 timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 log_file_path = os.path.join("pauk/search/logs", f"{timestamp}-pipeline.log")
@@ -72,7 +74,9 @@ class Engine:
     def close(self) -> None:
         self.graph.close()
 
-    def ask(self, question: str, expected_template, options: AskOptions | None = None) -> dict[str, Any]:
+    def ask(
+        self, question: str, options: AskOptions | None = None, *, expected_template: str | None = None,
+    ) -> dict[str, Any]:
         options = options or AskOptions()
         timer = _Timer()
         notes: list[str] = []
@@ -111,7 +115,7 @@ class Engine:
             raise ValueError("One or more resolutions have empty candidates list.")
 
         logger.info("Complete parsed plan: %s", plan)
-        if plan.template !=expected_template:
+        if expected_template is not None and plan.template != expected_template:
             logger.error("Parse to not expected template")
             notes.append(f"Parsed not to expected template={expected_template}, LLM suggested template={plan.template}")
             raise ValueError(f"Parsed not to expected template={expected_template}, LLM suggested template={plan.template}")
@@ -123,7 +127,7 @@ class Engine:
             answer_data, counts = self._execute_graph_template(plan, resolutions)
             timer.mark("ranking")
 
-            answer = answer_data if not counts else counts
+            answer = counts if counts is not None or plan.params.get("metric") == "ratio" else answer_data
             # if options.llm_answer:
             #     try:
             #         answer = compose_answer(self.llm, question, sections, notes)
@@ -133,9 +137,8 @@ class Engine:
             return self._result(question, plan, options, resolutions, hits, counts, answer, notes, trace,
                                 timer)
         else:
-            # Шаблоны 6–10 и "none": задействуем семантический поиск и профили
-            if plan.type in ("graph", "mixed") and anchor is None:
-                return self._result(question, plan, options, resolutions, [], {}, {}, None, notes, trace, timer)
+            if anchor is None and (plan.type == "graph" or plan.template == "8"):
+                return self._result(question, plan, options, resolutions, [], {}, None, notes, trace, timer)
 
             if plan.type == "graph":
                 data, pub_rel, repo_rel, counts = self._profile(anchor, plan)
@@ -143,16 +146,21 @@ class Engine:
                 if options.retrieval_mode != "bm25" and not self.embedder.available:
                     notes.append("Модель эмбеддингов не установлена (pip extra `search`), поиск выполнен только BM25.")
                     options = replace(options, retrieval_mode="bm25")
-                allowed = self._anchor_publications(anchor) if plan.type == "mixed" else None
+                mixed_template = plan.template in ("8", "9", "10")
+                allowed = self._anchor_publications(anchor) if plan.type == "mixed" and not mixed_template else None
                 hits = self.publications.search(options.retrieval_mode, plan.core, self.embedder,
                                                 options.top_k_publications, allowed)
-                repo_hits = [] if allowed is not None else self.repositories.search(
+                repo_hits = [] if mixed_template or allowed is not None else self.repositories.search(
                     options.retrieval_mode, plan.core, self.embedder, options.top_k_repositories)
                 pub_rel = {h.id: h.score for h in hits if h.score >= options.min_score}
                 repo_rel = {h.id: h.score for h in repo_hits if h.score >= options.min_score}
                 timer.mark("retrieval")
                 trace["repository_hits"] = [{"id": h.id, "score": round(h.score, 4)} for h in repo_hits[:10]]
-                data = templates.topic_subgraph(self.graph, list(pub_rel), list(repo_rel))
+                if mixed_template:
+                    dept_id = anchor.best.id if anchor and plan.template in ("8", "9") else None
+                    data = templates.mixed_topic_subgraph(self.graph, plan, list(pub_rel), dept_id)
+                else:
+                    data = templates.topic_subgraph(self.graph, list(pub_rel), list(repo_rel))
             timer.mark("graph")
 
         ranking = preset(options.ranking)
@@ -171,11 +179,12 @@ class Engine:
                 notes.append(f"Текстовый ответ не получен: {exc}")
             timer.mark("answer")
 
-        return self._result(question, plan, options, resolutions, hits, counts, answer, notes, trace, timer)
+        return self._result(question, plan, options, resolutions, hits, counts, answer, notes, trace, timer,
+                            sections=sections)
 
     # resolves only 1-5 templates (only graph search)
     def _execute_graph_template(self, plan: QueryPlan, resolutions: list[Resolution]) -> tuple[
-        dict[str, Any], int | dict| None]:
+        dict[str, Any], int | float | dict | None]:
         logger.info("Executing graph template %s (subtype %s) with params %s", plan.template, plan.subtype,
                     plan.params)
 
@@ -186,7 +195,6 @@ class Engine:
         dept_flag = False
 
         person_resolution = next((res for res in resolutions if res.kind == 'person'), None)
-        person_flag = True
         if (plan.template in {"1", "2", "4", "5"} or
                 (plan.template == "3" and plan.subtype == "3e")):
             if ('by_dept' in plan.params or 'by_dept' in plan.params.values()) or dept_resolution:
@@ -215,20 +223,40 @@ class Engine:
         if plan.filter:
             query_params["year_from"] = plan.filter.year_from
             query_params["year_to"] = plan.filter.year_to
-        # Резолв департамента
-        # dept_resolution = next((res for res in resolutions if res.kind =='department'), None)
-        if dept_flag and dept_resolution.candidates:
-            best_candidate = max(dept_resolution.candidates, key=lambda c: c.score)
-            query_params["dept_id"] = best_candidate.id
-        if person_resolution and person_resolution.candidates:
-            best_candidate = max(person_resolution.candidates, key=lambda c: c.score)
-            query_params["person_id"] = best_candidate.id
+        if plan.template == "4":
+            query_params["person_id"] = None
+        if plan.template == "3" and plan.subtype in {"3a", "3c", "3d"}:
+            slots = plan.entity_slots()
+            resolved_ids = {
+                (entity.kind, entity.name): resolution.candidates[0].id
+                for entity, resolution in zip(plan.entities, resolutions, strict=True)
+            }
+            person_ids = [resolved_ids[person.kind, person.name] for person in slots.person_ids]
+            if plan.subtype == "3a":
+                query_params["person_ids"] = person_ids
+            else:
+                query_params["partner_dept_id"] = resolved_ids["department", slots.partner_dept_id.name]
+                if plan.subtype == "3c":
+                    query_params["dept_id"] = resolved_ids["department", slots.dept_id.name]
+                else:
+                    query_params["person_id"] = person_ids[0]
+        else:
+            if dept_flag and dept_resolution.candidates:
+                best_candidate = max(dept_resolution.candidates, key=lambda c: c.score)
+                query_params["dept_id"] = best_candidate.id
+            if person_resolution and person_resolution.candidates:
+                best_candidate = max(person_resolution.candidates, key=lambda c: c.score)
+                query_params["person_id"] = best_candidate.id
 
         # 5. Выполняем запрос через GraphReader
         # logger.info(f"template_def type = {type(template_def)}, value = {template_def}")
         logger.info("Running Cypher query:\n%s\nwith params: %s", template_def, query_params)
         raw_results = self.graph.read(template_def, **query_params)
         logger.info("Obtained raw results:\n%s\n", raw_results)
+        filters = plan.params.get("filters", [])
+        # Repository conditions must select contribution rows before deduplicating their people.
+        if filters:
+            raw_results = [row for row in raw_results if self._matches_filters(row, filters)]
 
         data = {
             "persons": {},
@@ -237,136 +265,129 @@ class Engine:
             "departments": {}
         }
 
+        contribution_keys = set()
         for row in raw_results:
             match row:
-                case {"person_id": p_id, **args}:
+                case {"person_id": person_id, "repo_id": repo_id} if plan.template == "4":
+                    person = data["persons"].setdefault(person_id, {
+                        "person_id": person_id, "name_en": row.get("name_en"), "name_ru": row.get("name_ru"),
+                        "repository_ids": [], "departments": row.get("departments") or [],
+                    })
+                    if repo_id not in data["repositories"]:
+                        data["repositories"][repo_id] = {
+                            key: value for key, value in row.items()
+                            if key not in {"person_id", "name_en", "name_ru", "role", "departments"}
+                        }
+                        data["repositories"][repo_id]["contributors"] = []
+                        data["repositories"][repo_id]["departments"] = []
+                    role = row.get("role")
+                    contribution = (person_id, repo_id, role)
+                    if contribution not in contribution_keys:
+                        contribution_keys.add(contribution)
+                        repository = data["repositories"][repo_id]
+                        repository["contributors"].append({"person_id": person_id, "role": role})
+                        repository["departments"] = list(dict.fromkeys(
+                            repository["departments"] + person["departments"],
+                        ))
+                        if repo_id not in person["repository_ids"]:
+                            person["repository_ids"].append(repo_id)
+
+                case {"person_id": p_id}:
                     data["persons"][p_id] = row
 
-                case {"publication_id": p_id, **args}:
+                case {"publication_id": p_id}:
                     data["publications"][p_id] = row
 
-                case {"department_id": d_id, **arfs}:
+                case {"department_id": d_id}:
                     data["departments"][d_id] = row
 
                 case _:
                     pass
 
-        # applying parsed by hand
-        filters = plan.params.get('filters', [])
-        if filters:
-            self._apply_filters(data, filters)
-
         logger.info("Structured data: \n%s\n", data)
+        return data, self._graph_result(plan, data)
 
-        # counts = {
-        #     "entity": dept_resolution.best.label if dept_resolution and dept_resolution.best else "ИТМО",
-        #     "persons": len(raw_results),
-        # }
-        groupby_field = plan.params.get('group_by')
-        if groupby_field:
-            self._apply_group_by(data, groupby_field)
+    @staticmethod
+    def _matches_filters(row: dict[str, Any], filters: list[dict[str, Any]]) -> bool:
+        for condition in filters:
+            field, op = condition["field"], condition["op"]
+            actual = row.get(field, row.get("stars") if field == "stars_num" else None)
+            expected = condition.get("value")
+            if op == "is_null":
+                matches = actual is None
+            elif op == "not_null":
+                matches = actual is not None
+            elif actual is None:
+                matches = False
+            elif op == "in":
+                matches = actual in expected
+            else:
+                try:
+                    matches = _COMPARISONS[op](actual, expected)
+                except TypeError:
+                    matches = False
+            if not matches:
+                return False
+        return True
 
+    @staticmethod
+    def _group_rows(rows: dict[str, dict], field: str) -> dict[Any, list[dict]]:
+        groups = defaultdict(list)
+        for row in rows.values():
+            keys = (row.get("departments") or []) if field == "dept" else [row.get(field)]
+            for key in dict.fromkeys(keys):
+                groups[key].append(row)
+        return dict(groups)
 
-        counts = None
-        if plan.params.get('metric') and plan.params.get('metric') == 'count':
-            target = plan.params.get('target')
-            match target:
-                case 'persons' | 'publications' | 'repositories' | 'departments':
-                    coll = data.get(target)
-                    if isinstance(coll, list):
-                       counts = len(coll)
-                    elif isinstance(coll, dict):
-                        if coll and all(isinstance(v, list) for v in coll.values()):
-                            counts = {group_key: len(items) for group_key, items in coll.items()}
-                        else:
-                            counts = len(coll)
-                    else:
-                        counts = 0
+    def _graph_result(self, plan: QueryPlan, data: dict[str, Any]) -> int | float | dict | None:
+        params = plan.params
+        target = params["target"]
+        rows = data[target]
+        order, limit = params.get("order"), params.get("limit")
+        group_by, metric = params.get("group_by"), params.get("metric")
 
-                    logger.debug("Counts: %s", counts)
-                case _:
-                    counts = None
-        if counts:
-            logger.info("Counts: %s\n", counts)
+        if group_by:
+            groups = self._group_rows(rows, group_by)
+            if metric in ("count", "ratio"):
+                metrics = {key: self._graph_metric(metric, items, params) for key, items in groups.items()}
+                return self._ordered_rows(metrics, order, limit, value=lambda value: value)
+            data[target] = self._ordered_rows(groups, order, limit, value=len)
+        elif metric in ("count", "ratio"):
+            return self._graph_metric(metric, list(rows.values()), params)
+        elif order:
+            data[target] = self._ordered_rows(rows, order, limit, value=lambda row: self._graph_sort_key(plan, row))
+        return None
 
-        # logger.info("Data: %s\n", data)
-        return data, counts
+    def _graph_metric(self, metric: str, rows: list[dict], params: dict[str, Any]) -> int | float | None:
+        if metric == "count":
+            return len(rows)
+        if not rows:
+            return None
+        return sum(self._matches_filters(row, params["ratio_filters"]) for row in rows) / len(rows)
 
-    def _apply_filters(self, data: dict[str, dict[Any, Any]], filters):
-        for entity_type in ['persons', 'publications', 'departments', 'repositories']:
-            if entity_type in filters:
-                filtered_persons = {}
-                for person_id, person_data in data[entity_type].items():
-                    match_all = True
-                    for f in filters:
-                        entity_field = f.get('field')
-                        op = f.get('op')
-                        val = f.get('value')
-                        person_val = person_data.get(entity_field)
+    @staticmethod
+    def _ordered_rows(rows, order, limit, *, value):
+        items = list(rows.items())
+        if order:
+            decorated = [(key, row, value(row)) for key, row in items]
+            known = [item for item in decorated if item[2] is not None]
+            missing = [item for item in decorated if item[2] is None]
+            known.sort(key=lambda item: item[2], reverse=order == "desc")
+            items = [(key, row) for key, row, _ in known + missing]
+        return dict(items[:limit])
 
-                        if op == 'eq':
-                            if person_val != val:
-                                match_all = False
-                                break
-                        elif op == 'not_null':
-                            if person_val is None:
-                                match_all = False
-                                break
-                        elif op == 'is_null':
-                            if person_val is not None:
-                                match_all = False
-                                break
-                        elif op == 'neq':
-                            if person_val == val:
-                                match_all = False
-                                break
-                    if match_all:
-                        filtered_persons[person_id] = person_data
-
-                data[entity_type] = filtered_persons
-
-    def _apply_group_by(self, data: dict[str, dict[Any, Any]], groupby_field: Any | None):
-        for collection_name, collection_data in data.items():
-            if collection_data:  # коллекция не пуста
-                grouped = defaultdict(list)
-
-                # Определяем элементы в зависимости от структуры (словарь или список)
-                items = collection_data.values() if isinstance(collection_data, dict) else collection_data
-
-                for item in items:
-                    # Определяем ключ для группировки в зависимости от параметров
-                    if groupby_field == 'dept':
-                        # У публикаций departments — это список, элемент может относиться к нескольким отделам
-                        depts = item.get('departments', [])
-                        if isinstance(depts, list):
-                            for dept in depts:
-                                grouped[dept].append(item)
-                        else:
-                            grouped[depts].append(item)
-
-                    elif groupby_field == 'year':
-                        key = item.get('year', None)
-                        grouped[key].append(item)
-
-                    elif groupby_field == 'quarter':
-                        # Если квартала нет явно, можно извлечь из даты или использовать поле
-                        quarter = item.get('quarter', None)
-                        grouped[quarter].append(item)
-
-                    elif groupby_field == 'type':
-                        key = item.get('type', None)
-                        grouped[key].append(item)
-
-                    elif groupby_field == 'degree':
-                        key = item.get('degree', None)
-                        grouped[key].append(item)
-
-                    else:
-                        key = item.get(groupby_field, None)
-                        grouped[key].append(item)
-
-                data[collection_name] = dict(grouped)
-                break
+    @staticmethod
+    def _graph_sort_key(plan: QueryPlan, row: dict[str, Any]) -> str | int | None:
+        if plan.params["target"] == "publications":
+            return row.get("year")
+        if plan.params["target"] == "repositories":
+            return row.get("repo_name")
+        if plan.template == "3":
+            field = plan.params.get("rank_by") or {
+                "3a": "shared_with_count", "3b": "joint_publications", "3e": "distinct_coauthors",
+            }.get(plan.subtype)
+            return row.get(field)
+        return row.get("name_en") or row.get("name_ru")
 
     def _resolve(self, kind: str, name: str) -> Resolution:
         index = self.persons if kind == "person" else self.departments
@@ -405,7 +426,8 @@ class Engine:
             counts["units"] = len(data.get("units") or [])
         return data, pub_rel, repo_rel, counts
 
-    def _result(self, question, plan, options, resolutions, hits, counts, answer, notes, trace, timer):
+    def _result(self, question, plan, options, resolutions, hits, counts, answer, notes, trace, timer, *,
+                sections=None):
         return {
             "question": question,
             "plan": plan,
@@ -425,6 +447,7 @@ class Engine:
                 for h in hits[:20]
             ],
             "answer": answer,
+            "sections": sections if sections is not None else {},
             "counts":counts,
             "notes": notes,
             "trace": trace,

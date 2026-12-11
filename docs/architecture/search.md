@@ -457,8 +457,10 @@ flowchart TD
     BIND --> EXEC["Execute Cypher"]
     EXEC --> POST["Filter and aggregate results"]
 
-    TYPE -- "6–10 / none" --> LEGACY["Legacy retrieval / profile pipeline"]
+    TYPE -- "6–7 / none" --> LEGACY["Topic retrieval / profile pipeline"]
+    TYPE -- "8–10" --> MIXED["Retrieve publication candidates and apply graph constraints"]
     LEGACY --> RANK["Subgraph extraction and ranking"]
+    MIXED --> RANK
     RANK --> ANSWER["Optional LLM answer composition"]
 
     POST --> RESULT([Return results])
@@ -518,10 +520,13 @@ The query is executed through `GraphReader`.
 Additional filtering, grouping and counting are performed
 on the returned data in Python.
 
-Templates 6–10 follow the legacy semantic retrieval and
-subgraph ranking pipeline (`retrieval.py`, `ranking.py`).
-They were not included in the reported graph-template
-experiment.
+Templates 6–10 start with semantic retrieval and use the same subgraph ranking
+(`retrieval.py`, `ranking.py`). Templates 8–10 constrain the retrieved
+publications before ranking. Template 8 checks author membership in the
+specified department. Template 9 checks the requested repository relationship
+and repository filters, with an optional department constraint. Template 10
+restricts the publication period. Templates 9 and 10 work without a named
+entity. Templates 6–10 were outside the reported graph-template experiment.
 
 During batch evaluation, a mismatch between the predicted
 and expected template terminates question processing.
@@ -585,13 +590,27 @@ uv run pauk search batch <test_file_name> --force
 Without `--force`, previously obtained results may be
 reused when the batch options have not changed.
 
-Run artifacts are stored under `data/search/batch/`:
+Each run gets its own directory under
+`data/search/batch/<name>_<timestamp>/` (or under the directory passed to
+`batch --out`). If the name and timestamp collide, a numeric suffix
+distinguishes the runs.
 
 | File | Contents |
 |---|---|
-| `results_<name>_<timestamp>.jsonl` | Full pipeline results, plans, resolved entities, answers and timings |
-| `review_<name>_<timestamp>.csv` | Per-question results for manual review |
-| `log_<name>_<timestamp>.log` | Execution logs |
+| `results.jsonl` | Full pipeline results with plans as JSON objects, resolved entities, answers and timings |
+| `review.csv` | Per-question results for manual review |
+| `run.log` | Execution logs |
+
+Build a pool for an exact run using the `run_dir` reported by `batch`:
+
+```bash
+uv run pauk search pool --run <run_dir>
+```
+
+Without `--run`, `pool` selects the most recently completed run under
+`data/search/batch/`. Earlier batch files remain on disk. A rerun
+can carry over review marks from them and recomputes answers whose
+plans were stored as strings.
 
 The review CSV contains three fields for manual evaluation:
 `correct`, `broken_step` and `comment`.

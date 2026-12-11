@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from pauk.settings import Settings
 
@@ -37,11 +38,11 @@ def add_parser(subparsers) -> None:
     p.add_argument("--force", action="store_true", help="re-ask questions already answered with the same options")
 
     p = sub.add_parser("pool", help="run every search variant on a batch run's questions and pool their top-k")
-    p.add_argument("--run", default="batch", help="batch run directory under <data_dir>/search (default: batch)")
+    p.add_argument("--run", help="run directory (absolute or relative to <data_dir>/search; default: latest batch)")
     p.add_argument("--k", type=int, default=10, help="pool depth per variant (default: 10)")
 
     p = sub.add_parser("metrics", help="P@k, nDCG@k and MRR per variant from the judged pool")
-    p.add_argument("--run", default="batch", help="batch run directory under <data_dir>/search (default: batch)")
+    p.add_argument("--run", help="run directory (absolute or relative to <data_dir>/search; default: latest batch)")
     p.add_argument("--judge", help="use judgments_<judge>.json instead of judgments.json, and report "
                                     "how far that judge agrees with judgments.json")
 
@@ -69,7 +70,11 @@ def run(args, config: Settings) -> None:
         from .batch import resolve_run
         from .evaluation import build_pool, compute_metrics, load_judgments, progress
 
-        run_dir = resolve_run(config.search_dir, args.run)
+        run_path = Path(args.run) if args.run else Path("batch")
+        if run_path.is_absolute():
+            run_dir = resolve_run(run_path.parent, run_path.name)
+        else:
+            run_dir = resolve_run(config.search_dir, str(run_path), latest=run_path == Path("batch"))
         if args.search_command == "pool":
             from .pipeline import Engine
 
@@ -80,14 +85,14 @@ def run(args, config: Settings) -> None:
                 engine.close()
             print(json.dumps({"pool": str(run_dir / "pool.json"),
                               "questions": progress(pool, load_judgments(run_dir)),
-                              "skipped": [q["question"] for q in pool["questions"] if q.get("skipped")],
-                              "judge at": "http://localhost:8501/review (Пул)"}, ensure_ascii=False, indent=2))
+                              "skipped": [q["question"] for q in pool["questions"] if q.get("skipped")]},
+                             ensure_ascii=False, indent=2))
         else:
             from .evaluation import agreement
 
             rows = compute_metrics(run_dir, args.judge)
             if not rows:
-                print("No judgments yet: grade the pool on http://localhost:8501/review first.")
+                print("No judgments yet for this pool.")
             for row in rows:
                 print("  ".join(f"{key}={value}" for key, value in row.items()))
             if args.judge:
@@ -106,8 +111,6 @@ def run(args, config: Settings) -> None:
 
         print(json.dumps(evaluate(args.run), ensure_ascii=False, indent=2))
     elif args.search_command == "batch":
-        from pathlib import Path
-
         from .batch import BROKEN_STEPS
         from .batch import run as run_batch
         from .pipeline import AskOptions

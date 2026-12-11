@@ -7,18 +7,19 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from pauk.search import batch, evaluation
-from pauk.search.entities import NameIndex, initials_compatible, name_key, transliterate
+from pauk.search import batch, evaluation, templates
+from pauk.search.entities import Candidate, NameIndex, Resolution, initials_compatible, name_key, transliterate
 from pauk.search.index import is_searchable
 from pauk.search.llm import ANSWER_MAX_TOKENS, allowed_urls, compose_answer, strip_unknown_links
+from pauk.search.pipeline import AskOptions, Engine
 from pauk.search.plan import QueryPlan
 from pauk.search.ranking import RankingConfig, position_weight, preset, rank, recency_weight, trim
 from pauk.search.reader import WriteQueryRejected, assert_read_only
-from pauk.search.retrieval import Collection, min_max, pool, tokenize
+from pauk.search.retrieval import Collection, Hit, min_max, pool, tokenize
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 
@@ -151,6 +152,203 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(QueryPlan(core=["методы", "approaches"]).core, ["методы", "approaches"])
 
 
+class CoauthorParametersTest(unittest.TestCase):
+    def test_graph_queries_receive_resolved_entity_slots(self):
+        cases = (
+            (templates.T3A, [("person", "p1", None), ("person", "p2", None), ("person", "p3", None)],
+             {"person_ids": ["p1", "p2", "p3"]}),
+            (templates.T3C, [("department", "d2", "partner"), ("department", "d1", "subject")],
+             {"dept_id": "d1", "partner_dept_id": "d2"}),
+            (templates.T3D, [("department", "d2", "partner"), ("person", "p1", None)],
+             {"person_id": "p1", "partner_dept_id": "d2"}),
+        )
+        for query, entities, params in cases:
+            with self.subTest(params=params):
+                plan = QueryPlan(
+                    type="graph", template="3", params={"target": "publications", "metric": "list"},
+                    entities=[{"kind": kind, "name": name, "role": role} for kind, name, role in entities],
+                    filter={"year_from": 2020, "year_to": 2024},
+                )
+                engine = Engine.__new__(Engine)
+                engine.graph = Mock()
+                engine.graph.read.return_value = []
+                with patch.object(engine, "_resolve", side_effect=[
+                    Resolution(name, kind, [Candidate(name, name, 1.0)]) for kind, name, _ in entities
+                ]):
+                    engine.ask("Coauthorship", AskOptions(plan=plan, llm_answer=False))
+                engine.graph.read.assert_called_once_with(query, year_from=2020, year_to=2024, **params)
+
+
+class RepositoryTemplateTest(unittest.TestCase):
+    def test_graph_results_keep_unique_repositories_and_contributions(self):
+        rows = [
+            {"person_id": "p1", "repo_id": "r1", "repo_name": "First", "role": "author"},
+            {"person_id": "p1", "repo_id": "r2", "repo_name": "Second", "role": "maintainer"},
+            {"person_id": "p2", "repo_id": "r1", "repo_name": "First", "role": "maintainer"},
+        ]
+        engine = Engine.__new__(Engine)
+        engine.graph = Mock()
+        engine.graph.read.return_value = [*rows, rows[0]]
+        plan = QueryPlan(template="4", params={"target": "repositories", "metric": "list"})
+        result = engine.ask("Repositories", AskOptions(plan=plan))
+
+        answer = result["answer"]
+        self.assertEqual(result["sections"], {})
+        self.assertEqual(list(answer["repositories"]), ["r1", "r2"])
+        self.assertEqual(answer["persons"]["p1"]["repository_ids"], ["r1", "r2"])
+        self.assertEqual(answer["repositories"]["r1"]["contributors"], [
+            {"person_id": "p1", "role": "author"}, {"person_id": "p2", "role": "maintainer"},
+        ])
+        engine.graph.read.assert_called_once_with(templates.T4_ITMO, year_from=None, year_to=None, person_id=None)
+
+        count_plan = QueryPlan(template="4", params={"target": "repositories", "metric": "count"})
+        self.assertEqual(engine.ask("Count repositories", AskOptions(plan=count_plan))["answer"], 2)
+        engine.graph.read.return_value = []
+        self.assertEqual(engine.ask("Count empty repositories", AskOptions(plan=count_plan))["answer"], 0)
+
+    def test_selected_person_is_bound_to_both_repository_queries(self):
+        person = {"kind": "person", "name": "Author"}
+        department = {"kind": "department", "name": "Faculty"}
+        for entities, query, extra in (
+            ([person], templates.T4_ITMO, {}),
+            ([person, department], templates.T4_BY_DEPT, {"dept_id": "Faculty"}),
+        ):
+            with self.subTest(entities=entities):
+                engine = Engine.__new__(Engine)
+                engine.graph = Mock()
+                engine.graph.read.return_value = []
+                plan = QueryPlan(template="4", entities=entities, params={"target": "repositories", "metric": "list"})
+                with patch.object(engine, "_resolve", side_effect=[
+                    Resolution(e.name, e.kind, [Candidate(e.name, e.name, 1.0)]) for e in plan.entities
+                ]):
+                    engine.ask("Repositories", AskOptions(plan=plan))
+                engine.graph.read.assert_called_once_with(
+                    query, year_from=None, year_to=None, person_id="Author", **extra,
+                )
+
+
+class GraphResultTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = Engine.__new__(Engine)
+        self.engine.graph = Mock()
+
+    def answer(self, template, rows, **params):
+        self.engine.graph.read.return_value = rows
+        plan = QueryPlan(template=template, params=params)
+        return self.engine.ask("Graph question", AskOptions(plan=plan))["answer"]
+
+    def test_person_and_repository_filters_select_matching_rows(self):
+        people = [{"person_id": "with", "github": "octocat"}, {"person_id": "without", "github": None}]
+        answer = self.answer("1", people, target="persons", metric="count",
+                             filters=[{"field": "github", "op": "not_null"}])
+        self.assertEqual(answer, 1)
+
+        contributions = [
+            {"person_id": "first", "repo_id": "jvm", "language": "Java", "stars": 9},
+            {"person_id": "first", "repo_id": "py", "language": "Python", "stars": 4},
+            {"person_id": "second", "repo_id": "jvm", "language": "Java", "stars": 9},
+            {"person_id": "third", "repo_id": "small", "language": "Python", "stars": 1},
+        ]
+        answer = self.answer("4", contributions, target="persons", metric="list", filters=[
+            {"field": "language", "op": "eq", "value": "Python"},
+            {"field": "stars_num", "op": "gte", "value": 4},
+        ])
+        self.assertEqual(list(answer["persons"]), ["first"])
+        self.assertEqual(answer["persons"]["first"]["repository_ids"], ["py"])
+        self.assertEqual(list(answer["repositories"]), ["py"])
+
+    def test_ratio_uses_filtered_denominator_and_distinguishes_empty_from_zero(self):
+        publications = [
+            {"publication_id": str(i), "type": "preprint" if i < 2 else "article", "journal": "J"}
+            for i in range(10)
+        ]
+        publications.append({"publication_id": "other", "type": "preprint", "journal": "Other"})
+        params = {
+            "target": "publications", "metric": "ratio",
+            "filters": [{"field": "journal", "op": "eq", "value": "J"}],
+            "ratio_filters": [{"field": "type", "op": "eq", "value": "preprint"}],
+        }
+        self.assertEqual(self.answer("2", publications, **params), 0.2)
+        self.assertEqual(self.answer("2", publications[2:], **params), 0.0)
+        self.assertIsNone(self.answer("2", publications[-1:], **params))
+
+    def test_sorting_precedes_limit_for_rows_and_grouped_metrics(self):
+        publications = [
+            {"publication_id": "old", "year": 2020, "type": "article"},
+            {"publication_id": "new", "year": 2024, "type": "preprint"},
+            {"publication_id": "middle", "year": 2022, "type": "article"},
+            {"publication_id": "newer", "year": 2024, "type": "article"},
+        ]
+        params = {"target": "publications", "order": "desc", "limit": 1}
+        answer = self.answer("2", publications, metric="list", **params)
+        self.assertEqual(list(answer["publications"]), ["new"])
+        self.assertEqual(self.answer("2", publications, metric="count", group_by="year", **params), {2024: 2})
+        ratio = [{"field": "type", "op": "eq", "value": "preprint"}]
+        self.assertEqual(self.answer(
+            "2", publications, metric="ratio", group_by="year", ratio_filters=ratio, **params,
+        ), {2024: 0.5})
+
+
+class MixedTemplateTest(unittest.TestCase):
+    def test_mixed_templates_rank_only_qualified_graph_rows(self):
+        department = {"kind": "department", "name": "Faculty"}
+        repo_filter = {"field": "language", "op": "eq", "value": "Python"}
+        cases = (
+            ("8", [department], "persons", {}, templates.T8),
+            ("9", [], "publications", {"link": "mentions", "repo_filters": [repo_filter]}, templates.T9_MENTIONS),
+            ("9", [department], "repositories", {"link": "implements"}, templates.T9_IMPLEMENTS),
+            ("10", [], "publications", {}, templates.T10),
+            ("10", [], "persons", {}, templates.T10),
+        )
+        for template, entities, target, params, query in cases:
+            with self.subTest(template=template, entities=entities, target=target):
+                plan = QueryPlan(
+                    template=template, core=["topic"], entities=entities, params={"target": target, **params},
+                    filter={"year_from": 2020, "year_to": 2024},
+                )
+                engine = Engine.__new__(Engine)
+                engine.pub_titles = {}
+                engine.embedder = Mock()
+                engine.publications = Mock()
+                engine.repositories = Mock()
+                engine.publications.search.return_value = [
+                    Hit(id="other", score=1.0, dense=None, bm25=2.0),
+                    Hit(id="wanted", score=0.0, dense=None, bm25=1.0),
+                ]
+                author = {"pub": "wanted", "person": "author", "position": 1, "n_authors": 2}
+                responses = {
+                    templates.T8: [author],
+                    templates.T10: [{"pub": "wanted"}],
+                    templates.T9_MENTIONS: [{"repo": "repo", "pub": "wanted"}],
+                    templates.T9_IMPLEMENTS: [{"repo": "repo", "pub": "wanted"},
+                                              {"repo": "out-of-dept", "pub": "other"}],
+                    templates.TOPIC_AUTHORSHIP: [author],
+                    templates.TOPIC_PUBLICATIONS: [{"id": "wanted", "year": 2022}],
+                    templates.TOPIC_REPOSITORIES: [{"id": "repo", "publications": ["other"], "contributors": []}],
+                    templates.PERSONS: [{"id": "author", "is_itmo": True}],
+                }
+                engine.graph = Mock()
+                engine.graph.read.side_effect = lambda cypher, rows=responses, **kwargs: rows[cypher]
+                with patch.object(engine, "_resolve", return_value=Resolution(
+                    "Faculty", "department", [Candidate("faculty", "Faculty", 1.0)],
+                )), patch("pauk.search.pipeline.rank", wraps=rank) as rank_results:
+                    engine.ask("Topic", AskOptions(plan=plan, llm_answer=False, retrieval_mode="bm25"))
+
+                bound = {"topic_ids": ["other", "wanted"], "year_from": 2020, "year_to": 2024}
+                if template == "8":
+                    bound["dept_id"] = "faculty"
+                if template == "9":
+                    bound["repo_filters"] = params.get("repo_filters", [])
+                engine.graph.read.assert_any_call(query, **bound)
+                engine.graph.read.assert_any_call(templates.TOPIC_PUBLICATIONS, pub_ids=["wanted"])
+                engine.repositories.search.assert_not_called()
+                ranked_data = rank_results.call_args.args[0]
+                self.assertEqual(ranked_data["authorship"], [author])
+                if template == "9":
+                    engine.graph.read.assert_any_call(templates.TOPIC_REPOSITORIES, pub_ids=[], repo_ids=["repo"])
+                    self.assertEqual(ranked_data["repositories"][0]["publications"], ["wanted"])
+
+
 class AnswerLinksTest(unittest.TestCase):
     def test_invented_links_are_dropped(self):
         sections = {"persons": [{"label": "Иван", "url": "https://orcid.org/1",
@@ -279,35 +477,21 @@ class BatchTest(unittest.TestCase):
         def __init__(self):
             self.asked = []
 
-        def ask(self, question, expected_template, options):
+        def ask(self, question, options, *, expected_template=None):
             self.asked.append(question)
             if question == "сломай":
                 raise RuntimeError("boom")
-            plan = QueryPlan(type="graph", core=[], template=expected_template)
+            plan = QueryPlan(type="graph", core=[], template=expected_template or "none")
             return {"question": question, "plan": plan,
                     "sections": {"persons": [{"label": "Иван", "score": 0.5}]}, "entities": [],
                     "entry_points": [], "notes": [], "trace": {}, "timings": {"parse": 0.1}, "answer": None}
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.out = self.dir / "out"
 
-        orig_loads = json.loads
-        def mock_loads(s, *args, **kwargs):
-            res = orig_loads(s, *args, **kwargs)
-            if isinstance(res, dict) and isinstance(res.get("plan"), str):
-                template = res.get("meta", {}).get("type", "none")
-                res["plan"] = QueryPlan(type="topic", core=[], template=template)
-            return res
-
-        patcher = patch("json.loads", side_effect=mock_loads)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _review(self):
-        review_files = list(self.out.glob("review_*.csv"))
-        self.assertTrue(len(review_files) > 0, "Файл ревью не был создан!")
-        with review_files[0].open(encoding="utf-8-sig", newline="") as fh:
+    def _review(self, summary):
+        with Path(summary["review"]).open(encoding="utf-8-sig", newline="") as fh:
             return list(csv.DictReader(fh))
 
     def test_txt_and_csv_inputs(self):
@@ -325,13 +509,11 @@ class BatchTest(unittest.TestCase):
         options = batch.AskOptions(llm_answer=False)
         summary = batch.run(questions, self.out, options, engine=engine)
         self.assertEqual((summary["questions"], summary["errors"]), (2, 1))
-        rows = self._review()
-        # self.assertEqual(rows[0]["persons"], "Иван (0.50)")
+        rows = self._review(summary)
         self.assertIn("boom", rows[1]["notes"])
 
         rows[0]["correct"] = "да"
-        review_files = list(self.out.glob("review_*.csv"))
-        with review_files[0].open("w", encoding="utf-8-sig", newline="") as fh:
+        with Path(summary["review"]).open("w", encoding="utf-8-sig", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
@@ -340,14 +522,18 @@ class BatchTest(unittest.TestCase):
         # "один" is reused, the failed one is asked again, "два" is new.
         self.assertEqual(engine.asked, ["один", "сломай", "сломай", "два"])
         self.assertEqual(summary["reused"], 1)
-        self.assertEqual(self._review()[0]["correct"], "да")
+        self.assertEqual(self._review(summary)[0]["correct"], "да")
 
     def test_llm_failures_are_asked_again(self):
         questions = self.dir / "q.txt"
         questions.write_text("один\n", encoding="utf-8")
         engine = self.FakeEngine()
         ask = engine.ask
-        engine.ask = lambda q, template, opts: {**ask(q, template, opts), "trace": {"parse": {"fallback": "ConnectionError"}}}
+        def ask_with_fallback(question, options, *, expected_template=None):
+            return {**ask(question, options, expected_template=expected_template),
+                    "trace": {"parse": {"fallback": "ConnectionError"}}}
+
+        engine.ask = ask_with_fallback
         options = batch.AskOptions()
         batch.run(questions, self.out, options, engine=engine)
         batch.run(questions, self.out, options, engine=engine)
@@ -366,8 +552,8 @@ class BatchTest(unittest.TestCase):
         questions.write_text("один\n", encoding="utf-8")
         engine = self.FakeEngine()
         options = batch.AskOptions(llm_answer=False)
-        self._run_at("2026-10-24_10-00-00", questions, engine, options)
-        first_review = self.out / "review_q_2026-10-24_10-00-00.csv"
+        first = self._run_at("2026-10-24_10-00-00", questions, engine, options)
+        first_review = Path(first["review"])
         with first_review.open(encoding="utf-8-sig", newline="") as fh:
             rows = list(csv.DictReader(fh))
         rows[0]["correct"] = "да"
@@ -379,8 +565,8 @@ class BatchTest(unittest.TestCase):
         summary = self._run_at("2026-10-24_10-00-07", questions, engine, options)
         self.assertEqual(engine.asked, ["один", "два"])
         self.assertEqual(summary["reused"], 1)
-        with (self.out / "review_q_2026-10-24_10-00-07.csv").open(encoding="utf-8-sig", newline="") as fh:
-            self.assertEqual(next(csv.DictReader(fh))["correct"], "да")
+        self.assertEqual(self._review(summary)[0]["correct"], "да")
+        self.assertNotEqual(first["run_dir"], summary["run_dir"])
 
     def test_latest_output_is_the_newest_of_the_same_questions(self):
         self.out.mkdir(parents=True)
@@ -398,22 +584,32 @@ class BatchTest(unittest.TestCase):
         batch.run(questions, self.out, batch.AskOptions(), engine=self.FakeEngine())
         self.assertEqual(logging.getLogger().handlers, before)
 
+    def test_string_plans_from_old_cache_are_regenerated_with_marks(self):
+        questions = self.dir / "q.txt"
+        questions.write_text("один\n", encoding="utf-8")
+        self.out.mkdir()
+        stamp = "2026-10-24_10-00-00"
+        options = batch.AskOptions()
+        (self.out / f"results_q_{stamp}.jsonl").write_text(json.dumps({
+            "question": "один", "plan": "type='topic'", "batch_options": batch._settings_key(options),
+        }) + "\n", encoding="utf-8")
+        (self.out / f"review_q_{stamp}.csv").write_text("question,correct\nодин,да\n", encoding="utf-8")
+        engine = self.FakeEngine()
+        summary = self._run_at("2026-10-24_10-00-07", questions, engine, options)
+        self.assertEqual(engine.asked, ["один"])
+        self.assertEqual(summary["reused"], 0)
+        self.assertIsInstance(json.loads(Path(summary["results"]).read_text(encoding="utf-8"))["plan"], dict)
+        self.assertEqual(self._review(summary)[0]["correct"], "да")
+
     def test_review_page_reads_and_saves_marks(self):
         questions = self.dir / "q.txt"
         questions.write_text("один\nдва\n", encoding="utf-8")
-        batch.run(questions, self.out, batch.AskOptions(), engine=self.FakeEngine())
+        summary = batch.run(questions, self.out, batch.AskOptions(), engine=self.FakeEngine())
         search_dir = self.dir
-
-        # self.assertEqual([r["name"] for r in batch.list_runs(search_dir)], ["out"])
-        # run_dir = batch.resolve_run(search_dir, "out")
-        # with self.assertRaises(FileNotFoundError):
-        #     batch.resolve_run(search_dir, "../..")
-
-        results_files = list(self.out.glob("results_*.jsonl"))
-        if results_files and not (self.out / "results.jsonl").exists():
-            (self.out / "results.jsonl").write_text(results_files[0].read_text(encoding="utf-8"), encoding="utf-8")
-
-        run_dir = self.out
+        run_dir = Path(summary["run_dir"])
+        name = run_dir.relative_to(search_dir).as_posix()
+        self.assertEqual([r["name"] for r in batch.list_runs(search_dir)], [name])
+        self.assertEqual(batch.resolve_run(search_dir, name), run_dir)
         with self.assertRaises(FileNotFoundError):
             batch.resolve_run(search_dir, "../..")
 
@@ -430,6 +626,52 @@ class BatchTest(unittest.TestCase):
 
 
 class EvaluationTest(unittest.TestCase):
+    def test_topic_sections_reach_result_and_pool_without_llm_answer(self):
+        engine = Engine.__new__(Engine)
+        engine.embedder = Mock()
+        engine.graph = Mock()
+        engine.publications = Mock()
+        engine.repositories = Mock()
+        engine.pub_titles = {"w1": "First", "w2": "Second"}
+        engine.publications.search.return_value = [
+            Hit(id="w1", score=0.1, dense=None, bm25=1.0),
+            Hit(id="w2", score=0.9, dense=None, bm25=2.0),
+        ]
+        engine.repositories.search.return_value = []
+        graph_rows = {
+            templates.TOPIC_AUTHORSHIP: [],
+            templates.TOPIC_PUBLICATIONS: [{"id": pub_id, "title": title, "year": 2025}
+                                           for pub_id, title in engine.pub_titles.items()],
+            templates.TOPIC_REPOSITORIES: [],
+        }
+        engine.graph.read.side_effect = lambda query, **params: graph_rows[query]
+
+        with tempfile.TemporaryDirectory() as tmp, patch("pauk.search.pipeline.compose_answer") as compose:
+            search_dir = Path(tmp)
+            engine.config = Mock(search_dir=search_dir)
+            questions = search_dir / "q.txt"
+            questions.write_text("topic\n", encoding="utf-8")
+            (search_dir / "publications.json").write_text("[]", encoding="utf-8")
+            options = AskOptions(retrieval_mode="bm25", llm_parse=False, llm_answer=False, top_n=1)
+            result = engine.ask("topic", options)
+            self.assertIsNone(result["answer"])
+            self.assertEqual([row["id"] for row in result["entry_points"]], ["w1", "w2"])
+            self.assertEqual([row["id"] for row in result["sections"]["publications"]], ["w2"])
+            with patch.object(batch, "datetime") as clock:
+                clock.now.return_value.strftime.return_value = "2026-10-24_10-00-00"
+                first = batch.run(questions, search_dir / "batch", options, engine=engine)
+                second = batch.run(questions, search_dir / "batch", options, engine=engine)
+            self.assertEqual((first["reused"], second["reused"], second["errors"]), (0, 1, 0))
+            self.assertNotEqual(first["run_dir"], second["run_dir"])
+            run_dir = batch.resolve_run(search_dir, "batch", latest=True)
+            self.assertEqual(run_dir, Path(second["run_dir"]))
+            self.assertEqual(batch.resolve_run(search_dir, Path(first["run_dir"]).relative_to(search_dir).as_posix()),
+                             Path(first["run_dir"]))
+            pool = evaluation.build_pool(run_dir, engine, k=1)
+            for ranking in pool["questions"][0]["rankings"].values():
+                self.assertEqual(ranking["publications"], ["w2"])
+            compose.assert_not_called()
+
     def test_metrics_of_one_ranking(self):
         grades = {"a": 2, "b": 0, "c": 1, "d": 2}
         m = evaluation.score_ranking(["b", "a", "x", "c"], grades, k=10)

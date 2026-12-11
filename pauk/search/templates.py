@@ -8,8 +8,10 @@ and deterministic, a row the query never fetched cannot be recovered.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
+from .plan import QueryPlan
 from .reader import GraphReader
 
 # --- topic_subgraph: everything around a set of publications/repositories ---
@@ -107,7 +109,8 @@ WITH p, collect(DISTINCT pub.id) AS pub_ids
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        p.orcid AS orcid, p.degree AS degree,
        p.github AS github, p.google_scholar AS google_scholar,
-       p.linkedin AS linkedin,
+       p.linkedin AS linkedin, p.homepage AS homepage,
+       [(p)-[:BELONGS_TO]->(d:Department) | d.id] AS departments,
        p.is_itmo AS is_itmo,
        p.other_names AS other_names,
        size(pub_ids) AS publication_count
@@ -124,7 +127,8 @@ WITH p, collect(DISTINCT pub.id) AS pub_ids
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        p.orcid AS orcid, p.degree AS degree,
        p.github AS github, p.google_scholar AS google_scholar,
-       p.linkedin AS linkedin,
+       p.linkedin AS linkedin, p.homepage AS homepage,
+       [(p)-[:BELONGS_TO]->(d:Department) | d.id] AS departments,
        p.is_itmo AS is_itmo,
        p.other_names AS other_names,
        size(pub_ids) AS publication_count
@@ -141,6 +145,9 @@ OPTIONAL MATCH (pub)-[:PRODUCED_BY]->(dept:Department)
 RETURN DISTINCT pub.id AS publication_id, pub.title AS title, pub.year AS year,
        pub.journal AS journal, pub.type AS type, pub.doi AS doi,
        pub.funding AS funding, pub.pdf_urls AS pdf_urls,
+       CASE WHEN pub.publication_date =~ '[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}'
+            THEN left(pub.publication_date, 4) + '-Q' + toString(date(left(pub.publication_date, 7) + '-01').quarter)
+       END AS quarter,
        collect(DISTINCT dept.id) AS departments
 """
 
@@ -154,6 +161,9 @@ OPTIONAL MATCH (pub)-[:PRODUCED_BY]->(dept:Department)
 RETURN DISTINCT pub.id AS publication_id, pub.title AS title, pub.year AS year,
        pub.journal AS journal, pub.type AS type, pub.doi AS doi,
        pub.funding AS funding, pub.pdf_urls AS pdf_urls,
+       CASE WHEN pub.publication_date =~ '[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}'
+            THEN left(pub.publication_date, 4) + '-Q' + toString(date(left(pub.publication_date, 7) + '-01').quarter)
+       END AS quarter,
        collect(DISTINCT dept.id) AS departments
 """
 
@@ -168,7 +178,8 @@ WHERE size(shared_with) = size($person_ids)
 RETURN coauthor.id AS person_id, 
        coauthor.name_en AS name_en, 
        coauthor.name_ru AS name_ru,
-       size(shared_with) AS shared_with_count,
+       size(shared_with) AS shared_with_count, size(shared_with) AS distinct_coauthors,
+       size(shared_pub_ids) AS joint_publications,
        shared_pub_ids
 ORDER BY shared_with_count DESC
 """
@@ -182,7 +193,7 @@ WHERE coauthor.id <> $person_id
   AND coalesce(coauthor.is_itmo, false) = true
 WITH coauthor, collect(DISTINCT pub.id) AS shared_pubs
 RETURN coauthor.id AS person_id, coauthor.name_en AS name_en, coauthor.name_ru AS name_ru,
-       size(shared_pubs) AS joint_publications,
+       size(shared_pubs) AS joint_publications, 1 AS distinct_coauthors,
        shared_pubs AS shared_pub_ids
 ORDER BY joint_publications DESC
 """
@@ -234,9 +245,9 @@ WHERE pub.year >= coalesce($year_from, pub.year)
   AND pub.year <= coalesce($year_to, pub.year)
 MATCH (coauthor:Person)-[:AUTHORED]->(pub)
 WHERE coauthor.id <> p.id
-WITH p, COUNT(DISTINCT coauthor.id) AS distinct_coauthors
+WITH p, COUNT(DISTINCT coauthor.id) AS distinct_coauthors, count(DISTINCT pub.id) AS joint_publications
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
-       distinct_coauthors
+       distinct_coauthors, joint_publications
 ORDER BY distinct_coauthors DESC
 """
 
@@ -248,22 +259,26 @@ WHERE pub.year >= coalesce($year_from, pub.year)
   AND pub.year <= coalesce($year_to, pub.year)
 MATCH (coauthor:Person)-[:AUTHORED]->(pub)
 WHERE coauthor.id <> p.id
-WITH p, COUNT(DISTINCT coauthor.id) AS distinct_coauthors
+WITH p, COUNT(DISTINCT coauthor.id) AS distinct_coauthors, count(DISTINCT pub.id) AS joint_publications
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
-       distinct_coauthors
+       distinct_coauthors, joint_publications
 ORDER BY distinct_coauthors DESC
 """
 
 T4_BY_DEPT = """
 MATCH (p:Person)-[:BELONGS_TO]->(d:Department {id: $dept_id})
 WHERE coalesce(p.is_itmo, false) = true
+  AND ($person_id IS NULL OR p.id = $person_id)
 MATCH (p)-[c:CONTRIBUTED_TO]->(r:Repository)
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        r.id AS repo_id, r.name AS repo_name, r.url AS repo_url,
        r.stars_num AS stars, r.license AS license,
        r.last_updated AS last_updated, r.archived AS archived,
        r.is_fork AS is_fork, r.has_readme AS has_readme,
-       r.language AS language, r.contributors_count AS contributors_count,
+       r.language AS language, r.forks_num AS forks_num,
+       size(coalesce(r.contributors, [])) AS contributors_count,
+       head([(r)-[:OWNED_BY]->(owner:GitHubProfile) | toLower(owner.type)]) AS owner_type,
+       [(p)-[:BELONGS_TO]->(member_dept:Department) | member_dept.id] AS departments,
        c.role AS role
 ORDER BY p.name_en
 """
@@ -271,13 +286,17 @@ ORDER BY p.name_en
 T4_ITMO = """
 MATCH (p:Person)
 WHERE coalesce(p.is_itmo, false) = true
+  AND ($person_id IS NULL OR p.id = $person_id)
 MATCH (p)-[c:CONTRIBUTED_TO]->(r:Repository)
 RETURN p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        r.id AS repo_id, r.name AS repo_name, r.url AS repo_url,
        r.stars_num AS stars, r.license AS license,
        r.last_updated AS last_updated, r.archived AS archived,
        r.is_fork AS is_fork, r.has_readme AS has_readme,
-       r.language AS language, r.contributors_count AS contributors_count,
+       r.language AS language, r.forks_num AS forks_num,
+       size(coalesce(r.contributors, [])) AS contributors_count,
+       head([(r)-[:OWNED_BY]->(owner:GitHubProfile) | toLower(owner.type)]) AS owner_type,
+       [(p)-[:BELONGS_TO]->(d:Department) | d.id] AS departments,
        c.role AS role
 ORDER BY p.name_en
 """
@@ -331,7 +350,9 @@ RETURN DISTINCT p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        r.stars_num AS stars, r.license AS license,
        r.last_updated AS last_updated, r.archived AS archived,
        r.is_fork AS is_fork, r.has_readme AS has_readme,
-       r.language AS language, r.contributors_count AS contributors_count,
+       r.language AS language, r.forks_num AS forks_num,
+       size(coalesce(r.contributors, [])) AS contributors_count,
+       head([(r)-[:OWNED_BY]->(owner:GitHubProfile) | toLower(owner.type)]) AS owner_type,
        c.role AS role
 """
 
@@ -344,68 +365,55 @@ RETURN DISTINCT p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
        r.stars_num AS stars, r.license AS license,
        r.last_updated AS last_updated, r.archived AS archived,
        r.is_fork AS is_fork, r.has_readme AS has_readme,
-       r.language AS language, r.contributors_count AS contributors_count,
+       r.language AS language, r.forks_num AS forks_num,
+       size(coalesce(r.contributors, [])) AS contributors_count,
+       head([(r)-[:OWNED_BY]->(owner:GitHubProfile) | toLower(owner.type)]) AS owner_type,
        c.role AS role
 """
 
-T8 = """
+_TOPIC_PERIOD = """
 MATCH (pub:Publication) WHERE pub.id IN $topic_ids
-  AND pub.year >= coalesce($year_from, pub.year)
-  AND pub.year <= coalesce($year_to, pub.year)
-MATCH (p:Person)-[:AUTHORED]->(pub)
-MATCH (p)-[:BELONGS_TO]->(:Department {id: $dept_id})
-WHERE coalesce(p.is_itmo, false) = true
-RETURN DISTINCT p.id AS person_id, p.name_en AS name_en, p.name_ru AS name_ru,
-       collect(DISTINCT pub.id) AS pub_ids
-ORDER BY size(pub_ids) DESC
+  AND ($year_from IS NULL OR pub.year >= $year_from)
+  AND ($year_to IS NULL OR pub.year <= $year_to)
 """
 
-T9_IMPLEMENTS = """
-MATCH (pub:Publication) WHERE pub.id IN $topic_ids
-  AND pub.year >= coalesce($year_from, pub.year)
-  AND pub.year <= coalesce($year_to, pub.year)
-MATCH (r:Repository)-[:IMPLEMENTS]->(pub)
-OPTIONAL MATCH (p:Person)-[:AUTHORED]->(pub)
-WHERE coalesce(p.is_itmo, false) = true
-RETURN DISTINCT pub.id AS publication_id, pub.title AS title, pub.year AS year,
-       pub.doi AS doi, pub.openalex_url AS openalex_url,
-       r.id AS repo_id, r.name AS repo_name, r.url AS repo_url,
-       r.stars_num AS stars, r.license AS license,
-       r.last_updated AS last_updated, r.archived AS archived,
-       r.language AS language, r.contributors_count AS contributors_count,
-       collect(DISTINCT p.id) AS itmo_authors
-ORDER BY pub.year DESC
+T8 = _TOPIC_PERIOD + """
+MATCH (p:Person)-[a:AUTHORED]->(pub)
+WHERE EXISTS { MATCH (p)-[:BELONGS_TO]->(:Department {id: $dept_id}) }
+RETURN pub.id AS pub, p.id AS person, a.position AS position,
+       COUNT { (:Person)-[:AUTHORED]->(pub) } AS n_authors
 """
 
-T9_MENTIONS = """
-MATCH (pub:Publication) WHERE pub.id IN $topic_ids
-  AND pub.year >= coalesce($year_from, pub.year)
-  AND pub.year <= coalesce($year_to, pub.year)
-MATCH (pub)-[:MENTIONS_LINK]->(r:Repository)
-OPTIONAL MATCH (p:Person)-[:AUTHORED]->(pub)
-WHERE coalesce(p.is_itmo, false) = true
-RETURN DISTINCT pub.id AS publication_id, pub.title AS title, pub.year AS year,
-       pub.doi AS doi, pub.openalex_url AS openalex_url,
-       r.id AS repo_id, r.name AS repo_name, r.url AS repo_url,
-       r.stars_num AS stars, r.license AS license,
-       r.last_updated AS last_updated, r.archived AS archived,
-       r.language AS language, r.contributors_count AS contributors_count,
-       collect(DISTINCT p.id) AS itmo_authors
-ORDER BY pub.year DESC
+_T9_FILTERS = """
+OPTIONAL MATCH (r)-[:OWNED_BY]->(owner:GitHubProfile)
+WHERE any(f IN $repo_filters WHERE f.field = 'owner_type')
+OPTIONAL MATCH (:Person)-[c:CONTRIBUTED_TO]->(r)
+WHERE any(f IN $repo_filters WHERE f.field = 'role')
+WITH pub, r, [f IN $repo_filters | {op: f.op, expected: f.value, actual: CASE f.field
+    WHEN 'contributors_count' THEN size(coalesce(r.contributors, []))
+    WHEN 'owner_type' THEN toLower(owner.type)
+    WHEN 'role' THEN c.role
+    ELSE r[f.field]
+END}] AS conditions
+WHERE all(f IN conditions WHERE CASE f.op
+    WHEN 'eq' THEN f.actual = f.expected
+    WHEN 'ne' THEN f.actual <> f.expected
+    WHEN 'gt' THEN f.actual > f.expected
+    WHEN 'gte' THEN f.actual >= f.expected
+    WHEN 'lt' THEN f.actual < f.expected
+    WHEN 'lte' THEN f.actual <= f.expected
+    WHEN 'in' THEN f.actual IN f.expected
+    WHEN 'is_null' THEN f.actual IS NULL
+    WHEN 'not_null' THEN f.actual IS NOT NULL
+    ELSE false
+END)
+RETURN DISTINCT pub.id AS pub, r.id AS repo
 """
 
-T10 = """
-MATCH (pub:Publication) WHERE pub.id IN $topic_ids
-  AND pub.year >= coalesce($year_from, pub.year)
-  AND pub.year <= coalesce($year_to, pub.year)
-MATCH (p:Person)-[:AUTHORED]->(pub)
-WHERE coalesce(p.is_itmo, false) = true
-WITH p, collect(DISTINCT pub.id) AS pub_ids
-RETURN p.id AS publication_id, p.name_en AS name_en, p.name_ru AS name_ru,
-       size(pub_ids) AS publication_count,
-       pub_ids
-ORDER BY publication_count DESC
-"""
+T9_IMPLEMENTS = _TOPIC_PERIOD + "MATCH (r:Repository)-[:IMPLEMENTS]->(pub)\n" + _T9_FILTERS
+T9_MENTIONS = _TOPIC_PERIOD + "MATCH (pub)-[:MENTIONS_LINK]->(r:Repository)\n" + _T9_FILTERS
+
+T10 = _TOPIC_PERIOD + "RETURN pub.id AS pub\n"
 
 TEMPLATE_QUERIES: dict[tuple[str, str | None], Any] = {
     # --- graph templates ---
@@ -439,6 +447,42 @@ def topic_subgraph(graph: GraphReader, pub_ids: list[str], repo_ids: list[str]) 
     return _with_lookups(graph, {
         "authorship": authorship,
         "publications": publications,
+        "repositories": repositories,
+    })
+
+
+def mixed_topic_subgraph(
+    graph: GraphReader, plan: QueryPlan, topic_ids: list[str], dept_id: str | None,
+) -> dict[str, Any]:
+    period = {"year_from": plan.filter.year_from, "year_to": plan.filter.year_to}
+    links = []
+    if plan.template == "9":
+        query = TEMPLATE_QUERIES["9", None][plan.params["link"]]
+        links = graph.read(query, topic_ids=topic_ids, repo_filters=plan.params.get("repo_filters", []), **period)
+        topic_ids = list(dict.fromkeys(row["pub"] for row in links))
+    elif plan.template == "10":
+        topic_ids = [row["pub"] for row in graph.read(T10, topic_ids=topic_ids, **period)]
+
+    if dept_id is not None:
+        authorship = graph.read(T8, topic_ids=topic_ids, dept_id=dept_id, **period)
+        topic_ids = list(dict.fromkeys(row["pub"] for row in authorship))
+    else:
+        authorship = graph.read(TOPIC_AUTHORSHIP, pub_ids=topic_ids) if topic_ids else []
+
+    # Keep the qualifying pairs, since repository details also contain unrelated publication IDs.
+    qualified = set(topic_ids)
+    linked_publications: dict[str, list[str]] = defaultdict(list)
+    for row in links:
+        if row["pub"] in qualified:
+            linked_publications[row["repo"]].append(row["pub"])
+    repositories = (graph.read(TOPIC_REPOSITORIES, pub_ids=[], repo_ids=list(linked_publications))
+                    if linked_publications else [])
+    for repo in repositories:
+        repo["publications"] = linked_publications[repo["id"]]
+
+    return _with_lookups(graph, {
+        "authorship": authorship,
+        "publications": graph.read(TOPIC_PUBLICATIONS, pub_ids=topic_ids) if topic_ids else [],
         "repositories": repositories,
     })
 

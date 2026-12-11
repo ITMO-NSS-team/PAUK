@@ -123,7 +123,7 @@ def rank(data: dict[str, Any], pub_relevance: dict[str, float], repo_relevance: 
     for repo in data["repositories"]:
         linked = [relevance[p] for p in repo.get("publications") or [] if p in relevance]
         score = max([repo_relevance.get(repo["id"], 0.0), *linked])
-        if score <= 0:
+        if score <= 0 and (plan.template != "9" or not linked):
             continue
         repo_scores[repo["id"]] = score
         contributors = [c["person"] for c in repo["contributors"] if c.get("person") in persons]
@@ -153,7 +153,7 @@ def rank(data: dict[str, Any], pub_relevance: dict[str, float], repo_relevance: 
             if not person:
                 continue
             person_repos[person].append(repo["id"])
-            if config.use_repositories:
+            if config.use_repositories and (plan.template != "9" or person in person_pubs):
                 person_score[person] += config.repository_weight * repo_scores[repo["id"]]
     person_items = []
     repo_url = {repo["id"]: repo.get("url") for repo in data["repositories"]}
