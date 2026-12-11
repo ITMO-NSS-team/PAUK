@@ -206,6 +206,53 @@ class HostRateLimiterTest(unittest.TestCase):
             with self.subTest(delay=delay), self.assertRaises(ValueError):
                 self.limiter.pause(self.host, delay)
 
+    def test_cancel_during_shared_pause_does_not_reserve_a_slot(self):
+        self.limiter.pause(self.host, 3600)
+        stop = RuntimeError("cancelled")
+
+        def report():
+            if self.clock() >= 101:
+                raise stop
+
+        with self.assertRaises(RuntimeError) as caught, self.limiter.slot(self.host, self.limit, on_wait=report):
+            self.fail("cancelled request was admitted")
+        self.assertIs(caught.exception, stop)
+        self.assertEqual(self.clock(), 101)
+        self.assertEqual(self.limiter._hosts[self.host].in_flight, 0)
+        self.assertEqual(self.limiter._hosts[self.host].paused_until, 3700)
+
+    def test_cancel_during_capacity_wait_keeps_the_existing_holder(self):
+        stop = RuntimeError("cancelled")
+        with self.limiter.slot(self.host, self.limit):
+            before = self.clock()
+
+            def report():
+                if self.clock() >= before + 1:
+                    raise stop
+
+            with self.assertRaises(RuntimeError) as caught, self.limiter.slot(self.host, self.limit, on_wait=report):
+                self.fail("saturated host admitted another request")
+            self.assertIs(caught.exception, stop)
+            self.assertEqual(self.limiter._hosts[self.host].in_flight, 1)
+            self.assertLessEqual(self.clock() - before, 1.21)
+        self.assertEqual(self.limiter._hosts[self.host].in_flight, 0)
+
+    def test_cancel_during_slow_request_spacing_does_not_advance_admission(self):
+        limit = RateLimit(0.01)
+        with self.limiter.slot(self.host, limit):
+            pass
+        previous = self.limiter._hosts[self.host].last_started
+        stop = RuntimeError("cancelled")
+
+        def report():
+            if self.clock() >= previous + 1:
+                raise stop
+
+        with self.assertRaises(RuntimeError), self.limiter.slot(self.host, limit, on_wait=report):
+            self.fail("cancelled request was admitted")
+        self.assertEqual(self.limiter._hosts[self.host].last_started, previous)
+        self.assertEqual(self.limiter._hosts[self.host].in_flight, 0)
+
     def test_wait_is_bounded_by_the_platform_timeout(self):
         self.limiter.pause(self.host, threading.TIMEOUT_MAX * 2)
         waits = []

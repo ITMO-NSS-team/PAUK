@@ -545,8 +545,8 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": publication_id,
                 **{field: props.get(field) for field in (
-                    "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
-                    "openalex_url", "pdf_urls", "abstract", "versions", "merged_ids")},
+                    "schema_version", "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
+                    "openalex_url", "pdf_urls", "abstract", "abstract_provenance", "versions", "merged_ids")},
                 "author_count": len(authors),
                 "authors": authors,
             })

@@ -2,7 +2,7 @@
 // filters are personal view settings and stay out of shared links.
 
 import type { Edge, GraphData } from "../contracts/graph";
-import { groupsById, indexByKey } from "./data";
+import { buildPublicationEdgeIndex, groupsById, indexByKey } from "./data";
 import { TAB_KIND, type Screen, type Selection, type TabId } from "./state";
 
 const TAB_SLUGS: Record<TabId, string> = {
@@ -11,7 +11,7 @@ const TAB_SLUGS: Record<TabId, string> = {
   3: "pubs",
 };
 
-const SLUG_TO_TAB: Record<string, TabId> = Object.fromEntries(
+const SLUG_TO_TAB = new Map<string, TabId>(
   Object.entries(TAB_SLUGS).map(([id, slug]) => [slug, Number(id) as TabId]),
 );
 
@@ -24,7 +24,7 @@ function tabEdges(data: GraphData, tab: TabId): Edge[] {
     case 2:
       return data.repo_edges;
     case 3:
-      return data.pub_edges;
+      return [...buildPublicationEdgeIndex(data).values()];
   }
 }
 
@@ -62,7 +62,7 @@ export function parseUrlState(
 ): { screen: Screen; tab: TabId; selection: Selection } {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
-  const tab = rawTab !== null ? SLUG_TO_TAB[rawTab] : undefined;
+  const tab = rawTab !== null ? SLUG_TO_TAB.get(rawTab) : undefined;
 
   if (rawTab === null || rawTab === MENU_SLUG || tab === undefined) {
     return { screen: "menu", tab: 1, selection: null };

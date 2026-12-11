@@ -31,6 +31,12 @@ a local CLI. `PdfDownloader` manages a separate HTTP client per download thread.
   For example, the crawler health check in `code_links.py` runs with
   `retries=0`, so a dead service does not delay the whole run.
 
+Stages can bind `HttpClient.on_wait` through `EnrichmentStage.request_window`.
+Admission, host-rate/concurrency pauses and HTTP retry backoff then report at
+one-second seams, outside host locks. A cancellation/reporting exception is
+propagated rather than converted to a source failure, and acquired slots are
+released. In-flight socket I/O remains bounded by its configured timeout.
+
 With `deadline` or `max_wait`, `get_bytes` and `get_bytes_with_url` stream the
 body inside the same retry loop. Read errors retry the request; the host slot
 stays occupied until reading ends. `cancel()` stops reads and waits; `close()` also

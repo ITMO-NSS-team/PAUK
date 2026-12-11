@@ -32,7 +32,7 @@ from pauk.storage.prepared import PreparedRowMissing
 from pauk.urls import deduplicate_repo_urls
 
 from .base import EnrichmentStage
-from .code_links import ARCHIVED_DEPOSIT_REASON, CONTEXT_WINDOW, _is_manual_link
+from .code_links import ARCHIVED_DEPOSIT_REASON, CONTEXT_WINDOW
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,16 @@ contexts contradict each other, return null in the is_authors_artifact field.
 Return STRICTLY valid JSON without markdown:
 {{"is_authors_artifact": null, "confidence": 0.0, "reason": "one short sentence"}}
 """
+
+
+def _is_manual_verdict(link: CodeLink) -> bool:
+    """Recognize the evidence-free positive verdict written by the manual-add recipe."""
+    return (
+        not link.occurrences
+        and link.is_relevant is True
+        and link.llm_confidence is None
+        and link.llm_reason is None
+    )
 
 
 def _source_hint(occurrence: LinkOccurrence) -> str:
@@ -426,7 +436,7 @@ class LinkRelevanceStage(EnrichmentStage):
         refresh = [
             index for index, link in enumerate(row.links)
             if (self.force or (link.llm_title_key or previous_title_key) not in (None, title_key))
-            and link.llm_reason != ARCHIVED_DEPOSIT_REASON and not _is_manual_link(link)
+            and link.llm_reason != ARCHIVED_DEPOSIT_REASON and not _is_manual_verdict(link)
         ]
 
         def begin(current: Publication) -> None:

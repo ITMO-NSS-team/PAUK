@@ -173,12 +173,16 @@ function renderApp(data: GraphData): void {
       drawNodeLabels(context, selected.concat(hovered, forced, candidates), renderer.getSettings());
   });
 
+  let syncInitialUrl: (() => void) | undefined;
   // Capture the current view before the graph resets it on a tab change.
   mountUrlSync(store, data, {
     camera: renderer.getCamera(),
     button: requireElement("map-back"),
     captureBranches: () => graphView.captureBranches(),
     restoreBranches: (view) => graphView.restoreBranches(view),
+    registerSync: (sync) => {
+      syncInitialUrl = sync;
+    },
   });
   mountHiddenAuthorReveal(store, data);
   const proximitySize = mountNodeProximity(renderer, store);
@@ -210,6 +214,8 @@ function renderApp(data: GraphData): void {
   mountFilters(store);
   mountZoomControls(renderer.getCamera(), store);
   mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);
+  // Reveal and camera subscribers must see the selection before URL canonicalization.
+  syncInitialUrl?.();
 
   console.info("Graph rendered (lists are ready, detail files load in the background):", {
     departments: data.departments.length,
