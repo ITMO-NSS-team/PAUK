@@ -157,6 +157,9 @@ all four map JSON files through nginx. If that check fails, the previous main
 release is restored. Previous builds stay available in the archive. The
 rollback operation selects a saved build; it does not rebuild or restore a DB.
 Archive slots are explicitly started/stopped and limited to the eight ports.
+The status API reports occupied archive slots independently of saved releases.
+A release can remain available on several archive ports while serving main or
+preview. Stopping a selected port leaves the other slots intact.
 
 Before changing a slot, OPS records its previous and target releases in SQLite.
 After HTTP verification, the confirmed slot and completion of the switch are

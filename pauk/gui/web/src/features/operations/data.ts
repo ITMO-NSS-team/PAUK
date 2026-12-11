@@ -18,7 +18,6 @@ export interface Release {
   branch: string;
   created: string;
   snapshot: string;
-  port?: number;
 }
 
 export interface Operation {
@@ -53,6 +52,7 @@ export interface OperationsState {
   live: Release | null;
   preview: Release | null;
   archive: Release[];
+  archiveSlots: { port: number; releaseId: string }[] | null;
   publicRelease: { source: string; commit: string; created: string } | null;
   operations: Operation[];
   schedule: { enabled: boolean; time: string; keep: number };
@@ -75,6 +75,8 @@ export const pages: { id: Page; title: string }[] = [
   { id: "operations", title: "Операции" },
 ];
 
+export const archivePorts = Array.from({ length: 8 }, (_, index) => 8522 + index);
+
 export function initialState(): OperationsState {
   return {
     page: "status",
@@ -83,6 +85,7 @@ export function initialState(): OperationsState {
     live: null,
     preview: null,
     archive: [],
+    archiveSlots: null,
     publicRelease: null,
     operations: [],
     schedule: { enabled: false, time: "03:00", keep: 3 },

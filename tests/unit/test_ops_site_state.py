@@ -27,6 +27,15 @@ class SiteStateTest(unittest.TestCase):
             write_json(release / "release.json", {"id": name})
         self.engine.http_check = Mock()
 
+    def observe_site(self):
+        with (
+            patch.object(self.engine, "inspect", return_value=[]),
+            patch("pauk.ops.status.subprocess.run", return_value=Mock(stdout="")),
+            patch("pauk.ops.status.GraphDatabase.driver", side_effect=ConnectionError),
+            patch("pauk.ops.status.requests.get", side_effect=ConnectionError),
+        ):
+            return observed(self.engine)
+
     def test_publish_rolls_back_when_state_write_fails(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -129,14 +138,11 @@ class SiteStateTest(unittest.TestCase):
         (self.engine.config.site / "main").symlink_to("releases/missing")
         self.store.set("live", "old")
         self.engine.reconcile_site()
-        with patch.object(self.engine, "inspect", return_value=[]), \
-                patch("pauk.ops.status.subprocess.run", return_value=Mock(stdout="")), \
-                patch("pauk.ops.status.GraphDatabase.driver", side_effect=ConnectionError), \
-                patch("pauk.ops.status.requests.get", side_effect=ConnectionError):
-            state = observed(self.engine)
+        state = self.observe_site()
         self.assertIn("main", state["error"])
         self.assertIsNone(state["live"])
         self.assertIsNone(state["preview"])
+        self.assertIsNone(state["archiveSlots"])
         with patch.object(self.engine, "backup") as backup:
             self.engine.execute("create-backup", {"name": "manual"})
         backup.assert_called_once_with("manual")
@@ -150,6 +156,50 @@ class SiteStateTest(unittest.TestCase):
             self.engine.execute("stop-archive", {"id": "new"})
         self.assertEqual((self.engine.config.site / "archive-8522").readlink(), Path("releases/new"))
         self.assertEqual(self.store.get("archive-8522"), "new")
+
+    def test_publishing_an_archived_release_preserves_its_ports(self):
+        self.engine.execute("start-archive", {"id": "new", "port": 8522})
+        self.engine.execute("start-archive", {"id": "new", "port": 8523})
+        self.engine.switch_slot("preview", "preview", "new", 8521)
+
+        preview = self.observe_site()
+        expected = [{"port": port, "releaseId": "new"} for port in (8522, 8523)]
+        self.assertEqual(preview["preview"]["id"], "new")
+        self.assertEqual(preview["archiveSlots"], expected)
+
+        self.engine.publish("new")
+
+        published = self.observe_site()
+        self.assertEqual(published["live"]["id"], "new")
+        self.assertEqual(published["archive"], [{"id": "old"}])
+        self.assertEqual(published["archiveSlots"], expected)
+        for port in (8522, 8523):
+            self.assertEqual((self.engine.config.site / f"archive-{port}/index.html").read_text(), "new")
+
+    def test_stopping_one_archive_leaves_the_other_port_available_for_reading(self):
+        self.engine.execute("start-archive", {"id": "new", "port": 8522})
+        self.engine.execute("start-archive", {"id": "new", "port": 8523})
+
+        with self.assertRaisesRegex(ValueError, "Укажите порт"):
+            self.engine.execute("stop-archive", {"id": "new", "port": 8522})
+        with self.assertRaisesRegex(ValueError, "больше нет выбранного релиза"):
+            self.engine.execute("stop-archive", {"id": "old", "archive_port": 8523})
+
+        self.engine.execute("stop-archive", {"id": "new", "archive_port": 8523})
+        self.assertEqual(self.observe_site()["archiveSlots"], [{"port": 8522, "releaseId": "new"}])
+        self.assertEqual((self.engine.config.site / "archive-8522/index.html").read_text(), "new")
+        self.assertFalse((self.engine.config.site / "archive-8523").exists())
+        self.engine.execute("start-archive", {"id": "old", "port": 8523})
+        self.assertEqual((self.engine.config.site / "archive-8523/index.html").read_text(), "old")
+
+    def test_archive_port_without_release_metadata_is_still_occupied(self):
+        self.engine.execute("start-archive", {"id": "new", "port": 8522})
+        (self.engine.config.releases / "new/release.json").unlink()
+
+        state = self.observe_site()
+
+        self.assertEqual(state["archive"], [{"id": "old"}])
+        self.assertEqual(state["archiveSlots"], [{"port": 8522, "releaseId": "new"}])
 
     def test_preview_cleanup_rolls_back_on_save_error(self):
         self.engine.mount_slot("preview", "new")
