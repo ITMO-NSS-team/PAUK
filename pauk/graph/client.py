@@ -1316,6 +1316,31 @@ class Neo4jClient:
                 tuple(row["pair"]): row["occurrences"] for row in tx.run(query, pairs=pairs)
             })
 
+    def fetch_positive_mention_sources_batch(self, publication_ids: list[str]) -> list[dict]:
+        """Read positively classified repository mentions before a withdrawal mutates them."""
+        if not publication_ids:
+            return []
+        query = """
+            MATCH (publication:Publication)-[mention:MENTIONS_LINK]->(repository:Repository)
+            WHERE publication.id IN $publication_ids
+            RETURN publication.id AS publication_id, repository.id AS repository_id,
+                   repository.url AS repository_url,
+                   coalesce(mention.is_relevant, false) AS is_relevant,
+                   coalesce(mention.url_ambiguous, false) AS url_ambiguous,
+                   CASE WHEN mention.pdf_id IS :: LIST<STRING NOT NULL> THEN mention.pdf_id
+                        WHEN mention.pdf_id IS :: STRING NOT NULL THEN [mention.pdf_id] ELSE [] END AS pdf_ids,
+                   CASE WHEN mention.context IS :: LIST<STRING NOT NULL> THEN mention.context
+                        WHEN mention.context IS :: STRING NOT NULL THEN [mention.context] ELSE [] END AS contexts,
+                   CASE WHEN mention.page_number IS :: LIST<INTEGER NOT NULL> THEN mention.page_number
+                        WHEN mention.page_number IS :: INTEGER NOT NULL THEN [mention.page_number] ELSE [] END AS pages,
+                   CASE WHEN mention.context_source IS :: LIST<STRING NOT NULL> THEN mention.context_source
+                        WHEN mention.context_source IS :: STRING NOT NULL THEN [mention.context_source] ELSE [] END AS sources
+        """
+        with self.driver.session() as session:
+            return session.execute_read(lambda tx: [
+                dict(row) for row in tx.run(query, publication_ids=publication_ids)
+            ])
+
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
         """Remove occurrences from withdrawn PDFs and delete unsupported, unclaimed mentions."""
         if not publications:

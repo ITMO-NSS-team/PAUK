@@ -352,6 +352,41 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         self.assertEqual(self._mentions()["W1", extra]["pdf_id"], [reviewed["pdf_id"]])
         self.assertCountEqual(self._mentions()["W1", shared]["pdf_id"], ["W2", reviewed["pdf_id"]])
 
+    def test_folded_pdf_sources_survive_other_group_publish_and_undo(self) -> None:
+        import mongomock
+        from fastapi.testclient import TestClient
+
+        from pauk.admin import deps
+        from pauk.admin.app import build
+        from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+        from pauk.graph.overrides import SET, record_override
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore
+
+        db = mongomock.MongoClient().pauk
+        source = "https://example.org/rediscovered.pdf"
+        manual = "https://example.org/editor-only.pdf"
+        _raw_client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {"pdf_urls": [source, manual]})])
+        record_override(db, "Publication", "W2", SET, auto_value={"pdf_urls": []},
+                        append_fields={"pdf_urls": [source, manual]})
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        PreparedStore(db, "first").write_rows("publications", [{"id": "W1", "pdf_urls": []}])
+        PreparedStore(db, "second").write_rows("publications", [{"id": "W2", "pdf_urls": [source]}])
+        self._publish_groups(db, "second", "first")
+        create_user(db, "editor", "test-password", role="admin")
+        app = build(Settings(), db)
+        app.dependency_overrides[deps.graph_for] = lambda: _raw_client
+        with TestClient(app, follow_redirects=False) as client:
+            client.post("/login", data={"login": "editor", "password": "test-password"})
+            csrf = db[SESSIONS].find_one({"_id": session_key(client.cookies[COOKIE])})["csrf"]
+            response = client.post("/overrides/undo", data={
+                "csrf": csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+            })
+            self.assertEqual(response.status_code, 303)
+        self.assertEqual(self._node_props("W1")["pdf_urls"], [source])
+        self._publish_groups(db, "first")
+        self.assertEqual(self._node_props("W1")["pdf_urls"], [source])
+
     @staticmethod
     def _mentions():
         with _raw_client.driver.session() as session:
@@ -521,6 +556,96 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
 
 
 class SyncImplementsIntegrationTest(Neo4jIntegrationTestCase):
+    def test_withdrawn_last_pdf_source_clears_automatic_claim_across_repeated_group_loads(self):
+        import mongomock
+
+        from pauk.graph.jsonl_loader import load_prepared_rows
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.storage import PreparedStore
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        w1, w2 = PreparedStore(db, "W1"), PreparedStore(db, "W2")
+        obsolete = "https://github.com/org/obsolete"
+        independent = "https://github.com/org/independent"
+        manual = "https://github.com/org/manual"
+        mentioned = "https://github.com/org/mentioned-only"
+        manual_claim = ("Repository", "IMPLEMENTS", "Publication", "manual", "W1")
+        pdf_url = "https://publisher.org/approved.pdf"
+        pdf_id = approved_pdf_id(pdf_url)
+        record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [pdf_url]})
+
+        def publication(publication_id: str, urls: list[str], link_status: str = "completed") -> dict:
+            return {
+                "id": publication_id,
+                "title": "Paper",
+                "has_code": bool(urls),
+                "code_url": json.dumps(urls) if urls else None,
+                "_processing": {
+                    "code_links": {"status": "completed"},
+                    "link_relevance": {"status": link_status},
+                },
+            }
+
+        def repository(repository_id: str, url: str, publication_ids: list[str]) -> dict:
+            return {"id": repository_id, "name": repository_id, "url": url,
+                    "publication_ids": publication_ids,
+                    "_processing": {"repositories": {"status": "completed"}}}
+
+        def link(url: str, pdf_id: str, relevant: bool = True) -> dict:
+            return {"url": url, "classification_status": "classified", "is_relevant": relevant,
+                    "occurrences": [{"pdf_id": pdf_id, "context": "source", "page_number": 1,
+                                     "source": "pdf_text"}]}
+
+        w1.write_rows("publications", [publication("W1", [obsolete, independent])])
+        w1.write_rows("repositories", [
+            repository("obsolete", obsolete, ["W1"]),
+            repository("independent", independent, ["W1"]),
+            repository("manual", manual, []),
+            repository("mentioned-only", mentioned, []),
+        ])
+        w1.write_rows("repo_links", [{"publication_id": "W1", "links": [
+            link(obsolete, pdf_id), link(independent, "W1"), link(mentioned, "W1", relevant=False),
+        ]}])
+        w2.write_rows("publications", [publication("W2", [obsolete])])
+        w2.write_rows("repositories", [repository("obsolete", obsolete, ["W2"])])
+        w2.write_rows("repo_links", [{"publication_id": "W2", "links": [link(obsolete, pdf_id)]}])
+
+        def publish(store: PreparedStore) -> None:
+            rows = {f"{entity}.jsonl": list(store.read_rows(entity))
+                    for entity in ("publications", "repositories", "repo_links")}
+            load_prepared_rows(_raw_client, rows, claimed_relationships={manual_claim}, prepared=store)
+
+        def implemented_ids() -> set[str]:
+            with _raw_client.driver.session() as session:
+                return set(session.run(
+                    "MATCH (repository:Repository)-[:IMPLEMENTS]->(:Publication {id: 'W1'}) "
+                    "RETURN repository.id AS id ORDER BY id"
+                ).value("id"))
+
+        publish(w1)
+        publish(w2)
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        _raw_client.upsert_relationships_batch(
+            "Repository", "Publication", "IMPLEMENTS", [("manual", "W1", {})],
+        )
+        self.assertEqual(implemented_ids(), {"obsolete", "independent", "manual"})
+        deactivate_override(db, "Publication", "W2")
+
+        w2.write_rows("publications", [publication("W2", [], "completed_empty")])
+        w2.write_rows("repositories", [repository("obsolete", obsolete, ["W2"])])
+        w2.write_rows("repo_links", [{"publication_id": "W2", "links": [], "revoked_pdf_ids": [pdf_id]}])
+        publish(w2)
+
+        for _ in range(2):
+            publish(w1)
+            implemented = implemented_ids()
+            self.assertEqual(implemented, {"independent", "manual"})
+            props = self._node_props("W1")
+            self.assertTrue(props["has_code"])
+            self.assertCountEqual(json.loads(props["code_url"]), [independent, manual])
+            self.assertNotIn("mentioned-only", implemented)
+
     def test_only_relationships_outside_the_confirmed_set_are_deleted(self):
         _raw_client.upsert_nodes_batch("Publication", [("pub1", {})])
         _raw_client.upsert_nodes_batch("Repository", [

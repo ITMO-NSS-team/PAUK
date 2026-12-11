@@ -33,7 +33,9 @@ from pauk.graph.overrides import (
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
+    tombstoned_ids,
 )
+from pauk.storage import PreparedStore
 
 router = APIRouter()
 
@@ -117,6 +119,10 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
                 identities = {target_id, *(old for old, survivor in publication_aliases.items() if survivor == target_id)}
                 retained = {url for decision in active_pdf_decisions(db, identities)
                             for url in decision["append_fields"]["pdf_urls"] if isinstance(url, str)}
+                if len(identities) > 1:
+                    rows = PreparedStore(db, "").get_rows("publications", identities - tombstoned_ids(db, "Publication"))
+                    retained.update(url for row in rows if isinstance(row.get("pdf_urls"), list)
+                                    for url in row["pdf_urls"] if isinstance(url, str))
                 removed = [url for url in appended.pop("pdf_urls") if url not in retained]
                 if removed:
                     appended["pdf_urls"] = removed

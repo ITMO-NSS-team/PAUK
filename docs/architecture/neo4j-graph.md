@@ -18,8 +18,9 @@ description of all nodes and relationships:
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
 Publish records which URLs came from prepared rows under the surviving
-publication ID. Undoing a manual PDF addition therefore preserves a URL
-that the pipeline later found under an alias.
+publication ID. The source list includes independent prepared versions from
+other groups. Undoing a manual PDF addition preserves URLs the pipeline
+found for those versions.
 
 | Node | Unique key | Labels |
 |---|---|---|
@@ -227,6 +228,11 @@ publication. An incomplete result preserves the last confirmed graph
 state. Manual `IMPLEMENTS` claims protect existing edges during automatic
 cleanup. Manual deletions apply to both the recorded edge and the
 surviving edge after publication or repository IDs are folded.
+
+When a withdrawn PDF supplied the last positively classified evidence for a
+publication-repository pair, publishing removes that automatic `IMPLEMENTS`
+edge and updates `has_code` and `code_url`. Positive evidence from another
+version and manual claims keep their repository confirmed.
 
 ## `client.py`: talking to Neo4j
 

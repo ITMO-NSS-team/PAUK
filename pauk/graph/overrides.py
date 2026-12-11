@@ -537,7 +537,7 @@ def apply_overrides(
         client: Graph client; pass the audited one so real changes are
             recorded.
         db: Mongo database holding the overrides.
-        published_pdf_urls: Source lists from rows just published, keyed by surviving id.
+        published_pdf_urls: Prepared source lists from published publication families, keyed by surviving id.
         publications_with_replaced_pdf_urls: Publications whose lists were overwritten by a prepared row.
             Omit to treat all supplied source lists as replacements.
 
@@ -613,7 +613,8 @@ def apply_overrides(
                         # An alias fold adds to the survivor without replacing its source URLs.
                         confirmed.update(pdf_source_urls(override))
                     current_urls = current.get("pdf_urls")
-                    urls = [url for url in current_urls if url in confirmed] if isinstance(current_urls, list) else []
+                    confirmed_in_graph = [url for url in current_urls if url in confirmed] if isinstance(current_urls, list) else []
+                    urls = list(dict.fromkeys([*confirmed_in_graph, *urls]))
                 source_updates["pdf_urls"] = urls
             for name, additions in append_fields.items():
                 if not isinstance(additions, list) or not additions:
