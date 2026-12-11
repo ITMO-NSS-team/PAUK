@@ -133,7 +133,11 @@ class _WouldWrite:
         return {}
 
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
-        """The preview records edges from current prepared occurrences, already filtered by the stage."""
+        """Apply withdrawals to the automatic code claims tracked by the preview."""
+        pairs = [(repository_id, row["publication_id"])
+                 for row in publications for repository_id in row.get("withdrawn_repository_ids", ())]
+        if pairs:
+            self.delete_relationships_batch("Repository", "Publication", "IMPLEMENTS", pairs)
         return 0
 
     def sync_mentions_links_batch(self, publications) -> int:

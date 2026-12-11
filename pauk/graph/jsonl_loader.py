@@ -15,7 +15,7 @@ from pauk.storage import PreparedStore
 from pauk.urls import approved_pdf_id, normalize_repo_url
 
 from .audit import AuditedNeo4jClient
-from .client import Neo4jClient, _merge_mention_occurrences, chunked
+from .client import Neo4jClient, _merge_mention_occurrences, _seed_mention_verdict, chunked
 from .extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
 from .overrides import appended_field_values, tombstoned_ids
 
@@ -188,6 +188,13 @@ def extract_repo_links(
             props["context"] = [o.get("context") or "" for o in occurrences]
             props["page_number"] = [o.get("page_number") or 0 for o in occurrences]
             props["pdf_id"] = [o.get("pdf_id") or "" for o in occurrences]
+            source_tag = _occurrence_relevance_tag(
+                link,
+                filtered=len(occurrences) != len(original),
+                synchronize=synchronize_relevance,
+                ambiguous=ambiguous,
+            )
+            props["source_relevance"] = [source_tag] * len(occurrences)
             if any(o.get("source") for o in occurrences):
                 props["context_source"] = [o.get("source") or "" for o in occurrences]
             elif revoked_pdf_ids or pub_links_row.get("revoked_pdf_ids"):
@@ -231,18 +238,42 @@ def _mention_coverage(
     return partial, other_publications, other_links
 
 
-def _preserve_partial_mentions(client: Neo4jClient | AuditedNeo4jClient, label: str,
-                               chunk: list[tuple[str, str, dict]], partial: set[str]) -> None:
-    """A partial survivor upsert must not replace occurrences from absent versions."""
-    pairs = [(source, target) for source, target, props in chunk if source in partial and "context" in props]
+def _withdrawal_occurrences(properties: dict, withdrawn: set[str]) -> dict:
+    """Keep prior evidence needed to retry an interrupted withdrawal."""
+    pdf_ids = properties.get("pdf_id")
+    if not isinstance(pdf_ids, list):
+        return {}
+    indices = [index for index, value in enumerate(pdf_ids) if value in withdrawn]
+    if not indices:
+        return {}
+    return {
+        name: [values[index] for index in indices]
+        for name, values in _seed_mention_verdict(properties).items()
+        if isinstance(values, list) and len(values) == len(pdf_ids)
+    }
+
+
+def _preserve_partial_mentions(
+    client: Neo4jClient | AuditedNeo4jClient, label: str, chunk: list[tuple[str, str, dict]],
+    partial: set[str], withdrawn_by_source: dict[str, set[str]], failed_relevance: set[str],
+) -> None:
+    """Preserve sibling evidence, prior verdicts on failure, and proof pending withdrawal."""
+    pairs = [(source, target) for source, target, props in chunk
+             if "context" in props and (source in partial or source in withdrawn_by_source or source in failed_relevance)]
     if not pairs:
         return
     existing = client.fetch_mention_occurrences_batch(label, pairs)
     for source, target, props in chunk:
-        if source in partial and "context" in props:
-            key = source, target
-            props.update(_merge_mention_occurrences([existing.get(key, {}), props]))
-            existing[key] = props
+        key = source, target
+        if key not in existing or "context" not in props:
+            continue
+        previous = existing[key]
+        if source not in partial:
+            if source in failed_relevance:
+                props.update(_merge_mention_occurrences([previous, props], replace=True))
+            previous = _withdrawal_occurrences(previous, withdrawn_by_source.get(source, set()))
+        props.update(_merge_mention_occurrences([previous, props]))
+        existing[key] = props
 
 
 def _withdrawn_approvals(revoked: dict[str, set[str]], publications: list[dict],
@@ -337,17 +368,25 @@ def _positive_link_state(link: dict, revoked: set[str]) -> tuple[bool, bool]:
 
 
 def _graph_positive_source_state(row: dict, revoked: set[str]) -> tuple[bool, bool]:
-    """Read source state only when graph occurrence arrays have exact alignment."""
+    """Use aligned per-source verdicts; only single-source legacy edges can fall back."""
     pdf_ids, sources = row.get("pdf_ids") or [], row.get("sources") or []
     contexts, pages = row.get("contexts") or [], row.get("pages") or []
-    if (row.get("is_relevant") is not True or row.get("url_ambiguous") is True or not pdf_ids
-            or len(pdf_ids) != len(contexts) or len(pdf_ids) != len(pages)):
+    if not pdf_ids or len(pdf_ids) != len(contexts) or len(pdf_ids) != len(pages):
         return False, False
-    revoked_source = any(pdf_id in revoked for pdf_id in pdf_ids)
+    verdicts = row.get("source_relevance")
+    if isinstance(verdicts, list) and len(verdicts) == len(pdf_ids):
+        aligned_verdicts = verdicts
+    elif (len(pdf_ids) == 1 and row.get("is_relevant") is True
+          and row.get("url_ambiguous") is not True):
+        aligned_verdicts = ["positive"]
+    else:
+        return False, False
+    revoked_source = any(verdict == "positive" and pdf_id in revoked
+                         for pdf_id, verdict in zip(pdf_ids, aligned_verdicts, strict=True))
     surviving_source = any(
-        (pdf_id and pdf_id not in revoked)
-        or (not pdf_id and source in {"abstract", "deposit_title"})
-        for index, pdf_id in enumerate(pdf_ids)
+        verdict == "positive" and ((pdf_id and pdf_id not in revoked)
+                                    or (not pdf_id and source in {"abstract", "deposit_title"}))
+        for index, (pdf_id, verdict) in enumerate(zip(pdf_ids, aligned_verdicts, strict=True))
         for source in [sources[index] if index < len(sources) else ""]
     )
     return revoked_source, surviving_source
@@ -467,23 +506,26 @@ def _collect_existing_code_urls(
     return existing, unknown
 
 
-def _apply_revoked_code_urls(
-    node_batches: dict[str, list[tuple[str, dict]]], aliases: dict[str, str],
+def _withdrawn_code_properties(
     revoked_urls: dict[str, set[str]], active_urls: dict[str, set[str]],
     existing: dict[str, list[str]], unknown: set[str], manual_urls: dict[str, set[str]],
-) -> None:
-    """Remove only withdrawn URLs from all publication versions before folding."""
-    for publication_id, urls in manual_urls.items():
-        existing[publication_id].extend(sorted(urls))
-        active_urls.setdefault(publication_id, set()).update(normalize_repo_url(url) for url in urls)
-    for _node_id, props in node_batches.get("Publication", []):
-        publication_id = aliases.get(_node_id, _node_id)
-        if publication_id not in revoked_urls or publication_id in unknown:
+) -> dict[str, dict]:
+    """Build changes for surviving publication IDs, including those absent from the current group."""
+    changes = {}
+    for publication_id, urls in revoked_urls.items():
+        if publication_id in unknown:
             continue
-        removed = revoked_urls[publication_id] - active_urls.get(publication_id, set())
-        retained = [url for url in existing[publication_id] if normalize_repo_url(url) not in removed]
-        props["has_code"] = bool(retained)
-        props["code_url"] = json.dumps(list(dict.fromkeys(retained)), ensure_ascii=False) if retained else None
+        manual = sorted(manual_urls.get(publication_id, ()))
+        active = active_urls.get(publication_id, set()) | {normalize_repo_url(url) for url in manual}
+        removed = urls - active
+        retained = [
+            url for url in [*existing[publication_id], *manual] if normalize_repo_url(url) not in removed
+        ]
+        changes[publication_id] = {
+            "has_code": bool(retained),
+            "code_url": json.dumps(list(dict.fromkeys(retained)), ensure_ascii=False) if retained else None,
+        }
+    return changes
 
 
 def _reconcile_revoked_implements(
@@ -499,10 +541,10 @@ def _reconcile_revoked_implements(
     dropped_implements: set[tuple[str, str]],
     node_batches: dict[str, list[tuple[str, dict]]],
     desired_implements: dict[str, set[str]],
-) -> set[tuple[str, str]]:
+) -> tuple[set[tuple[str, str]], dict[str, dict]]:
     """Remove automatic implementation claims whose only positive source was withdrawn."""
     if not revoked_sources:
-        return set()
+        return set(), {}
     family_ids = set(revoked_sources)
     family_ids.update(alias for alias, canonical in publication_aliases.items() if canonical in family_ids)
     fetch_sources = getattr(client, "fetch_positive_mention_sources_batch", None)
@@ -521,8 +563,8 @@ def _reconcile_revoked_implements(
         client, family_ids, publication_aliases, publications, other_publications, node_batches,
     )
     revoked_urls, active_urls = _combine_source_urls(link_revoked, graph_revoked, link_active, graph_active)
-    _apply_revoked_code_urls(node_batches, publication_aliases, revoked_urls, active_urls, existing, unknown, manual_urls)
-    return withdrawn
+    props = _withdrawn_code_properties(revoked_urls, active_urls, existing, unknown, manual_urls)
+    return withdrawn, props
 
 
 def _manual_implementation_sources(
@@ -621,6 +663,19 @@ def _published_pdf_sources(
         if node_id in replaced:
             props["pdf_urls"] = sources[node_id]
     return sources, replaced
+
+
+def _occurrence_relevance_tag(link: dict, *, filtered: bool, synchronize: bool | None,
+                             ambiguous: bool) -> str:
+    """Store the classified verdict beside each source occurrence that received it."""
+    if filtered or synchronize is False:
+        return "unknown"
+    if not ambiguous and link.get("classification_status") in (None, "classified"):
+        if link.get("is_relevant") is True:
+            return "positive"
+        if link.get("is_relevant") is False:
+            return "rejected"
+    return "unclassified" if synchronize is True else "unknown"
 
 
 def load_prepared_rows(
@@ -813,7 +868,7 @@ def load_prepared_rows(
     revoked_pdfs, renewed = _revoked_mention_pdfs(
         repo_links_rows or [], [*publications, *other_publications], publication_aliases, other_links, prepared,
     )
-    withdrawn_implements = _reconcile_revoked_implements(
+    withdrawn_implements, withdrawn_publication_props = _reconcile_revoked_implements(
         client,
         publication_aliases,
         repository_aliases,
@@ -878,6 +933,10 @@ def load_prepared_rows(
     for chunk in chunked(list(candidate_promotions.items())):
         client.promote_link_candidates_batch(chunk)
 
+    withdrawn_by_source = {
+        **revoked_pdfs,
+        **{alias: revoked_pdfs[survivor] for alias, survivor in publication_aliases.items() if survivor in revoked_pdfs},
+    }
     rel_total = sum(len(rels) for rels in rel_batches.values())
     linked = 0
     for (src_label, tgt_label, rel_type, tgt_match_prop), rels in rel_batches.items():
@@ -897,8 +956,10 @@ def load_prepared_rows(
                 linked += len(rels) - len(kept)
             rels = kept
         for chunk in chunked(rels):
-            if rel_type == "MENTIONS_LINK" and partial_mentions:
-                _preserve_partial_mentions(client, tgt_label, chunk, partial_mentions)
+            if rel_type == "MENTIONS_LINK" and (partial_mentions or withdrawn_by_source or failed_relevance_scope):
+                _preserve_partial_mentions(
+                    client, tgt_label, chunk, partial_mentions, withdrawn_by_source, failed_relevance_scope,
+                )
             client.upsert_relationships_batch(src_label, tgt_label, rel_type, chunk, tgt_match_prop)
             linked += len(chunk)
             _tick(report, "выкладка связей", linked, rel_total)
@@ -963,11 +1024,20 @@ def load_prepared_rows(
                 url = known_repository_urls.get(normalize_repo_url(tgt_id), tgt_id)
                 keep_mention(desired_mentions, src_id, "Repository", url)
                 keep_mention(claimed_mentions, src_id, "Repository", url)
-    for chunk in chunked([
-        {"publication_id": key, "pdf_ids": sorted(ids),
-         "repository_keys": sorted(claimed_mentions[key][0]), "candidate_ids": sorted(claimed_mentions[key][1])}
-        for key, ids in sorted(revoked_pdfs.items())
-    ]):
+    withdrawn_repositories: dict[str, list[str]] = defaultdict(list)
+    for repository_id, publication_id in sorted(withdrawn_implements):
+        withdrawn_repositories[publication_id].append(repository_id)
+    revocation_rows = []
+    for key, ids in sorted(revoked_pdfs.items()):
+        repositories, candidates = claimed_mentions[key]
+        row = {"publication_id": key, "pdf_ids": sorted(ids),
+               "repository_keys": sorted(repositories), "candidate_ids": sorted(candidates)}
+        if key in withdrawn_repositories:
+            row["withdrawn_repository_ids"] = withdrawn_repositories[key]
+        if key in withdrawn_publication_props:
+            row["publication_props"] = withdrawn_publication_props[key]
+        revocation_rows.append(row)
+    for chunk in chunked(revocation_rows):
         client.revoke_mention_pdfs_batch(chunk)
     mentions_rows = [
         (publication_id, sorted(repositories), sorted(candidates))
@@ -1009,10 +1079,6 @@ def load_prepared_rows(
     removed_implements = 0
     for chunk in chunked(implements_rows):
         removed_implements += client.sync_implements_relationships_batch(chunk)
-    for chunk in chunked(sorted(withdrawn_implements)):
-        removed_implements += client.delete_relationships_batch(
-            "Repository", "Publication", "IMPLEMENTS", chunk,
-        )
     if implements_rows:
         logger.info(
             "relationships (:Repository)-[:IMPLEMENTS]->(:Publication): "

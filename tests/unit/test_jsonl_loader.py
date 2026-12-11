@@ -393,7 +393,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         self.assertEqual((candidates, edges, promoted), ([], [], [(shared, shared)]))
         self.assertEqual(repos, [("W2", shared, {
             "pdf_id": ["W2"], "page_number": [9], "context": ["native"],
-            "context_source": ["pdf_text"], "reference_label": None,
+            "context_source": ["pdf_text"], "reference_label": None, "source_relevance": ["unknown"],
         })])
         self.assertEqual(row["links"][1]["occurrences"], [withdrawn, native])
 
@@ -433,6 +433,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
                 "pdf_id": ["", ""],
                 "context_source": ["abstract", "citation"],
                 "reference_label": ["", "9"],
+                "source_relevance": ["unknown", "unknown"],
             },
         )])
         self.assertEqual(promotions, [("https://github.com/org/repo", "https://github.com/Org/Repo")])

@@ -215,11 +215,14 @@ def _union_values(current: list, extra: list) -> list:
     return merged
 
 
-_MENTION_DEFAULTS = {"pdf_id": "", "page_number": 0, "context": "", "context_source": "", "reference_label": ""}
+_MENTION_DEFAULTS = {
+    "pdf_id": "", "page_number": 0, "context": "", "context_source": "", "reference_label": "",
+    "source_relevance": "unknown",
+}
 _MENTION_PROJECTION = ", ".join("." + key for key in _MENTION_DEFAULTS)
 _MOVE_MENTIONS_END = f"""
-    WITH new, old_edges, [keep{{{_MENTION_PROJECTION}, .manual_evidence}}] +
-         [old IN old_edges | old{{{_MENTION_PROJECTION}, .manual_evidence}}] AS sources
+    WITH new, old_edges, [old IN old_edges | old{{{_MENTION_PROJECTION}, .manual_evidence, .is_relevant, .url_ambiguous}}] +
+         [keep{{{_MENTION_PROJECTION}, .manual_evidence, .is_relevant, .url_ambiguous}}] AS sources
     FOREACH (old IN old_edges | DELETE old)
     WITH new, [s IN sources WHERE any(k IN keys(s) WHERE s[k] IS NOT NULL)] AS sources
     WHERE size(sources) > 1
@@ -243,13 +246,41 @@ def _mention_occurrences(source: dict, fields: list[str]) -> Iterator[tuple]:
                         for key, cell, default in zip(fields, scalars, defaults, strict=True))
 
 
-def _merge_mention_occurrences(sources: list[dict]) -> dict[str, list]:
-    """Union complete occurrence tuples, padding missing columns separately for each source."""
+def _merge_mention_occurrences(sources: list[dict], *, replace: bool = False) -> dict[str, list]:
+    """Merge aligned occurrences, or keep only the latest source's rows with inherited verdicts.
+
+    An unknown value carries no update. A completed uncertain verdict replaces an old verdict.
+    """
+    sources = [_seed_mention_verdict(source) for source in sources]
     fields = [key for key in _MENTION_DEFAULTS if any(s.get(key) is not None for s in sources)]
     if sum(any(s.get(key) is not None for key in fields) for s in sources) < 2:
         return {}
-    occurrences = dict.fromkeys(row for source in sources for row in _mention_occurrences(source, fields))
-    return {key: [occurrence[i] for occurrence in occurrences] for i, key in enumerate(fields)}
+    verdict_index = fields.index("source_relevance") if "source_relevance" in fields else None
+    occurrences: dict[tuple, tuple] = {}
+    source_keys: dict[tuple, None] = {}
+    for source in sources:
+        source_keys = {}
+        for occurrence in _mention_occurrences(source, fields):
+            key = occurrence if verdict_index is None else occurrence[:verdict_index] + occurrence[verdict_index + 1:]
+            source_keys[key] = None
+            previous = occurrences.get(key)
+            if previous is None or verdict_index is None or occurrence[verdict_index] != "unknown":
+                occurrences[key] = occurrence
+    keys = source_keys if replace else occurrences
+    return {field: [occurrences[key][i] for key in keys] for i, field in enumerate(fields)}
+
+
+def _seed_mention_verdict(source: dict) -> dict:
+    """Assign a legacy edge verdict only to a single, fully aligned PDF occurrence."""
+    if source.get("source_relevance") is not None or type(source.get("is_relevant")) is not bool:
+        return source
+    pdf_ids, contexts, pages = (source.get(key) for key in ("pdf_id", "context", "page_number"))
+    if (source.get("url_ambiguous") is True
+            or not all(isinstance(values, list) for values in (pdf_ids, contexts, pages))
+            or len(pdf_ids) != 1 or len(contexts) != 1 or len(pages) != 1):
+        return source
+    tag = "positive" if source["is_relevant"] else "rejected"
+    return {**source, "source_relevance": [tag]}
 
 
 def _finish_edge_move(tx: ManagedTransaction, result: Result) -> None:
@@ -1309,7 +1340,7 @@ class Neo4jClient:
         query = cast(LiteralString, f"""
             UNWIND $pairs AS pair
             MATCH (:Publication {{id: pair[0]}})-[r:MENTIONS_LINK]->(:{label} {{{target_key}: pair[1]}})
-            RETURN pair, r{{{_MENTION_PROJECTION}}} AS occurrences
+            RETURN pair, r{{{_MENTION_PROJECTION}, .is_relevant, .url_ambiguous}} AS occurrences
         """)
         with self.driver.session() as session:
             return session.execute_read(lambda tx: {
@@ -1327,14 +1358,13 @@ class Neo4jClient:
                    repository.url AS repository_url,
                    coalesce(mention.is_relevant, false) AS is_relevant,
                    coalesce(mention.url_ambiguous, false) AS url_ambiguous,
-                   CASE WHEN mention.pdf_id IS :: LIST<STRING NOT NULL> THEN mention.pdf_id
-                        WHEN mention.pdf_id IS :: STRING NOT NULL THEN [mention.pdf_id] ELSE [] END AS pdf_ids,
-                   CASE WHEN mention.context IS :: LIST<STRING NOT NULL> THEN mention.context
-                        WHEN mention.context IS :: STRING NOT NULL THEN [mention.context] ELSE [] END AS contexts,
-                   CASE WHEN mention.page_number IS :: LIST<INTEGER NOT NULL> THEN mention.page_number
-                        WHEN mention.page_number IS :: INTEGER NOT NULL THEN [mention.page_number] ELSE [] END AS pages,
+                   CASE WHEN mention.pdf_id IS :: LIST<STRING NOT NULL> THEN mention.pdf_id ELSE [] END AS pdf_ids,
+                   CASE WHEN mention.context IS :: LIST<STRING NOT NULL> THEN mention.context ELSE [] END AS contexts,
+                   CASE WHEN mention.page_number IS :: LIST<INTEGER NOT NULL> THEN mention.page_number ELSE [] END AS pages,
                    CASE WHEN mention.context_source IS :: LIST<STRING NOT NULL> THEN mention.context_source
-                        WHEN mention.context_source IS :: STRING NOT NULL THEN [mention.context_source] ELSE [] END AS sources
+                        WHEN mention.context_source IS :: STRING NOT NULL THEN [mention.context_source] ELSE [] END AS sources,
+                   CASE WHEN mention.source_relevance IS :: LIST<STRING NOT NULL>
+                        THEN mention.source_relevance ELSE [] END AS source_relevance
         """
         with self.driver.session() as session:
             return session.execute_read(lambda tx: [
@@ -1342,7 +1372,7 @@ class Neo4jClient:
             ])
 
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
-        """Remove occurrences from withdrawn PDFs and delete unsupported, unclaimed mentions."""
+        """Withdraw PDF occurrences and their automatic code claims in one transaction."""
         if not publications:
             return 0
         query = """
@@ -1353,22 +1383,51 @@ class Neo4jClient:
               AND r.context IS :: LIST<STRING NOT NULL> AND r.page_number IS :: LIST<INTEGER NOT NULL>
               AND r.context_source IS :: LIST<STRING NOT NULL> AND r.reference_label IS :: LIST<STRING NOT NULL>
             WITH r, target, row, pdfs, reduce(n = size(pdfs),
-                 width IN [size(r.context), size(r.page_number), size(r.context_source), size(r.reference_label)] |
+                 width IN [size(r.context), size(r.page_number), size(r.context_source), size(r.reference_label),
+                           CASE WHEN r.source_relevance IS :: LIST<STRING NOT NULL> THEN size(r.source_relevance) ELSE 0 END] |
                  CASE WHEN width > n THEN width ELSE n END) AS width
             WITH r, [i IN range(0, width - 1) WHERE NOT coalesce(pdfs[i] IN row.pdf_ids, false)] AS keep,
                  ((target:Repository AND (target.id IN row.repository_keys OR target.url IN row.repository_keys))
-                  OR (target:LinkCandidate AND target.id IN row.candidate_ids)) AS claimed
+                  OR (target:LinkCandidate AND target.id IN row.candidate_ids)) AS claimed,
+                 CASE WHEN r.source_relevance IS :: LIST<STRING NOT NULL> THEN r.source_relevance END AS verdicts
+            WITH r, keep, claimed, verdicts,
+                 (r.is_relevant = true AND 'positive' IN verdicts
+                  AND none(i IN keep WHERE coalesce(verdicts[i] = 'positive', false))) AS clear_verdict
             FOREACH (_ IN CASE WHEN size(keep) > 0 OR claimed THEN [1] ELSE [] END |
                 SET r.pdf_id = [i IN keep | coalesce(r.pdf_id[i], '')],
                     r.context = CASE WHEN r.context IS NOT NULL THEN [i IN keep | coalesce(r.context[i], '')] END,
                     r.page_number = CASE WHEN r.page_number IS NOT NULL THEN [i IN keep | coalesce(r.page_number[i], 0)] END,
                     r.context_source = CASE WHEN r.context_source IS NOT NULL THEN [i IN keep | coalesce(r.context_source[i], '')] END,
-                    r.reference_label = CASE WHEN r.reference_label IS NOT NULL THEN [i IN keep | coalesce(r.reference_label[i], '')] END)
+                    r.reference_label = CASE WHEN r.reference_label IS NOT NULL THEN [i IN keep | coalesce(r.reference_label[i], '')] END,
+                    r.source_relevance = CASE WHEN verdicts IS NOT NULL
+                                               THEN [i IN keep | coalesce(verdicts[i], 'unknown')] END)
+            FOREACH (_ IN CASE WHEN clear_verdict AND (size(keep) > 0 OR claimed) THEN [1] ELSE [] END |
+                REMOVE r.is_relevant, r.classification_status, r.llm_confidence, r.llm_reason)
             FOREACH (_ IN CASE WHEN size(keep) = 0 AND NOT coalesce(claimed, false) THEN [1] ELSE [] END | DELETE r)
             RETURN count(*) AS changed
         """
+        def revoke(tx: ManagedTransaction) -> int:
+            if author_code_changes:
+                tx.run(
+                    """
+                    UNWIND $batch AS row
+                    MATCH (p:Publication {id: row.publication_id})
+                    FOREACH (_ IN CASE WHEN row.publication_props IS NOT NULL THEN [1] ELSE [] END |
+                        SET p += row.publication_props, p.updated_at = datetime())
+                    WITH p, row
+                    MATCH (r:Repository)-[claim:IMPLEMENTS]->(p)
+                    WHERE r.id IN coalesce(row.withdrawn_repository_ids, [])
+                    DELETE claim
+                    """,
+                    batch=author_code_changes,
+                ).consume()
+            return tx.run(query, batch=publications).single()["changed"]
+
+        author_code_changes = [
+            row for row in publications if row.get("publication_props") or row.get("withdrawn_repository_ids")
+        ]
         with self.driver.session() as session:
-            return session.execute_write(lambda tx: tx.run(query, batch=publications).single()["changed"])
+            return session.execute_write(revoke)
 
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]

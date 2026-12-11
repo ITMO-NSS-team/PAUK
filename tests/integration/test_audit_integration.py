@@ -511,7 +511,8 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         _raw_client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
             ("W1", "mixed", {"pdf_id": ["revoked", "other"], "page_number": [1, 7],
                              "context": ["old", "keep"], "context_source": ["reference", "citation"],
-                             "reference_label": ["12", "9"]}),
+                             "reference_label": ["12", "9"], "source_relevance": ["positive", "unknown"],
+                             "is_relevant": True, "classification_status": "classified", "llm_reason": "old"}),
             ("W1", "timed-out", {"pdf_id": ["other"]}),
             ("W1", "short-ids", {"pdf_id": ["revoked"], "context": ["old", "unattributed"]}),
             ("W1", "legacy-scalar", {"pdf_id": "revoked", "context": "unattributed"}),
@@ -531,6 +532,8 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         mixed = current["W1", "mixed"]
         self.assertEqual([mixed[k] for k in ("pdf_id", "page_number", "context", "context_source", "reference_label")],
                          [["other"], [7], ["keep"], ["citation"], ["9"]])
+        self.assertEqual(mixed["source_relevance"], ["unknown"])
+        self.assertTrue({"is_relevant", "classification_status", "llm_reason"}.isdisjoint(mixed))
         self.assertEqual([entry.operation for entry in sink.entries], ["revoke_mention_pdfs"])
 
     def test_cleanup_keeps_current_targets_and_other_publications(self):
@@ -645,6 +648,70 @@ class SyncImplementsIntegrationTest(Neo4jIntegrationTestCase):
             self.assertTrue(props["has_code"])
             self.assertCountEqual(json.loads(props["code_url"]), [independent, manual])
             self.assertNotIn("mentioned-only", implemented)
+
+    def _seed_folded_approved_code(self) -> tuple[str, str]:
+        from pauk.urls import approved_pdf_id
+
+        url = "https://github.com/org/from-approved-pdf"
+        pdf_id = approved_pdf_id("https://publisher.org/approved.pdf")
+        _raw_client.upsert_nodes_batch("Publication", [
+            ("W1", {"has_code": True, "code_url": json.dumps([url])}), ("W2", {}),
+        ])
+        _raw_client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        _raw_client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("repo", "W2", {})])
+        _raw_client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W2", "repo", {"pdf_id": [pdf_id], "context": ["evidence"], "page_number": [1],
+                            "context_source": ["pdf_text"], "is_relevant": True}),
+        ])
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        return url, pdf_id
+
+    def _author_code_state(self) -> tuple[bool, str | None, int, int]:
+        with _raw_client.driver.session() as session:
+            record = session.run("""
+                MATCH (p:Publication {id: 'W1'})
+                RETURN p.has_code AS has_code, p.code_url AS code_url,
+                       COUNT { (:Repository)-[:IMPLEMENTS]->(p) } AS implementations,
+                       COUNT { (p)-[:MENTIONS_LINK]->(:Repository) } AS mentions
+            """).single()
+        return record["has_code"], record["code_url"], record["implementations"], record["mentions"]
+
+    def test_interrupted_alias_pdf_withdrawal_updates_canonical_article_on_retry(self) -> None:
+        from unittest.mock import patch
+
+        from neo4j import ManagedTransaction
+
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        url, pdf_id = self._seed_folded_approved_code()
+        graph, sink = self._audited()
+        rows = {
+            "publications.jsonl": [{"id": "W2", "_processing": {"code_links": {"status": "completed_empty"}}}],
+            "repo_links.jsonl": [{"publication_id": "W2", "links": [], "revoked_pdf_ids": [pdf_id]}],
+        }
+        original = ManagedTransaction.run
+
+        def fail_after_mention_cleanup(tx, query, *args, **kwargs):
+            result = original(tx, query, *args, **kwargs)
+            if "any(pdf IN pdfs WHERE pdf IN row.pdf_ids)" in str(query):
+                result.consume()
+                raise RuntimeError("interrupted inside PDF withdrawal")
+            return result
+
+        with (
+            patch.object(ManagedTransaction, "run", fail_after_mention_cleanup),
+            self.assertRaisesRegex(RuntimeError, "interrupted inside PDF withdrawal"),
+        ):
+            load_prepared_rows(graph, rows)
+        self.assertEqual(self._author_code_state(), (True, json.dumps([url]), 1, 1))
+        self.assertFalse(any(entry.operation == "revoke_mention_pdfs" for entry in sink.entries))
+
+        for _ in range(2):
+            load_prepared_rows(graph, rows)
+            self.assertEqual(self._author_code_state(), (False, None, 0, 0))
+        self.assertEqual(sum(entry.operation == "revoke_mention_pdfs" for entry in sink.entries), 1)
+        self.assertEqual(sum(entry.entity_id == "repo -> W1" and entry.change_kind == "deleted"
+                             for entry in sink.entries), 1)
 
     def test_only_relationships_outside_the_confirmed_set_are_deleted(self):
         _raw_client.upsert_nodes_batch("Publication", [("pub1", {})])

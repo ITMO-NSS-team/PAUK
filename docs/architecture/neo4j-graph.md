@@ -229,10 +229,14 @@ state. Manual `IMPLEMENTS` claims protect existing edges during automatic
 cleanup. Manual deletions apply to both the recorded edge and the
 surviving edge after publication or repository IDs are folded.
 
-When a withdrawn PDF supplied the last positively classified evidence for a
-publication-repository pair, publishing removes that automatic `IMPLEMENTS`
-edge and updates `has_code` and `code_url`. Positive evidence from another
-version and manual claims keep their repository confirmed.
+Classified mention occurrences carry their own relevance verdict through
+publication and repository folds. When a withdrawn PDF supplied the last
+positive evidence for a publication-repository pair, one transaction
+removes its occurrences and the automatic `IMPLEMENTS` edge and updates
+`has_code` and `code_url` on the surviving publication. Independent
+positive evidence and manual claims keep their repository confirmed.
+For legacy mentions with several occurrences and only one edge-level
+verdict, that verdict cannot identify which source confirmed the link.
 
 ## `client.py`: talking to Neo4j
 

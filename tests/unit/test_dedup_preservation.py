@@ -164,6 +164,40 @@ class PersonPreservationTest(unittest.TestCase):
 
 
 class MentionPreservationTest(unittest.TestCase):
+    def test_source_verdict_merging_keeps_last_classified_value_and_suppresses_unknown_duplicates(self):
+        occurrence = {"pdf_id": ["W2"], "page_number": [1], "context": ["same"]}
+        rejected = {**occurrence, "source_relevance": ["rejected"]}
+        positive = {**occurrence, "source_relevance": ["positive"]}
+        unknown = {**occurrence, "source_relevance": ["unknown"]}
+
+        self.assertEqual(_merge_mention_occurrences([positive, unknown]), {
+            **occurrence, "source_relevance": ["positive"],
+        })
+        self.assertEqual(_merge_mention_occurrences([positive, rejected]), {
+            **occurrence, "source_relevance": ["rejected"],
+        })
+        unclassified = {**occurrence, "source_relevance": ["unclassified"]}
+        self.assertEqual(_merge_mention_occurrences([positive, unclassified]), unclassified)
+
+    def test_failed_reclassification_inherits_only_verdicts_for_current_occurrences(self):
+        previous = {"pdf_id": ["W2", "W3"], "page_number": [1, 2], "context": ["same", "old"],
+                    "source_relevance": ["positive", "positive"]}
+        current = {"pdf_id": ["W2", "W4"], "page_number": [1, 3], "context": ["same", "new"],
+                   "source_relevance": ["unknown", "unknown"]}
+        self.assertEqual(_merge_mention_occurrences([previous, current], replace=True), {
+            **current, "source_relevance": ["positive", "unknown"],
+        })
+
+    def test_legacy_single_source_verdict_is_seeded_but_unaligned_or_ambiguous_is_unknown(self):
+        legacy = {"pdf_id": ["W2"], "context": ["quote"], "page_number": [1], "is_relevant": True}
+        self.assertEqual(_merge_mention_occurrences([legacy, {"context": ["other"]}]), {
+            "pdf_id": ["W2", ""], "page_number": [1, 0], "context": ["quote", "other"],
+            "source_relevance": ["positive", "unknown"],
+        })
+        ambiguous = {**legacy, "url_ambiguous": True}
+        merged = _merge_mention_occurrences([ambiguous, {"context": ["other"]}])
+        self.assertNotIn("source_relevance", merged)
+
     def test_merge_keeps_distinct_tuples_and_pads_optional_and_short_columns(self):
         primary = {"pdf_id": ["A"], "page_number": [1], "context": ["same", "unknown"]}
         secondary = {"pdf_id": ["B", "B"], "page_number": [1, 1], "context": ["same", "same"],
