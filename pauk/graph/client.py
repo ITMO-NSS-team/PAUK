@@ -10,6 +10,7 @@ from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror,
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 2000
+type CandidatePromotion = tuple[str, str] | tuple[str, str, str]
 
 # false and [] are meaningful values rather than missing data. Keep this
 # explicit per graph label so newly added fields do not acquire lossy behaviour.
@@ -246,6 +247,8 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
             continue
         if label == "Person" and key in MEMBERSHIP_FIELDS:
             continue
+        if label == "Publication" and key == "abstract_provenance":
+            continue
         canonical_value = canonical.get(key)
         if key in bool_fields:
             if canonical_value is not None or duplicate_value is not None:
@@ -276,6 +279,8 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
                     updates[key] = encoded
         elif canonical_value is None:
             updates[key] = duplicate_value
+    if label == "Publication" and "abstract" in updates:
+        updates["abstract_provenance"] = duplicate.get("abstract_provenance")
     if label == "Person":
         updates.update(_merge_membership_properties(canonical, duplicate))
         addresses = updates.get("emails", canonical.get("emails")) or []
@@ -491,7 +496,7 @@ class Neo4jClient:
         with self.driver.session() as session:
             session.execute_write(upsert)
 
-    def promote_link_candidates_batch(self, candidates: list[tuple[str, str]]) -> None:
+    def promote_link_candidates_batch(self, candidates: list[CandidatePromotion]) -> None:
         """Replace resolved LinkCandidates with their Repository targets.
 
         A publish performed while GitHub enrichment failed creates a
@@ -500,14 +505,15 @@ class Neo4jClient:
         Repository, then remove the candidate if nothing else references it.
 
         Args:
-            candidates: (candidate_id, repository_url) pairs.
+            candidates: (candidate_id, repository_url) pairs, optionally scoped by publication ID.
         """
         if not candidates:
             return
 
         batch = [
-            {"candidate_id": candidate_id, "repository_url": repository_url}
-            for candidate_id, repository_url in candidates
+            {"candidate_id": candidate_id, "repository_url": repository_url,
+             "publication_id": publication[0] if publication else None}
+            for candidate_id, repository_url, *publication in candidates
         ]
         move_query = cast(
             LiteralString,
@@ -516,6 +522,7 @@ class Neo4jClient:
             MATCH (candidate:LinkCandidate {id: row.candidate_id})
             MATCH (repository:Repository {url: row.repository_url})
             MATCH (publication:Publication)-[old:MENTIONS_LINK]->(candidate)
+            WHERE row.publication_id IS NULL OR publication.id = row.publication_id
             MERGE (publication)-[new:MENTIONS_LINK]->(repository)
             ON CREATE SET new += properties(old), new.created_at = coalesce(old.created_at, datetime()), new.updated_at = datetime()
             ON MATCH SET new += properties(old), new.updated_at = datetime()
@@ -720,16 +727,59 @@ class Neo4jClient:
             MATCH (p:Person)
             OPTIONAL MATCH (p)-[:AUTHORED]->(w:Publication)
             OPTIONAL MATCH (p)-[:BELONGS_TO]->(d:Department)
-            RETURN p.id AS id, p.openalex_id AS openalex_id, p.name_raw AS name_raw,
+            RETURN p.id AS id, p.openalex_id AS openalex_id, p.identifiers AS identifiers,
+                   p.name_raw AS name_raw,
                    p.name_variants AS name_variants, p.other_names AS other_names,
                    p.surname_ru AS surname_ru, p.surname_en AS surname_en,
                    p.first_name_ru AS first_name_ru, p.first_name_en AS first_name_en,
-                   p.orcid AS orcid, p.email AS email,
+                   p.orcid AS orcid, p.email AS email, p.emails AS emails,
                    p.github AS github,
                    p.google_scholar AS google_scholar, p.merged_ids AS merged_ids,
                    coalesce(p.is_itmo, false) AS is_itmo,
                    collect(DISTINCT w.id) AS publication_ids,
                    collect(DISTINCT d.id) AS department_ids
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [dict(record) for record in tx.run(query)])
+
+    def fetch_person_publications_for_dedup(self) -> list[dict]:
+        """Read work identity and context once per publication, not per author."""
+        query = """
+            MATCH (w:Publication)
+            WHERE EXISTS { MATCH (:Person)-[:AUTHORED]->(w) }
+            RETURN w.id AS id, w.doi AS doi, w.title AS title, w.year AS year,
+                   w.merged_ids AS merged_ids, w.schema_version AS schema_version,
+                   CASE WHEN w.schema_version >= 2 THEN w.source_records END AS source_records,
+                   CASE WHEN coalesce(w.schema_version, 1) < 2 THEN w.versions END AS versions,
+                   w.fields AS fields
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [dict(record) for record in tx.run(query)])
+
+    def fetch_confirmed_version_pairs(self) -> list[tuple[str, str]]:
+        """Read only confirmed version edges, including intermediate publications."""
+        query = """
+            MATCH (a:Publication)-[:IS_VERSION {status: 'same'}]->(b:Publication)
+            RETURN a.id AS a, b.id AS b
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [(row["a"], row["b"]) for row in tx.run(query)])
+
+    def fetch_person_authorships_for_dedup(self) -> list[dict]:
+        """Bulk source details for the person judge, without per-pair graph reads."""
+        query = """
+            MATCH (p:Person)
+            OPTIONAL MATCH (p)-[authored:AUTHORED]->(w:Publication)
+            RETURN p.id AS person_id, p.affiliations AS affiliations,
+                   collect(CASE WHEN w IS NULL THEN NULL ELSE {
+                       publication_id: w.id, position: authored.position,
+                       affiliation: authored.affiliation,
+                       affiliation_source: authored.affiliation_source,
+                       is_corresponding: authored.is_corresponding
+                   } END) AS authorships
         """
         with self.driver.session() as session:
             return session.execute_read(
@@ -755,6 +805,7 @@ class Neo4jClient:
                    p.publication_date AS publication_date,
                    p.year AS year, p.openalex_url AS openalex_url,
                    p.pdf_urls AS pdf_urls, p.abstract AS abstract,
+                   p.abstract_provenance AS abstract_provenance,
                    p.versions AS versions,
                    p.merged_ids AS merged_ids, count(a) AS author_count,
                    collect(CASE WHEN a IS NULL THEN NULL ELSE
@@ -857,6 +908,17 @@ class Neo4jClient:
             return session.execute_read(
                 lambda tx: [dict(record) for record in tx.run(query)])
 
+    def fetch_repository_references(self) -> list[dict]:
+        """Fetch the identifiers used to resolve citations to published repositories."""
+        query = """
+            MATCH (r:Repository)
+            WHERE r.id IS NOT NULL AND r.url IS NOT NULL
+            RETURN r.id AS id, r.url AS url, r.github_id AS github_id,
+                   r.cited_urls AS cited_urls, r.merged_ids AS merged_ids
+        """
+        with self.driver.session(default_access_mode="READ") as session:
+            return session.execute_read(lambda tx: [dict(record) for record in tx.run(query)])
+
     def fetch_node_ids(self, label: str) -> set[str]:
         """Return all ids for a label for set-based graph/source comparisons."""
         query = cast(LiteralString, f"MATCH (n:{label}) RETURN n.id AS id")
@@ -865,24 +927,30 @@ class Neo4jClient:
                 lambda tx: {record["id"] for record in tx.run(query) if record["id"] is not None})
 
     def fetch_relationship_pairs(self, src_label: str, rel_type: str, tgt_label: str,
-                                 tgt_match_prop: str = "id") -> set[tuple[str, str]]:
-        """Every edge of one triple, as the loader would name it.
+                                 tgt_match_prop: str = "id", *,
+                                 source_ids: set[str] | None = None) -> set[tuple[str, str]]:
+        """Edges of one triple, optionally limited to a set of source IDs.
 
         The far end is reported by whatever the loader matches it on (a
         url for a Repository, a login for a GitHubProfile), so the answer
         can be compared with what the prepared rows ask for without
         translating either side.
         """
+        source_query = "UNWIND $ids AS id" if source_ids is not None else ""
+        source_filter = " {id: id}" if source_ids is not None else ""
         query = cast(
             LiteralString,
             f"""
-            MATCH (src:{src_label})-[:{rel_type}]->(tgt:{tgt_label})
+            {source_query}
+            MATCH (src:{src_label}{source_filter})-[:{rel_type}]->(tgt:{tgt_label})
             RETURN src.id AS src_id, tgt.{tgt_match_prop} AS tgt_id
             """,
         )
+        batches = list(chunked(sorted(source_ids))) if source_ids is not None else ([],)
         with self.driver.session(default_access_mode="READ") as session:
             return session.execute_read(lambda tx: {
-                (record["src_id"], record["tgt_id"]) for record in tx.run(query)
+                (record["src_id"], record["tgt_id"])
+                for ids in batches for record in tx.run(query, ids=ids)
                 if record["src_id"] is not None and record["tgt_id"] is not None})
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:

@@ -1,9 +1,37 @@
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import date
+from hashlib import sha256
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from pauk.urls import RepositoryCitation, github_repo_id, normalize_repo_url, repository_citation
 
 from .processing import ClassificationStatus, ProcessingState
+
+LINK_REPOSITORY_FIELDS = {
+    "availability", "availability_error", "repository_github_id", "repository_candidate_github_id",
+    "repository_history_pending",
+}
+
+
+def citation_needs_repository_history(link: Mapping[str, Any]) -> bool:
+    """Recognize saved citations that may already have a published repository."""
+    url = link.get("url")
+    if link.get("repository_github_id") is not None or not isinstance(url, str) or github_repo_id(url) is None:
+        return False
+    availability = link.get("availability")
+    return (
+        bool(link.get("repository_history_pending")) or link.get("repository_candidate_github_id") is not None
+        or availability == "available" or (
+            availability not in {"not_found", "failed"} and "repository_github_id" not in link
+        )
+    )
+
+
+def relevance_title_key(title: str | None) -> str:
+    return sha256((title or "").encode()).hexdigest()
 
 
 class GitHubProfile(BaseModel):
@@ -27,7 +55,7 @@ class GitHubProfile(BaseModel):
     emails: list[str] = Field(default_factory=list)
     commit_names: list[str] = Field(default_factory=list)
     repos: list[str] = Field(default_factory=list)
-    # Whether GET /users/{login} has answered for this account. The repositories
+    # Whether GitHub returned a full profile for this account. The repositories
     # stage writes a stub from the nested owner object (login, URL, type only);
     # without this marker it looks like a fetched profile with empty optional fields.
     profile_fetched: bool = False
@@ -64,8 +92,42 @@ class CodeLink(BaseModel):
     is_relevant: bool | None = None
     llm_confidence: float | None = None
     llm_reason: str | None = None
+    llm_title_key: str | None = None
     availability: Literal["unchecked", "available", "not_found", "failed"] = "unchecked"
     availability_error: str | None = None
+    repository_github_id: int | None = None
+    repository_candidate_github_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    repository_history_pending: bool = Field(default=False, exclude_if=lambda pending: not pending)
+
+    @property
+    def repository_citation(self) -> RepositoryCitation:
+        return repository_citation(self.url, self.repository_github_id)
+
+    @property
+    def needs_repository_history(self) -> bool:
+        return (self.repository_github_id is None
+                and (self.repository_history_pending or self.repository_candidate_github_id is not None
+                     or self.availability == "available")
+                and github_repo_id(self.url) is not None)
+
+    def bind_repository(self, github_id: int) -> None:
+        self.repository_github_id = github_id
+        self.repository_candidate_github_id = None
+        self.repository_history_pending = False
+
+    def set_verdict(
+        self, status: ClassificationStatus, relevant: bool | None = None, confidence: float | None = None,
+        reason: str | None = None, title_key: str | None = None,
+    ) -> None:
+        self.classification_status = status
+        self.is_relevant = relevant
+        self.llm_confidence = confidence
+        self.llm_reason = reason
+        self.llm_title_key = title_key
+
+    def copy_verdict_from(self, other: "CodeLink") -> None:
+        self.set_verdict(other.classification_status, other.is_relevant, other.llm_confidence,
+                         other.llm_reason, other.llm_title_key)
 
     @property
     def url_ambiguous(self) -> bool:
@@ -94,6 +156,7 @@ class Repository(BaseModel):
     # GitHub's numeric id: stable across renames and owner transfers, so dedup
     # can recognise rows created before a rename as the same repository.
     github_id: int | None = None
+    keep_id_on_rename: bool = False
     # URLs this repo was cited by before canonicalization (renames, case
     # variants); lets the graph loader resolve old links to this node.
     cited_urls: list[str] = Field(default_factory=list)
@@ -117,9 +180,137 @@ class Repository(BaseModel):
     # Publications whose authors produced this repository. Plain citations
     # stay in RepoLink and become MENTIONS_LINK relationships instead.
     publication_ids: list[str] = Field(default_factory=list)
+    automatic_publication_ids: list[str] = Field(default_factory=list)
+    curated_publication_ids: list[str] = Field(default_factory=list)
     processing: dict[str, ProcessingState] = Field(default_factory=dict, alias="_processing")
+
+    def add_curated_publication(self, publication_id: str) -> None:
+        if publication_id not in self.publication_ids:
+            self.publication_ids.append(publication_id)
+        if publication_id not in self.curated_publication_ids:
+            self.curated_publication_ids.append(publication_id)
+        self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key != publication_id]
+
+    def add_automatic_publication(self, publication_id: str) -> None:
+        if publication_id not in self.publication_ids:
+            self.publication_ids.append(publication_id)
+            self.automatic_publication_ids.append(publication_id)
+
+    def drop_automatic_claims(self, publication_ids: set[str]) -> None:
+        removable = publication_ids.intersection(self.automatic_publication_ids).difference(self.curated_publication_ids)
+        self.publication_ids = [key for key in self.publication_ids if key not in removable]
+        self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key not in removable]
+
+    def protected_publication_claims(self) -> set[str]:
+        """Return curated and untracked claims that reassessment may not withdraw."""
+        automatic = set(self.automatic_publication_ids).difference(self.curated_publication_ids)
+        return set(self.publication_ids).difference(automatic)
+
+    def merge_publication_claims(self, other: "Repository") -> None:
+        protected = self.protected_publication_claims() | other.protected_publication_claims()
+        self.publication_ids = list(dict.fromkeys([*self.publication_ids, *other.publication_ids]))
+        self.curated_publication_ids = list(dict.fromkeys([*self.curated_publication_ids, *other.curated_publication_ids]))
+        protected.update(self.curated_publication_ids)
+        self.automatic_publication_ids = [
+            key for key in dict.fromkeys([*self.automatic_publication_ids, *other.automatic_publication_ids])
+            if key not in protected
+        ]
+
+    def repoint_publication_claims(self, aliases: dict[str, str]) -> None:
+        protected = {aliases.get(key, key) for key in self.protected_publication_claims()}
+        self.publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.publication_ids))
+        self.curated_publication_ids = list(dict.fromkeys(aliases.get(key, key) for key in self.curated_publication_ids))
+        protected.update(self.curated_publication_ids)
+        self.automatic_publication_ids = [
+            key for key in dict.fromkeys(aliases.get(key, key) for key in self.automatic_publication_ids)
+            if key not in protected
+        ]
 
 
 class RepoLink(BaseModel):
     publication_id: str
     links: list[CodeLink] = Field(default_factory=list)
+
+    @field_validator("links", mode="before")
+    @classmethod
+    def remember_legacy_citations(cls, links: Any) -> Any:
+        """Keep legacy detection after serialization writes the default fields."""
+        if not isinstance(links, list):
+            return links
+        return [{**link, "repository_history_pending": True}
+                if isinstance(link, dict) and citation_needs_repository_history(link) else link
+                for link in links]
+
+    def restore_repository_state(self, previous: Iterable[CodeLink]) -> bool:
+        """Carry a binding or pending graph lookup across an evidence rebuild."""
+        known: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+        candidates: dict[str, set[int]] = defaultdict(set)
+        pending = set()
+
+        def occurrence_key(occurrence: LinkOccurrence) -> str:
+            return occurrence.model_dump_json(exclude={"text_start", "text_end"})
+
+        for link in previous:
+            url = normalize_repo_url(link.url)
+            if link.repository_github_id is not None:
+                known[url][link.repository_github_id].update(map(occurrence_key, link.occurrences))
+            elif link.needs_repository_history:
+                pending.add(url)
+                if link.repository_candidate_github_id is not None:
+                    candidates[url].add(link.repository_candidate_github_id)
+
+        changed = False
+        restored = []
+        current_bindings = {link.repository_citation for link in self.links if link.repository_github_id is not None}
+        for link in self.links:
+            if link.repository_github_id is not None:
+                restored.append(link)
+                continue
+            url = normalize_repo_url(link.url)
+            identities = known[url]
+            if len(identities) == 1 and (url, next(iter(identities))) not in current_bindings:
+                link.bind_repository(next(iter(identities)))
+                restored.append(link)
+                changed = True
+                continue
+            if len(identities) > 1:
+                by_occurrence = defaultdict(set)
+                for github_id, previous_evidence in identities.items():
+                    for key in previous_evidence:
+                        by_occurrence[key].add(github_id)
+                matched = defaultdict(list)
+                unresolved = []
+                for occurrence in link.occurrences:
+                    github_ids = by_occurrence[occurrence_key(occurrence)]
+                    newly_bound = {github_id for github_id in github_ids if (url, github_id) not in current_bindings}
+                    if newly_bound:
+                        for github_id in sorted(newly_bound):
+                            matched[github_id].append(occurrence)
+                    else:
+                        unresolved.append(occurrence)
+                for github_id, occurrences in matched.items():
+                    bound = link.model_copy(update={"occurrences": occurrences})
+                    bound.bind_repository(github_id)
+                    restored.append(bound)
+                if matched:
+                    link.occurrences = unresolved
+                    changed = True
+                    if not link.occurrences:
+                        continue
+            if (url in pending or len(identities) > 1) and not link.repository_history_pending:
+                link.repository_history_pending = True
+                changed = True
+            if not identities and link.repository_candidate_github_id is None and len(candidates[url]) == 1:
+                link.repository_candidate_github_id = next(iter(candidates[url]))
+                changed = True
+            restored.append(link)
+        if changed:
+            self.links = restored
+        return changed
+
+    def relevance_snapshot(self) -> str:
+        """Snapshot evidence and verdicts independently of repository availability."""
+        return self.model_dump_json(exclude={"links": {"__all__": LINK_REPOSITORY_FIELDS}})
+
+    def relevance_key(self, title: str | None) -> str:
+        return f"{relevance_title_key(title)}:{sha256(self.relevance_snapshot().encode()).hexdigest()}"

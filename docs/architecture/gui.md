@@ -28,15 +28,59 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
 - `authors-detail.json`, `repos-detail.json`, `pubs-detail.json`: extended
   fields that the site loads lazily after the map.
 
-Both folders contain all four files. `private/` keeps full names and personal
-fields. `public.py::to_public` rewrites the public variant: masked labels,
-sequential author keys, consistent remapped edges, whitelisted fields and
-abstracts without emails or scraped author blocks. The source snapshot and
+**Publication versions.** `EdgeBuilder` reads `pub_versions` from the snapshot
+and emits `version_edges` containing `{s: version_pid, t: pid, bucket?}` for
+`status == "same"`, with both publications present on the map. Acceptance may
+come from the version rules or manual review; the map does not require a
+human answer for a rule-confirmed pair. Pending, missing
+and unknown statuses are excluded even if an LLM approved the candidate. Old
+snapshots without this table yield an empty array. Review/LLM metadata never
+reaches this collection; `pub_edges` still means shared authors and `all_edges`
+still means authorship. The snapshot must be refreshed and GUI data rebuilt to
+pick up new review decisions.
+
+On the Publications tab, accepted version links bypass `minSharedAuthors` but
+respect node filters and the usual edge zoom threshold. `core/data.ts` combines
+publication edges by unordered pair: a version and a shared-author link draw
+one line without overwriting the real shared-author weight. The card shows
+IS_VERSION with its original direction and clickable endpoints, alongside
+shared authors when applicable; a version-only link has no numeric weight.
+The same pair index supports selection URLs, including reversed endpoints.
+Publication cards list both outgoing ("Version of") and incoming ("Related
+versions") links, with clickable publication titles and a localized, readable
+bucket label. The bucket is carried by the summary edge, so this information
+is available before detail files finish loading. Missing buckets in older
+site JSON get a neutral label; unknown future buckets do not expose raw rule
+IDs. The legacy `PubDetail.versions` deduplication ledger is not treated as
+confirmed version links. Public data explicitly whitelists `s`, `t` and
+`bucket` on these edges; review and LLM metadata stay private.
+Older site JSON without `version_edges` continues to work.
+
+Both folders contain all four files. The private map uses surnames and initials
+when structured name fields are available. A single unparsed name is kept as
+provided. Full names and alternate spellings remain in the private author
+details for cards and global search. `public.py::to_public` masks labels and
+assigns sequential author keys. It remaps edges, whitelists fields and strips
+emails and scraped author blocks from abstracts. The source snapshot and
 private output remain intact. `npm run build:public` selects `data/gui/public`
 and emits `dist-public` with relative URLs; the default build uses private
 files. `scripts/publish_pages.sh` validates and uploads the public data for
 GitHub Pages. The layout stages are `authorship.py`, `departments.py`,
 `layout.py`, `nodes.py` and `edges.py`.
+
+**Loading and filters.** Detail files load independently through `core/details.ts`.
+A failed request leaves summary data available and shows an error with Retry,
+both globally and in the affected card. Successful loads update publication
+labels and an already-open search without resetting its query. Sidebar lists
+use the same node visibility predicate as the map. Global search covers all
+entities; selecting a hidden node enables only the filters needed to reveal it
+and announces the changed filters. Explicitly hiding a selected node still clears
+the selection.
+
+**Narrow screens.** At widths up to 900 CSS pixels, the list/filter panel and
+information card overlay a full-width map. The bottom buttons toggle each panel;
+a selected result opens its card. The backdrop, close button and Escape dismiss
+the panel. The map retains positive dimensions even while a panel is open.
 
 **External authors.** The export takes every `Person` (with `is_itmo`) and
 every `AUTHORED`. A publication reaches the map if it has at least one ITMO
@@ -53,7 +97,8 @@ authors only. An external author with no ITMO publication is left out of the
 graph. For a collaboration paper with more than `hyperauthor_pub_size`
 authors (`config.py`), coauthor edges are built only from ITMO authors
 rather than every pair, which would otherwise produce millions of pairs. A
-snapshot without `is_itmo` is read as "everyone is ITMO".
+snapshot row without `is_itmo` is rejected as incompatible before layout;
+rebuild older snapshots with `pauk cache export`.
 
 **Department assignment (`departments.py`):**
 - a publication gets the majority vote of its authors (only ITMO authors
@@ -134,7 +179,7 @@ picked up both by `npm run dev` and by the build.
 
 ```bash
 cd pauk/gui/web
-npm install
+npm ci
 npm run dev        # local
 npm run build      # dist/: static files together with the data
 npm test && npm run typecheck && npm run lint
@@ -146,14 +191,63 @@ mirroring the generator) then `core` (the `Store` state, config, i18n, data
 loading) then `map` (graph population, department regions) then `features`
 (tabs, panel, filters, search, selection) then `app` (entry point).
 
-There are three tabs (Authors, Publications, Repositories) plus a global
-search across all kinds. There is no database health tab on the site: the
-graph checks (`pauk/admin/checks.py`, run and statistics in
-`pauk/admin/graph_stats.py`) are shown by the "Здоровье БД" (database
-health) page of the admin panel (`pauk/admin/health.py`); see
-[../admin-panel.md](../admin-panel.md). In those queries an ITMO employee is
-`p.is_itmo`, not a label; `tests/unit/test_checks.py` checks every label and
-relationship type in the queries against the schema.
+Initial navigation reads the URL after graph data and selection/reveal
+subscriptions are ready, before the first history replacement. Direct links
+and refresh therefore restore the same tab/selection as Back/Forward;
+detail files enrich the selected card later without changing navigation.
+Empty or unknown tabs retain the menu default. Publication-edge links use
+the combined version/shared-author pair index, including reversed endpoints.
+Tab lookup is an own-key Map: prototype-like slugs such as `constructor` or
+`__proto__` are unknown and open the menu. Filter controls keep their DOM across
+ordinary state notifications; incoming values update checked/value labels
+without discarding an unrelated pending slider edit. Rebuild/unmount cancels
+old debounces. Hidden-author reveal reacts to node-selection/navigation changes,
+not explicit filter toggles, so the first checkbox click can hide the selected
+author and the existing graph logic clears that selection. Restoring an edge
+while zoomed out beyond `edgeZoomThreshold` focuses the camera inside that
+threshold so the selected edge is visible on the map; clicking an already
+visible edge leaves the camera in place.
+
+### Navigation and search
+
+- The three tabs share the same map renderer and camera. Quick Search shows five
+  matching rows per page within the active tab and respects its node filters.
+- Global search opens with the sidebar button or `/`. An empty query lists the
+  largest departments. Matches are grouped by entity type with distinct shapes.
+  Each group previews three results and expands with **Show more**. Enter in the
+  search field selects the first result and Escape closes the search.
+- Selection opens a detail card. Longer lists and abstracts expand in place,
+  with **Show less** below the expanded content. The toolbar back button
+  restores the previous tab's selection, filters, camera and expanded
+  neighborhoods after a tab jump.
+
+### Graph display
+
+- **Keep branches** accumulates the neighborhoods of nodes on the same
+  explored branch. Selecting a node outside the accumulated neighborhood
+  starts a new branch. **Connected only** hides nodes outside the active
+  neighborhoods. Clearing the node selection or opening a new tab view turns
+  it off. Back and Forward restore it with the saved tab view.
+- **Show isolated authors** includes authors with at most one publication,
+  no counted coauthors and no repository links. External coauthors count
+  when **Show external authors** is enabled.
+- **Display settings** has shared edge, label and region visibility thresholds.
+  Edges and node labels are eligible at or below their thresholds
+  (`0.01–0.25`, default `0.25`). Labels that would overlap are suppressed.
+  Regions are enabled by default on each tab and become interactive above
+  the region threshold (`0.25–1.00`, default `0.25`).
+- The controls at the bottom left zoom out, show the camera ratio, and zoom
+  in. A smaller ratio means a closer view. Clicking the ratio resets the
+  camera. Camera movement redraws the viewport, with graph processing on
+  edge-threshold crossings or when entering region mode clears node hover.
+
+There is no database health tab on the site: the graph checks
+(`pauk/admin/checks.py`, run and statistics in `pauk/admin/graph_stats.py`) are
+shown by the "Здоровье БД" (database health) page of the admin panel
+(`pauk/admin/health.py`); see [../admin-panel.md](../admin-panel.md). In those
+queries an ITMO employee is `p.is_itmo`, not a label;
+`tests/unit/test_checks.py` checks every label and relationship type in the
+queries against the schema.
 
 On the server, the worker writes these files under `~/pauk/gui/itmo/`, while
 nginx reads a separate built site at `~/pauk/site/itmo/main/`. A data rebuild

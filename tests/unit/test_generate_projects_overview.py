@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from pauk.cache.tests.fixtures import write_complete_snapshot
 from scripts.generate_projects_overview import (
     END_MARKER,
     START_MARKER,
@@ -611,7 +612,7 @@ class OverviewCliTest(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
         self.cache = self.root / "snapshot.json"
-        self.cache.write_text(json.dumps(snapshot()), encoding="utf-8")
+        write_complete_snapshot(self.cache, snapshot())
 
     def run_main(self, args):
         out, err = io.StringIO(), io.StringIO()
@@ -642,7 +643,7 @@ class OverviewCliTest(unittest.TestCase):
         older = self.root / "graph_snapshot_31-12-2025.json"
         newer = self.root / "graph_snapshot_01-01-2026.json"
         newer.write_bytes(self.cache.read_bytes())
-        older.write_text(json.dumps({table: [] for table in snapshot()}), encoding="utf-8")
+        write_complete_snapshot(older, {})
         with patch(
             "scripts.generate_projects_overview.settings",
             SimpleNamespace(cache_dir=self.root, static_dir=self.root / "static"),
@@ -702,7 +703,7 @@ class OverviewCliTest(unittest.TestCase):
         graph = snapshot()
         graph["repo_pubs"] = []
         graph["repositories"][0].update({"owner": "local-org", "owner_type": "organization"})
-        self.cache.write_text(json.dumps(graph))
+        write_complete_snapshot(self.cache, graph)
         with patch(
             "scripts.generate_projects_overview.settings", SimpleNamespace(cache_dir=self.root, static_dir=static)
         ):

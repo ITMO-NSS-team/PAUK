@@ -45,6 +45,9 @@ which a process started before `usermod -aG docker` does not have.
 
 ## Manual data additions
 
+- `index_videos.py <directory>` rebuilds the static publication video index from
+  the MP4 filenames. See [Publication videos](deploy.md#publication-videos).
+
 `reassess_membership.py` prepares a reviewable membership correction plan and
 can explicitly apply it to MongoDB. It accepts either a complete local JSONL
 snapshot (`--snapshot-dir`, containing `persons`, `publications`,
@@ -103,16 +106,24 @@ membership evidence. The refusal leaves both stores unchanged.
 `import_curated_repos.py`: a verifier that shares logic with its subject
 cannot catch a bug in that logic.
 
-A repository row is keyed by the canonical id from the GitHub response, not
-by the cited link. If a row was found only under an old id (the repository was
-renamed), `plan` marks it `superseded_id`, puts the old id into the winner's
-`merged_ids`, and `apply` deletes the original document after writing.
-Without the deletion there would be two rows for one url, exactly the
-duplicate that canonical keying exists to prevent and that the graph rejects
-through its uniqueness constraint.
+The import matches existing rows by GitHub ID. When a reused address still
+belongs to another repository in prepared data, refresh its address in
+`repositories` before importing. If the stored identity or address changes
+after planning, `apply` rejects the stale plan. For a legacy rename that
+changes the PAUK key, `apply` transfers group memberships before retiring
+the superseded row.
 
 Order for a curated list: `plan`, review the report, `apply`,
 `harvest_orphan_repos.py`, `pauk publish graph`, `verify_curated_repos.py`.
+The verifier flags reused addresses with multiple matches because the CSV
+only carries a URL.
+
+When a reviewed plan was applied before curated claim tracking existed, run
+`uv run python scripts/import_curated_repos.py backfill --plan <path>`.
+Use the plan's original apply group (`--group` if it was overridden).
+The command marks existing selected pairs in that group, including pairs
+already present before import. It resolves GitHub IDs and unverified legacy
+aliases, and reports pairs that need a fresh plan.
 
 The list itself is not in the repository: it is kept by whoever maintains
 it, and its path is passed with `--csv`. The flag's default
@@ -123,11 +134,15 @@ to the checkout.
 
 | Script | What it does | Writes |
 |---|---|---|
-| `repair_implements.py` | Removes historical `IMPLEMENTS` claims if every link to the repository is classified and none has `is_relevant=true`; leaves `pending`/`failed` alone. Dry run by default, `--apply` writes | Mongo |
+| `repair_implements.py` | Removes tracked automatic `IMPLEMENTS` when every citation to that repository was classified and none confirmed it. Ambiguous addresses, unfinished assessments, curated and untracked claims are preserved. Dry run by default, `--apply` writes | Mongo |
 | `migrate_source_neutral.py` | Plans/backfills source records (including legacy authors from prepared authorships), identity keys, DOI/person components, references and PDF pointers. It also imports legacy graph-only publications and people into the `legacy-graph` prepared group, then repoints source-record authors through existing graph aliases. Only source-owned raw OpenAlex ORCIDs or existing explicit identifiers become identity keys; enriched `Person.orcid` values are not migration evidence, and conflicting trusted ORCIDs block apply. Dry run by default; `--apply` is resumable and refuses to start while a worker or job is active. During DOI and person-identity folding the complete survivor is persisted before references are repointed and each duplicate is removed, so an interrupted phase can be replayed without losing the duplicate's data. The plan reads Neo4j even with `--mongo-only`, because graph aliases and graph-only rows are migration inputs. Without `--mongo-only`, apply republishes groups, reapplies overrides through the normal graph loader, exports the cache and rebuilds the GUI. Heuristic graph dedup remains a separate explicit command | `--apply`: Mongo, Neo4j and derived files |
 | `plan_author_names_repair.py` | Finds `author_names=completed` rows with empty required name parts and builds a manifest plus per-group id files (unique across groups) for a targeted `--force` rerun; does not change Mongo | only `data/reports/` |
 | `prune_stranger_profiles.py` | Deletes GitHub profiles harvested only from repositories nobody implements. Dry run by default, `--apply` writes | Mongo |
-| `split_publication_versions.py` | Rebuilds publications folded under different DOIs from their own sources and reconciles their prepared rows and incident graph edges. Dry run by default. `--apply` writes. `--from-report PATH` repairs a legacy split or resumes from a saved checkpoint. | Mongo, Neo4j |
+| `split_publication_versions.py` | Compatibility wrapper for `pauk versions split`: reconstructs distinct-DOI legacy ledger records from their own raw sources. Dry run by default; `--apply` writes and may call external APIs. See [version-candidates.md](pipeline/version-candidates.md#records-the-old-rule-folded). | Mongo, Neo4j |
+
+Publication repair preserves the GitHub ID recorded for each citation when
+rebuilding `IMPLEMENTS` and `MENTIONS_LINK`. Repository moves use the same
+dependency order as ordinary publishing.
 
 ## Catalogs and quality measurement
 
@@ -226,4 +241,5 @@ already extracted, and `papers` measures recall, which cannot be seen from the
 extracted set. In `papers` mode the links PAUK found are hidden by default:
 showing them to the annotator would turn an independent search into a
 confirmation and inflate recall. The `pdf_urls` column in `papers` mode holds
-all PDF links separated by spaces.
+all PDF links separated by spaces. `local_pdf` points to a cache file only
+after its source inputs and recorded digest have been checked.
