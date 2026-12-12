@@ -56,6 +56,7 @@ from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.github_match import GitHubMatchStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review, version_repair
+from pauk.urls import approved_pdf_id
 
 try:
     from testcontainers.community.mongodb import MongoDbContainer
@@ -166,6 +167,146 @@ class DeleteAgainstRealGraphTest(unittest.TestCase):
 
         self.assertEqual({name: restored[name] for name in expected}, expected)
 
+
+class MentionEvidenceMutationIntegrationTest(unittest.TestCase):
+    SURVIVOR_URL = "https://github.com/example/canonical"
+    WITHDRAWN = {"pdf_id": ["withdrawn"], "page_number": [1], "context": ["old context"]}
+    FIRST = {
+        "pdf_id": ["active-first"], "page_number": [7], "context": ["first context"],
+        "reference_label": ["[4]"],
+    }
+    SECOND = {
+        "pdf_id": ["active-first", "active-second"], "page_number": [7, 7],
+        "context": ["first context", "second context"],
+        "context_source": ["", "bibliography"], "reference_label": ["[4]", ""],
+    }
+
+    def setUp(self) -> None:
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("canonical", {"url": self.SURVIVOR_URL})])
+        _client.upsert_relationships_batch(
+            "Publication", "Repository", "MENTIONS_LINK", [("W1", "canonical", self.WITHDRAWN)],
+        )
+
+    def assert_surviving_evidence(self) -> None:
+        self.assertEqual(_client.revoke_mention_pdfs_batch([{
+            "publication_id": "W1", "pdf_ids": ["withdrawn"], "repository_keys": [], "candidate_ids": [],
+        }]), 1)
+        with _client.driver.session() as session:
+            rows = session.run("""
+                MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->(target)
+                RETURN target.id AS target, properties(r) AS evidence
+            """).data()
+        self.assertEqual([row["target"] for row in rows], ["canonical"])
+        props = rows[0]["evidence"]
+        self.assertCountEqual(list(zip(
+            props["pdf_id"], props["page_number"], props["context"],
+            props["context_source"], props["reference_label"], strict=True,
+        )), [
+            ("active-first", 7, "first context", "", "[4]"),
+            ("active-second", 7, "second context", "bibliography", ""),
+        ])
+
+    def test_incoming_repository_fold_combines_occurrences_from_multiple_aliases(self) -> None:
+        _client.upsert_nodes_batch("Repository", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        self.assertEqual(_client.merge_repository_nodes_batch([("first", "canonical"), ("second", "canonical")]), 2)
+
+        self.assert_surviving_evidence()
+
+    def test_candidate_promotion_combines_occurrences_from_multiple_targets(self) -> None:
+        _client.upsert_nodes_batch("LinkCandidate", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        _client.promote_link_candidates_batch([("first", self.SURVIVOR_URL), ("second", self.SURVIVOR_URL)])
+
+        self.assert_surviving_evidence()
+
+
+class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+
+    def test_revoked_positive_source_is_not_rescued_by_folded_rejected_source(self):
+        database = mongomock.MongoClient()["pauk_test"]
+        w1, w2 = PreparedStore(database, "W1"), PreparedStore(database, "W2")
+        repo_url = "https://github.com/example/shared"
+        withdrawn_pdf = approved_pdf_id("https://example.org/review.pdf")
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {"title": "Paper", "has_code": True, "code_url": '[]'}),
+            ("W2", {"title": "Paper version", "has_code": True, "code_url": '[]'}),
+        ])
+        _client.upsert_nodes_batch("Repository", [
+            ("shared", {"name": "shared", "url": repo_url}),
+        ])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "shared", {
+                "pdf_id": ["W1"], "context": ["ordinary mention"], "page_number": [1],
+                "context_source": ["pdf_text"], "reference_label": [""],
+                "classification_status": "classified", "is_relevant": False,
+            }),
+            ("W2", "shared", {
+                "pdf_id": [withdrawn_pdf], "context": ["authors' code"], "page_number": [2],
+                "context_source": ["pdf_text"], "reference_label": [""],
+                "classification_status": "classified", "is_relevant": True,
+            }),
+        ])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("shared", "W2", {}),
+        ])
+        w1.write_rows("publications", [{
+            "id": "W1", "title": "Paper", "has_code": False,
+            "_processing": {"code_links": {"status": "completed"},
+                            "link_relevance": {"status": "completed_empty"}},
+        }])
+        w1.write_rows("repo_links", [{"publication_id": "W1", "links": [{
+            "url": repo_url, "classification_status": "classified", "is_relevant": False,
+            "occurrences": [{"pdf_id": "W1", "context": "ordinary mention", "page_number": 1,
+                             "source": "pdf_text"}],
+        }]}])
+        _client.merge_publication_nodes_batch([("W2", "W1")])
+
+        with _client.driver.session() as session:
+            [mention] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->() RETURN properties(r) AS props"
+            ).data()
+        props = mention["props"]
+        self.assertCountEqual(zip(props["pdf_id"], props["source_relevance"], strict=True), [
+            ("W1", "rejected"), (withdrawn_pdf, "positive"),
+        ])
+
+        current_publication = {
+            "id": "W2", "title": "Paper version", "has_code": False,
+            "_processing": {"code_links": {"status": "completed_empty"},
+                            "link_relevance": {"status": "completed_empty"}},
+        }
+        current_links = {"publication_id": "W2", "links": [], "revoked_pdf_ids": [withdrawn_pdf]}
+        rows = {
+            "publications.jsonl": [current_publication],
+            "repositories.jsonl": [{"id": "shared", "name": "shared", "url": repo_url,
+                                     "publication_ids": ["W2"]}],
+            "repo_links.jsonl": [current_links],
+        }
+        load_prepared_rows(_client, rows, prepared=w2)
+
+        with _client.driver.session() as session:
+            self.assertEqual(session.run(
+                "MATCH (:Repository {id: 'shared'})-[r:IMPLEMENTS]->(:Publication {id: 'W1'}) "
+                "RETURN count(r) AS count"
+            ).single()["count"], 0)
+            [remaining] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->() RETURN properties(r) AS props"
+            ).data()
+        self.assertEqual(remaining["props"]["pdf_id"], ["W1"])
+        self.assertEqual(remaining["props"]["source_relevance"], ["rejected"])
 
 class GitHubMatchPublicationIntegrationTest(unittest.TestCase):
     def setUp(self):

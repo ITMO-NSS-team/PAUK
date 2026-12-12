@@ -1514,6 +1514,7 @@ class DedupStage(EnrichmentStage):
             if existing is None:
                 merged_links[row.publication_id] = row
                 continue
+            existing.revoked_pdf_ids = _union(existing.revoked_pdf_ids, row.revoked_pdf_ids)
             known = {link.repository_citation: link for link in existing.links}
             for link in row.links:
                 key = link.repository_citation

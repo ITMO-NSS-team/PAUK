@@ -121,18 +121,25 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
                                         prior_claims, manual_links | dropped_links, write_levels)
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
-            load_prepared_rows(client, rows_by_file, dropped_links,
-                               tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
-                               claimed_relationships=manual_links,
-                               accepted_implements=lambda ids: chain(
-                                   _prepared_implements_claims(mongo_db, ids),
-                                   _published_implements_claims(mongo_db, client, references, ids),
-                               ),
-                               repository_references=references,
-                               prior_automatic_claims=prior_claims, repository_history=history,
-                               repository_write_levels=write_levels)
+            pdf_source_result: dict[str, object] = {}
+            load_prepared_rows(
+                client, rows_by_file, dropped_links,
+                tombstoned_ids(mongo_db, "LinkCandidate"), report=report,
+                claimed_relationships=manual_links,
+                prepared=prepared,
+                accepted_implements=lambda ids: chain(
+                    _prepared_implements_claims(mongo_db, ids),
+                    _published_implements_claims(mongo_db, client, references, ids),
+                ),
+                repository_references=references,
+                prior_automatic_claims=prior_claims, repository_history=history,
+                repository_write_levels=write_levels, pdf_source_result=pdf_source_result,
+            )
+            published_pdf_urls = pdf_source_result["pdf_urls"]
+            publications_with_replaced_pdf_urls = pdf_source_result["replaced_publications"]
             # Manual decisions take precedence over published source values.
-            counts = apply_overrides(client, mongo_db)
+            counts = apply_overrides(client, mongo_db, published_pdf_urls=published_pdf_urls,
+                                     publications_with_replaced_pdf_urls=publications_with_replaced_pdf_urls)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
         retire_alias_conflicts(mongo_db, "dedup-graph")
     except MergeAliasConflict as conflict:

@@ -11,7 +11,11 @@ from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import decision_routes, decisions, deps, feed
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.aliases import flatten_merges
+from pauk.graph.audit import AuditedNeo4jClient, MongoAuditSink
+from pauk.graph.client import _merge_duplicate_properties
 from pauk.graph.jsonl_loader import load_prepared_rows
+from pauk.graph.load import load_jsonl_group
 from pauk.graph.overrides import (
     active_overrides,
     apply_overrides,
@@ -25,7 +29,7 @@ from pauk.jobs.locks import acquire, release
 from pauk.jobs.models import GRAPH
 from pauk.jobs.worker import Worker
 from pauk.settings import Settings
-from pauk.storage import review, version_repair
+from pauk.storage import PreparedStore, link_suggestions, review, version_repair
 from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_admin_nodes import FakePanelGraph
 
@@ -991,3 +995,327 @@ class UndoingADeletionKeepsTheEditTest(unittest.TestCase):
     def test_the_record_is_no_longer_tombstoned(self):
         self.take_it_back("undo")
         self.assertEqual(tombstoned_ids(self.db, "Person"), set())
+
+
+class PublicationFoldGraph(FakePanelGraph):
+    def node_snapshots(self, labels: str | list[str], ids: list[str]) -> dict[str, dict]:
+        label_set = {labels} if isinstance(labels, str) else set(labels)
+        return {node_id: dict(props) for (label, node_id), props in self.nodes.items()
+                if label in label_set and node_id in ids}
+
+    def merge_publication_nodes_batch(self, merges: list[tuple[str, str]]) -> int:
+        removed = 0
+        for alias, survivor in flatten_merges(merges, label="Publication"):
+            key = ("Publication", alias)
+            duplicate = self.nodes.get(key)
+            canonical = self.nodes.get(("Publication", survivor))
+            if duplicate is not None and canonical is not None:
+                canonical.update(_merge_duplicate_properties("Publication", canonical, duplicate))
+                del self.nodes[key]
+                removed += 1
+        return removed
+
+
+class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.db = mongomock.MongoClient()["pauk_additive_ui_test"]
+        create_user(self.db, "roman", "hunter2", role="editor")
+        self.graph = PublicationFoldGraph()
+        self.graph.add(
+            "Publication",
+            "W1",
+            title="Paper One",
+            pdf_urls=[
+                "https://example.org/pipeline1.pdf",
+                "https://arxiv.org/pdf/2501.00001.pdf",
+                "https://example.org/pipeline2.pdf",
+            ],
+        )
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            actor="user:roman",
+            note="предложение sug_1",
+            append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00001.pdf"]},
+        )
+        app = build(Settings(), self.db)
+        app.dependency_overrides[deps.graph_for] = lambda: self.graph
+        self.client = TestClient(app, follow_redirects=False)
+        self.addCleanup(self.client.close)
+        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+
+    def post_undo(self, data: dict):
+        decision = self.db["graph_overrides"].find_one({
+            "_id": f"node:Publication:{data['target_id']}",
+        })
+        return self.client.post("/overrides/undo", data={**data, "seen_write": decision["write_id"]})
+
+    def test_additive_override_renders_and_undo_strips_only_added_url(self) -> None:
+        rows = decisions.in_force(self.db)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["pairs"], [("pdf_urls (+)", None, ["https://arxiv.org/pdf/2501.00001.pdf"])])
+        self.assertEqual(decisions.conflicts(self.db), [])
+
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(
+            self.graph.nodes[("Publication", "W1")]["pdf_urls"],
+            ["https://example.org/pipeline1.pdf", "https://example.org/pipeline2.pdf"],
+        )
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_undo_when_fields_and_append_fields_coexist_restores_both(self) -> None:
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            {"title": "Manual Title"},
+            actor="user:roman",
+            auto_value={"title": "Original Title"},
+        )
+        self.graph.nodes[("Publication", "W1")]["title"] = "Manual Title"
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["title"], "Original Title")
+        self.assertEqual(
+            self.graph.nodes[("Publication", "W1")]["pdf_urls"],
+            ["https://example.org/pipeline1.pdf", "https://example.org/pipeline2.pdf"],
+        )
+
+    def test_undo_preserves_approved_url_later_discovered_by_publish(self) -> None:
+        self.db["graph_overrides"].delete_many({})
+        already = "https://example.org/already.pdf"
+        pipeline_new = "https://example.org/found-after-approval.pdf"
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [already]
+
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            actor="user:roman",
+            note="предложение sug_already",
+            auto_value={"pdf_urls": []},
+            append_fields={"pdf_urls": [already]},
+        )
+        self.publish_pdfs([already, pipeline_new])
+
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [already, pipeline_new])
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_undo_strips_manual_url_but_preserves_newly_discovered_pipeline_url(self) -> None:
+        self.db["graph_overrides"].delete_many({})
+        old_url = "https://example.org/old.pdf"
+        manual_url = "https://arxiv.org/pdf/2501.99999.pdf"
+        discovered_url = "https://example.org/later.pdf"
+        self.graph.nodes[("Publication", "W1")]["pdf_urls"] = [old_url, manual_url]
+
+        record_override(
+            self.db,
+            "Publication",
+            "W1",
+            "set",
+            actor="user:roman",
+            note="предложение sug_new",
+            auto_value={"pdf_urls": [old_url]},
+            append_fields={"pdf_urls": [manual_url]},
+        )
+        self.publish_pdfs([discovered_url])
+        replay = self.db[feed.COLLECTION].find_one({"source": "publish:test", "entity_id": "W1"})
+        self.assertEqual(replay["diff"]["pdf_urls"], [[discovered_url], [discovered_url, manual_url]])
+        self.assertEqual(
+            self.graph.nodes[("Publication", "W1")]["pdf_urls"],
+            [discovered_url, manual_url],
+        )
+
+        resp = self.post_undo({
+            "csrf": self.csrf,
+            "kind": "node",
+            "op": "set",
+            "label": "Publication",
+            "target_id": "W1",
+        })
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [discovered_url])
+
+    def publish_pdfs(self, pdf_urls: list[str]) -> None:
+        self.publish_rows([{"id": "W1", "pdf_urls": pdf_urls}])
+
+    def publish_rows(self, rows: list[dict], *, group: str = "test") -> None:
+        PreparedStore(self.db, group).write_rows("publications", rows)
+        audited = AuditedNeo4jClient(self.graph, MongoAuditSink(self.db), diff_threshold=1)
+        with (patch("pauk.graph.load.audited_client", return_value=audited),
+              patch("pauk.graph.load.create_constraints"),
+              patch.object(audited, "_fetch_node_props", self.graph.node_snapshots)):
+            load_jsonl_group(Settings(), self.db, group)
+
+    def approve_pdf(self, publication_id: str, url: str) -> dict:
+        suggestion_id = link_suggestions.submit(
+            self.db, publication_id=publication_id, proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=url, rationale="The article has another open-access PDF.",
+        )["suggestion_id"]
+        response = self.client.post(f"/suggestions/{suggestion_id}/approve", data={"csrf": self.csrf})
+        self.assertIn("done=approved", response.headers["location"])
+        return link_suggestions.get(self.db, suggestion_id)["applied_effect"]
+
+    def test_publishing_survivor_reapplies_reviewed_pdf_and_undo_uses_old_decision_id(self) -> None:
+        old_pdf = "https://example.org/reviewed-before-fold.pdf"
+        new_pdf = "https://example.org/reviewed-after-fold.pdf"
+        native_pdf = "https://example.org/native.pdf"
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.assertEqual(self.approve_pdf("W2", old_pdf)["publication_id"], "W2")
+        self.publish_rows([{"id": "W3", "title": "Survivor", "merged_ids": ["W2"], "pdf_urls": [native_pdf]}])
+        self.assertNotIn(("Publication", "W2"), self.graph.nodes)
+        self.assertEqual(self.approve_pdf("W2", new_pdf)["publication_id"], "W3")
+
+        self.publish_rows([{"id": "W3", "title": "Survivor", "pdf_urls": [native_pdf]}])
+        canonical = self.graph.nodes[("Publication", "W3")]
+        self.assertCountEqual(canonical["pdf_urls"], [native_pdf, old_pdf, new_pdf])
+
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(canonical["pdf_urls"], [native_pdf, new_pdf])
+        self.publish_rows([{"id": "W3", "title": "Survivor", "pdf_urls": [native_pdf]}])
+        self.assertEqual(canonical["pdf_urls"], [native_pdf, new_pdf])
+
+    def test_undo_keeps_pdf_while_alias_and_survivor_have_active_approvals(self) -> None:
+        reviewed = "https://example.org/reviewed.pdf"
+        native = "https://example.org/native.pdf"
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.approve_pdf("W2", reviewed)
+        self.publish_rows([{"id": "W3", "merged_ids": ["W2"], "pdf_urls": [native]}])
+        self.assertEqual(self.approve_pdf("W3", reviewed)["action"], "full_text_already_present")
+
+        form = {"csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication"}
+        with patch.object(self.graph, "update_node_properties", wraps=self.graph.update_node_properties) as write:
+            self.assertEqual(self.post_undo({**form, "target_id": "W2"}).status_code, 303)
+            write.assert_not_called()
+        canonical = self.graph.nodes[("Publication", "W3")]
+        self.assertEqual(canonical["pdf_urls"], [native, reviewed])
+
+        self.assertEqual(self.post_undo({**form, "target_id": "W3"}).status_code, 303)
+        self.assertEqual(canonical["pdf_urls"], [native])
+
+    def test_undo_for_folded_id_keeps_pdf_published_by_survivor(self) -> None:
+        reviewed = "https://example.org/reviewed.pdf"
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.approve_pdf("W2", reviewed)
+        self.publish_rows([{"id": "W3", "merged_ids": ["W2"], "pdf_urls": []}])
+        self.publish_rows([{"id": "W3", "pdf_urls": [reviewed]}])
+
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W3")]["pdf_urls"], [reviewed])
+
+    def test_publishing_survivor_and_undo_preserve_independent_prepared_pdf_sources(self) -> None:
+        reviewed = "https://example.org/both-reviewed-and-native.pdf"
+        manual_only = "https://example.org/manual.pdf"
+        other_native = "https://example.org/other-native.pdf"
+        self.db["graph_overrides"].delete_many({})
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.approve_pdf("W2", reviewed)
+        self.approve_pdf("W2", manual_only)
+        self.graph.merge_publication_nodes_batch([("W2", "W1")])
+        canonical = self.graph.nodes[("Publication", "W1")]
+        canonical["merged_ids"] = ["W2"]
+
+        self.publish_rows([{"id": "W2", "pdf_urls": [reviewed, other_native]}], group="old")
+        self.publish_rows([{"id": "W1", "pdf_urls": []}], group="survivor")
+        decision = next(row for row in active_overrides(self.db) if row["target_id"] == "W2")
+        self.assertEqual(decision["source_value"]["pdf_urls"], [reviewed, other_native])
+        self.assertIn(other_native, canonical["pdf_urls"])
+
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(canonical["pdf_urls"], [reviewed, other_native])
+
+    def test_explicit_empty_version_pdf_list_retires_its_source_provenance(self) -> None:
+        reviewed = "https://example.org/review.pdf"
+        self.db["graph_overrides"].delete_many({})
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.approve_pdf("W2", reviewed)
+        self.graph.nodes[("Publication", "W1")]["merged_ids"] = ["W2"]
+        self.publish_rows([{"id": "W2", "pdf_urls": [reviewed]}], group="old")
+        self.publish_rows([{"id": "W2", "pdf_urls": []}], group="old")
+        PreparedStore(self.db, "unrelated").write_rows("publications", [{"id": "W9", "pdf_urls": [reviewed]}])
+        self.publish_rows([{"id": "W1", "pdf_urls": []}], group="survivor")
+
+        decision, = active_overrides(self.db)
+        self.assertEqual(decision["source_value"]["pdf_urls"], [])
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], [])
+
+    def test_undo_preserves_source_discovery_published_under_a_folded_id(self) -> None:
+        manual = "https://arxiv.org/pdf/2501.00001.pdf"
+        later = "https://example.org/found-on-old-id.pdf"
+        unconfirmed = "https://example.org/manual-only.pdf"
+        canonical = self.graph.nodes[("Publication", "W1")]
+        canonical["merged_ids"] = ["W2", "W3"]
+        record_override(self.db, "Publication", "W1", "set", actor="user:roman",
+                        append_fields={"pdf_urls": [unconfirmed]})
+
+        self.publish_rows([{"id": "W2", "pdf_urls": [manual, later]}])
+        self.assertNotIn(("Publication", "W2"), self.graph.nodes)
+        self.publish_rows([{"id": "W3", "pdf_urls": []}])
+
+        self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [manual, later])
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertIn(manual, canonical["pdf_urls"])
+        self.assertIn(later, canonical["pdf_urls"])
+        self.assertNotIn(unconfirmed, canonical["pdf_urls"])
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_explicit_survivor_list_replaces_old_provenance_before_union(self) -> None:
+        manual = "https://arxiv.org/pdf/2501.00001.pdf"
+        other = "https://example.org/source.pdf"
+        canonical = self.graph.nodes[("Publication", "W1")]
+        canonical["merged_ids"] = ["W2", "W3"]
+        self.publish_pdfs([manual])
+        self.publish_rows([
+            {"id": "W1", "pdf_urls": []},
+            {"id": "W2", "pdf_urls": [other]},
+            {"id": "W3", "pdf_urls": [other]},
+        ])
+
+        self.assertEqual(active_overrides(self.db)[0]["source_value"]["pdf_urls"], [other])
+        response = self.post_undo({
+            "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W1",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(canonical["pdf_urls"], [other])

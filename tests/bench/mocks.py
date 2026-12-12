@@ -13,6 +13,7 @@ from pauk.aliases import flatten_merges
 from pauk.graph.client import (
     MEMBERSHIP_FIELDS,
     _merge_duplicate_properties,
+    _merge_mention_occurrences,
     _person_membership_update,
     _preserve_merged_person_lists,
 )
@@ -375,6 +376,9 @@ class RecordingNeo4jClient:
                 matched += 1
         return matched
 
+    def fetch_mention_occurrences_batch(self, label, pairs):
+        return {pair: dict(self.edges.get(("Publication", "MENTIONS_LINK", label, *pair), {})) for pair in pairs}
+
     def sync_mentions_links_batch(self, publications) -> int:
         removed = 0
         for publication_id, repository_keys, candidate_ids in publications:
@@ -433,7 +437,10 @@ class RecordingNeo4jClient:
                 del self.edges[key]
                 moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
-                self.edges.setdefault(key, {}).update(props)
+                existing = self.edges.setdefault(key, {})
+                occurrences = _merge_mention_occurrences([existing, props])
+                existing.update(props)
+                existing.update(occurrences)
             if not any(tgt == "LinkCandidate" and node == candidate_id for _, _, tgt, _, node in self.edges):
                 del self.nodes["LinkCandidate"][candidate_id]
 
@@ -468,6 +475,8 @@ class RecordingNeo4jClient:
                     continue
                 existing = self.edges.get(moved_key, {})
                 merged = {**props, **existing}
+                if rel_type == "MENTIONS_LINK":
+                    merged.update(_merge_mention_occurrences([existing, props]))
                 if rel_type == "AUTHORED" and any(value is not None for value in (
                     props.get("is_corresponding"), existing.get("is_corresponding")
                 )):

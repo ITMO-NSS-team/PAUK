@@ -409,6 +409,25 @@ class AuditedNeo4jClient:
         self._emit_diffs("set_relationship_properties", entity_type, before, after)
         return matched
 
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Audit the effects of withdrawing PDF evidence after the graph commits."""
+        ids = [row["publication_id"] for row in publications if row.get("publication_props")]
+        pairs = [
+            (repository_id, row["publication_id"])
+            for row in publications for repository_id in row.get("withdrawn_repository_ids", ())
+        ]
+        nodes_before = self._fetch_node_props("Publication", ids) if ids else {}
+        edges_before = self._fetch_rel_props("Repository", "Publication", "IMPLEMENTS", "id", pairs) if pairs else {}
+        changed = self._client.revoke_mention_pdfs_batch(publications)
+        if changed:
+            self._emit_bulk_summary("revoke_mention_pdfs", "(Publication)-[:MENTIONS_LINK]->()", changed)
+        if ids:
+            self._emit_diffs("upsert_nodes", "Publication", nodes_before, self._fetch_node_props("Publication", ids))
+        if pairs:
+            edges_after = self._fetch_rel_props("Repository", "Publication", "IMPLEMENTS", "id", pairs)
+            self._emit_diffs("delete_relationships", "(Repository)-[:IMPLEMENTS]->(:Publication)", edges_before, edges_after)
+        return changed
+
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]
     ) -> int:

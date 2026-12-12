@@ -410,6 +410,340 @@ class ExtractPdfTest(unittest.TestCase):
         )
 
 
+class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
+    def test_reviewed_arxiv_native_source_uses_verified_redirect_and_source_key(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient().pauk
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        url = "https://arxiv.org/pdf/2501.12345v1"
+        key = "openalex:W123"
+        publication = Publication(
+            id="pub_existing", schema_version=2, title="Reviewed native PDF",
+            source_records=[{"source": "openalex", "source_id": "W123", "key": key, "pdf_urls": [url]}],
+        )
+        prepared.write_models("publications", [publication])
+        record_override(db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        pdf = _make_pdf_bytes("https://github.com/org/native")
+        with (patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url", return_value=(pdf, url)) as fetch,
+              patch("pauk.pipeline.stages.code_links.download_public_pdf") as extra):
+            CodeLinksStage(prepared, raw, config=config).run()
+            deactivate_override(db, "Publication", key)
+            CodeLinksStage(prepared, raw, config=config).run()
+        fetch.assert_called_once_with(url, config.request_timeout)
+        extra.assert_not_called()
+        [row] = prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([o.pdf_id for link in row.links for o in link.occurrences], [key])
+
+    def test_withdrawn_legacy_cache_is_not_read_through_source_record_alias(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient().pauk
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        prepared.write_models("publications", [Publication(
+            id="pub_existing", schema_version=2, title="Legacy approval",
+            source_records=[{"source": "openalex", "source_id": "W123"}],
+            full_text="withdrawn", processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED)},
+        )])
+        record_override(db, "Publication", "W123", SET, append_fields={"pdf_urls": ["https://publisher.org/work.pdf"]})
+        PdfStore(db, config.pdf_dir).save("W123", _make_pdf_bytes("https://github.com/org/withdrawn"))
+        deactivate_override(db, "Publication", "W123")
+        CodeLinksStage(prepared, raw, config=config).run()
+        [row] = prepared.read_models("repo_links", RepoLink)
+        [pub] = prepared.read_models("publications", Publication)
+        self.assertEqual(row.links, [])
+        self.assertIsNone(pub.full_text)
+        self.assertIn("openalex:W123", row.revoked_pdf_ids)
+
+    def test_graph_only_alias_supplies_approved_pdf_and_later_withdrawal(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+        from neo4j.exceptions import ServiceUnavailable
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage, _approved_pdf_id
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore, RawStore
+
+        db = mongomock.MongoClient().pauk
+        prepared, raw = PreparedStore(db, "test"), RawStore(db, "test")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(directory), pdf_crawler_url="", neo4j_password="test-only")
+        approved = "https://example.org/reviewed.pdf"
+        record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [approved]})
+        state = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)
+        prepared.write_models("publications", [
+            Publication(id="W3", title="Survivor", processing={"code_links": state}),
+        ])
+
+        with (patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
+              patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                    return_value=_make_pdf_bytes("Source: https://github.com/example/repo")) as download):
+            lookup = client.return_value.fetch_merged_id_map
+            lookup.return_value = {"W2": "W3"}
+            CodeLinksStage(prepared, raw, config=config).run()
+            download.assert_called_once()
+            [links] = prepared.read_models("repo_links", RepoLink)
+            self.assertEqual(links.links[0].occurrences[0].pdf_id, _approved_pdf_id(approved))
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 0)
+            lookup.side_effect = None
+            deactivate_override(db, "Publication", "W2")
+            CodeLinksStage(prepared, raw, config=config).run()
+
+        [links] = prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(links.links, [])
+        self.assertEqual(links.revoked_pdf_ids, [_approved_pdf_id(approved)])
+
+    def test_failed_legacy_retry_recovers_withdrawals_from_receipt_and_inactive_override(self):
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage, _approved_pdf_id
+        from pauk.settings import Settings
+        from pauk.storage import PreparedStore, RawStore, link_suggestions
+
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "test")
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="")
+        active = "https://publisher.org/current.pdf"
+        withdrawn = "https://publisher.org/withdrawn.pdf"
+        old_alias_pdf = "https://publisher.org/alias.pdf"
+        record_override(db, "Publication", "W0", SET, append_fields={"pdf_urls": [old_alias_pdf]})
+        deactivate_override(db, "Publication", "W0")
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [active]})
+        db[link_suggestions.COLLECTION].insert_one({
+            "proposed_relation": link_suggestions.FULL_TEXT, "status": link_suggestions.APPROVED,
+            "publication_id": "W1", "evidence_url": withdrawn,
+        })
+        state = ProcessingState(status=ProcessingStatus.FAILED, request_key=_approved_pdf_id(active))
+        store.write_models("publications", [
+            Publication(id="W1", title="Legacy run", merged_ids=["W0"], processing={"code_links": state}),
+        ])
+        store.write_models("repo_links", [RepoLink(publication_id="W1")])
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=TimeoutError()) as download:
+            CodeLinksStage(store, RawStore(db, "test"), config=config).run()
+        self.assertEqual([call.args[0] for call in download.call_args_list], [active])
+        [links] = store.read_models("repo_links", RepoLink)
+        self.assertEqual(links.links, [])
+        self.assertCountEqual(links.revoked_pdf_ids, [_approved_pdf_id(withdrawn), _approved_pdf_id(old_alias_pdf)])
+
+    def test_native_candidate_with_different_cached_source_and_unattributed_withdrawal(self):
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage
+        from pauk.settings import Settings
+        from pauk.storage import PdfStore, PreparedStore, RawStore
+
+        db = mongomock.MongoClient().pauk
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        config = Settings(data_dir=Path(temp.name), pdf_crawler_url="")
+        store = PdfStore(db, config.pdf_dir)
+        prepared = PreparedStore(db, "sample")
+        approved = "https://publisher.org/additional.pdf"
+        primary = "https://publisher.org/main.pdf"
+        native = "https://publisher.org/native.pdf"
+        completed = {"code_links": ProcessingState(status=ProcessingStatus.COMPLETED)}
+        prepared.write_models("publications", [
+            Publication(id="W1", title="Primary cache", pdf_urls=[primary, approved], processing=completed),
+            Publication(id="W2", title="Legacy", full_text="withdrawn", code_url="withdrawn",
+                        has_code=True, processing=completed),
+            Publication(id="W3", title="Native", pdf_urls=[native], processing=completed),
+        ])
+        store.save("W1", _make_pdf_bytes("Main text"), source_url=primary)
+        for key in ["W1", "W2"]:
+            record_override(db, "Publication", key, SET, append_fields={"pdf_urls": [approved]})
+        record_override(db, "Publication", "W3", SET, append_fields={"pdf_urls": [native]})
+        deactivate_override(db, "Publication", "W2")
+        raw = RawStore(db, "sample")
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                   return_value=_make_pdf_bytes("Additional text")) as download, (
+            patch("pauk.pipeline.stages.code_links.HttpClient")
+        ) as plain_http:
+            self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 3)
+            pubs = {p.id: p for p in prepared.read_models("publications", Publication)}
+            self.assertIn("Main text", pubs["W1"].full_text)
+            self.assertIn("Additional text", pubs["W1"].full_text)
+            self.assertIsNone(pubs["W2"].full_text)
+            self.assertIsNone(pubs["W2"].code_url)
+            self.assertFalse(pubs["W2"].has_code)
+            self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 0)
+            CodeLinksStage(prepared, raw, config=config, force=True).run()
+            self.assertEqual([call.args[0] for call in download.call_args_list], [approved, native])
+            self.assertEqual(pubs["W3"].full_text.count("Additional text"), 1)
+            deactivate_override(db, "Publication", "W3")
+            self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 1)
+            pubs = {p.id: p for p in prepared.read_models("publications", Publication)}
+            self.assertEqual(pubs["W3"].full_text.count("Additional text"), 1)
+            plain_http.return_value.get_bytes.assert_not_called()
+
+    def test_approved_pdf_url_override_triggers_download_without_mutating_prepared_store(self):
+        import tempfile
+        from pathlib import Path
+
+        import mongomock
+
+        from pauk.graph.overrides import DELETE, SET, deactivate_override, record_override
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.pipeline.stages.base import PreparedSelection
+        from pauk.pipeline.stages.code_links import CodeLinksStage, _approved_pdf_id
+        from pauk.settings import Settings
+        from pauk.storage import PdfStore, PreparedStore, RawStore
+
+        db = mongomock.MongoClient()["pauk_code_links_override_test"]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Settings(data_dir=Path(tmp) / "data", pdf_crawler_url="")
+            prepared = PreparedStore(db, "sample")
+            prepared.write_models(
+                "publications",
+                [
+                    Publication(
+                        id="W1",
+                        title="No PDF initially",
+                        processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)},
+                    ),
+                    Publication(
+                        id="W2",
+                        title="Scoped peer",
+                        processing={"code_links": ProcessingState(status=ProcessingStatus.NOT_STARTED)},
+                    ),
+                    Publication(
+                        id="W3",
+                        title="Merged alias pub",
+                        merged_ids=["W3_OLD"],
+                        processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)},
+                    ),
+                    Publication(
+                        id="W4",
+                        title="Cached version pub",
+                        merged_ids=["W4_VER"],
+                        processing={
+                            "code_links": ProcessingState(status=ProcessingStatus.COMPLETED),
+                            "link_relevance": ProcessingState(status=ProcessingStatus.COMPLETED),
+                        },
+                    ),
+                    Publication(
+                        id="W5_DEL",
+                        title="Deleted pub with override",
+                        processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY)},
+                    ),
+                ],
+            )
+            pdf_store = PdfStore(db, config.pdf_dir)
+            pdf_store.save("W4_VER", _make_pdf_bytes("Cached version text"))
+
+            record_override(
+                db,
+                "Publication",
+                "W1",
+                SET,
+                actor="user:roman",
+                append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00001.pdf"]},
+            )
+            record_override(
+                db,
+                "Publication",
+                "W3_OLD",
+                SET,
+                actor="user:roman",
+                append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00003.pdf"]},
+            )
+            record_override(
+                db,
+                "Publication",
+                "W4",
+                SET,
+                actor="user:roman",
+                append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00004.pdf"]},
+            )
+            record_override(
+                db,
+                "Publication",
+                "W5_DEL",
+                SET,
+                actor="user:roman",
+                append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00005.pdf"]},
+            )
+            record_override(db, "Publication", "W5_DEL", DELETE, actor="user:roman")
+
+            pdf_w1 = _make_pdf_bytes("Code released at https://github.com/org/override-repo")
+            pdf_w3 = _make_pdf_bytes("Merged code at https://github.com/org/merged-repo")
+            with patch("pauk.pipeline.stages.code_links.download_public_pdf") as download:
+                download.side_effect = lambda url, timeout: (
+                    pdf_w1 if "00001" in url else pdf_w3
+                )
+                CodeLinksStage(
+                    prepared,
+                    RawStore(db, "sample"),
+                    config=config,
+                    selection=PreparedSelection("publications", frozenset({"W2"})),
+                ).run()
+                self.assertFalse(pdf_store.exists("W1"))
+                pubs_after_scoped = {p.id: p for p in prepared.read_models("publications", Publication)}
+                self.assertEqual(pubs_after_scoped["W1"].pdf_urls, [])
+
+                download.reset_mock()
+                first = CodeLinksStage(prepared, RawStore(db, "sample"), config=config).run()
+                self.assertEqual(first["publications"], 3)
+                called_urls = [c.args[0] for c in download.call_args_list]
+                self.assertCountEqual(
+                    called_urls,
+                    ["https://arxiv.org/pdf/2501.00001.pdf", "https://arxiv.org/pdf/2501.00003.pdf",
+                     "https://arxiv.org/pdf/2501.00004.pdf"],
+                )
+                self.assertTrue(pdf_store.exists(_approved_pdf_id("https://arxiv.org/pdf/2501.00001.pdf")))
+                self.assertFalse(pdf_store.exists("W1"))
+                self.assertFalse(pdf_store.exists("W3"))
+                pubs_after_full = {p.id: p for p in prepared.read_models("publications", Publication)}
+                self.assertEqual(pubs_after_full["W1"].pdf_urls, [])
+                self.assertEqual(pubs_after_full["W4"].processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
+                self.assertIn("Cached version text", pubs_after_full["W4"].full_text)
+                links_by_pub = {r.publication_id: r for r in prepared.read_models("repo_links", RepoLink)}
+                self.assertEqual(
+                    [link.url for link in links_by_pub["W1"].links],
+                    ["https://github.com/org/override-repo"],
+                )
+                self.assertEqual(
+                    [link.url for link in links_by_pub["W3"].links],
+                    ["https://github.com/org/merged-repo"],
+                )
+
+                download.reset_mock()
+                second = CodeLinksStage(prepared, RawStore(db, "sample"), config=config).run()
+                self.assertEqual(second["publications"], 0)
+                download.assert_not_called()
+
+                deactivate_override(db, "Publication", "W3_OLD")
+                deactivate_override(db, "Publication", "W4")
+                third = CodeLinksStage(prepared, RawStore(db, "sample"), config=config).run()
+                self.assertEqual(third["publications"], 2)
+                pubs = {p.id: p for p in prepared.read_models("publications", Publication)}
+                links = {r.publication_id: r for r in prepared.read_models("repo_links", RepoLink)}
+                self.assertIsNone(pubs["W3"].full_text)
+                self.assertEqual(links["W3"].links, [])
+                self.assertEqual(links["W4"].links, [])
+                self.assertEqual(pubs["W4"].full_text.strip(), "Cached version text")
+                download.assert_not_called()
+
+
 class CodeLinkDurabilityTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

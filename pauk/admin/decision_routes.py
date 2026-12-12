@@ -43,16 +43,18 @@ from pauk.graph.overrides import (
     SET,
     VERSION_RELATIONSHIP,
     DecisionWriteConflict,
+    active_pdf_decisions,
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
     override_id,
     relationship_override_id,
+    tombstoned_ids,
 )
 from pauk.graph.version_repair import apply_pending_version_repair_locked
 from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
-from pauk.storage import version_repair
+from pauk.storage import PreparedStore, version_repair
 
 router = APIRouter()
 
@@ -121,6 +123,49 @@ async def undo_version(request: Request, user: Editor, db: Db, graph: MaybeGraph
     return await _undo(request, user, db, graph)
 
 
+def _retained_pdf_urls(db: Db, identities: set[str], document_id: str) -> set[str]:
+    """Find PDF URLs still supported after withdrawing the selected decision."""
+    retained = {url for decision in active_pdf_decisions(db, identities) if decision["_id"] != document_id
+                for url in decision["append_fields"]["pdf_urls"] if isinstance(url, str)}
+    if len(identities) > 1:
+        rows = PreparedStore(db, "").get_rows("publications", identities - tombstoned_ids(db, "Publication"))
+        retained.update(url for row in rows if isinstance(row.get("pdf_urls"), list)
+                        for url in row["pdf_urls"] if isinstance(url, str))
+    return retained
+
+
+def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
+                        document_id: str) -> tuple[str, dict, dict] | None:
+    """Build the graph update while retaining the historical override key."""
+    back = normalize_fields(label, decisions.source_of_truth(db, label, node_id), from_snapshot=True)
+    appended = decisions.manual_appends(db, label, node_id)
+    target_id = node_id
+    if label == "Publication" and "pdf_urls" in appended:
+        aliases = graph.fetch_merged_id_map("Publication")
+        target_id = aliases.get(node_id, node_id)
+        if target_id != node_id:
+            back = {}
+            appended = {"pdf_urls": appended["pdf_urls"]}
+        identities = {target_id, *(old for old, survivor in aliases.items() if survivor == target_id)}
+        retained = _retained_pdf_urls(db, identities, document_id)
+        removed = [url for url in appended.pop("pdf_urls") if url not in retained]
+        if removed:
+            appended["pdf_urls"] = removed
+    if not back and not appended:
+        return None
+    try:
+        before = read_node(graph, label, target_id)
+    except NotFound:
+        return None
+    for name in appended.keys() - back.keys():
+        existing = before.get(name)
+        if isinstance(existing, list):
+            filtered = [item for item in existing if item not in appended[name]]
+            if filtered != existing:
+                back[name] = filtered
+    return (target_id, before, back) if back else None
+
+
 async def _undo(request, user, db, graph):
     """Version undo commits before projection; generic edits keep compensation."""
     form = await request.form()
@@ -178,19 +223,15 @@ async def _undo(request, user, db, graph):
                 graph, db, src_id, tgt_id, document_id, withdraw, expected_write_id=version,
             )
         elif op == SET and kind == "node":
-            back = normalize_fields(label, decisions.source_of_truth(db, label, node_id), from_snapshot=True)
-            if back:
-                try:
-                    before = read_node(graph, label, node_id)
-                except NotFound:
-                    before = None
-                if before is not None:
-                    after = update_node(graph, label, node_id, back,
-                                        expected_updated_at=before.get("updated_at"), from_snapshot=True)
-                    def compensate():
-                        update_node(graph, label, node_id, {name: before.get(name) for name in back},
-                                    expected_updated_at=after["updated_at"], from_snapshot=True)
-                    restored = "field"
+            restoration = _restore_set_fields(graph, db, label, node_id, document_id)
+            if restoration is not None:
+                target_id, before, back = restoration
+                after = update_node(graph, label, target_id, back,
+                                    expected_updated_at=before.get("updated_at"), from_snapshot=True)
+                def compensate():
+                    update_node(graph, label, target_id, {name: before.get(name) for name in back},
+                                expected_updated_at=after["updated_at"], from_snapshot=True)
+                restored = "field"
         elif op == DELETE and kind == "rel":
             try:
                 read_relationship(graph, *triple, src_id, tgt_id)

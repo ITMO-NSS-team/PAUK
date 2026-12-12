@@ -135,6 +135,18 @@ class _WouldWrite:
 
         return self._retain_edges(("Repository", "IMPLEMENTS", "Publication"), keep)
 
+    def fetch_mention_occurrences_batch(self, label: str, pairs: list[tuple[str, str]]) -> dict:
+        """Preview compares endpoint pairs only."""
+        return {}
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Apply withdrawals to the automatic code claims tracked by the preview."""
+        pairs = [(repository_id, row["publication_id"])
+                 for row in publications for repository_id in row.get("withdrawn_repository_ids", ())]
+        if pairs:
+            self.delete_relationships_batch("Repository", "Publication", "IMPLEMENTS", pairs)
+        return 0
+
     def sync_mentions_links_batch(self, publications) -> int:
         wanted = {publication: (set(repositories), set(candidates))
                   for publication, repositories, candidates in publications}

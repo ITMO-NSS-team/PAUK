@@ -77,6 +77,8 @@ logger = logging.getLogger("pauk.admin")
 
 router = APIRouter()
 
+_record = decisions.record_change
+
 
 def _worded(relationships: list[dict], label: str) -> list[dict]:
     """Add the human phrase for each edge, read from this node's side."""

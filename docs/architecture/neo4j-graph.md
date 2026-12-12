@@ -17,6 +17,11 @@ description of all nodes and relationships:
 
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
+Publish records which URLs came from prepared rows under the surviving
+publication ID. The source list includes independent prepared versions from
+other groups. Undoing a manual PDF addition preserves URLs the pipeline
+found for those versions.
+
 `Publication.abstract_provenance` binds the semantic normalization policy to
 its exact abstract text. Version auto-confirmation requires a current matching
 marker on both records; unverified legacy text stays held. Publishing an
@@ -235,18 +240,27 @@ data. Existing alias corruption needs repair before retrying. A review answer
 alone does not rewrite historical `merged_ids`.
 
 `sync_mentions_links_batch` removes stale `MENTIONS_LINK` edges after
-completed extraction with an explicit `RepoLink.links` list. When there is
-an assessment in progress or its saved key no longer matches, the previous
+completed extraction with an explicit `RepoLink.links` list, including an
+explicit empty list. When an assessment is in progress or its saved key no
+longer matches, the previous
 verdicts and contexts stay in the graph and cleanup waits. Alias
 results are combined; an incomplete alias blocks cleanup of the folded
 publication. Manual claims (`graph_overrides.op=link`) are preserved; cleanup
 does not delete nodes. Deletions are audited.
 
+On publish, `RepoLink.revoked_pdf_ids` identifies occurrences to remove
+from the surviving publication's mention edges even if another PDF timed
+out. If an older group's snapshot still supplies an occurrence from that
+approved PDF, the loader checks the sibling withdrawal and the active
+editorial decision before creating the edge. Evidence from other PDFs and
+manual claims continues to support the edge.
+
 After loading and alias folding, `sync_implements_relationships_batch`
 reconciles existing `IMPLEMENTS` edges with the publication's full set of
-confirmed repositories. Stale edges are removed only for publications whose
-`link_relevance` ended as `completed` or `completed_empty` and its saved key,
-when present, matches the title and link row being published. Pending, failed
+confirmed repositories. Stale edges are removed only when every publication
+version represented by the surviving node has a `link_relevance` result of
+`completed` or `completed_empty`. A saved key, when present, must match the
+title and link row being published. Pending, failed
 or mismatched assessments preserve the last published code fields and
 block automatic `IMPLEMENTS` upserts. Manual `IMPLEMENTS` claims (`graph_overrides.op=link`)
 are protected from cleanup, including after publication or repository ids
@@ -256,6 +270,16 @@ also protected, including when their repository belongs to another group.
 Cross-group automatic claims are preserved when the current assessment confirms
 the repository URL or an alias. An already rejected automatic claim is skipped
 even if the repositories stage has yet to refresh its record.
+Manual deletions apply to the recorded and surviving pairs when IDs are folded.
+
+Classified mention occurrences carry their own relevance verdict through
+publication and repository folds. When a withdrawn PDF supplied the last
+positive evidence for a publication-repository pair, one transaction
+removes its occurrences and the automatic `IMPLEMENTS` edge and updates
+`has_code` and `code_url` on the surviving publication. Independent
+positive evidence and manual claims keep their repository confirmed.
+For legacy mentions with several occurrences and only one edge-level
+verdict, that verdict cannot identify which source confirmed the link.
 
 ## `client.py`: talking to Neo4j
 
@@ -276,6 +300,11 @@ error from the driver.
 all outgoing and incoming relationships from the duplicate to the canonical
 node (an existing relationship of the canonical node wins; the duplicate's
 properties only fill gaps: `SET new += properties(old); SET new += keep`).
+When two `MENTIONS_LINK` edges converge, the graph keeps the distinct
+occurrences from both edges. Each occurrence keeps its PDF ID, page, context,
+source and reference label together. Withdrawing one version's PDF therefore
+leaves the evidence from other versions on the surviving edge.
+
 Node fields go through Python logic in `_merge_duplicate_properties` (lists
 are unioned preserving order, booleans OR-ed, JSON lists unpacked, unioned and
 repacked), then the duplicate is `DETACH DELETE`d. An edge between the
@@ -290,7 +319,7 @@ fail on the uniqueness constraint.
 
 `AuditedNeo4jClient` is a transparent wrapper around `Neo4jClient`. It
 intercepts only mutating methods (`upsert_*_batch`, `merge_*_batch`,
-`delete_*_batch`, `sync_mentions_links_batch`, `sync_implements_relationships_batch`,
+`delete_*_batch`, `revoke_mention_pdfs_batch`, `sync_mentions_links_batch`, `sync_implements_relationships_batch`,
 `promote_link_candidates_batch`); everything else (`fetch_*`, `close`, access
 to `driver`) goes to the wrapped client through `__getattr__`. For each
 intercepted call it takes a snapshot of the affected nodes and relationships
@@ -421,7 +450,7 @@ the next publish, and a node deleted by hand comes back because `MERGE`
 creates it again.
 
 Publishing normally adds and updates records. Exceptions are the
-`MENTIONS_LINK`/`IMPLEMENTS` synchronization after successful stages,
+`MENTIONS_LINK`/`IMPLEMENTS` synchronization after successful stages, explicit PDF withdrawals,
 duplicate folding and reapplication of manual deletions. Mongo cleans itself
 (a row no group claims is deleted), so `pauk admin prune` ([cli.md](cli.md))
 reconciles the rest of the display copy with the source as a separate,
