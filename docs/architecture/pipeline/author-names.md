@@ -25,6 +25,12 @@ runs guards for an invented or misclassified second name and for broken
 transliteration. The final check comes after the guards, because a guard can
 itself declare a required field unreliable.
 
+A full name part supported by the input in one language must not become an
+initial or disappear in the other language. The same applies to full parts
+of the selected staff record; unselected namesakes are not evidence for
+expanding an initial. Such shortening rejects the response and uses the same
+semantic retry. No full part is guessed from word order or an initial alone.
+
 An incomplete semantic response gets one retry with the exact reason for the
 rejection. If the retry is also incomplete, the row is marked `failed` and the
 partial response is not copied into `Person`. A full name already stored is not
@@ -32,7 +38,7 @@ erased by a forced run. For a new row only a safe fallback remains, the
 composite `name_ru`/`name_en`; name components are never guessed from word
 order.
 
-`OpenRouterClient` separately retries a network error, `429` and
+`ChatCompletionsClient` separately retries a network error, `429` and
 `500`/`502`/`503`/`504`: at most three transport attempts with exponential
 backoff, honoring `Retry-After`. Other `4xx` errors are not retried. Every
 semantic attempt is logged to `llm_logs_author_names` with its own

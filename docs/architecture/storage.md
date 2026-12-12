@@ -311,12 +311,19 @@ llm_log.record(
 )
 ```
 
-In `link_relevance`, the reply that stops the stage for a quota or login
-error is also logged. `author_names` writes a separate document for each
-corrective semantic retry. Its number is in
-`context.response_attempt`. `OpenRouterClient.last_response`
-(`pauk/sources/llm.py`) is the raw OpenRouter body of the latest
+Every call is logged in full, with no diff filter (unlike prepared
+versioning): each LLM call is a real event on its own. Replies that stop a stage
+for quota, login or HTTP configuration errors are logged too. `author_names`
+writes a separate document for each corrective semantic retry; its number is in
+`context.response_attempt`. `ChatCompletionsClient.last_response`
+(`pauk/sources/llm.py`) is the provider body of the latest
 `chat_json()`, alongside `last_usage`.
+
+`capture_failure` saves fatal HTTP configuration errors before re-raising them,
+including the response and record context, with credentials redacted. These
+diagnostics are not classification results and do not enter the verdict cache.
+If Mongo cannot save the diagnostic, the original provider error still stops
+the stage and a logging failure is reported.
 
 ## `atomic.py`
 

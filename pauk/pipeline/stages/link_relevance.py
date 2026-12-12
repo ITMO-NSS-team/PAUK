@@ -17,15 +17,18 @@ from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publicat
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.repository import LINK_REPOSITORY_FIELDS, relevance_title_key
 from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
     CliFailureStreak,
     CliStoppedError,
     CliUnusableError,
     LlmClient,
-    OpenRouterClient,
+    LlmConfigurationError,
     SubscriptionLimitError,
     kill_running_clis,
     llm_client,
     parse_provider,
+    require_http_credentials,
 )
 from pauk.storage import LlmLogStore
 from pauk.storage.prepared import PreparedRowMissing
@@ -269,16 +272,23 @@ class LinkRelevanceStage(EnrichmentStage):
             if self.selected("publications", pub.id)
         }
         rows = self.prepared.read_models("repo_links", RepoLink)
-        candidates = deque(
-            row.publication_id
-            for row in rows if (pub := publications.get(row.publication_id)) is not None
-            and not _extraction_pending(pub) and (self.force or self._eligible(pub, row))
-        )
+        candidates: deque[str] = deque()
+        needs_llm = False
+        for row in rows:
+            pub = publications.get(row.publication_id)
+            if pub is None or _extraction_pending(pub) or (not self.force and not self._eligible(pub, row)):
+                continue
+            candidates.append(row.publication_id)
+            if not needs_llm:
+                needs_llm = self._needs_llm(row, self._refresh_indices(pub, row))
         if not candidates:
             return {"publications": 0}
 
         provider = self.config.provider_for(self.name)
-        is_cli = parse_provider(provider)[0] != "openrouter"
+        provider_name = parse_provider(provider)[0]
+        is_cli = provider_name in {"claude", "codex"}
+        if needs_llm:
+            self._require_credentials()
         cli_failures = CliFailureStreak() if is_cli else None
         workers = min(self.config.link_relevance_concurrency, len(candidates))
         total, done, changed = len(candidates), 0, 0
@@ -286,7 +296,8 @@ class LinkRelevanceStage(EnrichmentStage):
         stop = threading.Event()
         owner = f"{this_process()}:{uuid4().hex}"
         local = threading.local()
-        http_clients: list[OpenRouterClient] = []
+        http_clients: list[ChatCompletionsClient] = []
+        bad_requests = BadRequestGuard()
         log = LlmLogStore(self.prepared.db, "llm_logs_link_relevance")
         pending: dict[Future[None], tuple[_PublicationJob, ExitStack]] = {}
         failure: BaseException | None = None
@@ -308,8 +319,11 @@ class LinkRelevanceStage(EnrichmentStage):
                             api_key=self.config.openrouter_api_key, openrouter_model=self.config.llm_model,
                             proxy_url=self.config.openrouter_proxy_url, cancel=stop,
                             cli_failures=cli_failures, stop_on_quota=True,
+                            **self.config.cloudru_options,
                         )
-                        if isinstance(local.client, OpenRouterClient):
+                        if isinstance(local.client, ChatCompletionsClient):
+                            local.client.bad_request_guard = bad_requests
+                            require_http_credentials(local.client)
                             http_clients.append(local.client)
                     self._judge(job, link, local.client, log, stop)
             except (CancelledError, CliStoppedError):
@@ -423,6 +437,30 @@ class LinkRelevanceStage(EnrichmentStage):
             or (state.request_key is not None and state.request_key != row.relevance_key(pub.title))
         )
 
+    def _require_credentials(self) -> None:
+        provider = parse_provider(self.config.provider_for(self.name))[0]
+        if provider in {"cloudru", "openrouter"}:
+            key_setting = "CLOUDRU_API_KEY" if provider == "cloudru" else "OPENROUTER_API_KEY"
+            if not getattr(self.config, key_setting.lower()).strip():
+                raise LlmConfigurationError(f"{key_setting} not set")
+
+    @staticmethod
+    def _needs_llm(row: RepoLink, refresh: set[int]) -> bool:
+        return any(
+            not link.url_ambiguous and (index in refresh or link.classification_status != ClassificationStatus.CLASSIFIED)
+            for index, link in enumerate(row.links)
+        )
+
+    def _refresh_indices(self, pub: Publication, row: RepoLink) -> set[int]:
+        state = pub.processing.get(self.name)
+        title_key = relevance_title_key(pub.title)
+        previous_title_key = state.request_key.partition(":")[0] if state and state.request_key else None
+        return {
+            index for index, link in enumerate(row.links)
+            if (self.force or (link.llm_title_key or previous_title_key) not in (None, title_key))
+            and link.llm_reason != ARCHIVED_DEPOSIT_REASON and not _is_manual_verdict(link)
+        }
+
     def _prepare(self, pub_id: str) -> _PublicationJob | None:
         pub = self._current_publication(pub_id)
         row = self._current_links(pub_id)
@@ -431,13 +469,9 @@ class LinkRelevanceStage(EnrichmentStage):
         state = pub.processing.get(self.name)
         if not self.force and not self._eligible(pub, row):
             return None
-        title_key = relevance_title_key(pub.title)
-        previous_title_key = state.request_key.partition(":")[0] if state and state.request_key else None
-        refresh = [
-            index for index, link in enumerate(row.links)
-            if (self.force or (link.llm_title_key or previous_title_key) not in (None, title_key))
-            and link.llm_reason != ARCHIVED_DEPOSIT_REASON and not _is_manual_verdict(link)
-        ]
+        refresh = self._refresh_indices(pub, row)
+        if self._needs_llm(row, refresh):
+            self._require_credentials()
 
         def begin(current: Publication) -> None:
             if (_extraction_pending(current) or current.title != pub.title
@@ -530,7 +564,15 @@ class LinkRelevanceStage(EnrichmentStage):
         prompt = _build_prompt(pub.title, link.url, link.occurrences)
         failure = None
         try:
-            result = client.chat_json(prompt)
+            with log.capture_failure(
+                client, group=self.prepared.group, prompt=prompt,
+                context={"publication_id": pub.id, "url": link.url},
+            ):
+                result = client.chat_json(prompt)
+        except LlmConfigurationError as exc:
+            job.provider_error = str(exc)
+            stop.set()
+            raise
         except (SubscriptionLimitError, CliUnusableError) as exc:
             failure = exc
             job.provider_error = str(exc)

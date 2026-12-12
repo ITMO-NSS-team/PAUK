@@ -93,7 +93,10 @@ class StagesTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.enterContext(
-            patch("pauk.pipeline.stages.base.settings", Settings(data_dir=self.root / "data", pdf_crawler_url=""))
+            patch("pauk.pipeline.stages.base.settings", Settings(
+                data_dir=self.root / "data", pdf_crawler_url="",
+                llm_provider="cloudru", link_relevance_provider="", cloudru_api_key="synthetic-test-key",
+            ))
         )
 
     def test_source_key_and_legacy_id_do_not_parse_the_same_pdf_twice(self):

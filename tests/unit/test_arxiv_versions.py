@@ -348,7 +348,10 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.config = Settings(data_dir=Path(tmp.name) / "data", pdf_crawler_url="")
+        self.config = Settings(
+            data_dir=Path(tmp.name) / "data", pdf_crawler_url="",
+            llm_provider="cloudru", link_relevance_provider="", cloudru_api_key="synthetic-test-key",
+        )
         self.prepared = PreparedStore(self.db, "sample")
         self.raw = RawStore(self.db, "sample")
 

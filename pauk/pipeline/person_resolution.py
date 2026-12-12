@@ -43,7 +43,16 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.settings import Settings
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
+    LlmClient,
+    kill_running_clis,
+    llm_client,
+    parse_provider,
+    require_http_credentials,
+    resume_clis,
+)
 from pauk.storage import LlmLogStore
 
 logger = logging.getLogger(__name__)
@@ -125,24 +134,38 @@ class ResolutionModels:
         self.db = db
         self.group = group
         self.cache_only = cache_only
+        provider, _ = parse_provider(config.provider_for("person_resolution"))
+        self._cloudru_max_tokens = None
+        if provider == "cloudru":
+            limit = config.cloudru_person_resolution_max_tokens
+            if type(limit) is not int or limit < 1:
+                raise ValueError("cloudru_person_resolution_max_tokens must be a positive integer")
+            self._cloudru_max_tokens = limit
         self.logreg_model = load_logistic_model(
             config.person_resolution_logreg_model_path, expected_features=MODEL_FEATURES
         )
         self.workers = max(1, config.person_resolution_concurrency)
         self.batch_size = max(1, config.person_resolution_batch_size)
+        self._bad_request_guard = BadRequestGuard()
         self._local = threading.local()
         client = self._client()
         self.model = client.model
+        self.cache_identity = getattr(client, "cache_identity", None)
+        if not isinstance(self.cache_identity, str):
+            self.cache_identity = None
         self._unavailable = client.unavailable_reason()
         self._cache = db[CACHE_COLLECTION]
         self._log = LlmLogStore(db, LOG_COLLECTION)
+
+    def _request_tokens(self, legacy_limit: int) -> int:
+        return self._cloudru_max_tokens if self._cloudru_max_tokens is not None else legacy_limit
 
     def single_many(self, items: list[tuple[SecondStageContext, PairEvidence]]) -> dict[int, SingleVerdict | None]:
         return self._run(
             [
                 _Request(
                     context.pair_id, SINGLE_STAGE, SYSTEM_PROMPT,
-                    full_payload(context, evidence, self.logreg_model), 260, parse_response
+                    full_payload(context, evidence, self.logreg_model), self._request_tokens(260), parse_response
                 )
                 for context, evidence in items
             ],
@@ -156,7 +179,7 @@ class ResolutionModels:
                 stage=FIRST_STAGE,
                 system_prompt=FIRST_STAGE_SYSTEM_PROMPT,
                 payload=first_stage_payload(pair_id, evidence, self.logreg_model),
-                max_tokens=160,
+                max_tokens=self._request_tokens(160),
                 parser=parse_first_stage_response,
             )
             for pair_id, evidence in items
@@ -170,7 +193,7 @@ class ResolutionModels:
                 stage=SECOND_STAGE,
                 system_prompt=SECOND_STAGE_SYSTEM_PROMPT,
                 payload=context.as_judge_payload(),
-                max_tokens=220,
+                max_tokens=self._request_tokens(220),
                 parser=parse_second_stage_response,
             )
             for context in contexts
@@ -180,13 +203,19 @@ class ResolutionModels:
     def _client(self) -> LlmClient:
         client = getattr(self._local, "client", None)
         if client is None:
+            timeout = self.config.request_timeout
+            if self._cloudru_max_tokens is not None:
+                timeout = max(timeout, 180)
             client = llm_client(
                 self.config.provider_for("person_resolution"),
-                timeout=self.config.request_timeout * self.batch_size,
+                timeout=timeout * self.batch_size,
                 api_key=self.config.openrouter_api_key,
                 openrouter_model=self.config.person_resolution_model,
                 proxy_url=self.config.openrouter_proxy_url,
+                **self.config.cloudru_options,
             )
+            if isinstance(client, ChatCompletionsClient):
+                client.bad_request_guard = self._bad_request_guard
             self._local.client = client
         return client
 
@@ -194,6 +223,7 @@ class ResolutionModels:
         raw = json.dumps(
             {
                 "model": self.model,
+                **({"provider_identity": self.cache_identity} if self.cache_identity else {}),
                 "stage": request.stage,
                 "system": request.system_prompt,
                 "payload": cache_payload(request.stage, request.payload),
@@ -207,6 +237,11 @@ class ResolutionModels:
     def _cached(self, request: _Request) -> _Result | None:
         cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
         if not cached or not isinstance(cached.get("parsed"), dict):
+            return None
+        raw_response = cached.get("raw_response")
+        choices = raw_response.get("choices") if isinstance(raw_response, Mapping) else None
+        if (isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                and choices[0].get("finish_reason") == "length"):
             return None
         parsed = _renumbered(request.stage, cached["parsed"], request.pair_id)
         try:
@@ -242,11 +277,16 @@ class ResolutionModels:
         error = None
         verdict = None
         for _attempt in range(2):
-            parsed = client.chat_json(
-                json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
-                system_prompt=request.system_prompt,
-                max_tokens=request.max_tokens,
-            )
+            with self._log.capture_failure(
+                client, group=self.group,
+                prompt=json.dumps({"system": request.system_prompt, "input": request.payload}, ensure_ascii=False),
+                context={"pair_id": request.pair_id, "stage": request.stage},
+            ):
+                parsed = client.chat_json(
+                    json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
+                    system_prompt=request.system_prompt,
+                    max_tokens=request.max_tokens,
+                )
             if parsed is None:
                 error = client.last_error or "no response"
                 continue
@@ -276,11 +316,16 @@ class ResolutionModels:
 
     def _ask_batch(self, client: LlmClient, batch: list[_Request], batch_id: str) -> dict | None:
         payload = batch_payload([request.payload for request in batch])
-        parsed = client.chat_json(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            system_prompt=BATCH_SYSTEM_PROMPT,
-            max_tokens=sum(request.max_tokens for request in batch),
-        )
+        with self._log.capture_failure(
+            client, group=self.group,
+            prompt=json.dumps({"system": BATCH_SYSTEM_PROMPT, "input": payload}, ensure_ascii=False),
+            context={"stage": BATCH_STAGE, "batch_id": batch_id, "pair_ids": [request.pair_id for request in batch]},
+        ):
+            parsed = client.chat_json(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                system_prompt=BATCH_SYSTEM_PROMPT,
+                max_tokens=sum(request.max_tokens for request in batch),
+            )
         self._log.record(
             group=self.group,
             model=self.model,
@@ -381,7 +426,10 @@ class ResolutionModels:
             }
         results: list[_Result] = []
         if self._unavailable:
-            results = [self._hit(request, batch_size) or self._invoke(request) for request in requests]
+            hits = [self._hit(request, batch_size) for request in requests]
+            if any(hit is None for hit in hits):
+                require_http_credentials(self._client())
+            results = [hit or self._invoke(request) for request, hit in zip(requests, hits, strict=True)]
         else:
             results, jobs = self._jobs(requests, batch_size)
             try:

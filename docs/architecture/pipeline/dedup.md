@@ -205,15 +205,28 @@ or staff IDs take precedence over the multiple-person-name review guard.
 Cache keys include the model, prompt and evidence, but not the transient pair
 number. Retries are reserved for failed or invalid responses.
 
-`PAUK_PERSON_RESOLUTION_PROVIDER` selects OpenRouter (default) or a
-subscription CLI (see `docs/full-run.md`); `PAUK_LLM_PROVIDER` does not switch it.
+Person resolution inherits `PAUK_LLM_PROVIDER` (Cloud.ru by default).
+`PAUK_PERSON_RESOLUTION_PROVIDER` overrides it for dedup: `cloudru[:<model>]`,
+`openrouter`, or a subscription CLI (see `docs/full-run.md`). Cloud.ru uses
+`PAUK_CLOUDRU_MODEL`; the existing `PAUK_PERSON_RESOLUTION_MODEL` selects the
+OpenRouter model. Cloud.ru cache keys also include its endpoint; existing
+OpenRouter cache keys remain valid.
+`PAUK_CLOUDRU_PERSON_RESOLUTION_MAX_TOKENS` (default 8192) sets the Cloud.ru
+completion budget per pair, including reasoning. It is sent as
+`max_completion_tokens`; OpenRouter keeps its existing `max_tokens` budgets.
+Length-truncated responses are rejected even if their JSON parses. Cached
+responses explicitly marked as truncated are ignored; complete cached answers
+remain reusable when the budget changes.
+Cloud.ru dedup allows at least 180 seconds per pair for reasoning; a larger
+`PAUK_REQUEST_TIMEOUT` is respected. Batch timeouts scale with batch size.
 `PAUK_PERSON_RESOLUTION_BATCH_SIZE` (default 1) sends that many uncached pairs
 in one request `{"pairs": [...]}` and expects `{"results": [...]}`. A pair
 missing from the reply, repeated or invalid is asked again alone; a failed
 batch request is retried once, then its pairs go to review. The batch call
 and the records of the pairs it answered share a `batch_id` in the LLM log, and
 the request timeout is multiplied by the batch size. The dedup report names the
-model that decided, because the `qwen_*` routes keep their names on any provider. Batch answers are
+model that decided, because the `qwen_*` routes keep their names on any provider.
+The batch completion budget is the sum of its per-pair budgets. Batch answers are
 cached under the batch prompt: batch mode reuses single answers, single mode
 does not reuse batch answers. Keep 1 for production runs.
 
