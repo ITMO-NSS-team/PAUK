@@ -31,6 +31,7 @@ from .jsonl_loader import (
     _repository_write_levels,
     _stage_failed,
     load_prepared_rows,
+    validate_prepared_repository_names,
 )
 from .overrides import apply_overrides, claimed_relationships, tombstoned_ids, tombstoned_relationships
 from .schema import create_constraints
@@ -99,9 +100,9 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
     }
     client = audited_client(config, mongo_db)
     try:
-        create_constraints(client)
         rows_by_file = _github_context(prepared, client, rows_by_file)
         rows_by_file = _drop_tombstoned(rows_by_file, mongo_db)
+        validate_prepared_repository_names(rows_by_file)
         repositories = rows_by_file["repositories.jsonl"]
         published = []
         references = []
@@ -110,6 +111,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             published = client.fetch_repository_references()
             references = [row for row in published if row["id"] not in deleted]
             _include_repository_moves(prepared, repositories, references)
+        validate_prepared_repository_names(rows_by_file)
         write_levels = _repository_write_levels(repositories, published)
         prior_claims = _legacy_citation_claims(mongo_db, links)
         manual_links = claimed_relationships(mongo_db)
@@ -119,6 +121,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
         history = list(prepared.repository_history(history_urls))
         _restore_published_citation_ids(prepared, client, rows_by_file, references, history,
                                         prior_claims, manual_links | dropped_links, write_levels)
+        create_constraints(client)
         with actor_context("etl-pipeline", source=f"publish:{group}"):
             # Generated LinkCandidates have no prepared rows for the tombstone filter.
             load_prepared_rows(client, rows_by_file, dropped_links,
@@ -379,10 +382,11 @@ def main() -> None:
     parser.add_argument("--password", default=settings.neo4j_password)
     args = parser.parse_args()
 
+    data_dir = Path(args.dir or settings.data_dir)
     client = Neo4jClient(args.uri, args.user, args.password)
     try:
         create_constraints(client)
-        load_csv_dir(client, Path(args.dir or settings.data_dir))
+        load_csv_dir(client, data_dir)
     finally:
         client.close()
 

@@ -15,6 +15,60 @@ description of all nodes and relationships:
 
 ## Nodes and relationships
 
+**Offline display-field audit.**
+
+`python -m pauk.graph.field_audit <snapshot.json>` checks saved graph tables
+for missing IDs, repository names/URLs, publication titles and usable node
+names. It emits JSON with row IDs and observed values, without database
+connections or writes. `Untitled` publication titles are reported as
+placeholders. Departments and organizations require a nonempty string
+`name_en`, even when `name_ru` is filled. Optional descriptions, emails and
+other missing translations are not treated as missing identities.
+`display_findings` separately identifies people with no usable GUI name
+fields: `name_raw` alone is not rendered.
+The frontend falls back to the available language when a translated label
+is absent; it uses the already prepared private or masked public labels.
+
+Use `--complete-properties` only for a dump containing all node properties.
+For a cache projection, an absent column is reported as `not_exported`,
+not as proof that the property is missing in Neo4j. Record the export date
+and compare flagged IDs against prepared/source records before repairing
+data; a historical snapshot cannot establish the current graph's state.
+
+Ordinary Repository creation requires nonblank string `name` and `url` fields;
+explicit edits to either field must keep that value valid.
+Prepared-group publication checks both fields of every publishable repository before
+schema or entity writes; failed repository rows remain excluded. Manual CSV
+imports skip individual rows with malformed JSON, unsupported property values,
+or invalid repository names/URLs,
+reporting the file, physical line, ID and reason. A repository update may omit
+either field only if the exact matched node already has a valid value; this check and
+the update share a write transaction. Explicit invalid names reject the whole
+row, including updates addressed through a repository's secondary label.
+Ambiguous label/ID matches are rejected. Consecutive nodes with identical
+labels are written in input order in a batch, including publications with
+only a title. Each row is checked against the actual node labels and the
+repository name and URL after applying that row. A rejected batch is rolled back
+and replayed row by row to report the offending lines.
+Relationship batches check both endpoints in the transaction that writes them.
+Within one CSV file, repeated AUTHORED rows for the same two nodes combine
+the corresponding-author flag and institutional evidence across batches and
+different endpoint labels. A later file can correct the flag.
+Malformed `AUTHORED` evidence is rejected per row before aggregation:
+`is_corresponding` must be boolean, `institution_rors` a list of strings,
+and source identifiers strings; each also accepts null.
+Correct rows and subsequent files continue; the final report counts loaded
+and skipped node/relationship rows, including edges with missing endpoints.
+Uniqueness conflicts reject only the affected node row; database failures
+abort the import rather than being hidden as bad input rows.
+Admin forms treat repository names as text, including numeric-looking strings.
+Unchanged invalid legacy fields remain untouched during unrelated edits.
+Repository merges use the duplicate's nonblank string name if the survivor's
+name is missing, blank or has a legacy non-string value. Historical snapshot and
+override restoration keep stored values unchanged. These checks do not
+repair existing nodes; restoration of historical decisions can reintroduce
+historical empty values and must be audited separately.
+
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
 `Publication.abstract_provenance` binds the semantic normalization policy to

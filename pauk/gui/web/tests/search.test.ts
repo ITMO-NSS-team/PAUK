@@ -21,6 +21,58 @@ describe("deptHitKey / parseDeptHitKey", () => {
 });
 
 describe("buildSearchIndex", () => {
+  it("finds unlabeled authors by the same ID shown on the map in either language", async () => {
+    const data = structuredClone(await loadSampleGraphData());
+    const author = data.authors[0];
+    if (!author) throw new Error("the fixture must contain an author");
+    author.label = " \t";
+    author.label_en = "";
+    for (const lang of ["ru", "en"] as const) {
+      const index = buildSearchIndex(data, lang, NO_PUB_DETAILS, NO_REPO_DETAILS);
+      expect(index.find((hit) => hit.key === author.key)?.label).toBe(author.key);
+      expect(searchHits(index, author.key).map((hit) => hit.key)).toContain(author.key);
+    }
+  });
+
+  it("uses a stable repository label even for callers with an unnormalized legacy cache", async () => {
+    const data = structuredClone(await loadSampleGraphData());
+    const repo = data.repos[0];
+    if (!repo) throw new Error("the fixture must contain a repository");
+    for (const label of [true, 123, null, " \n"]) {
+      Object.assign(repo, { label });
+      const index = buildSearchIndex(data, "ru", NO_PUB_DETAILS, NO_REPO_DETAILS);
+      expect(index.find((hit) => hit.key === repo.key)?.label).toBe(repo.key);
+      expect(searchHits(index, repo.key).map((hit) => hit.key)).toContain(repo.key);
+    }
+  });
+
+  it("falls back to the publication ID for malformed titles in cached details", async () => {
+    const data = await loadSampleGraphData();
+    const pub = data.pubs[0];
+    const detail = structuredClone((await loadSamplePubDetails())[0]);
+    if (!pub || !detail) throw new Error("the fixture must contain a publication and details");
+    for (const label of [true, 123, null, " \n"]) {
+      Object.assign(detail, { key: pub.key, label });
+      const index = buildSearchIndex(data, "ru", new Map([[pub.key, detail]]), NO_REPO_DETAILS);
+      expect(index.find((hit) => hit.key === pub.key)?.label).toBe(pub.key);
+      expect(searchHits(index, pub.key).map((hit) => hit.key)).toContain(pub.key);
+    }
+  });
+
+  it("keeps repository search working when legacy details contain a non-text URL", async () => {
+    const data = await loadSampleGraphData();
+    const repo = data.repos[0];
+    const detail = structuredClone((await loadSampleRepoDetails())[0]);
+    if (!repo || !detail) throw new Error("the fixture must contain a repository and details");
+    for (const url of [true, 123, null, " \n"]) {
+      Object.assign(detail, { key: repo.key, url });
+      const index = buildSearchIndex(data, "ru", NO_PUB_DETAILS, new Map([[repo.key, detail]]));
+      const hit = index.find((item) => item.key === repo.key);
+      expect(hit?.sub).toBeNull();
+      expect(searchHits(index, repo.label).map((item) => item.key)).toContain(repo.key);
+    }
+  });
+
   it("includes all entity kinds: authors, repositories, publications, departments", async () => {
     const data = await loadSampleGraphData();
     const index = buildSearchIndex(data, "ru", NO_PUB_DETAILS, NO_REPO_DETAILS);
