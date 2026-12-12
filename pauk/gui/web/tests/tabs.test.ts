@@ -13,7 +13,6 @@ import { loadSampleGraphData, loadSamplePubDetails } from "./fixtures";
 const NO_PUB_DETAILS = new Map<string, PubDetail>();
 const NO_REPO_DETAILS = new Map<string, RepoDetail>();
 
-/** List tabs do not use the renderer; the camera is moved by map/build.ts. */
 function fakeRenderer(): Sigma {
   return {} as unknown as Sigma;
 }
@@ -42,15 +41,10 @@ function initialState(overrides: Partial<AppState> = {}): AppState {
   };
 }
 
-/** Rows are the second child; the first is the search input. */
 function listItems(container: HTMLElement): HTMLButtonElement[] {
   return Array.from(container.querySelectorAll<HTMLButtonElement>(".tab-list-item"));
 }
 
-/**
- * More authors than one page. `pubs_count` falls with the index, so the
- * sorted order equals the index order.
- */
 function manyAuthorsData(count: number): GraphData {
   return {
     departments: [],
@@ -78,6 +72,23 @@ function manyAuthorsData(count: number): GraphData {
 }
 
 describe("authorsTab", () => {
+  it("keeps an unlabeled author visible and selectable by ID after a language change", () => {
+    const data = manyAuthorsData(1);
+    const author = data.authors[0];
+    if (!author) throw new Error("the fixture must contain an author");
+    author.label = "";
+    author.label_en = " \t";
+    const store = new Store<AppState>(initialState());
+    const container = document.createElement("div");
+    const cleanup = authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    expect(listItems(container)[0]?.textContent).toContain("A0");
+    store.set({ lang: "en" });
+    expect(listItems(container)[0]?.textContent).toContain("A0");
+    listItems(container)[0]?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "A0" });
+    cleanup();
+  });
+
   it("renders authors by descending pubs_count and highlights the selected one", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());
@@ -87,7 +98,7 @@ describe("authorsTab", () => {
 
     const sorted = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count);
     expect(listItems(container).map((el) => el.textContent)).toEqual(
-      sorted.map((a) => `${a.label}${a.pubs_count}`),
+      sorted.slice(0, 5).map((a) => `${a.label}${a.pubs_count}`),
     );
 
     const first = sorted[0];
@@ -124,7 +135,7 @@ describe("authorsTab", () => {
 
     const sorted = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count);
     expect(listItems(container).map((el) => el.textContent)).toEqual(
-      sorted.map((a) => `${a.label_en}${a.pubs_count}`),
+      sorted.slice(0, 5).map((a) => `${a.label_en}${a.pubs_count}`),
     );
   });
 
@@ -169,7 +180,7 @@ describe("authorsTab", () => {
     search.value = "";
     search.dispatchEvent(new Event("input"));
 
-    expect(listItems(container)).toHaveLength(data.authors.length);
+    expect(listItems(container)).toHaveLength(5);
   });
 
   it("a query with no matches shows 'Ничего не найдено' instead of an empty list", async () => {
@@ -181,7 +192,7 @@ describe("authorsTab", () => {
     const search = container.querySelector<HTMLInputElement>(".tab-search");
     if (!search) throw new Error("the tab must contain a search field");
 
-    search.value = "лщывалщыв"; // matches no fixture label
+    search.value = "лщывалщыв";
     search.dispatchEvent(new Event("input"));
 
     expect(listItems(container)).toHaveLength(0);
@@ -206,7 +217,11 @@ describe("reposTab", () => {
 
       const container = document.createElement("div");
       reposTab.mount(container, new Store<AppState>(initialState()), fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
-      expect(listItems(container).map((el) => el.textContent)).toEqual(
+      const displayed = listItems(container).map((el) => el.textContent);
+      const next = container.querySelectorAll<HTMLButtonElement>(".tab-pagination__button")[1];
+      expect(next?.disabled).toBe(false);
+      next?.click();
+      expect([...displayed, ...listItems(container).map((el) => el.textContent)]).toEqual(
         expected.map((label) => `${label}★ ${sample.repos[0]?.stars}`),
       );
     } finally {
@@ -245,7 +260,7 @@ describe("mountTabs tab switching", () => {
 
     mountTabs(buttons, content, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
-    expect(listItems(content)).toHaveLength(data.authors.length);
+    expect(listItems(content)).toHaveLength(5);
     expect(buttons.querySelector('[data-tab="1"]')?.classList.contains("tab-button--active")).toBe(
       true,
     );
@@ -292,7 +307,6 @@ describe("pubsTab", () => {
     pubsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     const years = listItems(container).map((el) => el.textContent?.includes("неизвестен"));
-    // After the first unknown year, all the rest are unknown too.
     const firstUnknownIndex = years.indexOf(true);
     if (firstUnknownIndex !== -1) {
       expect(years.slice(firstUnknownIndex).every(Boolean)).toBe(true);
@@ -307,9 +321,13 @@ describe("pubsTab", () => {
 
     pubsTab.mount(container, store, fakeRenderer(), data, pubDetails, NO_REPO_DETAILS);
 
-    const labels = Array.from(container.querySelectorAll(".tab-list-item__label")).map(
-      (el) => el.textContent,
-    );
+    const readLabels = () =>
+      Array.from(container.querySelectorAll(".tab-list-item__label"), (el) => el.textContent);
+    const labels = readLabels();
+    container
+      .querySelector<HTMLButtonElement>('.tab-pagination__button[aria-label="Следующая страница"]')
+      ?.click();
+    labels.push(...readLabels());
     for (const pub of data.pubs) {
       expect(labels).toContain(pubDetails.get(pub.key)?.label);
     }
@@ -317,7 +335,7 @@ describe("pubsTab", () => {
 });
 
 describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
-  it("shows the section label (\"Быстрый поиск\"/\"Quick Search\") for the current language", async () => {
+  it('shows the section label ("Быстрый поиск"/"Quick Search") for the current language', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ lang: "ru" }));
     const container = document.createElement("div");
@@ -336,9 +354,9 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
 
     authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
-    expect(listItems(container)).toHaveLength(10);
+    expect(listItems(container)).toHaveLength(5);
     expect(listItems(container)[0]?.textContent).toContain("Автор 00");
-    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("1 / 3"); // 25 / 10 = 3 pages
+    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("1 / 5");
 
     const next = container.querySelector<HTMLButtonElement>(
       '.tab-pagination__button[aria-label="Следующая страница"]',
@@ -346,9 +364,9 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     if (!next) throw new Error("there must be a 'next page' button");
     next.click();
 
-    expect(listItems(container)).toHaveLength(10);
-    expect(listItems(container)[0]?.textContent).toContain("Автор 10");
-    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("2 / 3");
+    expect(listItems(container)).toHaveLength(5);
+    expect(listItems(container)[0]?.textContent).toContain("Автор 05");
+    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("2 / 5");
 
     const prev = container.querySelector<HTMLButtonElement>(
       '.tab-pagination__button[aria-label="Предыдущая страница"]',
@@ -357,7 +375,7 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     prev.click();
 
     expect(listItems(container)[0]?.textContent).toContain("Автор 00");
-    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("1 / 3");
+    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("1 / 5");
   });
 
   it("a new search query resets the page to the first", () => {
@@ -369,26 +387,44 @@ describe("createNodeListTab paged list (TAB_LIST_CONFIG.pageSize)", () => {
     container
       .querySelector<HTMLButtonElement>('.tab-pagination__button[aria-label="Следующая страница"]')
       ?.click();
-    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("2 / 3");
+    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("2 / 5");
 
     const search = container.querySelector<HTMLInputElement>(".tab-search");
     if (!search) throw new Error("the tab must contain a search field");
-    // Exactly "Автор 10".."Автор 19": one full page.
     search.value = "Автор 1";
     search.dispatchEvent(new Event("input"));
 
-    expect(listItems(container)).toHaveLength(10);
-    // One page: no pagination controls at all.
-    expect(container.querySelector(".tab-pagination")?.children).toHaveLength(0);
+    expect(listItems(container)).toHaveLength(5);
+    expect(container.querySelector(".tab-pagination__status")?.textContent).toBe("1 / 2");
   });
 
   it("a short list (less than pageSize) shows no pagination at all", async () => {
-    const data = await loadSampleGraphData(); // 8 authors, fewer than pageSize
+    const data = manyAuthorsData(4);
     const store = new Store<AppState>(initialState());
     const container = document.createElement("div");
 
     authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     expect(container.querySelector(".tab-pagination")?.children).toHaveLength(0);
+  });
+});
+
+describe("publication visibility", () => {
+  it("uses the map's year limit in the sidebar", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState({ tab: 3 }));
+    const container = document.createElement("div");
+    const unmount = pubsTab.mount(
+      container,
+      store,
+      fakeRenderer(),
+      data,
+      NO_PUB_DETAILS,
+      NO_REPO_DETAILS,
+    );
+    store.set({ filters: { ...store.get().filters, yearMax: 2000 } });
+    const expected = data.pubs.filter((pub) => pub.year === null || pub.year <= 2000);
+    expect(listItems(container)).toHaveLength(expected.length);
+    unmount();
   });
 });

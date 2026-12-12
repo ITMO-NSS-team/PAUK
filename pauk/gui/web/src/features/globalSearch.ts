@@ -2,19 +2,20 @@ import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../contract
 import type { SearchHit } from "../contracts/search";
 import { SEARCH_CONFIG } from "../core/config";
 import { requireElement } from "../core/dom";
-import { t } from "../core/i18n";
+import { t, type LocaleKey } from "../core/i18n";
 import { renderList, renderListItem } from "../core/render";
 import { TAB_FOR_KIND, type AppState, type Store } from "../core/state";
-import { visibleAuthors } from "../map/build";
 import { buildSearchIndex, parseDeptHitKey, searchHits } from "./search";
 
-/**
- * Search over all kinds at once. It is the only way to find a department,
- * which has no tab and no clickable node. Opens with the button or "/",
- * works from any screen.
- *
- * @returns Unmount function.
- */
+const GROUP_PREVIEW_LIMIT = 3;
+
+const GROUP_TITLES = {
+  author: "tab.authors",
+  repo: "tab.repos",
+  pub: "tab.pubs",
+  dept: "search.browseDepts",
+} satisfies Record<SearchHit["kind"], LocaleKey>;
+
 export function mountGlobalSearch(
   store: Store<AppState>,
   data: GraphData,
@@ -27,14 +28,12 @@ export function mountGlobalSearch(
   const input = requireElement("global-search-input") as HTMLInputElement;
   const resultsEl = requireElement("global-search-results");
 
-  // Rebuilt on every open, so it follows the language and the external
-  // authors filter.
   function buildIndex(): SearchHit[] {
-    const { lang, filters } = store.get();
-    const shown = { ...data, authors: visibleAuthors(data, filters) };
-    return buildSearchIndex(shown, lang, pubDetails, repoDetails, authorDetails);
+    return buildSearchIndex(data, store.get().lang, pubDetails, repoDetails, authorDetails);
   }
   let index = buildIndex();
+  let indexedLang = store.get().lang;
+  let detailVersion = `${pubDetails.size}/${repoDetails.size}/${authorDetails.size}`;
 
   function renderTrigger(lang: AppState["lang"]): void {
     const hint = document.createElement("span");
@@ -43,9 +42,17 @@ export function mountGlobalSearch(
     trigger.replaceChildren(t("search.trigger", lang), hint);
   }
   renderTrigger(store.get().lang);
-  const unsubscribeTrigger = store.subscribe((state) => renderTrigger(state.lang));
+  const unsubscribeTrigger = store.subscribe((state) => {
+    if (state.lang !== indexedLang) renderTrigger(state.lang);
+    const nextVersion = `${pubDetails.size}/${repoDetails.size}/${authorDetails.size}`;
+    if (state.lang !== indexedLang || nextVersion !== detailVersion) {
+      indexedLang = state.lang;
+      detailVersion = nextVersion;
+      index = buildIndex();
+      if (!overlay.hidden) render();
+    }
+  });
 
-  /** @param container - A separate element when a heading must stay above the list. */
   function renderHits(container: HTMLElement, hits: SearchHit[]): void {
     renderList(container, hits, (hit) =>
       renderListItem({
@@ -53,7 +60,6 @@ export function mountGlobalSearch(
         meta: hit.sub ?? undefined,
         dataKind: hit.kind,
         onClick: () => {
-          // Search is also open on the menu, so always switch to the app.
           if (hit.kind === "dept") {
             store.set({ screen: "app", selection: { kind: "dept", id: parseDeptHitKey(hit.key) } });
           } else {
@@ -68,6 +74,8 @@ export function mountGlobalSearch(
       }),
     );
   }
+
+  const expandedGroups = new Set<SearchHit["kind"]>();
 
   function render(): void {
     const query = input.value;
@@ -103,39 +111,89 @@ export function mountGlobalSearch(
       return;
     }
 
-    renderHits(resultsEl, hits.slice(0, SEARCH_CONFIG.resultsLimit));
+    const groups = new Map<SearchHit["kind"], SearchHit[]>();
+    for (const hit of hits) {
+      const group = groups.get(hit.kind) ?? [];
+      if (group.length < SEARCH_CONFIG.resultsLimit) group.push(hit);
+      groups.set(hit.kind, group);
+    }
+
+    const lang = store.get().lang;
+    resultsEl.replaceChildren(
+      ...Array.from(groups, ([kind, group]) => {
+        const section = document.createElement("section");
+        section.className = "global-search-group";
+        const heading = document.createElement("h2");
+        heading.className = "global-search-hint";
+        heading.textContent = t(GROUP_TITLES[kind], lang);
+        const list = document.createElement("div");
+        renderHits(list, group.slice(0, GROUP_PREVIEW_LIMIT));
+        section.append(heading, list);
+        const remaining = group.slice(GROUP_PREVIEW_LIMIT);
+        if (remaining.length) {
+          const extra = document.createElement("div");
+          renderHits(extra, remaining);
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "global-search-more";
+
+          function syncGroup(): void {
+            const expanded = expandedGroups.has(kind);
+            extra.hidden = !expanded;
+            toggle.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
+            toggle.setAttribute("aria-expanded", String(expanded));
+          }
+
+          toggle.addEventListener("click", () => {
+            if (expandedGroups.has(kind)) expandedGroups.delete(kind);
+            else expandedGroups.add(kind);
+            syncGroup();
+          });
+          syncGroup();
+          section.append(extra, toggle);
+        }
+        return section;
+      }),
+    );
+    resultsEl.scrollTop = 0;
   }
 
-  function open(): void {
+  let returnFocus: HTMLElement | null = null;
+
+  function open(invoker: Element | null): void {
     const lang = store.get().lang;
-    index = buildIndex();
+    returnFocus = invoker instanceof HTMLElement ? invoker : null;
     input.placeholder = t("search.placeholder", lang);
     overlay.hidden = false;
     input.value = "";
+    expandedGroups.clear();
     render();
     input.focus();
   }
 
-  function close(): void {
+  function close(restoreFocus = false): void {
     overlay.hidden = true;
+    if (restoreFocus) returnFocus?.focus();
+    returnFocus = null;
   }
 
-  input.addEventListener("input", render);
-  trigger.addEventListener("click", open);
+  input.addEventListener("input", () => {
+    expandedGroups.clear();
+    render();
+  });
+  trigger.addEventListener("click", () => open(trigger));
   overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) close();
+    if (event.target === overlay) close(true);
   });
 
-  /**
-   * Enter picks the first result only when focus is in the input; on a result
-   * button it clicks that button as usual.
-   */
   function onKeydown(event: KeyboardEvent): void {
     if (!overlay.hidden && event.key === "Escape") {
-      close();
+      event.preventDefault();
+      close(true);
       return;
     }
     if (!overlay.hidden && event.key === "Enter" && event.target === input) {
+      event.preventDefault();
       resultsEl.querySelector<HTMLButtonElement>(".tab-list-item")?.click();
       return;
     }
@@ -143,7 +201,7 @@ export function mountGlobalSearch(
     const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA";
     if (overlay.hidden && event.key === "/" && !typing) {
       event.preventDefault();
-      open();
+      open(document.activeElement);
     }
   }
   document.addEventListener("keydown", onKeydown);

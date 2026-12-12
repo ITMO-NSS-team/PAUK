@@ -57,7 +57,9 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         self.assertEqual(count, 250)
 
     def test_invalid_partial_row_cannot_borrow_a_later_name_from_the_same_batch(self):
-        self.client.upsert_nodes_batch("Repository:Reviewed", [("old", {"description": "Original"})])
+        self.client.upsert_nodes_batch("Repository:Reviewed", [("old", {
+            "description": "Original", "url": "https://example.org/old",
+        })])
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "reviewed_nodes.csv"
             with path.open("w", encoding="utf-8", newline="") as stream:
@@ -118,7 +120,9 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
             self.assertEqual(self.client.fetch_node_properties("Repository", "R1"), before)
 
     def test_legacy_missing_name_rejects_partial_update_then_accepts_repair(self):
-        self.client.upsert_nodes_batch("Repository", [("R1", {"description": "Before"})])
+        self.client.upsert_nodes_batch("Repository", [("R1", {
+            "description": "Before", "url": "https://example.org/repo",
+        })])
         before = self.client.fetch_node_properties("Repository", "R1")
         with self.assertRaisesRegex(ValueError, "Repository.name"):
             self.client.upsert_csv_node("Repository", "R1", {"description": "After"})
@@ -130,14 +134,16 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         self.assertEqual(after["description"], "After")
 
     def test_create_then_partial_update_uses_the_created_name(self):
-        self.client.upsert_csv_node("Repository", "R1", {"name": "Created"})
+        self.client.upsert_csv_node("Repository", "R1", {"name": "Created", "url": "https://example.org/repo"})
         self.client.upsert_csv_node("Repository", "R1", {"description": "After"})
         after = self.client.fetch_node_properties("Repository", "R1")
         self.assertEqual(after["name"], "Created")
         self.assertEqual(after["description"], "After")
 
     def test_secondary_label_name_update_obeys_repository_postcondition(self):
-        self.client.upsert_nodes_batch("Repository:Reviewed", [("R1", {"name": "Keep", "description": "Before"})])
+        self.client.upsert_nodes_batch("Repository:Reviewed", [("R1", {
+            "name": "Keep", "description": "Before", "url": "https://example.org/repo",
+        })])
         before = self.client.fetch_node_properties("Repository", "R1")
         for name in (None, "", 42):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Repository.name"):
@@ -171,7 +177,7 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
                     writer.writerows(rows)
 
             write("a_nodes.csv", node_fields, [
-                ("R-new", "Repository", json.dumps({"name": "New"})),
+                ("R-new", "Repository", json.dumps({"name": "New", "url": "https://example.org/new"})),
                 ("R-bad-json", "Repository", "{broken"),
                 ("R-missing", "Repository", json.dumps({"description": "No name"})),
                 ("R-existing", "Repository", json.dumps({"description": "After"})),
@@ -200,7 +206,9 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         self.assertEqual(len(self.client.fetch_node_relationships("Publication", "W1")), 2)
 
     def test_secondary_label_import_checks_existing_repository_name(self):
-        self.client.upsert_nodes_batch("Repository:Reviewed", [("R1", {"description": "Before"})])
+        self.client.upsert_nodes_batch("Repository:Reviewed", [("R1", {
+            "description": "Before", "url": "https://example.org/repo",
+        })])
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             with (directory / "a_nodes.csv").open("w", encoding="utf-8", newline="") as stream:
@@ -245,7 +253,7 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
             directory = Path(temporary)
             for filename, rows in (
                 ("a_nodes.csv", [("R1", "Repository:Reviewed", json.dumps({"name": "Conflict"}))]),
-                ("z_nodes.csv", [("R2", "Repository", json.dumps({"name": "Valid"}))]),
+                ("z_nodes.csv", [("R2", "Repository", json.dumps({"name": "Valid", "url": "https://example.org/R2"}))]),
             ):
                 with (directory / filename).open("w", encoding="utf-8", newline="") as stream:
                     writer = csv.writer(stream)
@@ -386,10 +394,10 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
                 writer = csv.writer(stream)
                 writer.writerow(["id", "labels", "properties"])
                 writer.writerows([
-                    ("R1", "Repository", '{"name":"First","description":"Kept"}'),
+                    ("R1", "Repository", '{"name":"First","description":"Kept","url":"https://example.org/R1"}'),
                     ("R2", "Repository", '{"name":"Bad","url":"reserved"}'),
                     ("R1", "Repository", '{"name":"Last","id":"wrong"}'),
-                    ("R3", "Repository", '{"name":"End"}'),
+                    ("R3", "Repository", '{"name":"End","url":"https://example.org/R3"}'),
                 ])
             report = load_csv_dir(self.client, path.parent)
         self.assertEqual((report.nodes_loaded, report.nodes_skipped), (3, 1))
@@ -418,6 +426,72 @@ class CsvRepositoryUpdatesTest(unittest.TestCase):
         for label in ("Person", "Organization"):
             self.assertEqual(self.client.fetch_node_properties(label, "shared")["name"], label)
         self.assertEqual(self.client.fetch_node_properties("Reviewed", "unique")["name"], "After")
+
+    def test_bad_authorship_types_do_not_change_evidence_or_block_following_files(self):
+        self.client.upsert_nodes_batch("Person:Reviewed", [("P", {}), ("other", {})])
+        self.client.upsert_nodes_batch("Publication", [("W", {})])
+        self.client.upsert_relationships_batch("Person", "Publication", "AUTHORED", [
+            ("P", "W", {"is_corresponding": False, "institution_rors": ["original"]}),
+        ])
+        invalid = [
+            {"institution_rors": 123}, {"institution_rors": "ror"},
+            {"institution_rors": [1]}, {"institution_rors": [False]},
+            {"is_corresponding": "false"}, {"is_corresponding": 1},
+            {"institution_source_id": ["source"]}, {"institution_source_person_id": False},
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for name, rows in (
+                ("a_rels.csv", [("P", props) for props in invalid]),
+                ("z_rels.csv", [("other", {"is_corresponding": True, "institution_rors": ["valid"]})]),
+            ):
+                with (directory / name).open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["start_id", "end_id", "src_label", "tgt_label", "type", "properties"])
+                    for person, props in rows:
+                        writer.writerow([person, "W", "Person", "Publication", "AUTHORED", json.dumps(props)])
+            report = load_csv_dir(self.client, directory)
+        self.assertEqual((report.relationships_loaded, report.relationships_skipped), (1, len(invalid)))
+        self.assertEqual([issue["line"] for issue in report.issues], list(range(2, len(invalid) + 2)))
+        with self.client.driver.session() as session:
+            actual = session.run("""
+                MATCH (p:Person)-[r:AUTHORED]->(:Publication {id:'W'})
+                RETURN p.id, r.is_corresponding, r.institution_rors ORDER BY p.id
+            """).values()
+        self.assertEqual(actual, [["P", False, ["original"]], ["other", True, ["valid"]]])
+
+    def test_invalid_urls_roll_back_secondary_label_rows_without_borrowing_later_values(self):
+        self.client.upsert_nodes_batch("Repository:Reviewed", [("R", {"name": "Kept"})])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "repositories_nodes.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["id", "labels", "properties"])
+                rows = [
+                    ("R", "Reviewed", {"description": "Reject before repair"}),
+                    ("R", "Reviewed", {"url": "https://example.org/R"}),
+                    ("R", "Reviewed", {"description": "After"}),
+                ]
+                rows.extend(("R", "Reviewed", {"url": value, "name": "Must not replace"})
+                            for value in (None, "", "  ", 123, True))
+                rows.append(("new", "Repository", {"name": "New", "url": "https://example.org/new"}))
+                writer.writerows((key, labels, json.dumps(props)) for key, labels, props in rows)
+            report = load_csv_dir(self.client, path.parent)
+        self.assertEqual((report.nodes_loaded, report.nodes_skipped), (3, 6))
+        stored = self.client.fetch_node_properties("Repository", "R")
+        self.assertEqual((stored["name"], stored["url"], stored["description"]),
+                         ("Kept", "https://example.org/R", "After"))
+        self.assertIsNotNone(self.client.fetch_node_properties("Repository", "new"))
+
+    def test_repository_url_required_for_new_nodes_but_not_for_unrelated_node_types(self):
+        for value in (None, "", "  ", 0, False):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Repository.url"):
+                self.client.upsert_csv_node("Repository", "new", {"name": "Named", "url": value})
+            self.assertIsNone(self.client.fetch_node_properties("Repository", "new"))
+        with self.assertRaisesRegex(ValueError, "Repository.url"):
+            self.client.upsert_csv_node("Repository", "new", {"name": "Named"})
+        self.client.upsert_csv_node("Reviewed", "other", {"name": "Named"})
+        self.assertIsNotNone(self.client.fetch_node_properties("Reviewed", "other"))
 
 
 if __name__ == "__main__":

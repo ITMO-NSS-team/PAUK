@@ -136,6 +136,27 @@ class RepositoryNameFormsTest(unittest.TestCase):
                 self.assertNotIn(("Repository", "new"), self.graph.nodes)
                 self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
 
+    def test_blank_or_missing_url_cannot_create_a_repository(self):
+        for fields in ({}, {"url": ""}, {"url": "  "}):
+            with self.subTest(fields=fields):
+                response = self.client.post("/nodes/Repository/new", data={
+                    "csrf": "test-csrf", "id": "new", "name": "Named", **fields,
+                })
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(("Repository", "new"), self.graph.nodes)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+    def test_blank_url_edit_preserves_the_node_and_existing_links(self):
+        edge = self.add_repository("named", "Keep")
+        before = copy.deepcopy(self.graph.nodes)
+        for url in ("", "  "):
+            with self.subTest(url=url):
+                response = self.edit("named", url=url, description="Must not save")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.graph.nodes, before)
+                self.assertIn(edge, self.graph.relationships)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
     def test_numeric_name_survives_repeat_save_and_override_reapplication(self):
         self.add_repository("repeat", True)
         self.assertEqual(self.edit("repeat", name="001").status_code, 303)

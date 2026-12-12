@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import suppress
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -35,6 +36,7 @@ from pauk.graph.mutations import (
     LIST_ORDER,
     NODE_FIELDS,
     NODE_LIST_FIELDS,
+    NODE_SCALAR_FIELDS,
     RELATIONSHIPS,
     RESERVED_FIELDS,
     SEARCH_FIELDS,
@@ -62,11 +64,14 @@ from pauk.graph.mutations import (
 from pauk.graph.overrides import (
     CREATE,
     LINK,
+    VERSION_RELATIONSHIP,
     deactivate_override,
     override_generation,
     record_override,
     record_relationship_override,
 )
+from pauk.graph.version_repair import try_apply_version_override_locked, version_mutation_lock
+from pauk.jobs.locks import Busy
 
 logger = logging.getLogger("pauk.admin")
 
@@ -145,23 +150,32 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
         if name not in form:
             continue
         raw = str(form[name])
-        if current is not None:
-            previous = current.get(name)
-            displayed = (str(templates.env.call_filter("tojson", previous))
-                         if isinstance(previous, (list, dict)) else "" if previous is None else str(previous))
-            if raw == displayed:
+        if name in NODE_SCALAR_FIELDS[label]:
+            if current is None and not raw.strip():
+                continue
+            if current is not None and raw == _displayed_value(current.get(name)):
+                continue
+            fields[name] = raw
+        elif name in NODE_LIST_FIELDS[label]:
+            if current is not None and raw == _displayed_value(previous := current.get(name)):
                 try:
                     normalize_fields(label, {name: previous})
                 except MutationError:
                     continue
-        if label == "Repository" and name == "name":
-            fields[name] = raw.strip()
-        elif name in NODE_LIST_FIELDS[label]:
             fields[name] = raw
         else:
             fields[name] = (_parse_new_value(raw) if current is None
                             else _parse_value(raw, current.get(name)))
-    return normalize_fields(label, fields)
+    return normalize_fields(label, fields, scalar_text=True)
+
+
+def _displayed_value(value: object) -> str:
+    """Match the form's text so untouched legacy fields can be left alone."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict)):
+        return str(templates.env.call_filter("tojson", value))
+    return str(value)
 
 
 def _field_hints(label: str) -> dict[str, str]:
@@ -426,7 +440,17 @@ async def link(request: Request, label: str, node_id: str, user: Editor,
     """
     _known_label(label)
     form = await request.form()
-    src_label, rel_type, tgt_label, outgoing = _relationship_choice(label, str(form.get("triple", "")))
+    choice = _relationship_choice(label, str(form.get("triple", "")))
+    try:
+        with version_mutation_lock(db, choice[:3]):
+            return _link_locked(label, node_id, user, db, graph, form, choice)
+    except Busy:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят; повторите изменение связи позже.") from None
+
+
+def _link_locked(label, node_id, user, db, graph, form, choice):
+    """Persist a link while the version writer lock, if needed, is held."""
+    src_label, rel_type, tgt_label, outgoing = choice
     other = str(form.get("other_id", "")).strip()
     if not other:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "the other end is empty")
@@ -435,6 +459,7 @@ async def link(request: Request, label: str, node_id: str, user: Editor,
     if match_prop is None:
         return _link_failed(label, node_id,
                             f"Граф не знает связи ({src_label})-[:{rel_type}]->({tgt_label}).")
+    existing_version_link = False
     try:
         if outgoing:
             src_id, tgt_id, other_label, wanted = node_id, other, tgt_label, match_prop
@@ -447,6 +472,10 @@ async def link(request: Request, label: str, node_id: str, user: Editor,
                     label, node_id,
                     f"У этого узла не заполнено поле {match_prop}, а связь ищет по нему. "
                     f"Заполните {match_prop} и повторите.")
+        if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
+            with suppress(NotFound):
+                read_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
+                existing_version_link = True
         create_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
     except NotFound:
         # Usually an id pasted where the link matches on a url or a login.
@@ -459,14 +488,16 @@ async def link(request: Request, label: str, node_id: str, user: Editor,
     except MutationError as error:
         return _link_failed(label, node_id, str(error))
     # Claimed so a prune tells it from an edge the pipeline stopped making.
-    decisions.record_change(undo=lambda: delete_relationship(graph, src_label, rel_type, tgt_label,
-                                             src_id, tgt_id),
+    decisions.record_change(undo=lambda: None if existing_version_link else delete_relationship(
+                graph, src_label, rel_type, tgt_label, src_id, tgt_id),
             write=lambda: record_relationship_override(
                 db, src_label, rel_type, tgt_label, src_id, tgt_id,
                 op=LINK, actor=user.actor))
     logger.info("%s linked (%s %s)-[:%s]->(%s %s)",
                 user.actor, src_label, src_id, rel_type, tgt_label, tgt_id)
-    return RedirectResponse(_node_url(label, node_id, "linked=1"),
+    pending = ((src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP
+               and try_apply_version_override_locked(graph, db, src_id, tgt_id))
+    return RedirectResponse(_node_url(label, node_id, "linked=1" + ("&version_pending=1" if pending else "")),
                             status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -494,7 +525,17 @@ async def unlink(request: Request, label: str, node_id: str, user: Editor,
     """
     _known_label(label)
     form = await request.form()
-    src_label, rel_type, tgt_label, outgoing = _relationship_choice(label, str(form.get("triple", "")))
+    choice = _relationship_choice(label, str(form.get("triple", "")))
+    try:
+        with version_mutation_lock(db, choice[:3]):
+            return _unlink_locked(label, node_id, user, db, graph, form, choice)
+    except Busy:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят; повторите изменение связи позже.") from None
+
+
+def _unlink_locked(label, node_id, user, db, graph, form, choice):
+    """Keep deletion snapshots and their compensation inside the same version lock."""
+    src_label, rel_type, tgt_label, outgoing = choice
     other = str(form.get("other_id", "")).strip()
     # As in the link form: a target is addressed by match_prop, not always by id.
     match_prop = RELATIONSHIPS.get((src_label, rel_type, tgt_label), "id")
@@ -520,7 +561,9 @@ async def unlink(request: Request, label: str, node_id: str, user: Editor,
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from None
     logger.info("%s unlinked (%s %s)-[:%s]->(%s %s)",
                 user.actor, src_label, src_id, rel_type, tgt_label, tgt_id)
-    return RedirectResponse(_node_url(label, node_id, "unlinked=1"),
+    pending = ((src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP
+               and try_apply_version_override_locked(graph, db, src_id, tgt_id))
+    return RedirectResponse(_node_url(label, node_id, "unlinked=1" + ("&version_pending=1" if pending else "")),
                             status_code=status.HTTP_303_SEE_OTHER)
 
 

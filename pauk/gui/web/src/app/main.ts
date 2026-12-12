@@ -4,44 +4,62 @@ import type { Settings } from "sigma/settings";
 import type { NodeDisplayData, PartialButFor } from "sigma/types";
 import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../contracts/graph";
 import { DATA_CONFIG, FILTER_CONFIG, MAP_CONFIG } from "../core/config";
-import { loadDetails, loadGraphData, mergeDetailsInto } from "../core/data";
+import { loadGraphData } from "../core/data";
+import { DetailLoader } from "../core/details";
 import { requireElement, showLoadError } from "../core/dom";
 import { t } from "../core/i18n";
 import { loggedStep } from "../core/log";
 import { isRegionMode, Store, type AppState } from "../core/state";
 import { themeById } from "../core/themes";
 import { mountFilters, mountHiddenAuthorReveal } from "../features/filters";
+import { mountDetailErrors } from "../features/detailErrors";
+import { mountPanelToggles } from "../features/panelToggles";
+import { mountMobilePanels } from "../features/mobilePanels";
 import { mountGlobalSearch } from "../features/globalSearch";
 import { mountPanel } from "../features/panels";
+import { mountZoomControls } from "../features/zoomControls";
 import { mountSelection } from "../features/selection";
 import { mountStart } from "../features/start";
 import { mountTabs } from "../features/tabs";
 import { mountThemePicker } from "../features/themePicker";
 import { mountUrlSync } from "../features/urlSync";
-import { mountReactiveGraph, mountZoomDebug, populateGraph } from "../map/build";
+import { mountNodeProximity } from "../map/proximity";
+import { mountReactiveGraph, populateGraph } from "../map/build";
 import { mountRegions } from "../map/regions";
 
-// Node label in its department color with a halo. Also used for hover and
-// selection, with no extra glow. Lives here, not in map/build.ts: runtime
-// imports from "sigma" touch WebGL, which the jsdom tests lack.
-function drawHaloedNodeLabel(
+type LabelNode = PartialButFor<NodeDisplayData, "x" | "y" | "size" | "label" | "color">;
+
+function drawNodeLabels(
   context: CanvasRenderingContext2D,
-  data: PartialButFor<NodeDisplayData, "x" | "y" | "size" | "label" | "color">,
+  nodes: LabelNode[],
   settings: Settings,
 ): void {
-  if (!data.label) return;
-
   context.font = `${settings.labelWeight} ${settings.labelSize}px ${settings.labelFont}`;
-  const x = data.x + data.size + 3;
-  const y = data.y + settings.labelSize / 3;
-
   context.lineJoin = "round";
   context.lineWidth = MAP_CONFIG.node.labelHaloWidth;
   context.strokeStyle = themeById(store.get().theme).map.labelHalo;
-  context.strokeText(data.label, x, y);
-
-  context.fillStyle = data.color;
-  context.fillText(data.label, x, y);
+  const placed: { left: number; right: number; top: number; bottom: number }[] = [];
+  for (const node of nodes) {
+    if (!node.label) continue;
+    const x = node.x + node.size + 3;
+    const y = node.y + settings.labelSize / 3;
+    const metrics = context.measureText(node.label);
+    const pad = MAP_CONFIG.node.labelHaloWidth / 2 + 2;
+    const left = x - metrics.actualBoundingBoxLeft - pad;
+    const right = x + metrics.actualBoundingBoxRight + pad;
+    const top = y - metrics.actualBoundingBoxAscent - pad;
+    const bottom = y + metrics.actualBoundingBoxDescent + pad;
+    if (
+      placed.some(
+        (box) => left < box.right && right > box.left && top < box.bottom && bottom > box.top,
+      )
+    )
+      continue;
+    placed.push({ left, right, top, bottom });
+    context.strokeText(node.label, x, y);
+    context.fillStyle = node.color;
+    context.fillText(node.label, x, y);
+  }
 }
 
 const store = new Store<AppState>({
@@ -59,13 +77,13 @@ const store = new Store<AppState>({
     showExternalAuthors: false,
     showIsolatedAuthors: false,
     edgeZoomThreshold: FILTER_CONFIG.edgeZoom.default,
+    labelZoomThreshold: FILTER_CONFIG.labelZoom.default,
     showRegions: { ...FILTER_CONFIG.showRegions },
     regionZoomThreshold: FILTER_CONFIG.regionZoom.default,
     regionMinNodes: FILTER_CONFIG.regionMinNodes.default,
   },
 });
 
-// Before the data loads, so the menu and boot screen already use the theme.
 themeById(store.get().theme).apply(document.documentElement);
 let appliedTheme = store.get().theme;
 store.subscribe((state) => {
@@ -74,28 +92,10 @@ store.subscribe((state) => {
   themeById(state.theme).apply(document.documentElement);
 });
 
-function loadDetailsInto<T extends { key: string }>(
-  name: string,
-  url: string,
-  target: Map<string, T>,
-): void {
-  loggedStep(name, () => loadDetails<T>(url))
-    .then((details) => {
-      mergeDetailsInto(target, details);
-      store.notify();
-    })
-    .catch(() => {
-      // Already logged by loggedStep. No banner: a missing detail file (e.g.
-      // no authors-detail.json in public/) leaves those fields loading.
-    });
-}
-
-// Mounted before the first fetch, so the boot screen shows from the first frame.
 const start = mountStart(store);
 mountThemePicker(store);
 start.setBootStage("loading");
 
-// graph-data.json first; detail files load in the background after the first render.
 loggedStep("graph-data.json", () => loadGraphData(DATA_CONFIG.graphDataUrl))
   .then((data) => {
     start.setBootStage("rendering");
@@ -120,14 +120,16 @@ loggedStep("graph-data.json", () => loadGraphData(DATA_CONFIG.graphDataUrl))
   });
 
 function renderApp(data: GraphData): void {
-  // Empty maps are shared with all features and filled in place when the
-  // detail files arrive, followed by store.notify().
   const pubDetailsByKey = new Map<string, PubDetail>();
   const authorDetailsByKey = new Map<string, AuthorDetail>();
   const repoDetailsByKey = new Map<string, RepoDetail>();
-
-  // A page load always opens the menu and ignores the URL; parseUrlState
-  // is used only for back/forward in urlSync.
+  const resources = {
+    author: new DetailLoader(DATA_CONFIG.authorDetailsUrl, authorDetailsByKey, () =>
+      store.notify(),
+    ),
+    pub: new DetailLoader(DATA_CONFIG.pubDetailsUrl, pubDetailsByKey, () => store.notify()),
+    repo: new DetailLoader(DATA_CONFIG.repoDetailsUrl, repoDetailsByKey, () => store.notify()),
+  };
 
   const container = requireElement("map");
   container.style.background = themeById(store.get().theme).map.background;
@@ -136,29 +138,55 @@ function renderApp(data: GraphData): void {
   const initial = store.get();
   populateGraph(graph, data, initial.lang, initial.tab, initial.filters, pubDetailsByKey);
 
+  const candidates: LabelNode[] = [];
+  const selected: LabelNode[] = [];
+  const hovered: LabelNode[] = [];
+  const forced: LabelNode[] = [];
   const renderer = new Sigma(graph, container, {
     stagePadding: MAP_CONFIG.fitPadding,
     enableEdgeEvents: true,
     enableCameraRotation: false,
-    defaultDrawNodeHover: (context, nodeData, settings) => {
-      // In region mode the hovered node is not labelled; the selected one is.
+    defaultDrawNodeHover: (_context, nodeData) => {
       const ratio = renderer.getCamera().getState().ratio;
-      if (nodeData.highlighted || !isRegionMode(store.get(), ratio)) {
-        drawHaloedNodeLabel(context, nodeData, settings);
-      }
+      if (nodeData.highlighted) selected.push(nodeData);
+      else if (!isRegionMode(store.get(), ratio)) hovered.push(nodeData);
     },
-    defaultDrawNodeLabel: drawHaloedNodeLabel,
-    labelRenderedSizeThreshold: MAP_CONFIG.node.labelVisibleAtSize,
+    defaultDrawNodeLabel: (_context, node) => (node.forceLabel ? forced : candidates).push(node),
+    // The camera threshold and collision check decide which candidate labels fit.
+    labelRenderedSizeThreshold: 0,
     labelDensity: MAP_CONFIG.node.labelDensity,
     zoomingRatio: MAP_CONFIG.camera.zoomingRatio,
     maxCameraRatio: MAP_CONFIG.camera.maxRatio,
   });
 
-  // Before mountReactiveGraph, which drops a selection missing from the graph.
+  renderer.on("beforeRender", () => {
+    candidates.length = 0;
+    selected.length = 0;
+    hovered.length = 0;
+    forced.length = 0;
+  });
+  renderer.on("afterRender", () => {
+    const threshold = store.get().filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default;
+    if (renderer.getCamera().getState().ratio > threshold) return;
+    const context = renderer.getCanvases().labels?.getContext("2d");
+    if (context)
+      drawNodeLabels(context, selected.concat(hovered, forced, candidates), renderer.getSettings());
+  });
+
+  let syncInitialUrl: (() => void) | undefined;
+  // Capture the current view before the graph resets it on a tab change.
+  mountUrlSync(store, data, {
+    camera: renderer.getCamera(),
+    button: requireElement("map-back"),
+    captureBranches: () => graphView.captureBranches(),
+    restoreBranches: (view) => graphView.restoreBranches(view),
+    registerSync: (sync) => {
+      syncInitialUrl = sync;
+    },
+  });
   mountHiddenAuthorReveal(store, data);
-  mountReactiveGraph(renderer, store, data, pubDetailsByKey);
-  // Map colors are read from the theme on every render, so a theme change
-  // needs only the container background and a refresh.
+  const proximitySize = mountNodeProximity(renderer, store);
+  const graphView = mountReactiveGraph(renderer, store, data, pubDetailsByKey, proximitySize);
   let mapTheme = initial.theme;
   store.subscribe((state) => {
     if (state.theme === mapTheme) return;
@@ -166,13 +194,14 @@ function renderApp(data: GraphData): void {
     container.style.background = themeById(state.theme).map.background;
     renderer.refresh();
   });
-  // TODO: remove once zoom thresholds are tuned.
-  mountZoomDebug(renderer);
 
-  // Features talk only through the Store and live for the whole page.
   const regions = mountRegions(renderer, store, data);
   mountSelection(renderer, store, regions.deptAtViewport);
-  mountPanel(store, data, pubDetailsByKey, authorDetailsByKey, repoDetailsByKey);
+  mountPanel(store, data, pubDetailsByKey, authorDetailsByKey, repoDetailsByKey, resources);
+  mountDetailErrors(store, resources);
+  mountMobilePanels(store);
+  mountPanelToggles(store);
+  new ResizeObserver(() => renderer.refresh()).observe(container);
   mountTabs(
     requireElement("tab-buttons"),
     requireElement("tab-content"),
@@ -183,8 +212,10 @@ function renderApp(data: GraphData): void {
     repoDetailsByKey,
   );
   mountFilters(store);
+  mountZoomControls(renderer.getCamera(), store);
   mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);
-  mountUrlSync(store, data);
+  // Reveal and camera subscribers must see the selection before URL canonicalization.
+  syncInitialUrl?.();
 
   console.info("Graph rendered (lists are ready, detail files load in the background):", {
     departments: data.departments.length,
@@ -193,15 +224,7 @@ function renderApp(data: GraphData): void {
     pubs: data.pubs.length,
   });
 
-  // Each detail file merges as soon as it arrives. The panel shows a loading
-  // indicator until then.
-  loadDetailsInto<PubDetail>("pubs-detail.json", DATA_CONFIG.pubDetailsUrl, pubDetailsByKey);
-  loadDetailsInto<AuthorDetail>(
-    "authors-detail.json",
-    DATA_CONFIG.authorDetailsUrl,
-    authorDetailsByKey,
-  );
-  loadDetailsInto<RepoDetail>("repos-detail.json", DATA_CONFIG.repoDetailsUrl, repoDetailsByKey);
+  for (const resource of Object.values(resources)) void resource.load();
 
   start.finishBoot();
 }

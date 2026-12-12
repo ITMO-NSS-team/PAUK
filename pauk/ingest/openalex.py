@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
+from pauk.abstracts import semantic_abstract_provenance
 from pauk.models import ExternalIdentifier
 
 from .contracts import IncomingAuthor, IncomingPublication, PublicationAdapter, RawEnvelope
@@ -40,11 +41,13 @@ class OpenAlexAdapter(PublicationAdapter):
             source_owner_id = _authorship_person_id(author)
             institution_rors = authorship_institution_rors(authorship)
             if source_owner_id:
-                authorship_snapshot.append({
-                    "source_owner_id": source_owner_id,
-                    "position": position,
-                    "institution_rors": institution_rors,
-                })
+                authorship_snapshot.append(
+                    {
+                        "source_owner_id": source_owner_id,
+                        "position": position,
+                        "institution_rors": institution_rors,
+                    }
+                )
             name = author.get("display_name") or ""
             if NOT_A_PERSON_NAME.search(name):
                 continue
@@ -59,26 +62,37 @@ class OpenAlexAdapter(PublicationAdapter):
                 continue
             identifiers = []
             if author_id:
-                identifiers.append(ExternalIdentifier(
-                    scheme="openalex", value=author_id, url=author.get("id"),
-                ))
+                identifiers.append(
+                    ExternalIdentifier(
+                        scheme="openalex",
+                        value=author_id,
+                        url=author.get("id"),
+                    )
+                )
             if orcid:
-                identifiers.append(ExternalIdentifier(
-                    scheme="orcid", value=orcid, url=author.get("orcid"),
-                ))
-            authors.append(IncomingAuthor(
-                source_author_id=author_id,
-                source_owner_id=source_owner_id,
-                name=name or None,
-                orcid=orcid,
-                identifiers=identifiers,
-                position=position,
-                affiliation="; ".join(authorship.get("raw_affiliation_strings") or []) or None,
-                institution_rors=institution_rors,
-                is_itmo=is_itmo,
-                is_corresponding=bool(authorship.get("is_corresponding")),
-                name_variants=author.get("display_name_alternatives") or [],
-            ))
+                identifiers.append(
+                    ExternalIdentifier(
+                        scheme="orcid",
+                        value=orcid,
+                        url=author.get("orcid"),
+                    )
+                )
+            authors.append(
+                IncomingAuthor(
+                    source_author_id=author_id,
+                    source_owner_id=source_owner_id,
+                    name=name or None,
+                    orcid=orcid,
+                    identifiers=identifiers,
+                    position=position,
+                    affiliation="; ".join(authorship.get("raw_affiliation_strings") or []) or None,
+                    institution_rors=institution_rors,
+                    is_itmo=is_itmo,
+                    is_corresponding=bool(authorship.get("is_corresponding")),
+                    name_variants=author.get("display_name_alternatives") or [],
+                )
+            )
+        abstract = _abstract(work)
         return IncomingPublication(
             source=self.source,
             source_id=source_id,
@@ -92,12 +106,15 @@ class OpenAlexAdapter(PublicationAdapter):
             year=int(publication_date[:4]) if publication_date else None,
             journal=venue.get("display_name"),
             venue_type=venue.get("type"),
-            pdf_urls=list(dict.fromkeys(
-                url
-                for location in [work.get("best_oa_location"), *(work.get("locations") or [])]
-                if (url := (location or {}).get("pdf_url"))
-            )),
-            abstract=_abstract(work),
+            pdf_urls=list(
+                dict.fromkeys(
+                    url
+                    for location in [work.get("best_oa_location"), *(work.get("locations") or [])]
+                    if (url := (location or {}).get("pdf_url"))
+                )
+            ),
+            abstract=abstract,
+            abstract_provenance=semantic_abstract_provenance(abstract),
             funding=_funding(work),
             authors=authors,
             metadata={

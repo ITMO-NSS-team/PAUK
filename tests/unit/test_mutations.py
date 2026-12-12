@@ -401,7 +401,9 @@ class NodeEditTest(unittest.TestCase):
                 self.assertEqual(self.graph.calls, [])
 
     def test_repository_valid_names_and_unrelated_partial_edits_are_preserved(self):
-        created = create_node(self.graph, "Repository", "R1", {"name": "Mixed_Case.repo"})
+        created = create_node(self.graph, "Repository", "R1", {
+            "name": "Mixed_Case.repo", "url": "https://example.org/repo",
+        })
         self.assertEqual(created["name"], "Mixed_Case.repo")
         updated = update_node(self.graph, "Repository", "R1", {"description": None, "stars_num": 0})
         self.assertEqual(updated["name"], "Mixed_Case.repo")
@@ -466,13 +468,19 @@ class NodeEditTest(unittest.TestCase):
             "source_keys": ["manual:work-1"],
             "openalex_url": "",
             "versions": "[]",
+            "abstract_provenance": "openalex-semantic-v2:content-hash",
         })
 
+        self.assertEqual(snapshot["abstract_provenance"], "openalex-semantic-v2:content-hash")
         self.assertNotIn("id", snapshot)
         self.assertNotIn("updated_at", snapshot)
         self.assertEqual(snapshot["schema_version"], 2)
         self.assertEqual(snapshot["source_keys"], ["manual:work-1"])
         self.assertIn("manual:work-1", snapshot["source_records"])
+
+    def test_semantic_abstract_provenance_is_pipeline_owned(self):
+        with self.assertRaises(UnknownEntity):
+            validate_fields("Publication", {"abstract_provenance": "fabricated"})
 
     def test_updating_changes_only_the_fields_given(self):
         updated = update_node(self.graph, "Person", "A1", {"name_ru": "Иванов И. И."})

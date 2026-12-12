@@ -4,6 +4,7 @@ import html
 import re
 from copy import deepcopy
 from hashlib import sha1
+from xml.etree import ElementTree
 
 from pauk.models import Funding, Person
 from pauk.models.person import MembershipOwnerSources
@@ -11,6 +12,7 @@ from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.membership import (
     apply_membership,
     coalesce_authorships,
+    membership_source_owners,
     merge_owner_sources,
 )
 from pauk.storage import PreparedStore, RawStore
@@ -46,10 +48,28 @@ TAG = re.compile(r"<[^>]+>")
 SPACE_AFTER_OPEN = re.compile(r"([(\[])\s+")
 SPACE_BEFORE_TIGHT = re.compile(r"\s+([/,;:.)\]@-])")
 WHITESPACE = re.compile(r"\s+")
+ABSTRACT_INLINE_TAG = re.compile(
+    r"</?(?:(?:jats|ce):)?(?:b|i|em|strong|span|italic|bold)\b[^>]*>",
+    re.IGNORECASE,
+)
+ABSTRACT_BLOCK_TAG = re.compile(
+    r"</?(?:(?:jats|ce):)?(?:p|div|br|section|sec)\b[^>]*>",
+    re.IGNORECASE,
+)
+ABSTRACT_MATH_BLOCK = re.compile(r"<(?:mml:)?math\b[^>]*>.*?</(?:mml:)?math>", re.DOTALL | re.IGNORECASE)
 
 
 def _short_id(value: str | None) -> str | None:
     return value.rstrip("/").split("/")[-1] if value else None
+
+
+def _doi_key(value: str | None) -> str | None:
+    if not value:
+        return None
+    normalized = value.strip().casefold()
+    for prefix in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"):
+        normalized = normalized.removeprefix(prefix)
+    return f"doi:{normalized.rstrip('/')}" if normalized else None
 
 
 def _math_text(match: re.Match) -> str:
@@ -110,12 +130,56 @@ def _fallback_person_id(author: dict) -> str | None:
     return f"name_{sha1(name.casefold().encode()).hexdigest()[:12]}"
 
 
+def _semantic_math(match: re.Match) -> str:
+    """Render mathematical structure without equating exponents with digits."""
+
+    def render(node: ElementTree.Element) -> str:
+        tag = node.tag.rsplit("}", 1)[-1].casefold()
+        if tag == "mfenced":
+            # Separators and child boundaries carry meaning; keep the full subtree.
+            preserved = deepcopy(node)
+            preserved.tail = None
+            return ElementTree.tostring(preserved, encoding="unicode")
+        children = [render(child) for child in node]
+        if tag in {"msup", "msub", "msubsup"} and not node.attrib and len(children) >= 2:
+            result = children[0] + ("^(" if tag == "msup" else "_(") + children[1] + ")"
+            if tag == "msubsup" and len(children) >= 3:
+                result += "^(" + children[2] + ")"
+            return result
+        if tag == "mfrac" and len(children) == 2:
+            return f"({children[0]})/({children[1]})"
+        if tag in {"msqrt", "mroot"}:
+            return tag.removeprefix("m") + "(" + ",".join(children) + ")"
+        content = (node.text or "") + "".join(
+            text + (child.tail or "") for child, text in zip(node, children, strict=True)
+        )
+        if tag in {"math", "mrow", "mi", "mn", "mo", "mtext"} and not node.attrib:
+            return content
+        attributes = "".join(
+            f' {key}="{html.escape(value, quote=True)}"' for key, value in sorted(node.attrib.items())
+        )
+        return f"<{tag}{attributes}>{content}</{tag}>"
+
+    try:
+        return render(ElementTree.fromstring(match.group(0).replace("mml:", "")))
+    except ElementTree.ParseError:
+        # Malformed formulas must not silently become identical to plain text.
+        return TAG.sub(lambda tag: "[" + tag[0][1:-1] + "]", match.group(0))
+
+
 def _abstract(work: dict) -> str | None:
     inverted = work.get("abstract_inverted_index") or {}
     if not inverted:
         return None
     words = sorted(((position, word) for word, positions in inverted.items() for position in positions))
-    return _clean_markup(" ".join(word for _, word in words))
+    text = PSEUDO_TAG.sub(r"<\1\2>", html.unescape(" ".join(word for _, word in words)))
+    text = ABSTRACT_MATH_BLOCK.sub(_semantic_math, text)
+    text = re.sub(
+        r"\s*<(sup|sub)\b[^>]*>", lambda tag: "^(" if tag[1].lower() == "sup" else "_(", text, flags=re.IGNORECASE
+    )
+    text = re.sub(r"</(?:sup|sub)\s*>", ")", text, flags=re.IGNORECASE)
+    text = ABSTRACT_BLOCK_TAG.sub(" ", ABSTRACT_INLINE_TAG.sub("", text))
+    return " ".join(text.split())
 
 
 def _fields(work: dict) -> list[str]:
@@ -152,12 +216,13 @@ def _funding(work: dict) -> list[Funding]:
 
 
 def _canonical_person_id(person: Person) -> str:
-    """A person's id is their bare OpenAlex author ID.
+    """Only affiliation-dependent legacy ids may be renamed.
 
-    Legacy prepared files used affiliation-dependent ids ("itmo_A5X" /
-    "external_A5X"), which split one author into two graph nodes.
+    Source-neutral PAUK ids stay opaque even when openalex_id is populated.
     """
-    return person.openalex_id or person.id.removeprefix("itmo_").removeprefix("external_")
+    if person.id.startswith(("itmo_", "external_")):
+        return person.openalex_id or person.id.removeprefix("itmo_").removeprefix("external_")
+    return person.id
 
 
 def _merge_person(base: Person, extra: Person) -> Person:
@@ -171,7 +236,7 @@ def _merge_person(base: Person, extra: Person) -> Person:
     extra = deepcopy(extra)
     for person in (base, extra):
         inventoried = {row.source_person_id for row in person.membership_owner_sources}
-        for owner in {person.id, *person.merged_ids} - inventoried:
+        for owner in membership_source_owners(person) - inventoried:
             person.membership_owner_sources.append(MembershipOwnerSources(source_person_id=owner))
     tracked = base.github_match is not None or extra.github_match is not None
     matches = []
@@ -181,6 +246,7 @@ def _merge_person(base: Person, extra: Person) -> Person:
             if match not in matches:
                 matches.append(match)
     base.is_itmo = base.is_itmo or extra.is_itmo
+    base.schema_version = max(base.schema_version, extra.schema_version)
     if base.id != extra.id:
         base.merged_ids = list(dict.fromkeys([*base.merged_ids, extra.id, *extra.merged_ids]))
     base.membership_owner_sources = merge_owner_sources(
@@ -189,8 +255,14 @@ def _merge_person(base: Person, extra: Person) -> Person:
     )
     for field in Person.model_fields:
         if field in {
-            "id", "openalex_id", "is_itmo", "processing", "github_match",
-            "membership_owner_sources", "membership_status", "membership_policy",
+            "id",
+            "openalex_id",
+            "is_itmo",
+            "processing",
+            "github_match",
+            "membership_owner_sources",
+            "membership_status",
+            "membership_policy",
         }:
             continue
         current, incoming = getattr(base, field), getattr(extra, field)
@@ -212,9 +284,7 @@ def _merge_person(base: Person, extra: Person) -> Person:
             base,
             matches,
             cleared_fields=extra.github_match.cleared_fields if extra.github_match else (),
-            cleared_contributions=(
-                extra.github_match.cleared_contributions if extra.github_match else ()
-            ),
+            cleared_contributions=(extra.github_match.cleared_contributions if extra.github_match else ()),
             withdrawn_logins=extra.github_match.withdrawn_logins if extra.github_match else (),
         )
     return base

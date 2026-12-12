@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,6 +19,27 @@ CROSSREF_RPS = 10
 CROSSREF_CONCURRENCY = 3
 CROSSREF_PUBLIC_RPS = 5
 CROSSREF_PUBLIC_CONCURRENCY = 1
+PDF_CONCURRENCY = 8
+PDF_HOST_CONCURRENCY = 2
+PDF_CONNECT_TIMEOUT = 5.0
+PDF_READ_TIMEOUT = 15.0
+PDF_DOWNLOAD_DEADLINE = 120.0
+PDF_RETRIES = 2
+PDF_MAX_RETRY_WAIT = 120.0
+PDF_HOST_RPS = {
+    "etl.fa.ru": 1.0,
+    "nanojournal.ifmo.ru": 1.0,
+    "newtechology.mkgtu.ru": 1.0,
+    "ntv.elpub.ru": 1.0,
+    "vestnik.dgtu.ru": 1.0,
+    "www.fsjour.com": 1.0,
+    "www.pharmjournal.ru": 1.0,
+    "www.vestnik-vsuet.ru": 1.0,
+}
+PERSONS_CONCURRENCY = 8
+LINK_RELEVANCE_CONCURRENCY = 8
+SEMANTIC_SCHOLAR_RPS = 1
+ARXIV_RPS = 1 / 15
 
 
 def _path_setting(name: str, default: Path) -> Path:
@@ -34,9 +56,14 @@ class Settings:
     openalex_api_key: str = os.getenv("OPENALEX_API_KEY", "")
     openalex_rps: float = float(os.getenv("PAUK_OPENALEX_RPS") or OPENALEX_RPS)
     orcid_rps: float = float(os.getenv("PAUK_ORCID_RPS") or ORCID_RPS)
+    orcid_client_id: str = os.getenv("ORCID_CLIENT_ID", "")
+    orcid_client_secret: str = field(default=os.getenv("ORCID_CLIENT_SECRET", ""), repr=False)
+    persons_concurrency: int = int(os.getenv("PAUK_PERSONS_CONCURRENCY") or PERSONS_CONCURRENCY)
     crossref_rps: float = float(os.getenv("PAUK_CROSSREF_RPS") or CROSSREF_RPS)
     crossref_concurrency: int = int(os.getenv("PAUK_CROSSREF_CONCURRENCY") or CROSSREF_CONCURRENCY)
     crossref_mailto: str = os.getenv("CROSSREF_MAILTO", "")
+    semantic_scholar_api_key: str = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
+    semantic_scholar_rps: float = float(os.getenv("PAUK_SEMANTIC_SCHOLAR_RPS") or SEMANTIC_SCHOLAR_RPS)
     github_token: str = os.getenv("GITHUB_TOKEN", "")
     openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
     llm_model: str = os.getenv("PAUK_LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
@@ -47,6 +74,7 @@ class Settings:
     claude_cli_model: str = os.getenv("PAUK_CLAUDE_CLI_MODEL") or "claude-haiku-5-5"
     codex_cli_model: str = os.getenv("PAUK_CODEX_CLI_MODEL", "")
     llm_provider: str = os.getenv("PAUK_LLM_PROVIDER", "openrouter")
+    link_relevance_concurrency: int = int(os.getenv("PAUK_LINK_RELEVANCE_CONCURRENCY") or LINK_RELEVANCE_CONCURRENCY)
     link_relevance_provider: str = os.getenv("PAUK_LINK_RELEVANCE_PROVIDER", "")
     author_names_provider: str = os.getenv("PAUK_AUTHOR_NAMES_PROVIDER", "")
     person_resolution_provider: str = os.getenv("PAUK_PERSON_RESOLUTION_PROVIDER", "")
@@ -80,9 +108,31 @@ class Settings:
     # over TLS, and the browser stops sending the cookie unencrypted.
     admin_secure_cookie: bool = os.getenv("PAUK_ADMIN_SECURE_COOKIE", "").lower() in ("1", "true", "yes")
     pdf_crawler_url: str = os.getenv("PAUK_PDF_CRAWLER_URL", "")
+    code_links_concurrency: int = int(os.getenv("PAUK_CODE_LINKS_CONCURRENCY") or PDF_CONCURRENCY)
+    pdf_host_concurrency: int = int(os.getenv("PAUK_PDF_HOST_CONCURRENCY") or PDF_HOST_CONCURRENCY)
+    pdf_connect_timeout: float = float(os.getenv("PAUK_PDF_CONNECT_TIMEOUT") or PDF_CONNECT_TIMEOUT)
+    pdf_read_timeout: float = float(os.getenv("PAUK_PDF_READ_TIMEOUT") or PDF_READ_TIMEOUT)
+    pdf_download_deadline: float = float(os.getenv("PAUK_PDF_DOWNLOAD_DEADLINE") or PDF_DOWNLOAD_DEADLINE)
+    pdf_retries: int = int(os.getenv("PAUK_PDF_RETRIES") or PDF_RETRIES)
+    pdf_max_retry_wait: float = float(os.getenv("PAUK_PDF_MAX_RETRY_WAIT") or PDF_MAX_RETRY_WAIT)
     # Official ITMO staff records (personal data, never committed).
     # None means <static_dir>/russian_names.csv.
     russian_names_file: str | None = os.getenv("PAUK_RUSSIAN_NAMES_FILE") or None
+
+    def __post_init__(self) -> None:
+        for name in ("code_links_concurrency", "pdf_host_concurrency", "pdf_retries"):
+            value = getattr(self, name)
+            minimum = 0 if name == "pdf_retries" else 1
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        for name in ("pdf_connect_timeout", "pdf_read_timeout", "pdf_download_deadline", "pdf_max_retry_wait"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0 or (name != "pdf_max_retry_wait" and value == 0):
+                raise ValueError(f"invalid {name}")
+        for name in ("persons_concurrency", "link_relevance_concurrency"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
 
     def provider_for(self, stage: str) -> str:
         """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER; dedup only by its own.

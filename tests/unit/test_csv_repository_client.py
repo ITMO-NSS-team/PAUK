@@ -13,7 +13,8 @@ class CsvRepositoryClientTest(unittest.TestCase):
         self.session = self.client.driver.session.return_value.__enter__.return_value
         self.tx = Mock()
         self.session.execute_write.side_effect = lambda operation: operation(self.tx)
-        self.tx.run.return_value.fetch.return_value = [{"name": "Existing", "element_id": "element-1"}]
+        self.tx.run.return_value.fetch.return_value = [{"name": "Existing", "url": "https://example.org/repo",
+                                                       "element_id": "element-1"}]
 
     def test_explicit_invalid_names_are_rejected_before_opening_a_session(self):
         for name in (None, "", " \t\n", 0, False, [], {}):
@@ -149,7 +150,8 @@ class CsvRepositoryClientTest(unittest.TestCase):
         self.assertIn("labels(n)", self.tx.run.call_args.args[0])
 
     def test_secondary_label_repair_is_checked_under_the_same_transaction(self):
-        self.tx.run.return_value.fetch.return_value = [{"name": None, "element_id": "element-1", "labels": ["Reviewed", "Repository"]}]
+        self.tx.run.return_value.fetch.return_value = [{"name": None, "url": "https://example.org/repo",
+                                                       "element_id": "element-1", "labels": ["Reviewed", "Repository"]}]
         self.client.upsert_csv_node("Reviewed", "R1", {"name": "Repaired"})
         self.session.execute_write.assert_called_once()
         self.assertEqual(self.tx.run.call_count, 2)

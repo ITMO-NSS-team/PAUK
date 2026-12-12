@@ -11,7 +11,7 @@ from pathlib import Path
 from neo4j.exceptions import ConstraintError
 
 from .client import CHUNK_SIZE, Neo4jClient
-from .validation import CsvNodeError
+from .validation import CsvNodeError, validate_authorship_properties
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
                         report: CsvImportReport | None = None) -> CsvImportReport:
     """Skip malformed rows; preserve omitted properties on valid partial updates.
 
-    Ordered batches check the resulting name of each actual repository.
+    Ordered batches check the resulting name and URL of each actual repository.
     Database failures propagate: an unavailable graph is not a malformed row.
     """
     if batch_size < 1:
@@ -179,6 +179,8 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
                 if not rel_type.isidentifier():
                     raise ValueError("type must be an identifier")
                 properties = _properties(row)
+                if rel_type == "AUTHORED":
+                    validate_authorship_properties(properties)
             except ValueError as exc:
                 row_id = f"{row.get('start_id') or ''}->{row.get('end_id') or ''}"
                 report.reject("relationship", csv_path, line, row_id, str(exc))
