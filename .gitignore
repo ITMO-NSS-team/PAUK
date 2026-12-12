@@ -11,14 +11,17 @@ __pycache__/
 !data/static/
 !data/static/**
 data/static/*.draft.json
-
+# Official staff records — personal data, never committed.
 data/static/russian_names.csv
-
 data/cache/*
 data/pdf/*
 data/audit/*
 data/reports/*
 data/backups/*
+# Search index: vectors, texts, READMEs and a name index of people.
+data/search/*
+# RAG: cached READMEs, index manifests and validation runs (pool, judgments).
+data/rag/*
 data/osa/
 
 !data/cache/.gitkeep
@@ -56,3 +59,4 @@ graphify-out/
 data/backups/
 
 *.log
+
