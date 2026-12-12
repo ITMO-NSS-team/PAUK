@@ -55,10 +55,20 @@ aliases with the contract, including queries returning no rows.
 entity and relationship tables feed `pauk/gui/graph_builder/builder.py::GraphDataBuilder`.
 `pub_versions` contains IS_VERSION: `version_pid` is a version of `pid`, with
 its `bucket`, `mergeable` and review `status`. The snapshot keeps all statuses;
-the GUI builder publishes only confirmed (`status == "same"`) version edges.
-`organizations`, `mentions_repos` and `mentions_candidates` have no consumer yet. Author departments and repository owners are relationships
-(`BELONGS_TO`, `OWNED_BY`) in the graph model, not columns, so each gets its
-own query with `OPTIONAL MATCH`.
+both the GUI builder and the offline project overview use only confirmed
+(`status == "same"`) version edges.
+`organizations`, `mentions_repos` and `mentions_candidates` have no consumer yet.
+`authorship.institution_rors` preserves the work-specific institution list:
+`null` means unknown and `[]` means explicitly empty. The overview prefers it
+over a person's historical `is_itmo` flag; older snapshots without the field
+fall back to that flag. Refresh `persons` or `publications` (both include
+`authorship`), or export a full snapshot, to add the field to existing data.
+Author departments and repository owners are relationships (`BELONGS_TO`,
+`OWNED_BY`) in the graph model, not columns, so each gets its own query with
+`OPTIONAL MATCH`. `repositories` exports the owner's public profile identity
+fields (`owner`, `owner_type`, `owner_name`, `owner_description`,
+`owner_company`) so offline consumers can apply the same ITMO organization
+recognition rules as the pipeline (`itmo_organization_status`).
 
 ## `graph_snapshot.py`
 
