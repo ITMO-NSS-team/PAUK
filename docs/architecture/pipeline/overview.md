@@ -98,23 +98,29 @@ Beyond the plain mapping it does the following:
 - **External author cap** (`EXTERNAL_AUTHORS_LIMIT = 500`): consortium papers
   carry hundreds of authors. All ITMO authors are always kept; external ones
   are capped so one large consortium does not flood the graph.
-- **Re-normalization keeps enrichment.** Existing enrichment data,
-  `_processing` and ids folded by dedup (`merged_ids`) survive a repeat run:
-  new raw data only adds to a row. This works across groups, because entities
-  in MongoDB are global: the same work id seen from another, overlapping group
-  finds the same state (`OpenAlexNormalizer._seed`, see
-  [../storage.md](../storage.md)).
+- **Re-normalization keeps identity and enrichment.** Global seeding includes
+  merged-ID owners, not just live requested IDs. Existing `pub_…`/`per_…`
+  records from the source-neutral schema retain their canonical IDs and their
+  identifier/source metadata; `identity_keys`, source keys, DOI and ORCID
+  resolve incoming OpenAlex records before new rows are created. Observation
+  timestamps prevent an older group's payload from replacing newer global
+  bibliographic fields. A complete newer authorship snapshot removes obsolete
+  active authorship for that source, retaining historical membership evidence
+  and authorship supported by another retained source. `_processing` and
+  enrichment survive replay. See [../storage.md](../storage.md).
 
 ## `enrich.py::Enricher` and `pipeline/stages/base.py`
 
 `Enricher.run(stage_name, selection, force)` runs one stage or all of them
 (`ALL_STAGES`, in the order fixed in `pipeline/stages/__init__.py`: `persons`,
-`departments`, `code_links`, `link_relevance`, `emails`, `repositories`,
-`repo_people`, `dedup`, `github_match`, `author_names`). Atomicity is
-per-document in MongoDB (see [../storage.md](../storage.md)).
+`departments`, `arxiv_versions`, `code_links`, `link_relevance`, `emails`,
+`repositories`, `repo_people`, `dedup`, `github_match`, `author_names`).
+Atomicity is per-document in MongoDB (see [../storage.md](../storage.md)).
 
-The order is not arbitrary. `emails` reads the full text downloaded by
-`code_links` and runs before `github_match`, so that a found address can
+The order is not arbitrary. `arxiv_versions` runs before `code_links`
+because it adds the arXiv PDF link that `code_links` then downloads. `emails`
+reads the full text downloaded by `code_links` and runs before
+`github_match`, so that a found address can
 identify an account. `github_match` needs both the accounts collected by
 `repo_people` and the authorships already folded by `dedup`.
 
@@ -141,7 +147,8 @@ it costs hundreds of API requests per run.
 
 Each stage has its own note:
 [persons.md](persons.md), [departments.md](departments.md),
-[code-links.md](code-links.md), [emails.md](emails.md),
+[arxiv-versions.md](arxiv-versions.md), [code-links.md](code-links.md),
+[emails.md](emails.md),
 [repositories.md](repositories.md), [repo-people.md](repo-people.md),
 [dedup.md](dedup.md), [github-match.md](github-match.md),
 [author-names.md](author-names.md), [social-graph.md](social-graph.md). The

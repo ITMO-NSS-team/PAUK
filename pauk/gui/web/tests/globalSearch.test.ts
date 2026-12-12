@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PubDetail, RepoDetail } from "../src/contracts/graph";
 import { mountGlobalSearch } from "../src/features/globalSearch";
 import { Store, type AppState } from "../src/core/state";
-import { loadSampleGraphData } from "./fixtures";
+import { loadSampleGraphData, loadSamplePubDetails } from "./fixtures";
 
 const NO_PUB_DETAILS = new Map<string, PubDetail>();
 const NO_REPO_DETAILS = new Map<string, RepoDetail>();
@@ -44,6 +44,30 @@ function mountMarkup(): void {
 describe("mountGlobalSearch", () => {
   beforeEach(() => {
     mountMarkup();
+  });
+
+  it("updates an open search after details arrive and preserves query and focus", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState());
+    const details = new Map<string, PubDetail>();
+    const unmount = mountGlobalSearch(store, data, details, NO_REPO_DETAILS);
+    document.getElementById("global-search-trigger")?.click();
+    const input = document.getElementById("global-search-input") as HTMLInputElement;
+    input.value = "unique delayed title";
+    input.dispatchEvent(new Event("input"));
+    expect(document.getElementById("global-search-results")?.textContent).toContain(
+      "Ничего не найдено",
+    );
+    const detail = (await loadSamplePubDetails())[0];
+    if (!detail) throw new Error("missing publication fixture");
+    details.set(detail.key, { ...detail, label: "unique delayed title" });
+    store.notify();
+    expect(document.getElementById("global-search-results")?.textContent).toContain(
+      "unique delayed title",
+    );
+    expect(input.value).toBe("unique delayed title");
+    expect(document.activeElement).toBe(input);
+    unmount();
   });
 
   it("clicking the trigger button opens the dialog and moves focus to the input", async () => {
@@ -89,7 +113,7 @@ describe("mountGlobalSearch", () => {
 
   it("Enter in the input selects the first result", async () => {
     const data = await loadSampleGraphData();
-    const store = new Store<AppState>(initialState({ tab: 2 })); // deliberately not the authors tab
+    const store = new Store<AppState>(initialState({ tab: 2 }));
     mountGlobalSearch(store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     document
@@ -106,7 +130,7 @@ describe("mountGlobalSearch", () => {
     expect((document.getElementById("global-search") as HTMLElement).hidden).toBe(true);
   });
 
-  it("an external author is searchable only when the external authors filter is on", async () => {
+  it("an external author remains searchable when the map hides external authors", async () => {
     const sample = await loadSampleGraphData();
     const data = {
       ...sample,
@@ -125,7 +149,7 @@ describe("mountGlobalSearch", () => {
       );
     };
 
-    expect(search("Иванов").some((text) => text.includes("Иванов"))).toBe(false);
+    expect(search("Иванов").some((text) => text.includes("Иванов"))).toBe(true);
 
     store.set({ filters: { ...store.get().filters, showExternalAuthors: true } });
     expect(search("Иванов").some((text) => text.includes("Иванов"))).toBe(true);
@@ -140,7 +164,7 @@ describe("mountGlobalSearch", () => {
       .getElementById("global-search-trigger")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     const input = document.getElementById("global-search-input") as HTMLInputElement;
-    input.value = "П"; // matches more than one author
+    input.value = "П";
     input.dispatchEvent(new Event("input"));
 
     const items = [
@@ -168,6 +192,7 @@ describe("mountGlobalSearch", () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 
     expect((document.getElementById("global-search") as HTMLElement).hidden).toBe(true);
+    expect(document.activeElement?.id).toBe("global-search-trigger");
   });
 
   it("clicking the dimmed backdrop (not the dialog itself) closes the search", async () => {
@@ -179,14 +204,14 @@ describe("mountGlobalSearch", () => {
     document
       .getElementById("global-search-trigger")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true })); // target is the overlay itself
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 
     expect(overlay.hidden).toBe(true);
   });
 
   it("selecting an author from the results switches to tab 1 and writes selection", async () => {
     const data = await loadSampleGraphData();
-    const store = new Store<AppState>(initialState({ tab: 2 })); // deliberately not the authors tab
+    const store = new Store<AppState>(initialState({ tab: 2 }));
     mountGlobalSearch(store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 
     document
@@ -203,7 +228,7 @@ describe("mountGlobalSearch", () => {
     expect(store.get().screen).toBe("app");
     expect(store.get().tab).toBe(1);
     expect(store.get().selection).toEqual({ kind: "node", key: "A1" });
-    expect((document.getElementById("global-search") as HTMLElement).hidden).toBe(true); // closed after the pick
+    expect((document.getElementById("global-search") as HTMLElement).hidden).toBe(true);
   });
 
   it("the search dialog closes after selection, even if another Store subscriber failed on the new selection", async () => {
@@ -251,7 +276,7 @@ describe("mountGlobalSearch", () => {
     if (!hit) throw new Error(`department "${dept.name}" must be among the results`);
     hit.click();
 
-    expect(store.get().tab).toBe(3); // unchanged
+    expect(store.get().tab).toBe(3);
     expect(store.get().selection).toEqual({ kind: "dept", id: dept.id });
   });
 
@@ -264,7 +289,7 @@ describe("mountGlobalSearch", () => {
       .getElementById("global-search-trigger")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     const input = document.getElementById("global-search-input") as HTMLInputElement;
-    input.value = "лщывалщыв"; // matches no fixture label
+    input.value = "лщывалщыв";
     input.dispatchEvent(new Event("input"));
 
     expect(document.querySelectorAll("#global-search-results .tab-list-item")).toHaveLength(0);
@@ -275,14 +300,11 @@ describe("mountGlobalSearch", () => {
 
   it("an empty query (right after opening) shows departments to browse, largest first, not 'Ничего не найдено' and not an empty list", async () => {
     const data = await loadSampleGraphData();
-    // Department 0 (n=7) is larger than department 2 (n=5), so it comes first.
     const dept0 = data.departments.find((d) => d.id === 0);
     const dept1 = data.departments.find((d) => d.id === 2);
     if (!dept0 || !dept1) throw new Error("the fixture must contain departments 0 and 2");
     if (dept0.n <= dept1.n)
-      throw new Error(
-        "the fixture must give a spread of department sizes to check the sorting",
-      );
+      throw new Error("the fixture must give a spread of department sizes to check the sorting");
     const store = new Store<AppState>(initialState());
     mountGlobalSearch(store, data, NO_PUB_DETAILS, NO_REPO_DETAILS);
 

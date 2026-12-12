@@ -48,7 +48,35 @@ describe("mountPanel", () => {
     return () => panel.remove();
   });
 
-  it("the \"Обзор\" of the authors tab shows author/department counts, average publications, field completeness, and LOADING while detail is empty", async () => {
+  it("stops showing progress when the loaded file lacks the selected author", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState({ selection: { kind: "node", key: "A1" } }));
+    const unmount = mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS, {
+      author: { status: "loaded", load: vi.fn() },
+    });
+    expect(panel.querySelector(".loading-indicator")).toBeNull();
+    expect(panel.textContent).toContain("Подробности недоступны.");
+    unmount();
+  });
+
+  it("replaces the loading spinner with an error and retry for failed author details", async () => {
+    const data = await loadSampleGraphData();
+    const store = new Store<AppState>(initialState({ selection: { kind: "node", key: "A1" } }));
+    const load = vi.fn().mockResolvedValue(undefined);
+    const unmount = mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS, {
+      author: { status: "failed", load },
+    });
+    expect(panel.querySelector(".loading-indicator")).toBeNull();
+    expect(panel.textContent).toContain("Не удалось загрузить подробности.");
+    const retry = [...panel.querySelectorAll("button")].find(
+      (button) => button.textContent === "Повторить",
+    );
+    retry?.click();
+    expect(load).toHaveBeenCalledOnce();
+    unmount();
+  });
+
+  it('the "Обзор" of the authors tab shows author/department counts, average publications, field completeness, and LOADING while detail is empty', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 1 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
@@ -59,17 +87,16 @@ describe("mountPanel", () => {
     expect(panel.textContent).toContain(String(data.departments.length));
     const avgPubs = data.authors.reduce((sum, a) => sum + a.pubs_count, 0) / data.authors.length;
     expect(panel.textContent).toContain(avgPubs.toFixed(1));
-    // authorDetails is empty: ORCID/GitHub/email shares show a loading indicator, not 0/0.
     expect(panel.querySelectorAll(".loading-indicator").length).toBeGreaterThan(0);
   });
 
-  it("the \"Обзор\" of the authors tab counts all authors, split into ITMO/external, even when externals are hidden by the filter", async () => {
+  it('the "Обзор" of the authors tab counts all authors, split into ITMO/external, even when externals are hidden by the filter', async () => {
     const sample = await loadSampleGraphData();
     const data = {
       ...sample,
       authors: sample.authors.map((a, i) => (i === 0 ? { ...a, is_itmo: false } : a)),
     };
-    const store = new Store<AppState>(initialState({ tab: 1 })); // showExternalAuthors: false
+    const store = new Store<AppState>(initialState({ tab: 1 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const rows = [...panel.querySelectorAll("dt")].map((dt) => [
@@ -81,7 +108,7 @@ describe("mountPanel", () => {
     expect(rows).toContainEqual(["Внешних", "1"]);
   });
 
-  it("the \"Обзор\" of the repositories tab shows the repository count and the share with README/license", async () => {
+  it('the "Обзор" of the repositories tab shows the repository count and the share with README/license', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 2 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
@@ -90,7 +117,7 @@ describe("mountPanel", () => {
     expect(panel.querySelectorAll(".loading-indicator").length).toBeGreaterThan(0);
   });
 
-  it("the \"Обзор\" of the publications tab shows the publication count and the share with a known year/DOI/abstract", async () => {
+  it('the "Обзор" of the publications tab shows the publication count and the share with a known year/DOI/abstract', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 3 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
@@ -102,13 +129,13 @@ describe("mountPanel", () => {
     expect(panel.querySelectorAll(".loading-indicator").length).toBeGreaterThan(0); // DOI/abstract wait for pubDetails
   });
 
-  it("the \"Обзор\" of the authors tab has an \"Авторы по департаментам\" chart, not a top of individual authors", async () => {
+  it('the "Обзор" of the authors tab has an "Авторы по департаментам" chart, not a top of individual authors', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 1 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const chart = panel.querySelector(".panel-chart");
-    if (!chart) throw new Error("the \"Обзор\" card must contain a chart");
+    if (!chart) throw new Error('the "Обзор" card must contain a chart');
     expect(chart.querySelector("h4")?.textContent).toBe("Авторы по департаментам");
     // Fixture: A1/A2/A6 dept 0, A3/A4/A8 dept 1, A5/A7 dept 2.
     const rows = [...chart.querySelectorAll(".chart-bar-row")];
@@ -124,28 +151,28 @@ describe("mountPanel", () => {
     expect(byLabel.get("Центр робототехники")).toBe("2");
   });
 
-  it("the \"Обзор\" of the publications tab has a \"Публикации по годам\" chart in chronological order, without publications of unknown year", async () => {
+  it('the "Обзор" of the publications tab has a "Публикации по годам" chart in chronological order, without publications of unknown year', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 3 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const chart = panel.querySelector(".panel-chart");
-    if (!chart) throw new Error("the \"Обзор\" card must contain a chart");
+    if (!chart) throw new Error('the "Обзор" card must contain a chart');
     expect(chart.querySelector("h4")?.textContent).toBe("Публикации по годам");
     // Fixture: 2021x1, 2022x1, 2023x1, 2024x2 (P1, P6); P2 has no year and is left out.
     const labels = [...chart.querySelectorAll(".chart-bar-row__label")].map((el) => el.textContent);
-    expect(labels).toEqual(["2021", "2022", "2023", "2024"]); // chronological, not by size
+    expect(labels).toEqual(["2021", "2022", "2023", "2024"]);
     const values = [...chart.querySelectorAll(".chart-bar-row__value")].map((el) => el.textContent);
     expect(values).toEqual(["1", "1", "1", "2"]);
   });
 
-  it("the \"Обзор\" of the repositories tab has a \"Репозитории по звёздам\" chart in buckets, not a top of individual repositories", async () => {
+  it('the "Обзор" of the repositories tab has a "Репозитории по звёздам" chart in buckets, not a top of individual repositories', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState({ tab: 2 }));
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const chart = panel.querySelector(".panel-chart");
-    if (!chart) throw new Error("the \"Обзор\" card must contain a chart");
+    if (!chart) throw new Error('the "Обзор" card must contain a chart');
     expect(chart.querySelector("h4")?.textContent).toBe("Репозитории по звёздам");
     // Fixture: R4=3, R2=7 -> "1–9" (2); R3=15, R5=21, R1=42 -> "10–99" (3); other buckets empty.
     const byLabel = new Map(
@@ -159,7 +186,6 @@ describe("mountPanel", () => {
     expect(byLabel.get("10–99")).toBe("3");
     expect(byLabel.get("100–999")).toBe("0");
     expect(byLabel.get("1000+")).toBe("0");
-    // Buckets only, no links to individual repos.
     expect(chart.querySelector("button.panel-entity-ref")).toBeNull();
   });
 
@@ -179,7 +205,7 @@ describe("mountPanel", () => {
     expect(panel.textContent).toContain(String(author.pubs_count));
   });
 
-  it("the author card shows the \"Автор\" badge and the \"← Обзор\" button", async () => {
+  it('the author card shows the "Автор" badge and the "← Обзор" button', async () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
     if (!author) throw new Error("the fixture must contain at least one author");
@@ -197,7 +223,6 @@ describe("mountPanel", () => {
   it("after the detail merge the author card shows the name in the SECOND language under the title (smaller, grey)", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: name_ru "Иванов Иван Иванович", name_en "Ivan Ivanov".
     const store = new Store<AppState>({
       ...initialState({ lang: "ru" }),
       selection: { kind: "node", key: "A1" },
@@ -205,11 +230,11 @@ describe("mountPanel", () => {
 
     mountPanel(store, data, NO_PUB_DETAILS, authorDetails, NO_REPO_DETAILS);
 
-    expect(panel.querySelector("h3")?.textContent).toBe("Иванов Иван Иванович"); // primary language (ru) is the title
-    expect(panel.querySelector(".panel-card__subtitle")?.textContent).toBe("Ivan Ivanov"); // other language under the title
+    expect(panel.querySelector("h3")?.textContent).toBe("Иванов Иван Иванович");
+    expect(panel.querySelector(".panel-card__subtitle")?.textContent).toBe("Ivan Ivanov");
 
     store.set({ lang: "en" });
-    expect(panel.querySelector("h3")?.textContent).toBe("Ivan Ivanov"); // language switched: title and subtitle swap
+    expect(panel.querySelector("h3")?.textContent).toBe("Ivan Ivanov");
     expect(panel.querySelector(".panel-card__subtitle")?.textContent).toBe("Иванов Иван Иванович");
   });
 
@@ -228,7 +253,7 @@ describe("mountPanel", () => {
     expect(titles?.children[1]?.className).toBe("panel-card__subtitle");
   });
 
-  it("the author card is split into \"Общее\", \"Приватное\" and \"Служебное\"", async () => {
+  it('the author card is split into "Общее", "Приватное" and "Служебное"', async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
     const store = new Store<AppState>({
@@ -244,12 +269,12 @@ describe("mountPanel", () => {
         section,
       ]),
     );
-    expect([...sections.keys()]).toEqual(["Общее", "Приватное", "Служебное"]);
+    expect([...sections.keys()]).toEqual(["Связи автора", "Общее", "Приватное", "Служебное"]);
 
     const general = sections.get("Общее");
     expect(general?.textContent).toContain("Департамент");
     expect(general?.querySelector("a[href='https://openalex.org/A5000000001']")).not.toBeNull();
-    expect(general?.textContent).toContain("Топ соавторов");
+    expect(sections.get("Связи автора")?.querySelectorAll("[data-node-kind]")).toHaveLength(3);
 
     const privateSection = sections.get("Приватное");
     expect(privateSection?.querySelector("a[href='mailto:ivanov@example.edu']")).not.toBeNull();
@@ -266,7 +291,7 @@ describe("mountPanel", () => {
     expect(service?.textContent).not.toContain("T10:23");
   });
 
-  it("until authors-detail arrives, the loading indicator sits in \"Приватное\", while the service key/type are visible at once", async () => {
+  it('until authors-detail arrives, the loading indicator sits in "Приватное", while the service key/type are visible at once', async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>({
       ...initialState(),
@@ -276,16 +301,15 @@ describe("mountPanel", () => {
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const titles = [...panel.querySelectorAll(".panel-section__title")].map((el) => el.textContent);
-    expect(titles).toEqual(["Общее", "Приватное", "Служебное"]);
-    const privateSection = panel.querySelectorAll(".panel-section")[1];
+    expect(titles).toEqual(["Связи автора", "Общее", "Приватное", "Служебное"]);
+    const privateSection = panel.querySelectorAll(".panel-section")[2];
     expect(privateSection?.querySelector(".loading-indicator")).not.toBeNull();
-    expect(panel.querySelectorAll(".panel-section")[2]?.textContent).toContain("A1");
+    expect(panel.querySelectorAll(".panel-section")[3]?.textContent).toContain("A1");
   });
 
   it("affiliations with the same name are merged into one item: ROR link, year range and sources", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: "Sample University" from OpenAlex (2023, 2024) and ORCID (2021); "Other Institute" has no ROR or years.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -300,15 +324,13 @@ describe("mountPanel", () => {
       "Other Institute OpenAlex",
     ]);
     expect(items[0]?.querySelector("a")?.getAttribute("href")).toBe("https://ror.org/0sample01");
-    // No ROR: not a link, the source is still a grey suffix.
     expect(items[1]?.querySelector("a")).toBeNull();
     expect(items[1]?.querySelector(".panel-list__meta")?.textContent).toBe("OpenAlex");
   });
 
-  it("an author's publications go one per line, with the author position and an \"автор для переписки\" mark", async () => {
+  it('an author\'s publications go one per line, with the author position and an "автор для переписки" mark', async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: P1 position 1, corresponding; P2 position 3; P5 has no role.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -356,7 +378,10 @@ describe("mountPanel", () => {
     const data = await loadSampleGraphData();
     const a1 = data.authors.find((author) => author.key === "A1");
     if (!a1) throw new Error("the fixture must contain author A1");
-    const publicA1: AuthorDetail = { key: "A1", pub_roles: { P1: { position: 1, corresponding: true } } };
+    const publicA1: AuthorDetail = {
+      key: "A1",
+      pub_roles: { P1: { position: 1, corresponding: true } },
+    };
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -373,7 +398,10 @@ describe("mountPanel", () => {
 
   it("the authors overview drops the ORCID/GitHub/email shares when detail has no such fields (public build)", async () => {
     const data = await loadSampleGraphData();
-    const publicDetails = data.authors.map((author): AuthorDetail => ({ key: author.key, pub_roles: {} }));
+    const publicDetails = data.authors.map((author): AuthorDetail => ({
+      key: author.key,
+      pub_roles: {},
+    }));
     const store = new Store<AppState>(initialState({ tab: 1 }));
 
     mountPanel(store, data, NO_PUB_DETAILS, indexDetailsByKey(publicDetails), NO_REPO_DETAILS);
@@ -383,7 +411,7 @@ describe("mountPanel", () => {
     expect(labels).not.toContain("Email");
   });
 
-  it("long list: first 3, \"+ ещё\" adds 20 at a time, \"свернуть\" at any step returns to 3", async () => {
+  it("long list: shows three items, expands above the toggle and collapses back", async () => {
     const data = await loadSampleGraphData();
     const [a1] = await loadSampleAuthorDetails();
     if (!a1) throw new Error("the fixture must contain author A1");
@@ -402,32 +430,23 @@ describe("mountPanel", () => {
       (el) => el.textContent === "Варианты написания (OpenAlex)",
     );
     const list = dt?.nextElementSibling?.querySelector(".panel-list");
-    const buttons = () => [...(list?.querySelectorAll<HTMLButtonElement>(".panel-list__more") ?? [])];
+    const buttons = () => [
+      ...(list?.querySelectorAll<HTMLButtonElement>(".panel-list__more") ?? []),
+    ];
     const labels = () => buttons().map((b) => b.textContent);
     const count = () => list?.querySelectorAll("li:not(.panel-list__toggle)").length;
 
     expect(count()).toBe(3);
-    expect(labels()).toEqual(["+ ещё 20"]);
+    expect(labels()).toEqual(["Показать еще"]);
 
     buttons()[0]?.click();
-    expect(count()).toBe(23);
-    expect(labels()).toEqual(["+ ещё 20", "− свернуть"]);
-
-    buttons()[0]?.click();
-    expect(count()).toBe(43);
-    expect(labels()).toEqual(["+ ещё 7", "− свернуть"]);
-
-    buttons()[0]?.click();
+    expect(list?.lastElementChild?.contains(buttons()[0] ?? null)).toBe(true);
     expect(count()).toBe(50);
-    expect(labels()).toEqual(["− свернуть"]);
+    expect(labels()).toEqual(["Свернуть"]);
 
     buttons()[0]?.click();
     expect(count()).toBe(3);
-    expect(labels()).toEqual(["+ ещё 20"]);
-
-    buttons()[0]?.click();
-    buttons()[1]?.click(); // collapse from a middle step
-    expect(count()).toBe(3);
+    expect(labels()).toEqual(["Показать еще"]);
   });
 
   it("an author card WITHOUT merged detail (only the short node label) shows no subtitle", async () => {
@@ -444,7 +463,7 @@ describe("mountPanel", () => {
     expect(panel.querySelector(".panel-card__subtitle")).toBeNull();
   });
 
-  it("clicking \"← Обзор\" clears selection and returns the \"Обзор\" card", async () => {
+  it('clicking "← Обзор" clears selection and returns the "Обзор" card', async () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
     if (!author) throw new Error("the fixture must contain at least one author");
@@ -455,7 +474,7 @@ describe("mountPanel", () => {
 
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
     const back = panel.querySelector<HTMLButtonElement>(".panel-back");
-    if (!back) throw new Error("the author card must have a \"← Обзор\" button");
+    if (!back) throw new Error('the author card must have a "← Обзор" button');
 
     back.click();
 
@@ -463,9 +482,9 @@ describe("mountPanel", () => {
     expect(panel.querySelector("h3")?.textContent).toBe("Обзор");
   });
 
-  it("the \"Обзор\" shows the current tab badge but NOT the \"← Обзор\" button, there is nowhere to go back to", async () => {
+  it('the "Обзор" shows the current tab badge but NOT the "← Обзор" button, there is nowhere to go back to', async () => {
     const data = await loadSampleGraphData();
-    const store = new Store<AppState>(initialState()); // selection: null, tab: 1
+    const store = new Store<AppState>(initialState());
 
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
@@ -475,7 +494,6 @@ describe("mountPanel", () => {
 
   it("the author card shows their publications and top coauthors by descending weight", async () => {
     const data = await loadSampleGraphData();
-    // A1: pubs P1, P2, P5; co-authors A2 (w=2) and A3 (w=1).
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -490,7 +508,6 @@ describe("mountPanel", () => {
     const text = panel.textContent ?? "";
     const coauthorsRow = text.indexOf("Топ соавторов");
     expect(coauthorsRow).toBeGreaterThan(-1);
-    // Sorted by weight, descending.
     expect(text.indexOf("Петрова А.С.")).toBeGreaterThan(coauthorsRow);
     expect(text.indexOf("Петрова А.С.")).toBeLessThan(text.indexOf("Сидоров П."));
   });
@@ -513,7 +530,7 @@ describe("mountPanel", () => {
     coauthorButton.click();
 
     expect(store.get().selection).toEqual({ kind: "node", key: "A2" });
-    expect(store.get().tab).toBe(1); // same kind: the tab stays
+    expect(store.get().tab).toBe(1);
   });
 
   it("clicking a publication in the author card makes it the new selection AND switches the tab to 'Публикации'", async () => {
@@ -556,7 +573,6 @@ describe("mountPanel", () => {
   it("the author card shows GitHub, ORCID and academic degree when they are filled in", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: degree, github and orcid are filled.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -580,7 +596,6 @@ describe("mountPanel", () => {
   it("the author card shows OpenAlex/Google Scholar/email/affiliations when they are filled in", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: all these fields are filled.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -606,8 +621,6 @@ describe("mountPanel", () => {
 
   it("does not show GitHub/ORCID/degree rows for an author without those fields", async () => {
     const data = await loadSampleGraphData();
-    // A2 has a record with empty degree/github/orcid: "fields are empty", not
-    // "detail has not arrived".
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
     const store = new Store<AppState>({
       ...initialState(),
@@ -623,7 +636,6 @@ describe("mountPanel", () => {
 
   it("the author card shows their repositories (repo_author_edges)", async () => {
     const data = await loadSampleGraphData();
-    // A1 maintains R1 (repo_author_edges).
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -638,7 +650,6 @@ describe("mountPanel", () => {
 
   it("does not show the repositories row for an author with no repo_author_edges", async () => {
     const data = await loadSampleGraphData();
-    // A2 is in no repo_author_edges.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A2" },
@@ -652,7 +663,6 @@ describe("mountPanel", () => {
   it("the author card shows name variants separately per source (OpenAlex/ORCID) when present", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: openalex ["Ivanov Ivan"], orcid ["I. Ivanov"].
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -668,7 +678,6 @@ describe("mountPanel", () => {
 
   it("does not show name variant rows for an author with no name_variants from any source", async () => {
     const data = await loadSampleGraphData();
-    // A2: detail arrived, openalex/orcid are empty.
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
     const store = new Store<AppState>({
       ...initialState(),
@@ -683,7 +692,6 @@ describe("mountPanel", () => {
   it("the author card title is the full name (name_ru/name_en) in the current language as soon as detail arrives", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A1: name_ru "Иванов Иван Иванович", name_en "Ivan Ivanov".
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "A1" },
@@ -713,7 +721,6 @@ describe("mountPanel", () => {
   it("the author card title stays the short label if the full name is empty, even when detail has already arrived", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
-    // A2: detail arrived, name_ru/name_en are empty.
     const author2 = data.authors.find((a) => a.key === "A2");
     if (!author2) throw new Error("the fixture must contain author A2");
     const store = new Store<AppState>({
@@ -728,7 +735,6 @@ describe("mountPanel", () => {
 
   it("the repository card shows contributors with their role and the repository's publications", async () => {
     const data = await loadSampleGraphData();
-    // R1: A1 is maintainer (repo_author_edges), P1 is its pub (repo_pub_edges).
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "R1" },
@@ -739,7 +745,6 @@ describe("mountPanel", () => {
     expect(panel.textContent).toContain("Участники");
     expect(panel.textContent).toContain("Иванов И.И. (maintainer)");
     expect(panel.textContent).toContain("P1");
-    // Contributors and pubs as lists, one item per line.
     for (const label of ["Участники", "Публикации"]) {
       const dt = [...panel.querySelectorAll("dt")].find((el) => el.textContent === label);
       expect(dt?.nextElementSibling?.querySelector(".panel-list")).not.toBeNull();
@@ -753,7 +758,6 @@ describe("mountPanel", () => {
 
     it("first what it is built from, then the percentage, in the repository and publication cards", async () => {
       const data = await loadSampleGraphData();
-      // R1 implements P1 (repo_pub_edges).
       const rates = [{ pub: "P1", repo: "R1", implemented: 32, total: 57, pct: 56 }];
       vi.stubGlobal(
         "fetch",
@@ -808,23 +812,134 @@ describe("mountPanel", () => {
     });
   });
 
-  it("a long abstract shows the first N words and \"читать полностью\"; a click expands it fully, another click collapses it again", async () => {
+  it("shows directed versions and readable buckets on both publication cards", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      version_edges: [{ s: "P2", t: "P1", bucket: "PREPRINT_PUBLISHED" }],
+    };
+    const pubDetails = new Map<string, PubDetail>();
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P2" } }));
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("P1");
+    expect(row("Является версией")?.textContent).toContain("Препринт и опубликованная статья");
+    expect(row("Связанные версии")).toBeUndefined();
+    expect(panel.textContent).not.toContain("PREPRINT_PUBLISHED");
+
+    mergeDetailsInto(pubDetails, await loadSamplePubDetails());
+    store.notify();
+    expect(row("Является версией")?.textContent).toContain(pubDetails.get("P1")?.label);
+    row("Является версией")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P1" });
+    expect(store.get().tab).toBe(3);
+    expect(row("Является версией")).toBeUndefined();
+    expect(row("Связанные версии")?.textContent).toContain("Препринт и опубликованная статья");
+
+    store.set({ lang: "en" });
+    expect(row("Related versions")?.textContent).toContain("Preprint and published article");
+    row("Related versions")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P2" });
+    expect(row("Version of")?.textContent).toContain("Preprint and published article");
+  });
+
+  it("groups multiple incoming and outgoing versions with their own categories", async () => {
+    const sample = await loadSampleGraphData();
+    const node = sample.pubs[0];
+    if (!node) throw new Error("the fixture has no publications");
+    const data = {
+      ...sample,
+      pubs: [...sample.pubs, { ...node, key: "P3" }],
+      version_edges: [
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+        { s: "P3", t: "P1", bucket: "DOI_SIBLING" },
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+      ],
+    };
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("Русская и английская версии");
+    expect(row("Связанные версии")?.textContent).toContain("Редакции публикации со связанными DOI");
+    expect(row("Является версией")?.querySelectorAll("button.panel-entity-ref")).toHaveLength(1);
+  });
+
+  it("keeps old version edges readable and does not treat the legacy versions ledger as graph links", async () => {
+    const sample = await loadSampleGraphData();
+    const pubDetails = indexDetailsByKey((await loadSamplePubDetails()).map((detail) => ({
+      ...detail, versions: [{ id: "legacy-only", title: "Legacy ledger entry" }],
+    })));
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    const data = { ...sample, version_edges: [{ s: "P2", t: "P1" }] };
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    expect(panel.textContent).toContain("Тип версии не указан");
+    expect(panel.textContent).not.toContain("Legacy ledger entry");
+    store.set({ selection: { kind: "node", key: "P2" }, lang: "en" });
+    expect(panel.textContent).toContain("Version type not specified");
+  });
+
+  describe("publication videos", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("links an indexed video before pub details load and hides it on other cards", async () => {
+      const data = await loadSampleGraphData();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) =>
+          url === "/videos/index.json"
+            ? new Response(JSON.stringify(["P1", "R1"]))
+            : new Response(null, { status: 404 }),
+        ),
+      );
+      const store = new Store<AppState>(
+        initialState({ selection: { kind: "node", key: "P1" } }),
+      );
+      const unmount = mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+      const video = () => panel.querySelector<HTMLAnchorElement>("a[href$='.mp4']");
+      await vi.waitFor(() => expect(video()?.textContent).toBe("Смотреть видео"));
+      expect(video()?.getAttribute("href")).toBe("/videos/P1.mp4");
+      expect(video()?.target).toBe("_blank");
+
+      store.set({ lang: "en" });
+      expect(video()?.textContent).toBe("Watch video");
+
+      store.set({ selection: { kind: "node", key: "P2" } });
+      expect(video()).toBeNull();
+      store.set({ selection: { kind: "node", key: "R1" } });
+      expect(video()).toBeNull();
+      unmount();
+    });
+  });
+
+  it('a long abstract shows the first N words and "Показать еще"; a click expands it fully, another click collapses it again', async () => {
     const data = await loadSampleGraphData();
     const [detail] = await loadSamplePubDetails();
     if (!detail) throw new Error("the fixture has no publication details");
     const words = Array.from({ length: 80 }, (_, i) => `w${i + 1}`);
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: detail.key } });
-    mountPanel(store, data, indexDetailsByKey([{ ...detail, abstract: words.join(" ") }]), NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: detail.key },
+    });
+    mountPanel(
+      store,
+      data,
+      indexDetailsByKey([{ ...detail, abstract: words.join(" ") }]),
+      NO_AUTHOR_DETAILS,
+      NO_REPO_DETAILS,
+    );
 
-    const dd = [...panel.querySelectorAll("dt")].find((el) => el.textContent === "Аннотация")?.nextElementSibling;
+    const dd = [...panel.querySelectorAll("dt")].find(
+      (el) => el.textContent === "Аннотация",
+    )?.nextElementSibling;
     const toggle = () => dd?.querySelector<HTMLButtonElement>(".panel-list__more");
     expect(dd?.textContent).toContain("w50…");
     expect(dd?.textContent).not.toContain("w51");
-    expect(toggle()?.textContent).toBe("+ читать полностью");
+    expect(toggle()?.textContent).toBe("Показать еще");
 
     toggle()?.click();
     expect(dd?.textContent).toContain("w80");
-    expect(toggle()?.textContent).toBe("− свернуть");
+    expect(toggle()?.textContent).toBe("Свернуть");
 
     toggle()?.click();
     expect(dd?.textContent).not.toContain("w51");
@@ -834,10 +949,21 @@ describe("mountPanel", () => {
     const data = await loadSampleGraphData();
     const [detail] = await loadSamplePubDetails();
     if (!detail) throw new Error("the fixture has no publication details");
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: detail.key } });
-    mountPanel(store, data, indexDetailsByKey([{ ...detail, abstract: "Short abstract." }]), NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: detail.key },
+    });
+    mountPanel(
+      store,
+      data,
+      indexDetailsByKey([{ ...detail, abstract: "Short abstract." }]),
+      NO_AUTHOR_DETAILS,
+      NO_REPO_DETAILS,
+    );
 
-    const dd = [...panel.querySelectorAll("dt")].find((el) => el.textContent === "Аннотация")?.nextElementSibling;
+    const dd = [...panel.querySelectorAll("dt")].find(
+      (el) => el.textContent === "Аннотация",
+    )?.nextElementSibling;
     expect(dd?.textContent).toBe("Short abstract.");
     expect(dd?.querySelector(".panel-list__more")).toBeNull();
   });
@@ -846,27 +972,48 @@ describe("mountPanel", () => {
     const data = await loadSampleGraphData();
     const [dept] = data.departments;
     if (!dept) throw new Error("the fixture has no departments");
-    const org = { ...dept, id: 99, kind: "org" as const, name: "example-org", name_en: "example-org" };
+    const org = {
+      ...dept,
+      id: 99,
+      kind: "org" as const,
+      name: "example-org",
+      name_en: "example-org",
+    };
     const field = { ...dept, id: 98, kind: "field" as const, name: "Physics", name_en: "Physics" };
     const repoDetails = indexDetailsByKey(await loadSampleRepoDetails());
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: "R1" } });
-    mountPanel(store, { ...data, repo_groups: [org, field] }, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, repoDetails);
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: "R1" },
+    });
+    mountPanel(
+      store,
+      { ...data, repo_groups: [org, field] },
+      NO_PUB_DETAILS,
+      NO_AUTHOR_DETAILS,
+      repoDetails,
+    );
 
-    const repoLink = panel.querySelector<HTMLAnchorElement>("a[href='https://github.com/example-org/graph-toolkit']");
+    const repoLink = panel.querySelector<HTMLAnchorElement>(
+      "a[href='https://github.com/example-org/graph-toolkit']",
+    );
     expect(repoLink?.textContent).toBe("example-org/graph-toolkit");
 
     store.set({ selection: { kind: "dept", id: 99 } });
-    expect(panel.querySelector("a[href='https://github.com/example-org']")?.textContent).toBe("example-org");
+    expect(panel.querySelector("a[href='https://github.com/example-org']")?.textContent).toBe(
+      "example-org",
+    );
 
-    // A field group has no GitHub page.
     store.set({ selection: { kind: "dept", id: 98 } });
     expect(panel.querySelector("a[href^='https://github.com']")).toBeNull();
   });
 
-  it("publication and repository cards: \"Общее\"/\"Служебное\" sections, authors as a list, OpenAlex right after DOI", async () => {
+  it('publication and repository cards: "Общее"/"Служебное" sections, authors as a list, OpenAlex right after DOI', async () => {
     const data = await loadSampleGraphData();
     const pubDetails = indexDetailsByKey(await loadSamplePubDetails());
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: "P1" } });
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: "P1" },
+    });
     mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const sectionTitles = () =>
@@ -874,8 +1021,9 @@ describe("mountPanel", () => {
     const labels = () => [...panel.querySelectorAll("dt")].map((el) => el.textContent);
     expect(sectionTitles()).toEqual(["Общее", "Служебное"]);
     expect(labels().indexOf("OpenAlex")).toBe(labels().indexOf("DOI") + 1);
-    const authorsDd = [...panel.querySelectorAll("dt")].find((el) => el.textContent === "Авторы")
-      ?.nextElementSibling;
+    const authorsDd = [...panel.querySelectorAll("dt")].find(
+      (el) => el.textContent === "Авторы",
+    )?.nextElementSibling;
     expect(authorsDd?.querySelector(".panel-list")).not.toBeNull();
 
     store.set({ selection: { kind: "node", key: "R1" } });
@@ -892,7 +1040,10 @@ describe("mountPanel", () => {
     const pubDetails = indexDetailsByKey(
       (await loadSamplePubDetails()).map((d) => (d.key === "P1" ? { ...d, funding } : d)),
     );
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: "P1" } });
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: "P1" },
+    });
     mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     const list = () =>
@@ -904,13 +1055,17 @@ describe("mountPanel", () => {
 
     list()?.querySelector<HTMLButtonElement>(".panel-list__more")?.click();
     expect(grants()).toBe(4);
-    expect(list()?.querySelector(".panel-list__more")?.textContent).toBe("− свернуть");
+    expect(list()?.querySelector(".panel-list__more")?.textContent).toBe("Свернуть");
   });
 
   it("grant: the number in the publication card leads to the grant card with the article list and CSV", async () => {
     const data = await loadSampleGraphData();
     const details = await loadSamplePubDetails();
-    const grant = { funder: "Russian Science Foundation", grant_id: "Grant 18-19-00627", grant_key: "18-19-00627" };
+    const grant = {
+      funder: "Russian Science Foundation",
+      grant_id: "Grant 18-19-00627",
+      grant_key: "18-19-00627",
+    };
     const pubDetails = indexDetailsByKey(
       details.map((d) =>
         d.key === "P1" || d.key === "P3"
@@ -925,34 +1080,49 @@ describe("mountPanel", () => {
           : d,
       ),
     );
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "node", key: "P1" } });
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: "P1" },
+    });
     mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
-    const grantsDd = [...panel.querySelectorAll("dt")].find((el) => el.textContent === "Гранты")?.nextElementSibling;
+    const grantsDd = [...panel.querySelectorAll("dt")].find(
+      (el) => el.textContent === "Гранты",
+    )?.nextElementSibling;
     expect(grantsDd?.textContent).toContain("Russian Science Foundation");
-    expect(grantsDd?.textContent).toContain("18-19-"); // cut-short number shown, not clickable
+    expect(grantsDd?.textContent).toContain("18-19-");
     expect(grantsDd?.querySelectorAll(".panel-entity-ref")).toHaveLength(1);
     expect(grantsDd?.querySelector(".panel-entity-ref")?.textContent).toBe("18-19-00627");
-    expect(grantsDd?.textContent).toContain("Priority 2030"); // funder without a number: plain text
-    expect(grantsDd?.querySelector(".panel-list")?.children).toHaveLength(3); // numbered list, no toggle for 3
+    expect(grantsDd?.textContent).toContain("Priority 2030");
+    expect(grantsDd?.querySelector(".panel-list")?.children).toHaveLength(3);
 
     grantsDd?.querySelector<HTMLButtonElement>(".panel-entity-ref")?.click();
     expect(store.get().selection).toEqual({ kind: "grant", key: "18-19-00627" });
     expect(store.get().tab).toBe(3);
 
-    expect(panel.querySelector("h3")?.textContent).toBe("Russian Science Foundation Grant 18-19-00627");
+    expect(panel.querySelector("h3")?.textContent).toBe(
+      "Russian Science Foundation Grant 18-19-00627",
+    );
     expect(panel.textContent).toContain("Russian Science Foundation");
     const csvLink = panel.querySelector<HTMLAnchorElement>("a[download]");
     expect(csvLink?.download).toBe("grant_18-19-00627.csv");
     const csv = decodeURIComponent(csvLink?.href.split(",").slice(1).join(",") ?? "");
     const lines = csv.replace("\uFEFF", "").split("\r\n");
     expect(lines[0]).toBe("OpenAlex ID,Title,Year,DOI,Journal,Type,Authors,Funder,Grant");
-    expect(lines.slice(1).map((line) => line.split(",")[0]).sort()).toEqual(["P1", "P3"]);
+    expect(
+      lines
+        .slice(1)
+        .map((line) => line.split(",")[0])
+        .sort(),
+    ).toEqual(["P1", "P3"]);
   });
 
   it("a grant from the URL before pubs-detail.json arrives shows a loading indicator, not an empty panel", async () => {
     const data = await loadSampleGraphData();
-    const store = new Store<AppState>({ ...initialState(), selection: { kind: "grant", key: "18-19-00627" } });
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "grant", key: "18-19-00627" },
+    });
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
     expect(panel.hidden).toBe(false);
     expect(panel.querySelector(".loading-indicator")).not.toBeNull();
@@ -975,7 +1145,6 @@ describe("mountPanel", () => {
 
   it("the repository card shows the owner type, license and README presence", async () => {
     const data = await loadSampleGraphData();
-    // R1: has_readme=true, license="MIT", owner_type="organization".
     const repoDetails = indexDetailsByKey(await loadSampleRepoDetails());
     const store = new Store<AppState>({
       ...initialState(),
@@ -1004,7 +1173,6 @@ describe("mountPanel", () => {
 
   it("does not show the contributors/publications rows for a repository with no links", async () => {
     const data = await loadSampleGraphData();
-    // R4 is in no repo_pub_edges.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "R4" },
@@ -1017,7 +1185,6 @@ describe("mountPanel", () => {
 
   it("the publication card shows the list of its authors (all_edges)", async () => {
     const data = await loadSampleGraphData();
-    // P1: authors A1 and A2 (all_edges).
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "P1" },
@@ -1049,7 +1216,6 @@ describe("mountPanel", () => {
   it("the publication card shows the type, topics, abstract and an OpenAlex link", async () => {
     const data = await loadSampleGraphData();
     const pubDetails = indexDetailsByKey(await loadSamplePubDetails());
-    // P1: type="article", fields=["Computer Science"], non-empty abstract.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "node", key: "P1" },
@@ -1070,7 +1236,6 @@ describe("mountPanel", () => {
   it("shows DOI and the code link as clickable <a> when pubDetails exists and there is no linked repository", async () => {
     const data = await loadSampleGraphData();
     const pubDetails = indexDetailsByKey(await loadSamplePubDetails());
-    // P4: has_code, one code_url, no repo_pub_edges, so the code shows as a link.
     const detail = pubDetails.get("P4");
     if (!detail?.has_code || detail.code_url.length === 0) {
       throw new Error(
@@ -1098,7 +1263,6 @@ describe("mountPanel", () => {
   it("shows the link to the linked repository INSTEAD of code_url when the publication is linked to a repository (repo_pub_edges)", async () => {
     const data = await loadSampleGraphData();
     const pubDetails = indexDetailsByKey(await loadSamplePubDetails());
-    // P1 is linked to R1 and also has a code_url: the repo wins.
     const detail = pubDetails.get("P1");
     if (!detail?.has_code || detail.code_url.length === 0) {
       throw new Error("fixture pubs-detail.sample.json must contain P1 with has_code and code_url");
@@ -1118,7 +1282,6 @@ describe("mountPanel", () => {
 
   it("replaces a code_url with an unsafe scheme (javascript:) by about:blank instead of putting it in href", async () => {
     const data = await loadSampleGraphData();
-    // P2, not P1: P1's repo link would hide code_url entirely.
     const pub = data.pubs.find((p) => p.key === "P2");
     if (!pub) throw new Error("the fixture must contain publication P2");
     const malicious: PubDetail = {
@@ -1150,7 +1313,6 @@ describe("mountPanel", () => {
   it("does not show the code row when has_code === false, but still shows DOI", async () => {
     const data = await loadSampleGraphData();
     const pubDetails = indexDetailsByKey(await loadSamplePubDetails());
-    // P2: has_code false, empty code_url, has a DOI.
     const detail = pubDetails.get("P2");
     if (!detail || detail.has_code)
       throw new Error("the fixture must contain P2 with has_code: false");
@@ -1202,7 +1364,6 @@ describe("mountPanel", () => {
 
   it("the author-author edge card shows the list of shared publications", async () => {
     const data = await loadSampleGraphData();
-    // A1-A2: w=2 and exactly two shared pubs (P1, P5) in all_edges.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "edge", s: "A1", t: "A2", w: 2 },
@@ -1211,15 +1372,16 @@ describe("mountPanel", () => {
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     expect(panel.textContent).toContain("Общие публикации");
-    const dt = [...panel.querySelectorAll("dt")].find((el) => el.textContent === "Общие публикации");
-    expect(dt?.classList.contains("panel-row--block")).toBe(true); // one per line, like the pubs list
+    const dt = [...panel.querySelectorAll("dt")].find(
+      (el) => el.textContent === "Общие публикации",
+    );
+    expect(dt?.classList.contains("panel-row--block")).toBe(true);
     const items = [...(dt?.nextElementSibling?.querySelectorAll("button.panel-entity-ref") ?? [])];
     expect(items.map((el) => el.textContent).sort()).toEqual(["P1", "P5"]);
   });
 
   it("the publication-publication edge card shows the list of shared authors", async () => {
     const data = await loadSampleGraphData();
-    // P1-P2: w=1, shared author A1 (Иванов И.И.).
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "edge", s: "P1", t: "P2", w: 1 },
@@ -1233,7 +1395,6 @@ describe("mountPanel", () => {
 
   it("does not show the shared publications row when there really are none", async () => {
     const data = await loadSampleGraphData();
-    // A3-A4: has a weight, but no shared pubs in all_edges, so no row.
     const store = new Store<AppState>({
       ...initialState(),
       selection: { kind: "edge", s: "A3", t: "A4", w: 1 },
@@ -1242,6 +1403,61 @@ describe("mountPanel", () => {
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     expect(panel.textContent).not.toContain("Общие публикации");
+  });
+
+  it("shows IS_VERSION in its true direction, without fake weight, in both languages", async () => {
+    const data = {
+      ...(await loadSampleGraphData()), pub_edges: [], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 0 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("От")?.textContent).toBe("P2");
+    expect(row("К")?.textContent).toBe("P1");
+    expect(row("Версия публикации (IS_VERSION)")?.textContent).toContain("→");
+    expect(row("Вес")).toBeUndefined();
+    store.set({ lang: "en" });
+    expect(row("From")?.textContent).toBe("P2");
+    expect(row("To")?.textContent).toBe("P1");
+    expect(row("Publication version (IS_VERSION)")).toBeDefined();
+    expect(row("Weight")).toBeUndefined();
+    const source = row("From")?.querySelector("button") as HTMLButtonElement | null;
+    if (!source) throw new Error("version endpoints must be clickable");
+    source.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P2" });
+    expect(store.get().tab).toBe(3);
+  });
+
+  it("shows version direction alongside shared-author weight and shared authors", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      pub_edges: [{ s: "P1", t: "P2", w: 3 }], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 3 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const weight = [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === "Вес");
+    expect(weight?.nextElementSibling?.textContent).toBe("3");
+    expect(panel.textContent).toContain("Версия публикации (IS_VERSION)");
+    expect(panel.textContent).toContain("Общие авторы");
+    expect(panel.textContent).toContain("Иванов И.И.");
+  });
+
+  it("preserves both directed version records in a single visual pair's card", async () => {
+    const data = {
+      ...(await loadSampleGraphData()), pub_edges: [],
+      version_edges: [{ s: "P1", t: "P2" }, { s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 0 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const rows = [...panel.querySelectorAll("dt")].filter((dt) => dt.textContent === "Версия публикации (IS_VERSION)");
+    expect(rows.map((dt) => [...(dt.nextElementSibling?.querySelectorAll("button") ?? [])].map((ref) => ref.textContent)))
+      .toEqual([["P1", "P2"], ["P2", "P1"]]);
   });
 
   it("shows a department card with summary numbers", async () => {
@@ -1265,7 +1481,6 @@ describe("mountPanel", () => {
 
   it("the department card shows related departments by descending weight (dept_edges)", async () => {
     const data = await loadSampleGraphData();
-    // Department 0 links to 1 (w=2) and 2 (w=1); 1 comes first.
     const store = new Store<AppState>({ ...initialState(), selection: { kind: "dept", id: 0 } });
 
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
@@ -1279,7 +1494,7 @@ describe("mountPanel", () => {
     const dt = [...panel.querySelectorAll("dt")].find(
       (el) => el.textContent === "Связанные департаменты",
     );
-    expect(dt?.classList.contains("panel-row--block")).toBe(true); // a list with "+ N more", not comma-separated
+    expect(dt?.classList.contains("panel-row--block")).toBe(true);
     expect(text.indexOf(dept1.name)).toBeGreaterThan(-1);
     expect(text.indexOf(dept1.name)).toBeLessThan(text.indexOf(dept2.name));
   });
@@ -1302,7 +1517,7 @@ describe("mountPanel", () => {
     expect(store.get().selection).toEqual({ kind: "dept", id: 1 });
   });
 
-  it("returns to the \"Обзор\" card when selection is reset to null", async () => {
+  it('returns to the "Обзор" card when selection is reset to null', async () => {
     const data = await loadSampleGraphData();
     const author = data.authors[0];
     if (!author) throw new Error("the fixture must contain at least one author");
@@ -1328,7 +1543,6 @@ describe("mountPanel", () => {
       selection: { kind: "node", key: author.key },
     });
 
-    // Empty map: what app/main.ts passes before authors-detail.json arrives.
     mountPanel(store, data, NO_PUB_DETAILS, new Map(), NO_REPO_DETAILS);
 
     expect(panel.querySelector(".loading-indicator")).not.toBeNull();
@@ -1341,17 +1555,16 @@ describe("mountPanel", () => {
       ...initialState(),
       selection: { kind: "node", key: "A1" },
     });
-    const authorDetails = new Map<string, AuthorDetail>(); // empty at mount time
+    const authorDetails = new Map<string, AuthorDetail>();
 
     mountPanel(store, data, NO_PUB_DETAILS, authorDetails, NO_REPO_DETAILS);
     expect(panel.querySelector(".loading-indicator")).not.toBeNull();
 
-    // Same as app/main.ts: merge into the same map, then notify().
     mergeDetailsInto(authorDetails, await loadSampleAuthorDetails());
     store.notify();
 
     expect(panel.querySelector(".loading-indicator")).toBeNull();
-    expect(panel.textContent).toContain("к.т.н."); // A1.degree from authors-detail.sample.json
+    expect(panel.textContent).toContain("к.т.н.");
   });
 
   it("shows a loading indicator for a repository while repoDetails is still empty", async () => {

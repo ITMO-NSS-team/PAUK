@@ -1,9 +1,11 @@
 import type {
   AuthorNode,
   Department,
+  Edge,
   GraphData,
   PubDetail,
   PubNode,
+  PublicationVersionEdge,
   RepoAuthorEdge,
   RepoGroup,
   RepoNode,
@@ -12,19 +14,16 @@ import { localize, type Lang } from "./i18n";
 
 type GraphNode = AuthorNode | RepoNode | PubNode;
 
-/** Repos are colored by `group` (department, GitHub org or field), others by `dept`. */
 export function groupIdOf(node: GraphNode): number {
   return node.kind === "repo" ? (node.group ?? node.dept) : node.dept;
 }
 
-/** Departments and repo groups in one index; their ids never overlap. */
 export function groupsById(data: GraphData): Map<number, Department | RepoGroup> {
   return new Map<number, Department | RepoGroup>(
     [...data.departments, ...(data.repo_groups ?? [])].map((group) => [group.id, group]),
   );
 }
 
-/** Checks the shape in dev mode only. */
 export async function loadGraphData(url: string): Promise<GraphData> {
   const response = await fetch(url);
   if (!response.ok) {
@@ -36,7 +35,6 @@ export async function loadGraphData(url: string): Promise<GraphData> {
   return data;
 }
 
-/** Throws on a missing file; app/main.ts catches it (e.g. no authors-detail.json in public/). */
 export async function loadDetails<T>(url: string): Promise<T[]> {
   const response = await fetch(url);
   if (!response.ok) {
@@ -82,6 +80,10 @@ export function assertGraphData(data: unknown): asserts data is GraphData {
     }
   }
 
+  if (graph.version_edges !== undefined && !Array.isArray(graph.version_edges)) {
+    throw new Error('assertGraphData: field "version_edges" is not an array');
+  }
+
   const firstAuthor = (graph.authors as unknown[])[0] as Record<string, unknown> | undefined;
   if (firstAuthor && (typeof firstAuthor.label_en !== "string" || typeof firstAuthor.key !== "string")) {
     throw new Error(
@@ -94,6 +96,56 @@ export function indexByKey(data: GraphData): Map<string, GraphNode> {
   const index = new Map<string, GraphNode>();
   for (const node of [...data.authors, ...data.repos, ...data.pubs]) {
     index.set(node.key, node);
+  }
+  return index;
+}
+
+/** Visual pairs are undirected; version records retain their own direction. */
+export function edgePairKey(s: string, t: string): string {
+  return s < t ? `${s}\u0000${t}` : `${t}\u0000${s}`;
+}
+
+export interface PublicationEdge extends Edge {
+  hasSharedAuthors: boolean;
+  versionEdges: PublicationVersionEdge[];
+}
+
+/** One visual edge per pair, without conflating versions with coauthor weight. */
+export function buildPublicationEdgeIndex(data: GraphData): Map<string, PublicationEdge> {
+  const index = new Map<string, PublicationEdge>();
+  for (const edge of data.pub_edges) {
+    index.set(edgePairKey(edge.s, edge.t), { ...edge, hasSharedAuthors: true, versionEdges: [] });
+  }
+  for (const version of data.version_edges ?? []) {
+    const key = edgePairKey(version.s, version.t);
+    const edge: PublicationEdge = index.get(key) ?? {
+      s: version.s < version.t ? version.s : version.t,
+      t: version.s < version.t ? version.t : version.s,
+      w: 0,
+      hasSharedAuthors: false,
+      versionEdges: [],
+    };
+    if (!edge.versionEdges.some(({ s, t }) => s === version.s && t === version.t)) {
+      edge.versionEdges.push(version);
+    }
+    index.set(key, edge);
+  }
+  return index;
+}
+
+/** Both publication cards see the same directed version record and its bucket. */
+export function buildPublicationVersionIndex(data: GraphData): Map<string, PublicationVersionEdge[]> {
+  const index = new Map<string, PublicationVersionEdge[]>();
+  const seen = new Set<string>();
+  for (const version of data.version_edges ?? []) {
+    const key = `${version.s}\u0000${version.t}`;
+    if (version.s === version.t || seen.has(key)) continue;
+    seen.add(key);
+    for (const endpoint of [version.s, version.t]) {
+      const versions = index.get(endpoint) ?? [];
+      versions.push(version);
+      index.set(endpoint, versions);
+    }
   }
   return index;
 }
@@ -119,7 +171,6 @@ export function buildAuthorPubIndex(data: GraphData): {
   return { authorPubs, pubAuthors };
 }
 
-/** Author -> co-author -> shared pub count. Edges are undirected. */
 export function buildCoauthIndex(data: GraphData): Map<string, Map<string, number>> {
   const index = new Map<string, Map<string, number>>();
 
@@ -137,7 +188,6 @@ export function buildCoauthIndex(data: GraphData): Map<string, Map<string, numbe
   return index;
 }
 
-/** Same as {@link buildCoauthIndex}, keyed by department id. */
 export function buildDeptEdgeIndex(data: GraphData): Map<number, Map<number, number>> {
   const index = new Map<number, Map<number, number>>();
 
@@ -195,7 +245,6 @@ export function buildRepoPubIndex(data: GraphData): { repoPubs: Map<string, stri
 
 const GITHUB_URL_PREFIX = "https://github.com/";
 
-/** `https://github.com/owner/repo` -> `owner/repo`; other strings pass through. */
 export function githubShortPath(url: string): string {
   return url.replace(GITHUB_URL_PREFIX, "");
 }
@@ -204,8 +253,11 @@ export function githubProfileUrl(username: string): string {
   return `${GITHUB_URL_PREFIX}${username}`;
 }
 
-/** PubNode has no label: the title comes from `pubDetails`, falling back to the key. */
-export function nodeLabel(node: GraphNode, lang: Lang, pubDetails?: Map<string, PubDetail>): string {
+export function nodeLabel(
+  node: GraphNode,
+  lang: Lang,
+  pubDetails?: Map<string, PubDetail>,
+): string {
   if (!("label" in node)) return pubDetails?.get(node.key)?.label ?? node.key;
   const labelEn = "label_en" in node ? node.label_en : undefined;
   return localize(node.label, labelEn, lang);
@@ -213,7 +265,6 @@ export function nodeLabel(node: GraphNode, lang: Lang, pubDetails?: Map<string, 
 
 export interface GrantInfo {
   key: string;
-  /** The spelling authors used most often. */
   name: string;
   funder: string;
   pubs: string[];
