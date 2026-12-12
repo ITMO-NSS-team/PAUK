@@ -4,10 +4,10 @@
 per external API.
 
 **Files:** `pauk/sources/base.py`, `rate_limit.py`, `openalex.py`, `github.py`,
-`crossref.py`, `orcid.py`, `semantic_scholar.py`, `llm.py`.
+`crossref.py`, `orcid.py`, `semantic_scholar.py`, `llm.py`, `pdf.py`.
 
-Thin wrappers, each knowing only its own API. All except `SubscriptionCliClient`,
-which runs a local CLI, inherit from `base.py::HttpClient`.
+API wrappers inherit from `base.py::HttpClient`; `SubscriptionCliClient` runs
+a local CLI. `PdfDownloader` manages a separate HTTP client per download thread.
 
 ## `base.py::HttpClient`
 
@@ -31,15 +31,28 @@ which runs a local CLI, inherit from `base.py::HttpClient`.
   For example, the crawler health check in `code_links.py` runs with
   `retries=0`, so a dead service does not delay the whole run.
 
+Stages can bind `HttpClient.on_wait` through `EnrichmentStage.request_window`.
+Admission, host-rate/concurrency pauses and HTTP retry backoff then report at
+one-second seams, outside host locks. A cancellation/reporting exception is
+propagated rather than converted to a source failure, and acquired slots are
+released. In-flight socket I/O remains bounded by its configured timeout.
+
+With `deadline` or `max_wait`, `get_bytes` and `get_bytes_with_url` stream the
+body inside the same retry loop. Read errors retry the request; the host slot
+stays occupied until reading ends. `cancel()` stops reads and waits; `close()` also
+closes the session. PDF timeouts and cancellation limits are documented in
+[code-links.md](pipeline/code-links.md#download-and-cache).
+
 ## Request limits
 
 `base.py::RATE_LIMITER` is one `rate_limit.py::HostRateLimiter` shared by
 all HTTP clients in the process. It spaces requests without catch-up bursts
 and caps concurrency per host. Retries and redirects from a limited API
 request each pass through the limiter. Separate processes are not coordinated.
-
-Clients sharing a host use the stricter profile. Server headers can only
-lower its limits; raising them requires a process restart.
+PDF requests share publisher rates and the lowest cap of the active downloaders.
+Closing a downloader removes its cap. Server limits and pauses use the common
+limiter, including on redirects. Server ceilings stay in effect until restart.
+Each PDF request takes a slot only when both limiters admit it.
 
 Default profiles (`pauk/settings.py`):
 
@@ -115,7 +128,7 @@ response survive failed retries.
 | `semantic_scholar.py` | `SemanticScholarClient` | `papers_by_doi(dois)`: up to 500 DOIs per `POST /graph/v1/paper/batch`, one record or `None` per DOI in request order, retried up to eight times; `arxiv_id(record)` reads `externalIds.ArXiv`. Used by `ArxivVersionsStage` |
 | `llm.py` | `CloudRuClient` | Default JSON chat-completions client, sharing transport and retries with OpenRouter. Uses `CLOUDRU_API_KEY`, `PAUK_CLOUDRU_BASE_URL`, `PAUK_CLOUDRU_MODEL`; never falls back to another provider. Dedup cache identity includes the endpoint and model. |
 | `llm.py` | `OpenRouterClient` | `chat_json(...)`: OpenRouter chat completions in JSON-object mode. `last_usage` and `last_response` hold the usage and raw body of the latest call. `usage()`: dollars the key has spent so far, read by `pauk reports build` before and after a run |
-| `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through a local subscription CLI: `ClaudeCli` runs `claude -p`, `CodexCli` runs `codex exec`. `llm_client(provider, ...)` picks the client from a provider setting (`cloudru[:<model>]`, `openrouter`, `claude:<model>`, `codex:<model>`; a bare CLI name gets `Settings.claude_cli_model` or `Settings.codex_cli_model`). `check_providers` validates selected stages, CLI availability and, when requested, HTTP keys before `run`, `enrich`, `dedup` or `versions link --llm`. `kill_running_clis` kills the CLIs of an interrupted stage and refuses new ones until `resume_clis`. A CLI reports a spent limit with `SubscriptionLimitError` and a lost login or 20 failures in a row with `CliUnusableError`; both stop the command |
+| `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through `claude -p` or `codex exec`. `llm_client(provider, ...)` selects `cloudru[:<model>]`, `openrouter`, `claude:<model>` or `codex:<model>`. `check_providers` validates selected stages, CLI availability and HTTP credentials/model access before a run. Cancellation can stop only the CLI calls of the interrupted stage. A subscription limit, lost login or 20 consecutive failures stops the command. |
 
 ## Logging
 
@@ -128,8 +141,8 @@ are configured by `pauk/logging.py`.
 HTTP 401/404 and access-related 403 raise `LlmConfigurationError` and stop the stage.
 OpenRouter content-blocked 403 is a per-record failure, including responses
 identified by structured moderation metadata. Twenty consecutive HTTP 400/422
-responses stop the stage as a likely request configuration error. Dedup shares
-this counter across workers and processing blocks within one resolver instance;
+responses stop the stage as a likely request configuration error. Dedup, author naming and link assessment share
+this counter across their workers and processing blocks within one operation;
 once triggered, a late response cannot clear the stop. Independent runs do not
 share the counter.
 Cloud.ru models are checked through `/models` before an LLM run starts. Its LLM
@@ -145,7 +158,6 @@ for diagnostics. Calls without an explicit limit keep the provider default.
 
 Fallback PDF download by DOI through the external
 [PDF-Crawler-Service](https://github.com/gurinboru/PDF-Crawler-Service) lives
-in `pipeline/stages/code_links.py` (`_crawler_available` and `_pdf_pages`),
-not here. It is stage-specific logic on top of the ordinary `HttpClient`, not
-a general-purpose client. See [pipeline/code-links.md](pipeline/code-links.md)
-and [deploy.md](deploy.md).
+in `pipeline/stages/code_links.py`,
+not here. `pdf.py::PdfDownloader` manages thread-local HTTP clients and shutdown.
+See [pipeline/code-links.md](pipeline/code-links.md) and [deploy.md](deploy.md).

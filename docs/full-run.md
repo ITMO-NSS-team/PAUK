@@ -1,13 +1,14 @@
 # Full PAUK run (end to end)
 
-The full cycle: collect -> enrich -> graph -> web. Do the first run on a copy
-of the databases; touch production only after the copy checks out (section 7).
+The full cycle goes from collecting papers to opening the map in a browser.
+Start with empty local databases for a new graph. If you are rehearsing an
+update to the lab graph, restore a MongoDB dump locally and verify the run
+before updating production (section 7).
 
 ## Requirements
 
-- Docker and `uv` installed.
+- Docker and `uv` installed. Install Node.js and npm to open the map locally.
 - A clone of the repository with dependencies: `git clone <repo> pauk && cd pauk && uv sync`.
-- SSH access to `<server>`.
 - The file `data/static/russian_names.csv` (the staff directory; it contains
   personal data and is not stored in the repository). The `author_names` stage
   needs it, and a full enrich fails without it. Put it in `data/static/` or set
@@ -38,11 +39,11 @@ selected model and the provider's account limits with a small request.
 Set the LLM stage threads in advance: `PAUK_PERSON_RESOLUTION_CONCURRENCY`
 (dedup; 8 by default) and
 `PAUK_AUTHOR_NAMES_CONCURRENCY` (names; at 16 it takes an hour instead of
-sixteen).
+sixteen), and `PAUK_LINK_RELEVANCE_CONCURRENCY` (link assessment; default 8).
 Cloud.ru allows at most 20 concurrent requests across the entire organization,
 not per API key or PAUK instance. Keep each concurrency setting between 1 and
 20, including `pauk reports build --workers` (6 by default), and lower it when
-other jobs or users share the organization. The two enrichment stages run one
+other jobs or users share the organization. The enrichment stages run one
 after the other in a full pipeline, but separate PAUK runs can overlap.
 
 ### LLM provider
@@ -131,12 +132,37 @@ value turns it off. If the service cannot find PDFs by DOI from your network,
 every publication wastes minutes and gets a 422 - then it is better to turn
 the fallback off.
 
-## 1. Database copy
+## 1. Local databases
 
-### Take a dump
+### Start MongoDB and Neo4j
 
-Take the Mongo archive on the server, using credentials already present in
-the running container. Save it outside the checkout:
+These containers start with empty databases and bind their ports to localhost.
+Run the commands from the repository root.
+
+```bash
+docker run -d --name pauk-mongo-local -p 127.0.0.1:27018:27017 mongo:4.4 --wiredTigerCacheSizeGB 0.5
+
+docker run -d --name pauk-neo4j-local -p 127.0.0.1:7688:7687 \
+  -e NEO4J_AUTH=neo4j/testtest \
+  -e NEO4J_server_memory_heap_max__size=1G \
+  -e NEO4J_server_memory_pagecache_size=512m \
+  neo4j:2026.05.0
+```
+
+Wait for the databases to be ready. Both of these checks should succeed before
+you continue.
+
+```bash
+docker exec pauk-mongo-local mongo --quiet --eval 'db.runCommand({ping:1}).ok'
+docker exec pauk-neo4j-local cypher-shell -u neo4j -p testtest 'RETURN 1'
+```
+
+### Restore a lab dump (optional)
+
+For a new graph, skip to [Configure PAUK](#configure-pauk). Restoring the lab
+data requires SSH access to the server. On the server, take a Mongo archive
+using the credentials already present in the running container. Save it
+outside the checkout:
 
 ```bash
 cd ~/pauk/code
@@ -144,25 +170,18 @@ sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compo
 ```
 
 Choose a new backup path rather than overwriting an existing archive. Copy the
-archive to your workstation with `scp`. This contains Mongo only; a full PAUK
-backup also needs dumps of the Neo4j `neo4j` and `system` databases. An offline
-Neo4j dump requires a separately approved maintenance window.
+archive to your workstation with `scp` and use its local path in the restore
+command below. The archive contains only MongoDB. A full PAUK backup also
+needs dumps of the Neo4j `neo4j` and `system` databases. An offline Neo4j dump
+requires a separately approved maintenance window.
 
-### Start local Mongo and Neo4j
+Restore the archive into the empty local MongoDB container.
 
 ```bash
-docker run -d --name pauk-mongo-copy -p 27018:27017 mongo:4.4 --wiredTigerCacheSizeGB 0.5
-until docker exec pauk-mongo-copy mongo --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -q 1; do sleep 1; done
-docker exec -i pauk-mongo-copy mongorestore --archive --gzip < pauk_dump.archive.gz
-
-docker run -d --name pauk-neo4j-copy -p 7688:7687 \
-  -e NEO4J_AUTH=neo4j/testtest \
-  -e NEO4J_server_memory_heap_max__size=1G \
-  -e NEO4J_server_memory_pagecache_size=512m \
-  neo4j:2026.05.0
+docker exec -i pauk-mongo-local mongorestore --archive --gzip < /path/to/mongo.archive.gz
 ```
 
-### Point the environment at the copy
+### Configure PAUK
 
 Put the local database addresses and the keys in the repository's `.env`:
 
@@ -178,8 +197,8 @@ OPENROUTER_API_KEY=<key>
 OPENROUTER_PROXY_URL=<url, if OpenRouter is not reachable directly>
 ```
 
-Check that the environment points at the copy and the keys are set (addresses
-are local, keys are `True`):
+Check that PAUK is using the local addresses and that the keys for your
+configuration are set:
 
 ```bash
 uv run python -c "from pauk.settings import settings as s; print('db:', s.mongo_uri, s.neo4j_uri); print('keys:', {k:bool(getattr(s,k)) for k in ['openalex_api_key','github_token','openrouter_api_key']})"
@@ -190,7 +209,9 @@ uv run python -c "from pauk.settings import settings as s; print('db:', s.mongo_
 `testrun` in the examples is a group name you choose and reuse in every step
 (`--name` sets it, `--group` refers to it). Without `--name` a name with the
 date is generated; for a multi-day run, fix `--name`. Adjust `--from`/`--to`
-to your run.
+to your run. A date range selects ITMO-affiliated publications. For a list of
+your own OpenAlex work IDs, use `--ids-file works.txt` in place of the date
+flags, with one OpenAlex work ID per line.
 
 All at once (collect + normalize + enrich; publish is separate):
 
@@ -255,8 +276,9 @@ uv run pauk cache export
 uv run pauk gui build
 ```
 
-For local development, run `npm install` and `npm run dev` in
-`pauk/gui/web/`. For a static build, run `npm run build` there. Vite includes
+For a local preview, run `npm ci` and `npm run dev` in
+`pauk/gui/web/`, then open the URL printed by Vite. For a static build, run
+`npm run build` there. Vite includes
 the generated private data in `dist/`.
 
 On the server, the worker writes `~/pauk/gui/itmo`, while nginx serves
@@ -335,8 +357,9 @@ does not apply a changed container environment. Rebuild the image as well if
 code changed. Check the worker queue before recreating it. Publish the static
 site separately after inspecting the generated data.
 
-Remove the copy when done:
+Stop the local containers when done. To resume later, use `docker start` with
+the same container names.
 
 ```bash
-docker rm -f pauk-mongo-copy pauk-neo4j-copy
+docker stop pauk-mongo-local pauk-neo4j-local
 ```

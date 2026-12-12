@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from pauk.cache.graph_snapshot import write_snapshot
+from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
 from pauk.cli import _build_parser, _cmd_reports
 from pauk.reports import builder, osa
 from pauk.reports import settings as reports_settings_module
@@ -409,7 +409,10 @@ class ReportsBuilderTest(FakeOsaTestCase):
         stop.assert_called_once()
         self.assertEqual(json.loads((self.out_dir / "index.json").read_text()), {"en": ["github_a_one"]})
 
-    def test_nothing_to_generate_needs_no_key_uvx_or_network(self):
+    def test_reindexes_legacy_snapshot_without_versions_or_network(self):
+        snapshot = json.loads(self.snapshot.read_text())
+        del snapshot["pub_versions"]
+        self.snapshot.write_text(json.dumps(snapshot))
         for key in ("github_a_one", "github_b_two"):
             (self.out_dir / "en").mkdir(parents=True, exist_ok=True)
             (self.out_dir / "en" / f"{key}.pdf").write_bytes(b"%PDF")

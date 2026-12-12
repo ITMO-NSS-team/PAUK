@@ -159,7 +159,7 @@ class HttpFailureGuardTest(TestCase):
         models = ResolutionModels(self.config, self.db, "test")
         client = models._client()
 
-        def another_worker_trips_guard(*args):
+        def another_worker_trips_guard(*args, **kwargs):
             for _ in range(20):
                 models._bad_request_guard.record(422)
 

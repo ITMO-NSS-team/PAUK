@@ -56,7 +56,15 @@ from pathlib import Path
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, require_http_credentials, resume_clis
+from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
+    LlmClient,
+    kill_running_clis,
+    llm_client,
+    require_http_credentials,
+    resume_clis,
+)
 from pauk.storage import LlmLogStore
 
 from .base import EnrichmentStage
@@ -1027,6 +1035,7 @@ class AuthorNamesStage(EnrichmentStage):
 
         llm_log = LlmLogStore(self.prepared.db, "llm_logs_author_names")
         local = threading.local()
+        bad_requests = BadRequestGuard()
 
         def client_for_thread() -> LlmClient:
             # One client per worker: chat_json() leaves the response, usage and
@@ -1040,6 +1049,8 @@ class AuthorNamesStage(EnrichmentStage):
                     proxy_url=self.config.openrouter_proxy_url,
                     **self.config.cloudru_options,
                 )
+                if isinstance(local.client, ChatCompletionsClient):
+                    local.client.bad_request_guard = bad_requests
             require_http_credentials(local.client)
             return local.client
 
@@ -1050,6 +1061,9 @@ class AuthorNamesStage(EnrichmentStage):
                 client_for_thread(), llm_log, person, person_candidates, prompt
             )
             return person, parsed, second_name_corrected, llm_error
+
+        if any(person.name_raw for person in candidates):
+            client_for_thread()
 
         changed = matched = dropped = failed = 0
         asked = []

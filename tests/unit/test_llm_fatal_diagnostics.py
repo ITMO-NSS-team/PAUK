@@ -43,6 +43,7 @@ class FatalDiagnosticsTest(unittest.TestCase):
             data_dir=Path(directory.name), llm_provider="cloudru", cloudru_api_key=SECRET,
             cloudru_model=MODEL, author_names_provider="", link_relevance_provider="",
             person_resolution_provider="", author_names_concurrency=1, person_resolution_concurrency=1,
+            link_relevance_concurrency=1,
         )
         self.config.static_dir.mkdir(parents=True)
         (self.config.static_dir / "russian_names.csv").write_text(
@@ -108,7 +109,11 @@ class FatalDiagnosticsTest(unittest.TestCase):
                     LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
                 post.assert_called_once()
                 self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), before)
-                self.assertEqual(list(self.prepared.read_models("publications", Publication)), publications)
+                saved = list(self.prepared.read_models("publications", Publication))
+                self.assertEqual([p.model_dump(exclude={"processing"}) for p in saved],
+                                 [p.model_dump(exclude={"processing"}) for p in publications])
+                self.assertEqual(saved[0].processing["link_relevance"].status, ProcessingStatus.FAILED)
+                self.assertNotIn("link_relevance", saved[1].processing)
                 self.assert_diagnostic("llm_logs_link_relevance", status, {"publication_id": "W1"})
 
     def test_dedup_single_and_batch_fatal_responses_never_become_cached_verdicts(self):
@@ -214,7 +219,7 @@ class FatalDiagnosticsTest(unittest.TestCase):
         self.assertTrue(links["W1"].links[0].is_relevant)
         self.assertTrue(pubs["W1"].has_code)
         self.assertEqual(pubs["W1"].processing["link_relevance"].status, "completed")
-        self.assertNotIn("link_relevance", pubs["W2"].processing)
+        self.assertEqual(pubs["W2"].processing["link_relevance"].status, ProcessingStatus.FAILED)
         self.assertEqual(links["W2"].links[0].classification_status, "pending")
         self.assertEqual(self.db.llm_logs_link_relevance.count_documents({}), 2)
 
@@ -311,7 +316,7 @@ class FatalDiagnosticsTest(unittest.TestCase):
         with (
             patch("requests.Session.post", return_value=response(403)) as post,
             patch.object(LlmLogStore, "record", side_effect=RuntimeError("Diagnostic Mongo unavailable")) as log,
-            patch.object(self.prepared, "write_models", side_effect=RuntimeError("Progress Mongo unavailable")) as save,
+            patch.object(LinkRelevanceStage, "_save", side_effect=RuntimeError("Progress Mongo unavailable")) as save,
             self.assertRaisesRegex(LlmConfigurationError, "403"),
         ):
             LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
@@ -325,9 +330,44 @@ class FatalDiagnosticsTest(unittest.TestCase):
         answer = success({"is_authors_artifact": True, "confidence": 0.9, "reason": "own repository"})
         with (
             patch("requests.Session.post", return_value=answer) as post,
-            patch.object(self.prepared, "write_models", side_effect=RuntimeError("Progress Mongo unavailable")),
+            patch.object(LinkRelevanceStage, "_save", side_effect=RuntimeError("Progress Mongo unavailable")),
             self.assertRaisesRegex(RuntimeError, "Progress Mongo unavailable"),
         ):
             LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(self.db.llm_logs_link_relevance.count_documents({}), 2)
+        post.assert_called_once()
+        self.assertEqual(self.db.llm_logs_link_relevance.count_documents({}), 1)
+
+    def test_parallel_links_share_the_http_failure_limit(self):
+        self.reset_store()
+        self.prepared.write_models("publications", [Publication(id=f"W{i}", title=f"Work {i}") for i in range(128)])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id=f"W{i}", links=[CodeLink(url=f"https://github.com/lab/repo{i}")])
+            for i in range(128)
+        ])
+        config = replace(self.config, link_relevance_concurrency=8)
+        with (
+            patch("requests.Session.post", side_effect=lambda *args, **kwargs: response(422)) as post,
+            self.assertRaisesRegex(LlmConfigurationError, "20 consecutive"),
+        ):
+            LinkRelevanceStage(self.prepared, self.raw, config=config).run()
+        self.assertGreaterEqual(post.call_count, 20)
+        self.assertLessEqual(post.call_count, 27)
+        fatal = self.db.llm_logs_link_relevance.find_one({
+            "error": {"$regex": "20 consecutive"}, "raw_response": {"$ne": None},
+        })
+        self.assertIsNotNone(fatal)
+        self.assertEqual(fatal["raw_response"]["error"]["code"], "model_not_found")
+
+    def test_links_redact_echoed_key_from_the_fatal_diagnostic(self):
+        self.reset_store()
+        self.seed_links()
+        body = {"error": {"message": f"Denied for {SECRET}", "code": "denied"}}
+        with (
+            patch("requests.Session.post", return_value=response(401, body)),
+            self.assertRaises(LlmConfigurationError),
+        ):
+            LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
+        rows = list(self.db.llm_logs_link_relevance.find())
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(SECRET, json.dumps(rows, default=str))
+        self.assertEqual(rows[0]["raw_response"]["error"]["code"], "denied")

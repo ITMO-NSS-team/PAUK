@@ -38,7 +38,7 @@ erased by a forced run. For a new row only a safe fallback remains, the
 composite `name_ru`/`name_en`; name components are never guessed from word
 order.
 
-`OpenRouterClient` separately retries a network error, `429` and
+`ChatCompletionsClient` separately retries a network error, `429` and
 `500`/`502`/`503`/`504`: at most three transport attempts with exponential
 backoff, honoring `Retry-After`. Other `4xx` errors are not retried. Every
 semantic attempt is logged to `llm_logs_author_names` with its own

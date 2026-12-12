@@ -25,6 +25,7 @@ from .settings import ReportsSettings, reports_settings
 
 logger = logging.getLogger(__name__)
 
+REPORT_SNAPSHOT_TABLES = ("repositories", "repo_pubs", "mentions_repos", "repo_persons")
 
 
 def report_path(out_dir: Path, lang: str, key: str) -> Path:
@@ -117,7 +118,7 @@ class ReportsBuilder:
             RuntimeError: uvx is missing, the model is unavailable or the API is unreachable.
         """
         out_dir = out_dir or self.settings.out_dir or self.config.gui_dir / "private" / "reports"
-        graph = read_snapshot(snapshot)
+        graph = read_snapshot(snapshot, tables=REPORT_SNAPSHOT_TABLES)
         repos = {row["id"]: row["url"] for row in graph["repositories"] if row.get("url")}
         if unknown := keys - repos.keys():
             raise ValueError(f"not in the snapshot: {', '.join(sorted(unknown))}")

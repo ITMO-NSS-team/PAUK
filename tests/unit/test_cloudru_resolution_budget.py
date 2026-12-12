@@ -106,7 +106,7 @@ class CloudRuResolutionBudgetTest(TestCase):
                     models = ResolutionModels(config, self.db, "test")
                     verdicts = models.single_many(self.items(range(1, batch_size + 1)))
                 self.assertTrue(all(verdict is not None for verdict in verdicts.values()))
-                self.assertEqual(self.timeouts, [expected])
+                self.assertEqual([timeout.total for timeout in self.timeouts], [expected])
 
     def test_truncated_valid_json_is_neither_a_verdict_nor_a_cache_entry(self):
         self.finish_reason = "length"

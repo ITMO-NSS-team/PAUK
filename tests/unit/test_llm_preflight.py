@@ -12,7 +12,9 @@ import requests
 
 from pauk import cli
 from pauk.graph.person_resolution import PairEvidence
-from pauk.models import CodeLink, Person, Publication, RepoLink
+from pauk.models import CodeLink, LinkOccurrence, Person, Publication, RepoLink
+from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.models.repository import relevance_title_key
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.runner import PipelineRunner
 from pauk.pipeline.selectors import WorkSelector
@@ -273,6 +275,81 @@ class DirectStageCredentialTest(unittest.TestCase):
             )
         request.assert_not_called()
 
+    def test_links_offline_finalization_needs_no_key_or_client(self):
+        cases = (
+            ([CodeLink(url="https://github.com/lab/repo", is_relevant=True, llm_confidence=0.9,
+                       llm_reason="saved answer")], False),
+            ([CodeLink(url="https://github.com/lab/repo", is_relevant=True)], True),
+            ([CodeLink(url="https://github.com/lab/repo", is_relevant=True, llm_confidence=1.0,
+                       llm_reason="repository_archived_by_this_deposit")], True),
+            ([CodeLink(url="https://github.com/lab/repo", occurrences=[LinkOccurrence(
+                candidate_urls=["https://github.com/lab/repo", "https://github.com/lab/repo-long"],
+            )])], True),
+            ([], False),
+        )
+        for links, force in cases:
+            with self.subTest(links=links, force=force):
+                self.prepared.write_models("publications", [Publication(id="W1", title="Updated title")])
+                self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=links)])
+                with (
+                    patch("pauk.pipeline.stages.link_relevance.llm_client") as factory,
+                    patch("requests.Session.send", side_effect=AssertionError("Unexpected HTTP request")),
+                ):
+                    result = LinkRelevanceStage(self.prepared, self.raw, config=configured(), force=force).run()
+                factory.assert_not_called()
+                self.assertEqual(result, {"publications": 1})
+                [saved] = self.prepared.read_models("publications", Publication)
+                expected = ProcessingStatus.COMPLETED if links else ProcessingStatus.COMPLETED_EMPTY
+                self.assertEqual(saved.processing["link_relevance"].status, expected)
+
+    def test_links_refresh_without_key_preserves_all_existing_verdicts(self):
+        for cause in ("force", "link_title", "publication_title"):
+            with self.subTest(cause=cause):
+                previous_key = relevance_title_key("Previous title")
+                state = {"link_relevance": ProcessingState(
+                    status=ProcessingStatus.COMPLETED, request_key=f"{previous_key}:old-evidence",
+                )} if cause == "publication_title" else {}
+                pub = Publication(id="W1", title="Updated title", has_code=True,
+                                  code_url='["https://github.com/lab/repo"]', _processing=state)
+                link = CodeLink(url="https://github.com/lab/repo", is_relevant=True,
+                                llm_confidence=0.9, llm_reason="saved answer",
+                                llm_title_key=previous_key if cause == "link_title" else None)
+                self.prepared.write_models("publications", [pub])
+                self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[link])])
+                before = self.snapshot()
+                with (
+                    patch("requests.Session.send", side_effect=AssertionError("Unexpected HTTP request")),
+                    self.assertRaisesRegex(LlmConfigurationError, "CLOUDRU_API_KEY"),
+                ):
+                    LinkRelevanceStage(self.prepared, self.raw, config=configured(), force=cause == "force").run()
+                self.assertEqual(self.snapshot(), before)
+
+    def test_mixed_cached_and_pending_links_fail_before_any_publication_is_written(self):
+        self.prepared.write_models("publications", [Publication(id="cached", title="Cached"),
+                                                     Publication(id="pending", title="Pending")])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="cached", links=[CodeLink(url="https://github.com/lab/cached", is_relevant=True)]),
+            RepoLink(publication_id="pending", links=[CodeLink(url="https://github.com/lab/pending")]),
+        ])
+        before = self.snapshot()
+        with self.assertRaisesRegex(LlmConfigurationError, "CLOUDRU_API_KEY"):
+            LinkRelevanceStage(self.prepared, self.raw, config=configured()).run()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_links_recheck_credentials_on_fresh_evidence_before_prepare_writes(self):
+        self.prepared.write_models("publications", [Publication(id="W1", title="Existing")])
+        cached = RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/lab/repo", is_relevant=True)])
+        self.prepared.write_models("repo_links", [cached])
+        fresh = RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/lab/new")])
+        before = self.snapshot()
+        stage = LinkRelevanceStage(self.prepared, self.raw, config=configured())
+        with (
+            patch.object(stage, "_current_links", return_value=fresh),
+            self.assertRaisesRegex(LlmConfigurationError, "CLOUDRU_API_KEY"),
+        ):
+            stage._prepare("W1")
+        self.assertEqual(self.snapshot(), before)
+
     def test_links_authentication_failure_does_not_create_a_failed_verdict(self):
         self.prepared.write_models("publications", [Publication(id="W1", title="Existing work")])
         self.prepared.write_models(
@@ -288,7 +365,9 @@ class DirectStageCredentialTest(unittest.TestCase):
             self.assertRaisesRegex(LlmConfigurationError, "401"),
         ):
             LinkRelevanceStage(self.prepared, self.raw, config=configured(cloudru_api_key="invalid-test")).run()
-        self.assertEqual(list(self.prepared.read_models("publications", Publication)), before_publications)
+        [saved] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(saved.model_dump(exclude={"processing"}), before_publications[0].model_dump(exclude={"processing"}))
+        self.assertEqual(saved.processing["link_relevance"].status, "failed")
         self.assertEqual(list(self.prepared.read_models("repo_links", RepoLink)), before_links)
         request.assert_called_once()
 

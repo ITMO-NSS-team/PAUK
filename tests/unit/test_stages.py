@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import fitz
@@ -81,14 +81,23 @@ class StagesTest(unittest.TestCase):
         valid_pdf = _make_pdf_bytes(["https://github.com/org/repo"])
         http_client.return_value.get_bytes.return_value = valid_pdf
         CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
-        http_client.return_value.get_bytes.assert_called_once_with("https://example.org/paper.pdf")
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+        http_client.return_value.get_bytes.assert_called_once_with(
+            "https://example.org/paper.pdf", retries=config.pdf_retries,
+            timeout=(config.pdf_connect_timeout, config.pdf_read_timeout),
+            deadline=config.pdf_download_deadline, max_wait=config.pdf_max_retry_wait, state=ANY)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(
+            patch("pauk.pipeline.stages.base.settings", Settings(
+                data_dir=self.root / "data", pdf_crawler_url="",
+                llm_provider="cloudru", link_relevance_provider="", cloudru_api_key="synthetic-test-key",
+            ))
+        )
 
     def test_source_key_and_legacy_id_do_not_parse_the_same_pdf_twice(self):
         config = Settings(data_dir=self.root / "data", pdf_crawler_url="")
@@ -96,13 +105,8 @@ class StagesTest(unittest.TestCase):
         (config.pdf_dir / "W1.pdf").write_bytes(
             _make_pdf_bytes(["Code: https://github.com/org/repo"]),
         )
-        stage = CodeLinksStage(
-            PreparedStore(self.db, "sample"),
-            RawStore(self.db, "sample"),
-            config=config,
-        )
-        stage.pdf_store = PdfStore(self.db, config.pdf_dir)
-        publication = Publication(
+        prepared = PreparedStore(self.db, "sample")
+        prepared.write_models("publications", [Publication(
             id="W1",
             title="Paper",
             schema_version=2,
@@ -112,13 +116,16 @@ class StagesTest(unittest.TestCase):
                 "source_id": "W1",
                 "pdf_urls": ["https://example.org/paper.pdf"],
             }],
-        )
+        )])
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as client:
+            CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
+            client.return_value.get_bytes.assert_not_called()
 
-        pages, occurrences, error = stage._pdf_pages(publication)
-
-        self.assertIsNone(error)
-        self.assertEqual(len(pages), 1)
-        self.assertEqual(len(occurrences), 1)
+        publication = next(prepared.read_models("publications", Publication))
+        [link] = next(prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(publication.full_text.count("https://github.com/org/repo"), 1)
+        self.assertEqual([occurrence.pdf_id for occurrence in link.occurrences], ["openalex:W1"])
 
     def test_code_links_marks_empty_and_found_results(self):
         prepared = PreparedStore(self.db, "sample")
@@ -139,6 +146,46 @@ class StagesTest(unittest.TestCase):
         link = links["W1"].links[0]
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertIsNone(link.is_relevant)
+
+    def test_code_links_keeps_both_positions_in_a_short_abstract(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        url = "https://github.com/org/repo"
+        abstract = f"Implementation: {url}. Dataset: {url}."
+        prepared.write_models("publications", [Publication(id="W1", title="Paper", abstract=abstract)])
+
+        for force in (False, True, False):
+            CodeLinksStage(prepared, raw, config=config, force=force).run()
+            [link] = next(prepared.read_models("repo_links", RepoLink)).links
+            self.assertEqual(link.url, url)
+            positions = [abstract.index(url), abstract.rindex(url)]
+            self.assertEqual(
+                [(item.text_start, item.text_end) for item in link.occurrences],
+                [(start, start + len(url) + 1) for start in positions],
+            )
+            self.assertEqual([item.context for item in link.occurrences], [abstract, abstract])
+
+    def test_code_links_retry_replaces_old_abstract_positions_with_the_same_context(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        url = "https://github.com/org/repo"
+        abstract = f"Code: {url}."
+        publication = Publication(id="W1", title="Paper", abstract=abstract)
+        prepared.write_models("publications", [publication])
+        CodeLinksStage(prepared, raw, config=config).run()
+
+        shifted = f"  {abstract}"
+        for _ in range(2):
+            publication = next(prepared.read_models("publications", Publication))
+            publication.abstract = shifted
+            publication.processing["code_links"] = ProcessingState(status=ProcessingStatus.FAILED)
+            prepared.upsert_models("publications", [publication])
+            CodeLinksStage(prepared, raw, config=config).run()
+
+            [link] = next(prepared.read_models("repo_links", RepoLink)).links
+            self.assertEqual([item.text_start for item in link.occurrences], [shifted.index(url)])
 
     def test_code_links_strips_sentence_ending_period_from_url(self):
         prepared = PreparedStore(self.db, "sample")
@@ -183,6 +230,7 @@ class StagesTest(unittest.TestCase):
     ):
         github_client.return_value.get_repository.return_value = {
             "html_url": "https://github.com/org/repo",
+            "id": 123,
             "name": "repo",
             "owner": {"login": "org", "type": "Organization"},
         }
@@ -218,6 +266,7 @@ class StagesTest(unittest.TestCase):
             name="repo",
             url="https://github.com/org/repo",
             publication_ids=["W1", "W-outside-this-group"],
+            automatic_publication_ids=["W1", "W-outside-this-group"],
             processing={
                 "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
             },
@@ -326,7 +375,7 @@ class StagesTest(unittest.TestCase):
         CodeLinksStage(prepared, raw).run()
 
         publication = next(prepared.read_models("publications", Publication))
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
 
     def test_legacy_link_with_an_explicit_uncertain_verdict_is_classified(self):
         classified = CodeLink.model_validate({
@@ -773,8 +822,8 @@ class StagesTest(unittest.TestCase):
         for crawler, responses in [
             (False, [RuntimeError("403"), valid_pdf]),
             (False, [b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", valid_pdf]),
-            (True, [b"ok", RuntimeError("403"), b"<html>error</html>", RuntimeError("timeout")]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", valid_pdf]),
+            (True, [RuntimeError("403"), b"<html>error</html>", b"ok", RuntimeError("timeout")]),
         ]:
             with self.subTest(crawler=crawler, failure=isinstance(responses[-1], Exception)):
                 self.db.drop_collection("publications")
@@ -791,18 +840,20 @@ class StagesTest(unittest.TestCase):
                     http_client.return_value.get_bytes.side_effect = responses
                     CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
                     calls = http_client.return_value.get_bytes.call_args_list
-                    direct = calls[1:] if crawler else calls
-                    self.assertEqual(direct[0].args[0], "https://example.org/first.pdf")
-                    self.assertEqual(direct[1].args[0], "https://example.org/second.pdf")
+                    self.assertEqual(calls[0].args[0], "https://example.org/first.pdf")
+                    self.assertEqual(calls[1].args[0], "https://example.org/second.pdf")
                     self.assertEqual(len(calls), len(responses))
+                    if crawler:
+                        self.assertEqual(calls[2].args[0], "http://crawler/api/health")
+                        self.assertTrue(calls[3].args[0].startswith("http://crawler/api/download?"))
                     [pub] = list(prepared.read_models("publications", Publication))
                     if isinstance(responses[-1], Exception):
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)
-                        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+                        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
                         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
                     else:
                         self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
-                        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), valid_pdf)
+                        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), valid_pdf)
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_extracts_from_pdf_and_caches_the_download(self, http_client):
@@ -827,7 +878,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.occurrences[0].page_number, 2)
         assert link.occurrences[0].context is not None
         self.assertIn("github.com/org/repo", link.occurrences[0].context)
-        self.assertEqual((config.pdf_dir / "W1.pdf").read_bytes(), pdf_bytes)
+        self.assertEqual(PdfStore(self.db, config.pdf_dir).read("W1"), pdf_bytes)
         self.assertIsNotNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # Cached on disk: a forced re-run must not download again.
@@ -915,7 +966,7 @@ class StagesTest(unittest.TestCase):
         self.assertIn("403", state.error)
         links = [link for row in prepared.read_models("repo_links", RepoLink) for link in row.links]
         self.assertEqual([link.url for link in links], ["https://github.com/org/repo"])
-        self.assertFalse((config.pdf_dir / "W1.pdf").exists())
+        self.assertFalse(PdfStore(self.db, config.pdf_dir).exists("W1"))
         self.assertIsNone(self.db.pdfs.find_one({"_id": "W1"}))
 
         # FAILED is retried on the next run even without --force (base.needs_attempt).
@@ -943,7 +994,7 @@ class StagesTest(unittest.TestCase):
             status=ProcessingStatus.COMPLETED,
         )
         prepared.write_models("publications", publications)
-        (config.pdf_dir / "W1.pdf").unlink()
+        Path(PdfStore(self.db, config.pdf_dir).cache_identity("W1")).unlink()
         self.db.pdfs.delete_one({"_id": "W1"})
         http_client.return_value.get_bytes.side_effect = RuntimeError("temporary PDF failure")
 
@@ -954,7 +1005,7 @@ class StagesTest(unittest.TestCase):
             publication.processing["code_links"].status,
             ProcessingStatus.FAILED,
         )
-        self.assertNotIn("link_relevance", publication.processing)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         [link] = next(prepared.read_models("repo_links", RepoLink)).links
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertEqual([occ.page_number for occ in link.occurrences], [1])
@@ -966,10 +1017,13 @@ class StagesTest(unittest.TestCase):
     def test_code_links_falls_back_to_crawler_when_no_pdf_urls(self, http_client):
         pdf_bytes = _make_pdf_bytes(["From the crawler: https://github.com/org/repo"])
 
-        def get_bytes(url, retries=3, timeout=None):
+        def get_bytes(url, retries=3, timeout=None, deadline=None, max_wait=None, state=None):
             self.assertTrue(url.startswith("http://crawler.local/api/v1/"))
             if url.endswith("/health"):
                 return b"ok"
+            self.assertEqual(retries, 0)
+            self.assertEqual(timeout, (config.pdf_connect_timeout, 180))
+            self.assertEqual(deadline, 180)
             query = parse_qs(urlparse(url).query)
             self.assertEqual(query["url"], ["https://doi.org/10.1234/abc"])
             return pdf_bytes
@@ -1108,7 +1162,7 @@ class HarvestAccountsTest(unittest.TestCase):
         with patch("pauk.pipeline.stages.repositories.GitHubClient") as client, \
                 patch("pauk.pipeline.stages.repo_people.GitHubClient", client):
             client.return_value.get_repository.side_effect = lambda owner, name: {
-                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+                "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
                 "owner": {"login": "alice", "type": "User"}}
             client.return_value.has_readme.return_value = True
             client.return_value.contributors.return_value = []
@@ -1554,6 +1608,23 @@ class GithubUrlRegexTest(unittest.TestCase):
         )
         subprocess.run([sys.executable, "-c", script], check=True, timeout=10, capture_output=True)
 
+    def test_long_owner_only_urls_do_not_block_later_repository_links(self):
+        # A subprocess bounds a regex hang without leaving the test runner blocked.
+        script = (
+            "import json\n"
+            "from pauk.pipeline.stages.code_links import _occurrences_in_text\n"
+            "owners = ['a' * 4096, 'a' * 4096 + '-\\n' + 'b' * 4096, 'a_' * 2048]\n"
+            "print(json.dumps([list(_occurrences_in_text(\n"
+            "    'https://github.com/' + owner + '\\nhttps://github.com/org/repo', None\n"
+            ")) for owner in owners]))\n"
+        )
+        try:
+            result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                                    check=True, timeout=10, cwd=Path(__file__).resolve().parents[2])
+        except subprocess.TimeoutExpired:
+            self.fail("GitHub URL matching hung on an owner-only URL")
+        self.assertEqual(json.loads(result.stdout), [["https://github.com/org/repo"]] * 3)
+
     def test_matches_bare_domain_without_scheme(self):
         found = _occurrences_in_text("code at github.com/org/repo, see paper", None)
         self.assertEqual(list(found), ["https://github.com/org/repo"])
@@ -1761,6 +1832,28 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         self.assertIn("https://github.com/org/Curated", row.cited_urls)
 
     @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_confirmed_link_survives_folding_into_an_imported_repository(self, github_client):
+        self._client(github_client)
+        url = self.PAYLOAD["html_url"]
+        self.prepared.write_models("repositories", [
+            Repository(id="curated_1", name="curated", url=url, github_id=7, owner_login="org",
+                       publication_ids=["imported"], processing={
+                           "repositories": ProcessingState(status=ProcessingStatus.COMPLETED),
+                       }),
+            Repository(id="github_org_curated", name="curated", url=url),
+        ])
+        self.prepared.write_models("repo_links", [
+            RepoLink(publication_id="W1", links=[CodeLink(url=url, is_relevant=True)]),
+        ])
+        RepositoriesStage(self.prepared, self.raw, force=True).run()
+
+        [repo] = self._row().values()
+        self.assertEqual(repo.id, "github_org_curated")
+        self.assertCountEqual(repo.publication_ids, ["imported", "W1"])
+        self.assertIn("curated_1", repo.merged_ids)
+        self.assertEqual(github_client.return_value.get_repository.call_count, 1)
+
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
     def test_a_folded_row_never_lists_the_id_it_ends_up_with(self, github_client):
         """The loser can be keyed by the very id canonicalization then hands
         the winner; a row listing itself as merged away would confuse the
@@ -1922,7 +2015,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -1956,7 +2049,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users=users)
         self._client(people_client, users=users)
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[
@@ -1979,7 +2072,7 @@ class RepoPeopleStageTest(unittest.TestCase):
         self._client(repos_client, users={})
         self._client(people_client, users={})
         repos_client.return_value.get_repository.side_effect = lambda owner, name: {
-            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1,
+            "html_url": f"https://github.com/{owner}/{name}", "name": name, "id": 1 if name == "first" else 2,
             "owner": {"login": "org", "type": "Organization"}}
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[

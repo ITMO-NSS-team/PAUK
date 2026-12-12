@@ -12,12 +12,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Never, Protocol
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.util import Timeout
 
 from pauk.logging import Throttled
 from pauk.redaction import redact_text
@@ -94,11 +97,7 @@ _warn = Throttled(logger)
 
 
 def _strip_code_fence(content: str) -> str:
-    """Strip a markdown code fence from a reply.
-
-    response_format=json_object should guarantee a bare JSON body, but some
-    providers ignore it (e.g. claude-haiku-4.5 via Bedrock fences its answer).
-    """
+    """Handle providers that wrap JSON replies in Markdown fences."""
     match = _CODE_FENCE.match(content.strip())
     return match.group(1) if match else content
 
@@ -143,9 +142,11 @@ class ChatCompletionsClient(HttpClient):
     def __init__(
         self, timeout: int, api_key: str, model: str, *, base_url: str,
         provider: str, key_setting: str, proxy_url: str = "",
+        cancel: threading.Event | None = None, stop_on_quota: bool = False,
     ) -> None:
-        super().__init__(timeout, {"Authorization": f"Bearer {api_key}"})
+        super().__init__(timeout, {"Authorization": f"Bearer {api_key}"}, cancel=cancel)
         self.api_key = api_key
+        self.stop_on_quota = stop_on_quota
         self.model = model
         parsed = urlsplit(base_url)
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
@@ -179,6 +180,51 @@ class ChatCompletionsClient(HttpClient):
         """Why no call can be made, or None."""
         return None if self.api_key.strip() else f"{self.key_setting} not set"
 
+    def _quota_retry_delay(self, response: requests.Response, attempt: int) -> float | None:
+        """Retry temporary limits and raise on confirmed quota exhaustion."""
+        status = response.status_code
+        if status in (402, 403):
+            try:
+                payload = response.json()
+                error = payload["error"]
+                metadata = error.get("metadata")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                metadata = None
+            source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+            if source in ("openrouter_key_limit", "openrouter_guardrail_budget", "openrouter_workspace_budget"):
+                self._stop_for_quota(payload, f"OpenRouter spending limit reached ({source})")
+            if status == 402 and source == "openrouter_in_flight_budget":
+                delay = self._parse_retry_after(response.headers.get("Retry-After"))
+                return delay if delay is not None else self._backoff_delay(attempt)
+        elif (status == 429 and (self.model.endswith(":free") or self.model == "openrouter/free")
+              and response.headers.get("X-RateLimit-Remaining") == "0"
+              and response.headers.get("X-RateLimit-Reset")):
+            try:
+                key = self._request("GET", OPENROUTER_KEY_URL, retries=0, deadline=self.timeout,
+                                    consume=self._read_body)
+                remaining = key.json()["data"]["free_model_daily_requests"]["remaining"]
+                if type(remaining) is int and remaining == 0:
+                    self._stop_for_quota(self._response_payload(response), "OpenRouter daily quota for free models reached")
+            except (HttpRequestError, ValueError, KeyError, TypeError):
+                pass
+        return self._retry_delay(response, attempt)
+
+    def _stop_for_quota(self, payload: Any, reason: str) -> Never:
+        self.last_response = payload
+        self.last_error = reason
+        raise SubscriptionLimitError(reason)
+
+    def _response_payload(self, response: requests.Response) -> Any:
+        try:
+            return response.json()
+        except ValueError:
+            _warn.warning("non-json", f"{self.provider}: %s returned a non-JSON response body", self.model)
+            return {
+                "_http_status": response.status_code,
+                "_content_type": response.headers.get("Content-Type"),
+                "_raw_text": (response.text or "")[:_RAW_TEXT_LIMIT],
+            }
+
     def chat_json(
         self,
         prompt: str,
@@ -186,7 +232,7 @@ class ChatCompletionsClient(HttpClient):
         system_prompt: str | None = None,
         max_tokens: int | None = None,
     ) -> dict | None:
-        """POST one user message, return the parsed JSON reply or None.
+        """Return a parsed JSON object, or None on failure.
 
         None on: no API key, exhausted network/transient-HTTP retries,
         other non-retryable status, empty content (reasoning models sometimes do
@@ -196,6 +242,10 @@ class ChatCompletionsClient(HttpClient):
         rest at debug, so a batch run shows what went wrong without one line
         per request. HTTP 401/404 and access-related 403 raise
         LlmConfigurationError; content blocks remain per-record failures.
+
+        Raises:
+            SubscriptionLimitError: Quota exhaustion was confirmed with stop_on_quota enabled.
+            CancelledError: The call was cancelled.
         """
         self.last_usage = None
         self.last_response = None
@@ -220,19 +270,23 @@ class ChatCompletionsClient(HttpClient):
         response = None
         for attempt in range(_TRANSIENT_RETRIES + 1):
             self.bad_request_guard.check(self.provider)
+            if self._cancel is not None and self._cancel.is_set():
+                raise CancelledError
             try:
-                response = self.session.post(
-                    self.url,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json=body,
-                    timeout=self.timeout,
-                    proxies=self.proxies,
-                )
+                with self._watch_response(monotonic() + self.timeout) as hooks:
+                    response = self.session.post(
+                        self.url,
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json=body,
+                        timeout=Timeout(total=self.timeout),
+                        proxies=self.proxies,
+                        hooks=hooks,
+                    )
             except requests.RequestException as exc:
                 if attempt < _TRANSIENT_RETRIES:
                     self._wait(
                         self._backoff_delay(attempt), type(exc).__name__, "POST", self.url,
-                        attempt, _TRANSIENT_RETRIES,
+                        attempt, _TRANSIENT_RETRIES, cancel=self._cancel,
                     )
                     continue
                 self.last_error = type(exc).__name__
@@ -240,24 +294,18 @@ class ChatCompletionsClient(HttpClient):
                 return None
 
             self.bad_request_guard.record(response.status_code)
-            delay = self._retry_delay(response, attempt)
+            delay = (self._quota_retry_delay(response, attempt) if self.stop_on_quota and self.provider == "OpenRouter"
+                     else self._retry_delay(response, attempt))
             if delay is not None and attempt < _TRANSIENT_RETRIES:
-                self._wait(delay, self._retry_reason(response), "POST", self.url, attempt, _TRANSIENT_RETRIES)
+                self._wait(delay, self._retry_reason(response), "POST", self.url,
+                           attempt, _TRANSIENT_RETRIES, cancel=self._cancel)
                 continue
             break
 
         if response is None:  # pragma: no cover - the loop always returns or assigns it
             raise RuntimeError(f"{self.provider} request loop finished without a response")
 
-        try:
-            payload = response.json()
-        except ValueError:
-            _warn.warning("non-json", f"{self.provider}: %s returned a non-JSON response body", self.model)
-            payload = {
-                "_http_status": response.status_code,
-                "_content_type": response.headers.get("Content-Type"),
-                "_raw_text": (response.text or "")[:_RAW_TEXT_LIMIT],
-            }
+        payload = self._response_payload(response)
         self.last_response = payload
         try:
             response.raise_for_status()
@@ -297,11 +345,7 @@ class ChatCompletionsClient(HttpClient):
             return None
         self.last_usage = payload.get("usage")
         if "error" in payload:
-            # Some upstream routes answer HTTP 200 with an error body instead
-            # of a 4xx/5xx (seen in the wild: OpenRouter round-robins one
-            # model across providers, and a provider that doesn't support
-            # response_format=json_object replies this way) - raise_for_status()
-            # above can't catch this, so it's checked explicitly.
+            # Some providers return an error payload with HTTP 200.
             error = payload["error"]
             message = redact_text(error.get("message") if isinstance(error, dict) else str(error or ""), (self.api_key,))
             self.last_error = f"{self.provider} error: {message or 'unknown error'}"
@@ -313,7 +357,12 @@ class ChatCompletionsClient(HttpClient):
                 self.last_error = "model response truncated (finish_reason=length)"
                 _warn.warning("length", f"{self.provider}: %s exhausted its output token budget", self.model)
                 return None
-            content = choice["message"].get("content")
+            message = choice["message"]
+            if not isinstance(message, dict):
+                raise TypeError("message must be an object")
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
+                raise TypeError("content must be text")
             if not content:
                 self.last_error = "empty model response"
                 _warn.warning("empty", f"{self.provider}: %s returned an empty response body", self.model)
@@ -324,9 +373,6 @@ class ChatCompletionsClient(HttpClient):
             _warn.warning("unparsable", f"{self.provider}: could not parse %s's response: %s", self.model, redact_text(exc, (self.api_key,)))
             return None
         if not isinstance(parsed, dict):
-            # response_format=json_object is meant to guarantee an object,
-            # but not every model actually honors it (seen in the wild:
-            # gpt-oss-20b wrapping the verdict in a list).
             self.last_error = f"model response is {type(parsed).__name__}, not an object"
             _warn.warning("not-object", f"{self.provider}: %s replied with %s, not a JSON object", self.model, type(parsed).__name__)
             return None
@@ -336,9 +382,12 @@ class ChatCompletionsClient(HttpClient):
 class OpenRouterClient(ChatCompletionsClient):
     """OpenRouter transport and its key-level USD spending endpoint."""
 
-    def __init__(self, timeout: int, api_key: str, model: str, proxy_url: str = "") -> None:
+    def __init__(self, timeout: int, api_key: str, model: str, proxy_url: str = "", *,
+                 cancel: threading.Event | None = None, stop_on_quota: bool = False) -> None:
         super().__init__(timeout, api_key, model, base_url="https://openrouter.ai/api/v1",
-                         provider="OpenRouter", key_setting="OPENROUTER_API_KEY", proxy_url=proxy_url)
+                         provider="OpenRouter", key_setting="OPENROUTER_API_KEY", proxy_url=proxy_url,
+                         cancel=cancel, stop_on_quota=stop_on_quota)
+        self.url = OPENROUTER_URL
         self.cache_identity = None
 
     def usage(self) -> float:
@@ -356,9 +405,10 @@ class CloudRuClient(ChatCompletionsClient):
     _token_limit_parameter = "max_completion_tokens"
 
     def __init__(self, timeout: int, api_key: str, model: str,
-                 base_url: str = "https://foundation-models.api.cloud.ru/v1") -> None:
+                 base_url: str = "https://foundation-models.api.cloud.ru/v1", *,
+                 cancel: threading.Event | None = None) -> None:
         super().__init__(timeout, api_key, model, base_url=base_url,
-                         provider="Cloud.ru", key_setting="CLOUDRU_API_KEY")
+                         provider="Cloud.ru", key_setting="CLOUDRU_API_KEY", cancel=cancel)
 
     def available_models(self) -> set[str]:
         payload = self.get_json(f"{self.base_url}/models")
@@ -393,11 +443,11 @@ def require_http_credentials(client: LlmClient) -> None:
 
 
 class SubscriptionLimitError(RuntimeError):
-    """A subscription or rate limit stopped the calls: the following ones would fail too, so the run has to stop."""
+    """A provider limit requires the stage to stop."""
 
 
 class CliUnusableError(RuntimeError):
-    """The CLI is signed out or keeps failing: without this a run would mark every record failed and exit 0."""
+    """The CLI is signed out or has reached the consecutive failure limit."""
 
 
 class CliStoppedError(RuntimeError):
@@ -585,14 +635,24 @@ def _event_error(events: list[dict]) -> str:
     return ""
 
 
+class CliFailureStreak:
+    """Count consecutive CLI failures in reply order across a stage's clients."""
+
+    def __init__(self) -> None:
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def record(self, *, failed: bool) -> int:
+        with self._lock:
+            self._count = self._count + 1 if failed else 0
+            return self._count
+
+
 class SubscriptionCliClient:
-    """A model behind a subscription CLI (`claude -p`, `codex exec`), with OpenRouterClient's chat_json.
+    """Run subscription CLI calls in separate temporary directories."""
 
-    The child gets only what a CLI needs to run and its own variables, without those that would bill an API
-    instead of the subscription or cap the reply. Each call runs in its own temp directory.
-    """
-
-    def __init__(self, timeout: int, backend: ClaudeCli | CodexCli, model: str) -> None:
+    def __init__(self, timeout: int, backend: ClaudeCli | CodexCli, model: str, *,
+                 failures: CliFailureStreak | None = None, cancel: threading.Event | None = None) -> None:
         self.timeout = timeout
         self.backend = backend
         self.cli_model = model
@@ -601,18 +661,15 @@ class SubscriptionCliClient:
         self.last_usage: dict | None = None
         self.last_response: Any | None = None
         self.last_error: str | None = None
-        self.failures_in_a_row = 0
+        self._failures = failures if failures is not None else CliFailureStreak()
+        self._cancel = cancel
 
     def unavailable_reason(self) -> str | None:
         """Why no call can be made, or None."""
         return None if self.executable else f"{self.backend.executable} CLI not found"
 
     def _env(self) -> dict[str, str]:
-        """An allowlisted environment for the CLI.
-
-        API keys and the database password stay out: the prompts carry text from
-        third-party PDFs, and the CLI is an agent that could be talked into printing it.
-        """
+        """Limit the environment exposed to a CLI handling untrusted PDFs."""
         prefixes = (*_CLI_ENV_PREFIXES, self.backend.env_prefix)
         env = {
             key: value
@@ -628,11 +685,11 @@ class SubscriptionCliClient:
         logger.warning("%s CLI: %s: %s", self.backend.name, self.cli_model, error)
 
     def _call_failed(self, error: str) -> None:
-        """Note a call that reached no model; a run of them means the CLI is broken, whatever its wording."""
+        """Count failures that occur before the model replies."""
         self._fail(error)
-        self.failures_in_a_row += 1
-        if self.failures_in_a_row >= _CLI_FAILURE_LIMIT:
-            raise CliUnusableError(f"{self.failures_in_a_row} CLI calls failed in a row, the last with: {error}")
+        count = self._failures.record(failed=True)
+        if count >= _CLI_FAILURE_LIMIT:
+            raise CliUnusableError(f"{count} CLI calls failed in a row, the last with: {error}")
 
     def chat_json(
         self,
@@ -641,10 +698,9 @@ class SubscriptionCliClient:
         system_prompt: str | None = None,
         max_tokens: int | None = None,
     ) -> dict | None:
-        """Run one CLI call, return the parsed JSON reply or None, as OpenRouterClient does.
+        """Return a parsed CLI reply or None.
 
-        max_tokens is ignored: over a cap the CLI continues the answer and returns only its tail. Unlike
-        OpenRouterClient there is no temperature 0 or JSON mode, so a repeated call can answer differently.
+        Ignore max_tokens because the CLI can return only the tail of a capped reply.
 
         Raises:
             SubscriptionLimitError: A subscription or rate limit stopped the call.
@@ -664,7 +720,7 @@ class SubscriptionCliClient:
             try:
                 stdin = self.backend.stdin(system, prompt, workdir)
                 command = self.backend.command(self.executable, self.cli_model, workdir)
-                returncode, stdout, stderr = _run_cli(command, stdin, self._env(), self.timeout, workdir)
+                returncode, stdout, stderr = _run_cli(command, stdin, self._env(), self.timeout, workdir, cancel=self._cancel)
             except subprocess.TimeoutExpired:
                 self._call_failed(f"timed out after {self.timeout}s")
                 return None
@@ -675,11 +731,12 @@ class SubscriptionCliClient:
         self.last_response = reply.raw
         self.last_usage = reply.usage
         if reply.error:
-            self._call_failed(reply.error)
             if reply.stop:
+                self._fail(reply.error)
                 raise reply.stop(reply.error)
+            self._call_failed(reply.error)
             return None
-        self.failures_in_a_row = 0
+        self._failures.record(failed=False)
         if not reply.text or not reply.text.strip():
             self._fail("empty model response")
             return None
@@ -694,7 +751,7 @@ class SubscriptionCliClient:
         return parsed
 
 
-_running: set[subprocess.Popen] = set()
+_running: dict[subprocess.Popen, threading.Event | None] = {}
 _running_lock = threading.Lock()
 _stopping = threading.Event()
 
@@ -708,27 +765,29 @@ def _kill_tree(process: subprocess.Popen) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
-def kill_running_clis() -> None:
-    """Kill every CLI call still running, with its children, and refuse new ones until resume_clis().
+def kill_running_clis(*, cancel: threading.Event | None = None) -> None:
+    """Stop and block CLI calls for a stage, or all calls until resume_clis().
 
-    Each CLI runs in its own process group so that a timeout can kill its children, which also keeps Ctrl-C from
-    reaching it: a stage interrupted while worker threads wait on CLIs has to kill them itself. New calls are
-    refused because a worker whose call was killed retries it, after this kill has already happened.
+    Child process groups need an explicit stop when the parent receives Ctrl-C.
     """
     with _running_lock:
-        _stopping.set()
-        processes = list(_running)
+        if cancel is None:
+            _stopping.set()
+        else:
+            cancel.set()
+        processes = [process for process, event in _running.items() if cancel is None or event is cancel]
     for process in processes:
         _kill_tree(process)
 
 
 def resume_clis() -> None:
-    """Allow CLI calls again, once the interrupted stage's workers are done: a job worker outlives its jobs."""
+    """Allow new CLI calls after a process-wide stop."""
     _stopping.clear()
 
 
 def _run_cli(
-    command: list[str], prompt: str, env: dict[str, str], timeout: int, cwd: Path | None = None
+    command: list[str], prompt: str, env: dict[str, str], timeout: int, cwd: Path | None = None, *,
+    cancel: threading.Event | None = None,
 ) -> tuple[int, str, str]:
     """Run the CLI; on timeout or interruption kill it with its children.
 
@@ -738,7 +797,7 @@ def _run_cli(
     """
     windows = sys.platform == "win32"
     with _running_lock:
-        if _stopping.is_set():
+        if _stopping.is_set() or (cancel is not None and cancel.is_set()):
             raise CliStoppedError("the stage is being interrupted")
         process = subprocess.Popen(
             command,
@@ -750,7 +809,7 @@ def _run_cli(
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
             start_new_session=not windows,
         )
-        _running.add(process)
+        _running[process] = cancel
     try:
         stdout, stderr = process.communicate(prompt.encode("utf-8"), timeout=timeout)
     except BaseException:
@@ -760,7 +819,9 @@ def _run_cli(
         raise
     finally:
         with _running_lock:
-            _running.discard(process)
+            _running.pop(process, None)
+    if cancel is not None and cancel.is_set() and process.returncode != 0:
+        raise CliStoppedError("the stage is being interrupted")
     return process.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
 
 
@@ -839,11 +900,15 @@ def llm_client(
     provider: str, *, timeout: int, api_key: str, openrouter_model: str, proxy_url: str = "",
     cloudru_api_key: str = "", cloudru_model: str = "GigaChat/GigaChat-4-708B-A41",
     cloudru_base_url: str = "https://foundation-models.api.cloud.ru/v1",
+    cancel: threading.Event | None = None, cli_failures: CliFailureStreak | None = None,
+    stop_on_quota: bool = False,
 ) -> LlmClient:
     """A client for a provider setting (see parse_provider). A CLI call gets at least 120 s."""
     name, model = parse_provider(provider)
     if name == "cloudru":
-        return CloudRuClient(timeout, cloudru_api_key, model or cloudru_model, cloudru_base_url)
+        return CloudRuClient(timeout, cloudru_api_key, model or cloudru_model, cloudru_base_url, cancel=cancel)
     if name == "openrouter":
-        return OpenRouterClient(timeout, api_key, openrouter_model, proxy_url)
-    return SubscriptionCliClient(max(timeout, 120), _CLIS[name](), model)
+        return OpenRouterClient(
+            timeout, api_key, openrouter_model, proxy_url, cancel=cancel, stop_on_quota=stop_on_quota,
+        )
+    return SubscriptionCliClient(max(timeout, 120), _CLIS[name](), model, failures=cli_failures, cancel=cancel)
