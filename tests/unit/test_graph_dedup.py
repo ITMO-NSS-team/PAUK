@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import mongomock
 
@@ -8,8 +8,10 @@ from pauk.graph.dedup import collect_raw_orcids, dedup_graph_persons
 from pauk.graph.person_resolution import Decision
 from pauk.graph.person_resolution_single import SingleVerdict, full_payload
 from pauk.models import Person
+from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded, ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import plan_person_merges
+from pauk.settings import Settings
 from pauk.storage import RawStore
 from pauk.storage.person_identity import person_orcid_references
 
@@ -103,6 +105,27 @@ class CollectRawOrcidsTest(unittest.TestCase):
 
 
 class GraphSourceContextTest(unittest.TestCase):
+    def test_limit_stops_graph_dedup_before_model_calls_and_writes(self):
+        client = Mock()
+        client.fetch_persons_for_dedup.return_value = [
+            {"id": key, "name_raw": name, "is_itmo": False, "publication_ids": []}
+            for key, name in (("A1", "Ivan Petrov"), ("A2", "I. Petrov"), ("A3", "Ivan P. Petrov"))
+        ]
+        client.fetch_person_publications_for_dedup.return_value = []
+        client.fetch_confirmed_version_pairs.return_value = []
+        config = Settings(person_resolution_max_pairs=1, openrouter_api_key="test-key",
+                          person_resolution_provider="openrouter")
+        models = ResolutionModels(config, mongomock.MongoClient().db, "__graph__")
+        with (
+            patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5),
+            patch("pauk.sources.OpenRouterClient.chat_json") as chat,
+            self.assertRaises(PersonResolutionLimitExceeded),
+        ):
+            dedup_graph_persons(client, {}, models=models)
+        chat.assert_not_called()
+        client.upsert_person_nodes_batch.assert_not_called()
+        client.merge_person_nodes_batch.assert_not_called()
+
     def test_rule_only_graph_pass_does_not_fetch_expensive_source_context(self):
         class Client:
             def fetch_persons_for_dedup(self):

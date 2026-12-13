@@ -205,6 +205,12 @@ or staff IDs take precedence over the multiple-person-name review guard.
 Cache keys include the model, prompt and evidence, but not the transient pair
 number. Retries are reserved for failed or invalid responses.
 
+`PAUK_PERSON_RESOLUTION_MAX_PAIRS` limits uncached pairs per dedup run
+(default 20,000), regardless of batch size. Above the limit, prepared and
+graph dedup stop before calling the model. The job error reports the count
+and limit. Earlier publication and repository merges in MongoDB persist.
+Cache-only runs bypass the limit.
+
 `PAUK_PERSON_RESOLUTION_PROVIDER` selects OpenRouter (default) or a
 subscription CLI (see `docs/full-run.md`); `PAUK_LLM_PROVIDER` does not switch it.
 `PAUK_PERSON_RESOLUTION_BATCH_SIZE` (default 1) sends that many uncached pairs

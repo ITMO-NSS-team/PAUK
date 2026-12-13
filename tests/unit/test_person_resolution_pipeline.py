@@ -1,18 +1,22 @@
 import random
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import mongomock
 
 from pauk.graph.person_resolution import (
+    Decision,
     ModelVerdict,
     PairEvidence,
+    Resolution,
     first_stage_payload,
 )
 from pauk.models import Person
 from pauk.pipeline.person_resolution import (
+    PersonResolutionLimitExceeded,
     ResolutionModels,
     _Request,
     _Result,
@@ -658,6 +662,24 @@ class DedupStageWiringTest(unittest.TestCase):
     def test_pipeline_persists_positive_then_negative_for_review(self):
         self._assert_pipeline_persists_disagreement(True)
 
+    def test_budget_exception_keeps_people_and_does_not_fill_the_review_queue(self):
+        self.prepared.write_models("persons", [
+            person("A1", "Ivan Petrov"), person("A2", "I. Petrov"), person("A3", "Ivan P. Petrov"),
+        ])
+        config = replace(self.config, openrouter_api_key="test-key", person_resolution_provider="openrouter",
+                         person_resolution_max_pairs=1)
+        route = Resolution(Decision.FIRST_MODEL, "qwen_first", 0.5)
+        with (
+            patch("pauk.pipeline.person_resolution_planner.resolve_pair", return_value=route),
+            patch("pauk.sources.OpenRouterClient.chat_json") as chat,
+            self.assertRaises(PersonResolutionLimitExceeded),
+        ):
+            DedupStage(self.prepared, self.raw, config).run()
+
+        chat.assert_not_called()
+        self.assertEqual(self.db.persons.count_documents({}), 3)
+        self.assertEqual(review.questions(self.db), [])
+
     def test_conflicting_orcid_never_reaches_a_model_or_queue(self):
         people = [
             person("A1", "Ivan Petrov", orcid="0000-0002-1825-0097"),
@@ -719,6 +741,35 @@ class ResolverCacheTest(unittest.TestCase):
         self.assertTrue(second[4210].duplicate)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.db["llm_person_resolution_cache"].count_documents({}), 1)
+
+    def test_at_limit_after_cache_hits_and_above_limit_make_only_allowed_calls(self):
+        config = replace(self.config, person_resolution_max_pairs=1)
+        models = ResolutionModels(config, self.db, "sample")
+        first = self.evidence()
+        other = replace(first, person_b="B2", name_b="Aleksandr Petrov")
+        third = replace(first, person_b="C2", name_b="Alexey Petrov")
+        with patch("pauk.sources.OpenRouterClient.chat_json", return_value=self.answer(1)) as chat:
+            self.assertTrue(models.first_many([(1, first)])[1].duplicate)
+
+        with patch("pauk.sources.OpenRouterClient.chat_json") as chat:
+            with self.assertRaisesRegex(PersonResolutionLimitExceeded, "Новых пар — 2, ответов в кеше — 1"):
+                models.first_many([(8, first), (9, other), (10, third)])
+            chat.assert_not_called()
+        self.assertEqual(self.db.llm_logs_person_resolution.count_documents({}), 1)
+
+        with patch("pauk.sources.OpenRouterClient.chat_json", return_value=self.answer(9)) as chat:
+            result = models.first_many([(8, first), (9, other)])
+            chat.assert_called_once()
+        self.assertTrue(result[8].duplicate)
+        self.assertTrue(result[9].duplicate)
+
+        cached = ResolutionModels(config, self.db, "sample", cache_only=True)
+        with patch("pauk.sources.OpenRouterClient.chat_json") as chat:
+            result = cached.first_many([(21, first), (22, third), (23, replace(third, person_b="D2", name_b="Andrey Petrov"))])
+            chat.assert_not_called()
+        self.assertTrue(result[21].duplicate)
+        self.assertIsNone(result[22])
+        self.assertIsNone(result[23])
 
     def test_the_key_still_separates_different_people(self):
         other = PairEvidence(person_a="B1", name_a="Anna Volkova", person_b="B2", name_b="A. Volkova")
