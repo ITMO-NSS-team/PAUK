@@ -109,7 +109,7 @@ class Publication(BaseModel):
             record.model_dump(mode="python") if isinstance(record, BaseModel) else record
             for record in (values.get("source_records") or [])
         ]
-        if not records:
+        if not records and values.get("schema_version", 1) in (1, "1"):
             for version in values.get("versions") or []:
                 source_id = version.get("openalex_id") if isinstance(version, dict) else None
                 if not source_id:

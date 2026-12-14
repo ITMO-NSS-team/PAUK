@@ -34,7 +34,7 @@ from pauk.storage.atomic import AtomicWriter
 from .audit import actor_context, audited_client
 from .client import chunked, resolve_folded_id
 from .dedup import _ordinal
-from .overrides import DELETE, LINK, apply_overrides, relationship_override_id
+from .overrides import apply_overrides, version_relationship_overrides
 from .version_candidates import (
     CANDIDATES_FILENAME,
     MEDIUM_FUZZY,
@@ -144,28 +144,6 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
         client.close()
 
 
-def _version_overrides(db, aliases, scope=None):
-    query = {"active": True, "kind": "rel", "rel_type": REL_TYPE,
-             "src_label": "Publication", "tgt_label": "Publication"}
-    if scope is not None:
-        left, right = scope
-        query["_id"] = {"$in": [
-            relationship_override_id("Publication", REL_TYPE, "Publication", src, tgt)
-            for a in left for b in right for src, tgt in ((a, b), (b, a))
-        ]}
-    claims = {}
-    deleted = set()
-    for row in db.graph_overrides.find(query).sort([("updated_at", 1), ("_id", 1)]):
-        direction = tuple(aliases.get(row[key], row[key]) for key in ("src_id", "target_id"))
-        pair = frozenset(direction)
-        if len(pair) == 2:
-            if row["op"] == DELETE:
-                deleted.add(pair)
-            elif row["op"] == LINK:
-                claims[pair] = direction
-    return claims, deleted
-
-
 def _candidate(a, b, judge):
     result = classify_pair(a, b)
     if result is None:
@@ -254,7 +232,7 @@ def reconcile_version_pair(client, db, members, *, reopen=False, record_question
                   for work_id in ids)
     pair = frozenset(ids)
     answer = review.version_answers(db, aliases, scope).get(pair)
-    claims, deleted = _version_overrides(db, aliases, scope)
+    claims, deleted = version_relationship_overrides(db, aliases, scope)
     existing = client.fetch_version_edges(ids)
     candidate = None
     if pair not in deleted and (answer is None or answer["verdict"] != review.DIFFERENT):
@@ -296,7 +274,7 @@ def _link_locked(config: Settings, mongo_db: Database) -> dict[str, int]:
         answers = review.version_answers(mongo_db, aliases)
         judge = VersionJudge(known=stored_verdicts(mongo_db, aliases))
         report = find_version_candidates(client, judge, rows)
-        claims, deleted = _version_overrides(mongo_db, aliases)
+        claims, deleted = version_relationship_overrides(mongo_db, aliases)
         candidates = {frozenset((row["record_a"], row["record_b"])): row for row in report}
         previous = {}
         for direction, props in client.fetch_version_edges().items():

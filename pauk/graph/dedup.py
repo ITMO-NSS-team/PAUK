@@ -24,6 +24,7 @@ from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.publication_components import publication_merge_components
+from pauk.pipeline.publication_identity import publication_details_with_versions
 from pauk.pipeline.stages.author_names import RussianNamesCatalog, catalog_path
 from pauk.pipeline.stages.dedup import (
     PLACEHOLDER_TITLES,
@@ -212,6 +213,127 @@ def dedup_graph_persons(
         journal rows (applied merges marked "merged", held-back pairs
         marked "held").
     """
+    person_rows = client.fetch_persons_for_dedup()
+    if not person_rows:
+        return 0, []
+    context_owner = getattr(client, "_client", client)
+    supports_context = callable(getattr(type(context_owner), "fetch_person_authorships_for_dedup", None))
+    if models is not None and supports_context:
+        fetch_context = client.fetch_person_authorships_for_dedup
+        context_by_id = {row["person_id"]: row for row in fetch_context()}
+        person_rows = [{**row, **context_by_id.get(row["id"], {})} for row in person_rows]
+
+    def optional_text(value: object, person_id: str, field: str) -> str | None:
+        if value is None or isinstance(value, str):
+            return value
+        logger.warning("graph dedup: ignoring invalid %s for person %s", field, person_id)
+        return None
+
+    def optional_position(value: object, person_id: str) -> int | None:
+        if value is None:
+            return None
+        if type(value) is int and value > 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            try:
+                position = int(value)
+            except ValueError:
+                position = 0
+            if position > 0:
+                return position
+        logger.warning("graph dedup: ignoring invalid authorship position for person %s", person_id)
+        return None
+
+    def stored_affiliations(value: object, person_id: str) -> list[dict] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                logger.warning("graph dedup: ignoring invalid affiliations JSON for person %s", person_id)
+                return None
+        if not isinstance(value, list):
+            logger.warning("graph dedup: ignoring invalid affiliations for person %s", person_id)
+            return None
+        records = []
+        for item in value:
+            if not isinstance(item, dict):
+                logger.warning("graph dedup: ignoring invalid affiliation entry for person %s", person_id)
+                continue
+            record = dict(item)
+            years = record.get("years")
+            if years is not None:
+                if not isinstance(years, list):
+                    logger.warning("graph dedup: ignoring invalid affiliation years for person %s", person_id)
+                    record.pop("years", None)
+                else:
+                    record["years"] = [year for year in years if type(year) is int]
+                    if len(record["years"]) != len(years):
+                        logger.warning("graph dedup: ignoring invalid affiliation year for person %s", person_id)
+            records.append(record)
+        return records
+
+    person_affiliations = {
+        row["id"]: stored_affiliations(row.get("affiliations"), row["id"]) for row in person_rows
+    }
+    stored_publications = {
+        detail["id"]: detail
+        for detail in client.fetch_person_publications_for_dedup()
+        if isinstance(detail, dict) and isinstance(detail.get("id"), str) and detail["id"]
+    }
+    publication_details = publication_details_with_versions(stored_publications)
+    fields_of = {
+        work_id: {field for field in detail["fields"] if isinstance(field, str) and field}
+        for work_id, detail in stored_publications.items()
+        if isinstance(detail.get("fields"), (list, tuple))
+    }
+
+    def authored_rows(row: dict) -> list[Authorship]:
+        records = []
+        authorships = row.get("authorships") or ()
+        if not isinstance(authorships, (list, tuple)):
+            logger.warning("graph dedup: ignoring invalid authorships for person %s", row["id"])
+            authorships = ()
+        for authorship in authorships:
+            if not isinstance(authorship, dict):
+                logger.warning("graph dedup: ignoring invalid authorship for person %s", row["id"])
+                continue
+            publication_id = authorship.get("publication_id")
+            if not isinstance(publication_id, str) or not publication_id:
+                logger.warning("graph dedup: ignoring invalid authorship publication id for person %s", row["id"])
+                continue
+            corresponding = authorship.get("is_corresponding")
+            if corresponding is not None and type(corresponding) is not bool:
+                logger.warning("graph dedup: ignoring invalid corresponding flag for person %s", row["id"])
+            records.append(Authorship(
+                publication_id=publication_id,
+                position=optional_position(authorship.get("position"), row["id"]),
+                affiliation=optional_text(authorship.get("affiliation"), row["id"], "authorship affiliation"),
+                affiliation_source=optional_text(
+                    authorship.get("affiliation_source"), row["id"], "authorship affiliation source"),
+                is_corresponding=corresponding is True,
+            ))
+        present = {authorship.publication_id for authorship in records}
+        records.extend(
+            Authorship(publication_id=publication_id)
+            for publication_id in row.get("publication_ids") or ()
+            if isinstance(publication_id, str) and publication_id and publication_id not in present
+        )
+        return records
+
+    def stored_emails(row: dict) -> list[str]:
+        values = row.get("emails")
+        if values is None:
+            return []
+        if not isinstance(values, list):
+            logger.warning("graph dedup: ignoring invalid emails for person %s", row["id"])
+            return []
+        emails = [value for value in values if isinstance(value, str) and value.strip()]
+        if len(emails) != len(values):
+            logger.warning("graph dedup: ignoring invalid email entry for person %s", row["id"])
+        return emails
+
     people = [
         Person(
             id=row["id"],
@@ -226,30 +348,40 @@ def dedup_graph_persons(
             first_name_ru=row.get("first_name_ru"),
             first_name_en=row.get("first_name_en"),
             orcid=row.get("orcid"),
-            email=row.get("email"),
+            email=optional_text(row.get("email"), row["id"], "email"),
+            emails=stored_emails(row),
             github=row.get("github"),
             google_scholar=row.get("google_scholar"),
             merged_ids=list(row.get("merged_ids") or []),
             department_ids=list(row.get("department_ids") or []),
-            authored=[
-                Authorship(publication_id=publication_id, position=0)
-                for publication_id in row.get("publication_ids") or []
-            ],
+            authored=authored_rows(row),
         )
-        for row in client.fetch_persons_for_dedup()
+        for row in person_rows
     ]
     trusted_orcid = person_orcid_references(people, raw_orcids)
+    confirmed_versions = (
+        client.fetch_confirmed_version_pairs()
+        if callable(getattr(type(context_owner), "fetch_confirmed_version_pairs", None))
+        else ()
+    )
     planner = plan_person_merges_resolved if models is not None else plan_person_merges
     options = (
-        {"models": models, "policy": policy, "decisions": decisions, "logreg_model": logreg_model}
+        {
+            "models": models, "policy": policy, "decisions": decisions,
+            "logreg_model": logreg_model,
+            "publication_details": publication_details or None,
+            "publication_context_source": "graph",
+            "person_affiliations": person_affiliations,
+        }
         if models is not None
-        else {"decisions": decisions}
+        else {"decisions": decisions, "publication_details": publication_details or None}
     )
     groups, report = planner(
         people,
         trusted_orcid,
-        fields_of=client.fetch_publication_fields(),
+        fields_of=fields_of,
         staff_ids=staff_identities(catalog, people, chosen),
+        confirmed_versions=confirmed_versions,
         **options,
     )
 

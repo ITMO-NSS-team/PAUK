@@ -20,6 +20,7 @@ from pauk.models.publication import ArxivSource
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.semantic_scholar import MAX_BATCH, SemanticScholarClient, arxiv_id
+from pauk.storage.pdf import pdf_inputs_key
 
 from .base import EnrichmentStage
 
@@ -40,6 +41,7 @@ class ArxivPreprint:
     base: str
     revision: str
     cache_compatible: bool
+    inputs_key: str
 
 
 def bare_doi(doi: str) -> str:
@@ -91,6 +93,7 @@ def _extract_preprint_candidate(
     pdf_urls: Iterable[str],
     has_supplemental: bool,
     block_legacy_merged: bool,
+    inputs_key: str,
 ) -> ArxivPreprint | None:
     """Use intrinsic preprint metadata; aggregated or mixed PDFs cannot establish cache provenance."""
     doi_id = arxiv_doi_identity(doi or "")
@@ -109,7 +112,7 @@ def _extract_preprint_candidate(
         not has_supplemental and not block_legacy_merged
         and (not pdf_ids or pdf_ids == {(base, revision)})
     )
-    return ArxivPreprint(publication_id, cache_key, base, revision, cache_compatible)
+    return ArxivPreprint(publication_id, cache_key, base, revision, cache_compatible, inputs_key)
 
 
 def _preprint_identities(publication: Publication) -> list[ArxivPreprint]:
@@ -130,6 +133,7 @@ def _preprint_identities(publication: Publication) -> list[ArxivPreprint]:
                 pdf_urls=(url for url in raw_urls if url not in supplemental),
                 has_supplemental=bool(supplemental),
                 block_legacy_merged=False,
+                inputs_key=pdf_inputs_key(record.pdf_urls, record.doi),
             )
             if candidate is not None:
                 candidates.append(candidate)
@@ -142,6 +146,7 @@ def _preprint_identities(publication: Publication) -> list[ArxivPreprint]:
         pdf_urls=(url for url in publication.pdf_urls if url not in supplemental),
         has_supplemental=bool(supplemental),
         block_legacy_merged=bool(publication.merged_ids),
+        inputs_key=pdf_inputs_key(publication.pdf_urls, publication.doi),
     )
     return [legacy] if legacy is not None else []
 

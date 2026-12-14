@@ -725,12 +725,54 @@ class Neo4jClient:
                    p.name_variants AS name_variants, p.other_names AS other_names,
                    p.surname_ru AS surname_ru, p.surname_en AS surname_en,
                    p.first_name_ru AS first_name_ru, p.first_name_en AS first_name_en,
-                   p.orcid AS orcid, p.email AS email,
+                   p.orcid AS orcid, p.email AS email, p.emails AS emails,
                    p.github AS github,
                    p.google_scholar AS google_scholar, p.merged_ids AS merged_ids,
                    coalesce(p.is_itmo, false) AS is_itmo,
                    collect(DISTINCT w.id) AS publication_ids,
                    collect(DISTINCT d.id) AS department_ids
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [dict(record) for record in tx.run(query)])
+
+    def fetch_person_publications_for_dedup(self) -> list[dict]:
+        """Read work identity and context once per publication, not per author."""
+        query = """
+            MATCH (w:Publication)
+            WHERE EXISTS { MATCH (:Person)-[:AUTHORED]->(w) }
+            RETURN w.id AS id, w.doi AS doi, w.title AS title, w.year AS year,
+                   w.merged_ids AS merged_ids, w.schema_version AS schema_version,
+                   CASE WHEN w.schema_version >= 2 THEN w.source_records END AS source_records,
+                   CASE WHEN coalesce(w.schema_version, 1) < 2 THEN w.versions END AS versions,
+                   w.fields AS fields
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [dict(record) for record in tx.run(query)])
+
+    def fetch_confirmed_version_pairs(self) -> list[tuple[str, str]]:
+        """Read only confirmed version edges, including intermediate publications."""
+        query = """
+            MATCH (a:Publication)-[:IS_VERSION {status: 'same'}]->(b:Publication)
+            RETURN a.id AS a, b.id AS b
+        """
+        with self.driver.session() as session:
+            return session.execute_read(
+                lambda tx: [(row["a"], row["b"]) for row in tx.run(query)])
+
+    def fetch_person_authorships_for_dedup(self) -> list[dict]:
+        """Bulk source details for the person judge, without per-pair graph reads."""
+        query = """
+            MATCH (p:Person)
+            OPTIONAL MATCH (p)-[authored:AUTHORED]->(w:Publication)
+            RETURN p.id AS person_id, p.affiliations AS affiliations,
+                   collect(CASE WHEN w IS NULL THEN NULL ELSE {
+                       publication_id: w.id, position: authored.position,
+                       affiliation: authored.affiliation,
+                       affiliation_source: authored.affiliation_source,
+                       is_corresponding: authored.is_corresponding
+                   } END) AS authorships
         """
         with self.driver.session() as session:
             return session.execute_read(
