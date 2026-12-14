@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
 from typing import TypeVar
@@ -10,6 +11,7 @@ from tqdm import tqdm
 
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.settings import Settings, settings
+from pauk.sources.base import HttpClient
 from pauk.storage import PreparedStore, RawStore
 
 T = TypeVar("T")
@@ -23,6 +25,13 @@ OnProgress = Callable[[str, int, int], None]
 class PreparedSelection:
     entity: str
     ids: frozenset[str]
+
+
+class _ProgressInterrupted(BaseException):
+    """Carry a reporter error past source handlers that catch ordinary failures."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
 
 
 class EnrichmentStage(ABC):
@@ -92,6 +101,41 @@ class EnrichmentStage(ABC):
                 if (moment := monotonic()) - said >= self.REPORT_SECONDS:
                     said = moment
                     self.on_progress(described, done, total)
+
+    @contextmanager
+    def request_window(
+        self, client: HttpClient, *, label: str, done: int, total: int,
+    ) -> Iterator[None]:
+        """Use the existing reporter at HTTP admission and retry-wait seams.
+
+        A reporter exception is not a failed source response. Carry it outside
+        broad source-error handlers, then propagate the original exception.
+        """
+        if self.on_progress is None:
+            yield
+            return
+        said: float | None = None
+
+        def report() -> None:
+            nonlocal said
+            moment = monotonic()
+            if said is not None and moment - said < self.REPORT_SECONDS:
+                return
+            said = moment
+            try:
+                self.on_progress(label, done, total)
+            except Exception as exc:
+                raise _ProgressInterrupted(exc) from exc
+
+        previous = getattr(client, "on_wait", None)
+        client.on_wait = report
+        try:
+            report()
+            yield
+        except _ProgressInterrupted as exc:
+            raise exc.error from None
+        finally:
+            client.on_wait = previous
 
     def progress_bar(self, *, total: int | None, label: str | None = None,
                      unit: str = "item") -> tqdm:

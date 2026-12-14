@@ -69,26 +69,54 @@ class PdfSourcesChanged(PdfCacheMismatch):
 
 
 class PdfStore:
-    """PDF bytes on local disk (`pdf_dir`), keyed by source-record key.
+    """PDF bytes keyed by durable source identities, with bounded legacy readers.
 
-    Mongo holds `{record_key, filename, fetched_at}` pointers (and optional
-    source provenance), not the bytes.
+    Mongo stores filename pointers and optional digest-bound source provenance.
+    Flat work-id files and URL-keyed source caches remain readable in place.
     """
-
-    def __init__(self, db: Database, pdf_dir: Path) -> None:
-        self.pointers = db.pdfs
-        self.pdf_dir = pdf_dir
 
     LEGACY_ID = re.compile(r"^[WA][A-Za-z0-9._-]*$")
 
+    def __init__(self, db: Database, pdf_dir: Path) -> None:
+        self.pointers = db.pdfs
+        self.publications = db.publications
+        self.pdf_dir = pdf_dir
+
     def _filename(self, record_key: str) -> str:
-        # Legacy files stay where they are. Every source-record key goes
-        # through a hash, so slashes, colons and Unicode cannot escape or
-        # become invalid on Windows.
         if self.LEGACY_ID.fullmatch(record_key):
             return f"{record_key}.pdf"
-        digest = sha256(record_key.encode("utf-8")).hexdigest()
-        return f"{digest}.pdf"
+        return f"{sha256(record_key.encode('utf-8')).hexdigest()}.pdf"
+
+    def _keys(self, record_key: str) -> list[str]:
+        keys = [record_key]
+        if self.LEGACY_ID.fullmatch(record_key):
+            keys.append(f"openalex:{record_key}")
+        keys.extend(
+            key.split(":", 1)[1] for key in list(keys)
+            if key.startswith("openalex:") and self.LEGACY_ID.fullmatch(key.split(":", 1)[1])
+        )
+        return list(dict.fromkeys(keys))
+
+    def _bounded(self, path: Path) -> Path:
+        if not path.resolve().is_relative_to(self.pdf_dir.resolve()):
+            raise ValueError("PDF cache path escapes its directory")
+        return path
+
+    def _path(self, record_key: str) -> Path:
+        candidates = []
+        for key in self._keys(record_key):
+            pointer = self.pointers.find_one({"_id": key}, {"filename": 1})
+            filename = (pointer or {}).get("filename")
+            if isinstance(filename, str) and Path(filename).name == filename and "\\" not in filename:
+                candidates.append(self.pdf_dir / filename)
+            candidates.append(self.pdf_dir / self._filename(key))
+            if not self.LEGACY_ID.fullmatch(key):
+                candidates.append(self.pdf_dir / "sources" / self._filename(key))
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", key):
+                candidates.append(self.pdf_dir / f"{key}.pdf")
+        safe = [path for path in candidates if path.resolve().is_relative_to(self.pdf_dir.resolve())]
+        existing = next((path for path in safe if path.is_file()), None)
+        return existing if existing is not None else self._bounded(self.pdf_dir / self._filename(record_key))
 
     @staticmethod
     def _version_prefix(record_key: str) -> str:
@@ -96,11 +124,12 @@ class PdfStore:
 
     def _source_path(self, source_url: str) -> Path:
         """Keep URL-keyed PDFs outside the source-record key namespace."""
-        return self.pdf_dir / "sources" / f"{sha256(source_url.encode()).hexdigest()}.pdf"
+        return self._bounded(self.pdf_dir / "sources" / f"{sha256(source_url.encode()).hexdigest()}.pdf")
 
     def read_source(self, source_url: str) -> bytes:
-        """Read a PDF cached by its source URL rather than a record key."""
-        return self._source_path(source_url).read_bytes()
+        """Read a source cache, accepting the transition-era root URL hash too."""
+        path = self._source_path(source_url)
+        return path.read_bytes() if path.is_file() else self.read(source_url)
 
     def save_source(self, source_url: str, data: bytes) -> None:
         """Cache validated PDF bytes without creating a record pointer."""
@@ -109,17 +138,35 @@ class PdfStore:
     def _location(self, record_key: str) -> tuple[Path, str, dict]:
         pointer = self.pointers.find_one({"_id": record_key}) or {}
         filename = pointer.get("filename") or self._filename(record_key)
-        if not isinstance(filename, str) or Path(filename).name != filename:
+        if not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename:
             filename = self._filename(record_key)
-        path = self.pdf_dir / filename
-        if pointer.get("inputs_key") is None and record_key.startswith("openalex:"):
+        path = self._bounded(self.pdf_dir / filename)
+        if pointer.get("inputs_key") is not None:
+            return path, record_key, pointer
+        if record_key.startswith("openalex:"):
             legacy = record_key.split(":", 1)[1]
             if self.LEGACY_ID.fullmatch(legacy) and (
                 filename == self._filename(legacy)
                 or filename.startswith(self._version_prefix(legacy))
-                or not path.exists()
+                or not path.is_file()
             ):
                 return self._location(legacy)
+        if path.is_file():
+            return path, record_key, pointer
+        for key in self._keys(record_key):
+            key_pointer = pointer if key == record_key else (self.pointers.find_one({"_id": key}) or {})
+            key_filename = key_pointer.get("filename")
+            candidates: list[Path] = []
+            if isinstance(key_filename, str) and Path(key_filename).name == key_filename and "\\" not in key_filename:
+                candidates.append(self.pdf_dir / key_filename)
+            candidates.append(self.pdf_dir / self._filename(key))
+            if not self.LEGACY_ID.fullmatch(key):
+                candidates.append(self.pdf_dir / "sources" / self._filename(key))
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", key):
+                candidates.append(self.pdf_dir / f"{key}.pdf")
+            for candidate in candidates:
+                if candidate.resolve().is_relative_to(self.pdf_dir.resolve()) and candidate.is_file():
+                    return candidate, key, key_pointer
         return path, record_key, pointer
 
     def cache_path(self, record_key: str) -> Path:
@@ -127,7 +174,10 @@ class PdfStore:
         return self._location(record_key)[0]
 
     def exists(self, record_key: str) -> bool:
-        return self.cache_path(record_key).exists()
+        try:
+            return self.cache_path(record_key).is_file()
+        except ValueError:
+            return False
 
     def cache_identity(self, record_key: str) -> str:
         """Stable identity of the file a record key currently resolves to."""
@@ -200,7 +250,7 @@ class PdfStore:
         filename = self._filename(record_key)
         if inputs_key is not None:
             filename = f"{self._version_prefix(record_key)}{digest}.pdf"
-        path = self.pdf_dir / filename
+        path = self._bounded(self.pdf_dir / filename)
         update = {"$set": {
             "record_key": record_key,
             "filename": filename,

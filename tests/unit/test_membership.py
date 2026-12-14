@@ -47,6 +47,23 @@ class MembershipTest(unittest.TestCase):
         person.merged_ids = ["A2"]
         self.assertFalse(has_only_external_works(person))
 
+    def test_merged_internal_ids_require_history_for_each_openalex_author(self):
+        person = Person(
+            id="per_one", schema_version=2, merged_ids=["per_two"], is_itmo=False,
+            openalex_id="A1", identifiers=[{"scheme": "openalex", "value": "A2"}],
+            membership_policy=POLICY_VERSION,
+        )
+        for owner, work in (("A1", "W1"), ("A2", "W2")):
+            person.membership_owner_sources.append(MembershipOwnerSources(source_person_id=owner, work_ids=[work]))
+            person.authored.append(Authorship(
+                publication_id=work, institution_source_person_id=owner, institution_source_id=work,
+                institution_rors=["012345678"],
+            ))
+        self.assertTrue(has_only_external_works(person))
+        person.membership_owner_sources.pop()
+        person.authored.pop()
+        self.assertFalse(has_only_external_works(person))
+
     def test_known_orcid_employment_keeps_external_works_eligible(self):
         person = Person(id="A1", is_itmo=False, authored=[
             Authorship(publication_id="W1", institution_rors=["012345678"]),

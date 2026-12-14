@@ -42,8 +42,13 @@ import logging
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import combinations
+from uuid import uuid4
 
+from pymongo import ReturnDocument
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
+
+from pauk.storage import version_repair
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +62,7 @@ GITHUB = "github_person"
 STAFF = "staff_record"
 #: Two publications linked as versions of one work.
 PUB_VERSION = "publication_version"
-#: Two source-neutral publication records awaiting a dedup decision.
+#: Publication duplicate-identity decisions, separate from publication-version relations.
 PUBLICATION = "publication_pair"
 ALIAS = "person_alias_conflict"
 KINDS = (PAIR, GROUP, GITHUB, STAFF, PUB_VERSION, PUBLICATION, ALIAS)
@@ -69,6 +74,8 @@ SAME = "same"
 DIFFERENT = "different"
 VERDICTS = (SAME, DIFFERENT)
 DISPUTE_FIELDS = ("disputed_at", "disputed_rule", "disputed_members", "disputed_token")
+VERSION_RETIRED = "version_retired_at"
+VERSION_WITHDRAWAL_FIELDS = ("withdrawn_at", "withdrawn_by", "withdrawn_answer")
 
 #: Which pass asked. The same pair can come from both, and it is one question.
 STAGE = "stage"
@@ -108,6 +115,23 @@ def _now() -> datetime:
     """
     moment = datetime.now(UTC)
     return moment.replace(microsecond=moment.microsecond // 1000 * 1000)
+
+
+def _next_version_event_order(db: Database) -> int:
+    """Order human version events across alias rows, independently of clock precision.
+
+    Allocation is the ordering point, not a later document write. A delayed
+    answer therefore cannot supersede a withdrawal or a genuinely newer answer.
+    Gaps after failed writes are harmless; evidence refreshes never allocate.
+    """
+    collection = db["review_event_counters"]
+    query = {"_id": PUB_VERSION}
+    update = {"$inc": {"value": 1}}
+    try:
+        row = collection.find_one_and_update(query, update, upsert=True, return_document=ReturnDocument.AFTER)
+    except DuplicateKeyError:
+        row = collection.find_one_and_update(query, update, return_document=ReturnDocument.AFTER)
+    return row["value"]
 
 
 def question_id(kind: str, members: list[str]) -> str:
@@ -178,6 +202,8 @@ def kind_of(row: dict) -> str:
 def require_answerable(db: Database, kind: str, members: list[str]) -> None:
     """Integrity incidents cannot become identity decisions through a forged form."""
     question_id(kind, members)
+    if kind == PUB_VERSION and len(set(members)) != 2:
+        raise ReviewError("a version question needs exactly two publications")
     if kind == ALIAS or (kind in PERSON_KINDS and db[COLLECTION].find_one(
         {"kind": ALIAS, "members": {"$all": sorted(set(members))},
          "auto_resolved_at": {"$exists": False}}, {"_id": 1}
@@ -222,7 +248,7 @@ def names_of(row: dict, members: list[str]) -> list[str | None]:
 
 
 def record_held(db: Database, report: list[dict], source: str = STAGE,
-                *, aliases: dict[str, str] | None = None) -> int:
+                *, aliases: dict[str, str] | None = None, snapshot: list[dict] | None = None) -> int:
     """Store what a run refused to decide, as questions.
 
     Only held rows create questions. Automatic separations retire an older
@@ -244,6 +270,12 @@ def record_held(db: Database, report: list[dict], source: str = STAGE,
         How many questions were written or refreshed.
     """
     moment = _now()
+    aliases = aliases or {}
+    version_rows = None
+    if any(row.get("status") == "held" and kind_of(row) == PUB_VERSION for row in report):
+        version_rows = version_snapshot(db) if snapshot is None else snapshot
+    version_states = version_queue_state(version_rows or [], aliases)
+    version_by_id = {row["_id"]: row for row in version_rows or []}
     # Look up the existing queue once, not once per automatically rejected
     # candidate. Large runs can contain millions of rejected pairs.
     pending: dict[str, list[str]] = {}
@@ -276,6 +308,35 @@ def record_held(db: Database, report: list[dict], source: str = STAGE,
                     if name not in ("status", "person_a", "person_b", "persons",
                                     "name_a", "name_b")}
         evidence["names"] = names_of(row, members)
+        if kind == PUB_VERSION:
+            pair = frozenset(aliases.get(member, member) for member in members)
+            if len(pair) != 2:
+                continue
+            state = version_states.get(pair)
+            names = {aliases.get(member, member): name
+                     for member, name in zip(members, evidence["names"], strict=True)}
+            members = sorted(pair)
+            key = question_id(kind, members)
+            evidence["names"] = [names.get(member) for member in members]
+            if state is not None and _version_has_human_state(state):
+                key = state["_id"]
+                evidence["names"] = [names.get(aliases.get(member, member)) for member in state["members"]]
+            changes = {"evidence": evidence, "seen_at": moment, "source": source, "write_id": uuid4().hex}
+            observed = version_by_id.get(key)
+            if observed is None:
+                try:
+                    db[COLLECTION].insert_one({"_id": key, "kind": kind, "members": members, **changes})
+                except DuplicateKeyError:
+                    continue
+            else:
+                result = db[COLLECTION].update_one(
+                    _version_cas(observed),
+                    {"$set": changes, "$unset": {"auto_resolved_at": "", "auto_resolution": "", VERSION_RETIRED: ""}},
+                )
+                if not result.matched_count:
+                    continue
+            written += 1
+            continue
         db[COLLECTION].update_one(
             {"_id": question_id(kind, members)},
             {"$set": {"evidence": evidence, "seen_at": moment, "source": source},
@@ -423,7 +484,19 @@ def _write_answer(db: Database, key: str, update: dict, *, dispute_token: str = 
         update["$set"]["acknowledged_dispute_token"] = dispute_token
     else:
         update["$unset"]["acknowledged_dispute_token"] = ""
-    result = db[COLLECTION].update_one(query, update, upsert=not bool(dispute_token))
+    order = update["$set"].get("version_decided_order")
+    if order is not None:
+        query.update(
+            {field: {"$not": {"$gte": order}} for field in ("version_decided_order", "version_withdrawn_order")}
+        )
+    try:
+        result = db[COLLECTION].update_one(query, update, upsert=not bool(dispute_token))
+    except DuplicateKeyError:
+        if order is None:
+            raise
+        result = db[COLLECTION].update_one(query, update)
+    if order is not None and not result.matched_count and result.upserted_id is None:
+        raise ReviewError("вопрос уже изменён более новым решением; откройте его заново")
     if dispute_token and not result.matched_count:
         current = db[COLLECTION].find_one({"_id": key}) or {}
         if (not current.get("disputed_at") and current.get("acknowledged_dispute_token") == dispute_token
@@ -512,20 +585,40 @@ def record_verdict(db: Database, kind: str, members: list[str], verdict: str,
                           "choosing one; see record_account_choice")
     key = question_id(kind, members)
     moment = _now()
+    version_changes = (
+        {
+            "write_id": uuid4().hex,
+            "version_decided_order": _next_version_event_order(db),
+            version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="current"),
+        }
+        if kind == PUB_VERSION
+        else {}
+    )
     _write_answer(
-        db, key,
-        {"$set": {"verdict": verdict, "actor": actor, "note": note,
-                  "decided_at": moment},
-         # An answer settles what a skip postponed and what the rules disputed.
-         "$unset": {"skipped_at": "", "skipped_by": "",
-                    # A binary answer replaces a choice made from an older form.
-                    "chosen": "",
-                    "auto_resolved_at": "", "auto_resolution": ""},
-         "$setOnInsert": {"kind": kind, "members": sorted(set(members)),
-                          # A pair answered before any run held it has no evidence.
-                          "evidence": {"names": names} if names else {},
-                          "seen_at": moment, "source": STAGE}},
-        dispute_token=dispute_token)
+        db,
+        key,
+        {
+            "$set": {"verdict": verdict, "actor": actor, "note": note, "decided_at": moment, **version_changes},
+            # An answer settles what a skip postponed and what the rules disputed.
+            "$unset": {
+                "skipped_at": "",
+                "skipped_by": "",
+                # A binary answer replaces a choice made from an older form.
+                "chosen": "",
+                "auto_resolved_at": "",
+                "auto_resolution": "",
+            },
+            "$setOnInsert": {
+                "kind": kind,
+                "members": sorted(set(members)),
+                # A pair answered before any run held it has no evidence.
+                "evidence": {"names": names} if names else {},
+                "seen_at": moment,
+                "source": STAGE,
+            },
+        },
+        dispute_token=dispute_token,
+    )
     logger.info("review: %s answered %s by %s", key, verdict, actor)
     return db[COLLECTION].find_one({"_id": key})
 
@@ -539,9 +632,12 @@ def skip(db: Database, kind: str, members: list[str], actor: str = "unknown") ->
     worked through and one that cannot.
     """
     require_answerable(db, kind, members)
-    result = db[COLLECTION].update_one(
-        {"_id": question_id(kind, members)},
-        {"$set": {"skipped_at": _now(), "skipped_by": actor}})
+    changes = {"skipped_at": _now(), "skipped_by": actor}
+    query = {"_id": question_id(kind, members)}
+    if kind == PUB_VERSION:
+        changes.update(write_id=uuid4().hex, version_skipped_order=_next_version_event_order(db))
+        query["version_skipped_order"] = {"$not": {"$gte": changes["version_skipped_order"]}}
+    result = db[COLLECTION].update_one(query, {"$set": changes})
     return result.matched_count > 0
 
 
@@ -610,7 +706,7 @@ def record_split(db: Database, members: list[str], same: list[str],
     return written
 
 
-def withdraw(db: Database, kind: str, members: list[str]) -> bool:
+def withdraw(db: Database, kind: str, members: list[str], *, actor: str = "unknown") -> bool:
     """Take an answer back, leaving the question in the queue.
 
     The question itself is kept: it was asked by a real run, and deleting it
@@ -632,6 +728,45 @@ def withdraw(db: Database, kind: str, members: list[str]) -> bool:
         # They are one node by now: dropping the answer strands both.
         raise ReviewError(f"{key} has been folded; take it apart instead (record_undo)")
     evidence = (asked or {}).get("evidence") or {}
+    if kind == PUB_VERSION:
+        if asked is None:
+            return False
+        moment = _now()
+        changes = {
+            "withdrawn_at": moment,
+            "withdrawn_by": actor,
+            "write_id": uuid4().hex,
+            "version_withdrawn_order": _next_version_event_order(db),
+            version_repair.FIELD: version_repair.make_intent(sorted(set(members)), mode="reopen"),
+        }
+        if "verdict" in asked:
+            changes["withdrawn_answer"] = {
+                field: asked[field] for field in ("verdict", "actor", "note", "decided_at") if field in asked
+            }
+        if not (evidence.get("held_because") or evidence.get("bucket")):
+            changes[VERSION_RETIRED] = moment
+        result = db[COLLECTION].update_one(
+            _version_cas(asked),
+            {
+                "$set": changes,
+                "$unset": dict.fromkeys(
+                    (
+                        "verdict",
+                        "actor",
+                        "note",
+                        "decided_at",
+                        "applied_at",
+                        "chosen",
+                        "skipped_at",
+                        "skipped_by",
+                        *DISPUTE_FIELDS,
+                        "acknowledged_dispute_token",
+                    ),
+                    "",
+                ),
+            },
+        )
+        return result.matched_count > 0
     if asked is not None and not (evidence.get("held_because") or evidence.get("bucket")):
         return db[COLLECTION].delete_one({"_id": key}).deleted_count > 0
     result = db[COLLECTION].update_one(
@@ -847,33 +982,101 @@ def _github_answers(db: Database, aliases: dict[str, str]) -> dict[frozenset[str
 
 
 def version_pair_filter(scope: tuple[set[str], set[str]]) -> dict:
-    return {"$and": [{"members": {"$in": sorted(ids)}} for ids in scope]}
+    """Match only a pair within the scope, even when both endpoints folded together."""
+    return {"$and": [{"members": {"$in": sorted(ids)}} for ids in scope],
+            "members": {"$size": 2, "$not": {"$elemMatch": {"$nin": sorted(set.union(*scope))}}}}
 
 
-def version_answers(db: Database, aliases: dict[str, str] | None = None,
-                    scope: tuple[set[str], set[str]] | None = None) -> dict[frozenset[str], dict]:
-    """Resolve review rows to the active pair without rewriting their original IDs."""
-    aliases = aliases or {}
-    query = {"kind": PUB_VERSION, "verdict": {"$exists": True}}
+def version_snapshot(db: Database, scope: tuple[set[str], set[str]] | None = None) -> list[dict]:
+    """Read original rows and their mutation tokens before deriving answers or queue state."""
+    query = {"kind": PUB_VERSION}
     if scope is not None:
         query.update(version_pair_filter(scope))
-    found: dict[frozenset[str], dict] = {}
-    ranks: dict[frozenset[str], tuple] = {}
-    for row in db[COLLECTION].find(query):
+    return list(db[COLLECTION].find(query))
+
+
+def _version_cas(row: dict) -> dict:
+    """A timestamp cannot distinguish open → answer → withdrawal within one BSON millisecond."""
+    return {"_id": row["_id"], "kind": PUB_VERSION,
+            "write_id": row.get("write_id", {"$exists": False})}
+
+
+def _utc_time(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.min.replace(tzinfo=UTC)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _version_has_human_state(row: dict) -> bool:
+    return any(field in row for field in ("verdict", "skipped_at", *VERSION_WITHDRAWAL_FIELDS))
+
+
+def _version_human_event(row: dict, *, include_skips: bool = True) -> tuple[int, datetime, int]:
+    """Rank durable human events, using timestamps only for pre-ordering legacy data.
+
+    Withdrawal wins ambiguous legacy timestamp ties rather than resurrecting
+    another alias's answer. A new answer has its own later durable order.
+    """
+    events = []
+    if row.get("verdict") in VERDICTS:
+        events.append((row.get("version_decided_order", 0), _utc_time(row.get("decided_at")), 1))
+    if row.get("withdrawn_at") is not None:
+        events.append((row.get("version_withdrawn_order", 0), _utc_time(row["withdrawn_at"]), 2))
+    if include_skips and "verdict" not in row and row.get("skipped_at") is not None:
+        events.append((row.get("version_skipped_order", 0), _utc_time(row["skipped_at"]), 0))
+    return max(events) if events else (0, _utc_time(None), -1)
+
+
+def version_queue_state(rows: list[dict], aliases: dict[str, str] | None = None) -> dict[frozenset[str], dict]:
+    """Select effective original questions, including retired reopen provenance.
+
+    A human action outranks a mere evidence refresh. Durable event order resolves
+    same-millisecond alias actions; current IDs and the original key break legacy
+    ties. No human state is copied between rows.
+    """
+    aliases = aliases or {}
+    found = {}
+    ranks = {}
+    for row in rows:
         original = frozenset(row["members"])
-        members = frozenset(aliases.get(member, member) for member in original)
-        if len(members) != 2:
+        pair = frozenset(aliases.get(member, member) for member in original)
+        if len(pair) != 2:
             continue
-        decided_at = row.get("decided_at")
-        if decided_at is None:
-            decided_at = datetime.min.replace(tzinfo=UTC)
-        elif decided_at.tzinfo is None:
-            decided_at = decided_at.replace(tzinfo=UTC)
-        rank = (decided_at, original == members, row["_id"])
-        if members not in ranks or rank > ranks[members]:
-            ranks[members] = rank
-            found[members] = row
+        rank = (_version_has_human_state(row), _version_human_event(row), original == pair, row["_id"])
+        if pair not in ranks or rank > ranks[pair]:
+            ranks[pair], found[pair] = rank, row
+    found.update(_version_answer_rows(rows, aliases))
     return found
+
+
+def _version_answer_rows(rows: list[dict], aliases: dict[str, str] | None) -> dict[frozenset[str], dict]:
+    """A skip postpones a question; unlike withdrawal it cannot revoke an answer."""
+    aliases = aliases or {}
+    found = {}
+    ranks = {}
+    for row in rows:
+        event = _version_human_event(row, include_skips=False)
+        if event[2] == -1:
+            continue
+        original = frozenset(row["members"])
+        pair = frozenset(aliases.get(member, member) for member in original)
+        if len(pair) != 2:
+            continue
+        rank = (event, original == pair, row["_id"])
+        if pair not in ranks or rank > ranks[pair]:
+            ranks[pair], found[pair] = rank, row
+    return {pair: row for pair, row in found.items() if ranks[pair][0][2] == 1}
+
+
+def version_answers(
+    db: Database,
+    aliases: dict[str, str] | None = None,
+    scope: tuple[set[str], set[str]] | None = None,
+    *,
+    snapshot: list[dict] | None = None,
+) -> dict[frozenset[str], dict]:
+    """Resolve answers without letting an older alias answer outlive a newer withdrawal."""
+    return _version_answer_rows(version_snapshot(db, scope) if snapshot is None else snapshot, aliases)
 
 
 def version_decisions(db: Database, aliases: dict[str, str] | None = None) -> dict[frozenset[str], str]:
@@ -881,29 +1084,45 @@ def version_decisions(db: Database, aliases: dict[str, str] | None = None) -> di
 
 
 def retire_versions(db: Database, asked: list[dict], *,
-                    scope: tuple[set[str], set[str]] | None = None) -> int:
-    """Drop open version questions the rules no longer ask.
+                    scope: tuple[set[str], set[str]] | None = None,
+                    snapshot: list[dict] | None = None, aliases: dict[str, str] | None = None,
+                    keep_ids: set[str] | None = None) -> int:
+    """Retire only unchanged rows observed open in the caller's complete snapshot.
 
-    Unlike a person pair, a version question is about an edge: once the
-    rules stop linking the pair (the evidence moved, or the LLM routed it out
-    of the mergeable buckets) there is nothing left for an answer to
-    confirm. Answered and skipped questions stay, so a decision is never lost.
-
-    Args:
-        asked: The rows this run held, as given to `record_held`.
-
-    Returns:
-        How many questions were dropped.
+    CAS misses are left alone, never retried with a newer token. Pending repair
+    obligations and withdrawal history survive as inactive rows, even after
+    acknowledgement; only evidence-only questions may be physically deleted.
     """
-    keep = [question_id(PUB_VERSION, members_of(row)) for row in asked]
-    query = {"kind": PUB_VERSION, "_id": {"$nin": keep},
-             "verdict": {"$exists": False}, "skipped_at": {"$exists": False}}
-    if scope is not None:
-        query.update(version_pair_filter(scope))
-    result = db[COLLECTION].delete_many(query)
-    if result.deleted_count:
-        logger.info("review: %d version question(s) no longer asked", result.deleted_count)
-    return result.deleted_count
+    rows = version_snapshot(db, scope) if snapshot is None else snapshot
+    keep = set(keep_ids or ())
+    states = version_queue_state(rows, aliases)
+    aliases = aliases or {}
+    for row in asked:
+        pair = frozenset(aliases.get(member, member) for member in members_of(row))
+        if len(pair) != 2:
+            continue
+        state = states.get(pair)
+        keep.add(state["_id"] if state is not None and _version_has_human_state(state)
+                 else question_id(PUB_VERSION, list(pair)))
+    retired = 0
+    for row in rows:
+        if (row["_id"] in keep or any(field in row for field in ("verdict", "skipped_at", VERSION_RETIRED))):
+            continue
+        query = {**_version_cas(row), "verdict": {"$exists": False}, "skipped_at": {"$exists": False},
+                 VERSION_RETIRED: {"$exists": False}}
+        if scope is not None:
+            query.update(version_pair_filter(scope))
+        if version_repair.FIELD in row or any(field in row for field in VERSION_WITHDRAWAL_FIELDS):
+            result = db[COLLECTION].update_one(
+                query, {"$set": {VERSION_RETIRED: _now(), "write_id": uuid4().hex}},
+            )
+            retired += result.modified_count
+        else:
+            query.update(dict.fromkeys((version_repair.FIELD, *VERSION_WITHDRAWAL_FIELDS), {"$exists": False}))
+            retired += db[COLLECTION].delete_one(query).deleted_count
+    if retired:
+        logger.info("review: %d version question(s) no longer asked", retired)
+    return retired
 
 
 def decisions(db: Database, aliases: dict[str, str] | None = None,
@@ -955,12 +1174,14 @@ PRESSING_REASONS = ("identical name with nothing corroborating it",)
 
 def _query(*, pressing: bool = False, answered: bool | None = None,
            skipped: bool | None = None, disputed: bool | None = None,
-           kind: str = "", reason: str = "") -> dict:
+           kind: str | None = "", reason: str = "") -> dict:
     """The filter behind both the queue and its counter.
 
     Built in one place so a tab and the number on it can never disagree.
     """
     query: dict = {}
+    if answered is not True:
+        query[VERSION_RETIRED] = {"$exists": False}
     if pressing:
         query["$or"] = [{"kind": {"$in": [GROUP, GITHUB, STAFF, ALIAS]}},
                         {"evidence.held_because": {"$in": list(PRESSING_REASONS)}}]
@@ -979,23 +1200,42 @@ def _query(*, pressing: bool = False, answered: bool | None = None,
     return query
 
 
-def questions(db: Database, *, limit: int = 50, skip: int = 0, **filters) -> list[dict]:
+def _queue_query(db: Database, aliases: dict[str, str] | None, filters: dict, *,
+                 active_version_ids: set[str] | None = None) -> dict:
+    query = _query(**filters)
+    kind = filters.get("kind")
+    if filters.get("answered") is True or (kind and kind != PUB_VERSION):
+        return query
+    if active_version_ids is None:
+        if aliases is None:
+            return query
+        active_version_ids = {row["_id"] for row in version_queue_state(version_snapshot(db), aliases).values()}
+    return {"$and": [query, {"$or": [{"kind": {"$ne": PUB_VERSION}}, {"_id": {"$in": sorted(active_version_ids)}}]}]}
+
+
+def questions(db: Database, *, limit: int = 50, skip: int = 0,
+              aliases: dict[str, str] | None = None,
+              active_version_ids: set[str] | None = None, **filters) -> list[dict]:
     """One page of the queue, the longest-waiting first.
 
     Args:
         limit: How many to return.
         skip: How many to pass over, for paging.
+        aliases: Publication aliases used when no precomputed selection is supplied.
+        active_version_ids: Effective original question IDs shared by a caller's
+            queries. An empty set excludes versions without hiding other kinds.
         **filters: See `_query`. `pressing` narrows to the reasons worth a
             person's time, `answered` and `skipped` take True, False or
             None for both, `kind` and `reason` match exactly.
     """
-    rows = db[COLLECTION].find(_query(**filters)).sort(
+    rows = db[COLLECTION].find(_queue_query(db, aliases, filters, active_version_ids=active_version_ids)).sort(
         [("seen_at", 1), ("_id", 1)]).skip(skip).limit(limit)
     return list(rows)
 
 
-def count(db: Database, **filters) -> int:
-    return db[COLLECTION].count_documents(_query(**filters))
+def count(db: Database, *, aliases: dict[str, str] | None = None,
+          active_version_ids: set[str] | None = None, **filters) -> int:
+    return db[COLLECTION].count_documents(_queue_query(db, aliases, filters, active_version_ids=active_version_ids))
 
 
 def reasons(db: Database) -> list[str]:
