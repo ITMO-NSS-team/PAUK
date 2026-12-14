@@ -26,6 +26,7 @@ from pymongo.errors import PyMongoError
 from pauk.jobs import locks, store
 from pauk.jobs.models import Job, JobKind, parse_payload
 from pauk.logging import set_run
+from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded
 from pauk.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -346,7 +347,11 @@ class Worker:
                 store.requeue(self.db, job.id, delay_seconds=60)
                 return True
             logger.exception("job %s failed", job.id)
-            store.fail(self.db, job.id, f"{type(error).__name__}: {error}")
+            message = (
+                error.user_message if isinstance(error, PersonResolutionLimitExceeded)
+                else f"{type(error).__name__}: {error}"
+            )
+            store.fail(self.db, job.id, message)
             return True
         finally:
             set_run(None)

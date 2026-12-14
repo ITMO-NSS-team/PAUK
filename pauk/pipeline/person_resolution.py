@@ -115,6 +115,18 @@ def _batch_request(request: _Request) -> _Request:
 class PersonResolutionLimitExceeded(RuntimeError):
     """The uncached pairs exceed the configured budget for LLM adjudication."""
 
+    def __init__(self, group: str, *, pending: int, cached: int, limit: int) -> None:
+        self.user_message = (
+            "Дедупликация авторов остановлена.\n"
+            f"Новых пар - {pending:,} при лимите {limit:,}.\n"
+            f"Ответов в кеше - {cached:,}.\n"
+            "Запросы к языковой модели не отправлялись."
+        ).replace(",", " ")
+        super().__init__(
+            f"Дедупликация авторов остановлена (группа {group}). Новых пар - {pending}, ответов в кеше - {cached}, "
+            f"лимит PAUK_PERSON_RESOLUTION_MAX_PAIRS={limit}. Новых запросов к LLM - 0."
+        )
+
 
 class ResolutionModels:
     """Runs full-context person-resolution requests with bounded concurrency and a Mongo cache."""
@@ -391,11 +403,7 @@ class ResolutionModels:
             }
         limit = self.config.person_resolution_max_pairs
         if len(pending) > limit:
-            raise PersonResolutionLimitExceeded(
-                f"Дедупликация авторов остановлена (группа {self.group}). "
-                f"Новых пар — {len(pending)}, ответов в кеше — {len(results)}, "
-                f"лимит PAUK_PERSON_RESOLUTION_MAX_PAIRS={limit}. Новых запросов к LLM — 0."
-            )
+            raise PersonResolutionLimitExceeded(self.group, pending=len(pending), cached=len(results), limit=limit)
         if self._unavailable:
             results.extend(self._invoke(request) for request in pending)
         elif pending:

@@ -92,15 +92,23 @@ class JobsPageTest(unittest.TestCase):
 
     def test_worker_shows_person_resolution_limit_in_job_result(self):
         job = store.enqueue(self.db, JobKind.DEDUP, {})
-        reason = "Дедупликация авторов остановлена: 20001 новая пара при лимите 20000."
 
         def dedup(*_args):
-            raise PersonResolutionLimitExceeded(reason)
+            raise PersonResolutionLimitExceeded("__graph__", pending=20001, cached=1250, limit=20000)
 
-        with patch.dict(STEPS, {JobKind.DEDUP: dedup}):
+        with patch.dict(STEPS, {JobKind.DEDUP: dedup}), self.assertLogs("pauk.jobs.worker", level="ERROR") as logs:
             Worker(Settings(), self.db, name="worker-1").run_once()
-        self.assertEqual(store.read(self.db, job.id).state, JobState.FAILED)
-        self.assertIn(reason, self.client.get("/jobs").text)
+        saved = store.read(self.db, job.id)
+        self.assertEqual(saved.state, JobState.FAILED)
+        self.assertEqual(saved.error, (
+            "Дедупликация авторов остановлена.\n"
+            "Новых пар - 20 001 при лимите 20 000.\n"
+            "Ответов в кеше - 1 250.\n"
+            "Запросы к языковой модели не отправлялись."
+        ))
+        self.assertIn(saved.error, self.client.get("/jobs").text)
+        self.assertIn("__graph__", logs.output[0])
+        self.assertIn("PAUK_PERSON_RESOLUTION_MAX_PAIRS=20000", logs.output[0])
 
     def test_a_run_under_way_is_shown_apart(self):
         # Above the history and not in date order: a run in progress is
