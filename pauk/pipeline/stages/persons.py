@@ -1,10 +1,14 @@
+import json
+import logging
 import re
 import threading
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from itertools import batched
 from time import monotonic
 from typing import Self
@@ -15,6 +19,7 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.membership import (
     apply_membership,
     extend_owner_sources,
+    has_only_external_works,
     normalize_ror,
     orcid_source_owner,
     refresh_orcid_membership,
@@ -28,7 +33,10 @@ from pauk.sources.orcid import OrcidAuthenticationError, OrcidClient
 
 from .base import EnrichmentStage
 
+logger = logging.getLogger(__name__)
+
 PERSONS_POLL_SECONDS = 0.1
+CROSSREF_REPLAY_BATCH_SIZE = 1000
 
 
 def _openalex_affiliations(payload: dict) -> list[Affiliation]:
@@ -467,56 +475,157 @@ class PersonsStage(EnrichmentStage):
                 jobs = fallbacks
         return done
 
+    @staticmethod
+    def _crossref_key(
+        doi: str, authors: dict[str, Person], eligible_ids: set[str],
+    ) -> str:
+        if not doi:
+            return ""
+        scope = [(key, person.name_raw, key in eligible_ids) for key, person in sorted(authors.items())]
+        return doi + ":" + sha256(json.dumps(scope, ensure_ascii=False).encode()).hexdigest()
+
+    @staticmethod
+    def _crossref_orcids(payload: object) -> dict[str, str]:
+        """Keep only unambiguous surname and ORCID pairs from a Crossref work."""
+        message = payload.get("message") if isinstance(payload, dict) else None
+        if not isinstance(message, dict):
+            raise ValueError("Invalid Crossref work")
+        authors = message.get("author")
+        if authors is None:
+            return {}
+        if not isinstance(authors, list) or not all(isinstance(author, dict) for author in authors):
+            raise ValueError("Invalid Crossref author list")
+        surnames = Counter()
+        identifiers = Counter()
+        pairs = {}
+        for author in authors:
+            family = author.get("family")
+            reference = author.get("ORCID")
+            surname = family.strip().casefold() if isinstance(family, str) else ""
+            orcid = verified_orcid(reference) if isinstance(reference, str) else None
+            surnames[surname] += 1
+            if orcid:
+                identifiers[orcid] += 1
+                if surname:
+                    pairs[surname] = orcid
+        return {name: key for name, key in pairs.items() if surnames[name] == identifiers[key] == 1}
+
+    @staticmethod
+    def _apply_crossref(
+        remote: dict[str, str], authors: dict[str, Person], eligible_ids: set[str],
+    ) -> list[Person]:
+        local = defaultdict(list)
+        assigned = set()
+        for person in authors.values():
+            if person.orcid:
+                assigned.add(verified_orcid(person.orcid))
+            assigned.update(verified_orcid(item.value) for item in person.identifiers if item.scheme == "orcid")
+            parts = (person.name_raw or "").split()
+            if parts:
+                local[parts[-1].casefold()].append(person)
+        changed = []
+        for family, orcid in remote.items():
+            matches = local.get(family, ())
+            if len(matches) != 1 or orcid in assigned:
+                continue
+            person = matches[0]
+            if person.id not in eligible_ids or person.orcid:
+                continue
+            person.orcid = orcid
+            extend_owner_sources(person, orcid_source_owner(person, orcid), orcid_id=orcid)
+            changed.append(person)
+        return changed
+
+    def _saved_crossref(self, dois: set[str]) -> dict[str, dict[str, str]]:
+        replay = {}
+        for keys in batched(sorted(dois), CROSSREF_REPLAY_BATCH_SIZE):
+            for record in self.raw.read("crossref", request={"doi": {"$in": list(keys)}}):
+                doi = record["request"]["doi"]
+                try:
+                    replay[doi] = self._crossref_orcids(record.get("payload"))
+                except ValueError:
+                    replay.pop(doi, None)
+                    logger.warning("persons: ignoring invalid saved Crossref response for %s", doi)
+        return replay
+
+    def _enrich_crossref(
+        self, people: list[Person], eligible_ids: set[str], publications: dict[str, Publication],
+    ) -> int:
+        by_publication = defaultdict(dict)
+        for person in people:
+            for authored in person.authored:
+                if authored.publication_id in publications:
+                    by_publication[authored.publication_id][person.id] = person
+
+        jobs = []
+        for publication_id, authors in by_publication.items():
+            if eligible_ids.isdisjoint(authors):
+                continue
+            publication = publications[publication_id]
+            state = publication.processing.get(self.crossref_name)
+            key = self._crossref_key(publication.doi or "", authors, eligible_ids)
+            if self._needs_source(state, key):
+                jobs.append((publication, authors, state, key))
+        if not jobs:
+            return 0
+
+        replay = {}
+        if not self.force:
+            dois = {pub.doi for pub, *_ in jobs if pub.doi}
+            failed = {pub.doi for pub, _, state, _ in jobs if state and state.status == ProcessingStatus.FAILED}
+            replay = self._saved_crossref(dois - failed)
+        crossref = None
+        try:
+            for publication, authors, state, key in self.progress(
+                jobs, total=len(jobs), label="Publications: finding author ORCIDs via Crossref", unit="publication",
+            ):
+                changed = []
+                error = None
+                if publication.doi:
+                    remote = replay.get(publication.doi)
+                    if remote is None and crossref is None:
+                        crossref = CrossrefClient(
+                            self.config.request_timeout, self.config.crossref_mailto,
+                            requests_per_second=self.config.crossref_rps,
+                            max_concurrent=self.config.crossref_concurrency,
+                        )
+                    try:
+                        if remote is None:
+                            payload = crossref.get_work(publication.doi)
+                            remote = self._crossref_orcids(payload)
+                            self.raw.append("crossref", payload, {"doi": publication.doi})
+                            replay[publication.doi] = remote
+                    except (ValueError, HttpRequestError) as exc:
+                        error = redact_text(exc)
+                    else:
+                        changed = self._apply_crossref(remote, authors, eligible_ids)
+                if changed:
+                    self.prepared.upsert_models("persons", changed)
+                status = (
+                    ProcessingStatus.FAILED if error is not None else
+                    ProcessingStatus.NOT_APPLICABLE if not publication.doi else
+                    ProcessingStatus.COMPLETED if changed else ProcessingStatus.COMPLETED_EMPTY
+                )
+                publication.processing[self.crossref_name] = ProcessingState(
+                    status=status, request_key=key, attempts=self._next_attempt(state),
+                    finished_at=datetime.now(UTC), result_count=None if error is not None else len(changed), error=error,
+                )
+                self.prepared.upsert_models("publications", [publication])
+        finally:
+            if crossref is not None:
+                crossref.close()
+        return len(jobs)
+
     def run(self) -> dict[str, int]:
         people = list(self.prepared.read_models("persons", Person))
         publications = {row.id: row for row in self.prepared.read_models("publications", Publication)}
-        eligible_people = self._people_in_scope(people)
-        by_publication: dict[str, list[Person]] = {}
-        for person in eligible_people:
-            for authored in person.authored:
-                if publication := publications.get(authored.publication_id):
-                    by_publication.setdefault(publication.id, []).append(person)
-
-        crossref_changed = 0
-        crossref = CrossrefClient(self.config.request_timeout, self.config.crossref_mailto,
-                                 requests_per_second=self.config.crossref_rps,
-                                 max_concurrent=self.config.crossref_concurrency)
-        for publication_id, authors in self.progress(by_publication.items(), total=len(by_publication),
-                                                      label="Publications: finding author ORCIDs via Crossref",
-                                                      unit="publication"):
-            publication = publications[publication_id]
-            state = publication.processing.get(self.crossref_name)
-            key = publication.doi or ""
-            if not self._needs_source(state, key):
-                continue
-            if not publication.doi:
-                publication.processing[self.crossref_name] = ProcessingState(
-                    status=ProcessingStatus.NOT_APPLICABLE, request_key="", attempts=self._next_attempt(state),
-                    finished_at=datetime.now(UTC), result_count=0)
-            else:
-                try:
-                    payload = crossref.get_work(publication.doi)
-                    self.raw.append("crossref", payload, {"doi": publication.doi})
-                    matches_count = 0
-                    for author in payload.get("message", {}).get("author", []):
-                        family = (author.get("family") or "").casefold()
-                        orcid = (author.get("ORCID") or "").rstrip("/").split("/")[-1] or None
-                        matches = [p for p in authors if p.name_raw and p.name_raw.split()[-1].casefold() == family]
-                        if orcid and len(matches) == 1 and not matches[0].orcid:
-                            matches[0].orcid = orcid
-                            extend_owner_sources(matches[0], orcid_source_owner(matches[0], orcid), orcid_id=orcid)
-                            matches_count += 1
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.COMPLETED if matches_count else ProcessingStatus.COMPLETED_EMPTY,
-                        request_key=key, attempts=self._next_attempt(state), finished_at=datetime.now(UTC),
-                        result_count=matches_count)
-                except Exception as exc:
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.FAILED, request_key=key, attempts=self._next_attempt(state),
-                        finished_at=datetime.now(UTC), error=redact_text(exc))
-            self.prepared.upsert_models("publications", [publication])
-            self.prepared.upsert_models("persons", authors)
-            crossref_changed += 1
+        scoped = self._people_in_scope(people)
+        eligible_people = scoped
+        if not (self.force and self.selection is not None):
+            eligible_people = [person for person in scoped if not has_only_external_works(person)]
+        if skipped := len(scoped) - len(eligible_people):
+            logger.info("persons: skipped %d coauthor(s) with only external affiliations", skipped)
+        crossref_changed = self._enrich_crossref(people, {person.id for person in eligible_people}, publications)
 
         changed = self._enrich_source(self.openalex_name, eligible_people, publications)
         changed += self._enrich_source(self.orcid_name, eligible_people, publications)

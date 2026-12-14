@@ -399,6 +399,31 @@ def evaluate_membership(person: Person) -> MembershipResult:
     return MembershipResult("unknown", person.is_itmo, [])
 
 
+def has_only_external_works(person: Person) -> bool:
+    """Decide whether to skip enrichment without assuming an unchecked ORCID is negative."""
+    if person.is_itmo or person.membership_evidence or person.membership_status == "supported":
+        return False
+    if person.membership_policy != POLICY_VERSION or not person.membership_owner_sources:
+        return False
+    if any(row.source == "orcid" and normalize_ror(row.ror) == ITMO_ROR_ID for row in person.affiliations):
+        return False
+
+    expected = set()
+    for source in person.membership_owner_sources:
+        if source.policy != POLICY_VERSION or not source.work_ids:
+            return False
+        expected.update((source.source_person_id, work) for work in source.work_ids)
+    # A merged record can have missing history for one of its original authors.
+    if person.merged_ids and not {person.id, *person.merged_ids} <= {owner for owner, _ in expected}:
+        return False
+    observed = set()
+    for row in iter_work_membership(person):
+        if not row.institution_rors or any(normalize_ror(ror) in (None, ITMO_ROR_ID) for ror in row.institution_rors):
+            return False
+        observed.add((row.institution_source_person_id, row.institution_source_id))
+    return observed == expected
+
+
 def apply_membership(person: Person) -> None:
     result = evaluate_membership(person)
     person.membership_status = result.status

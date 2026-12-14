@@ -11,6 +11,7 @@ from pauk.pipeline.membership import (
     authorship_institution_rors,
     coalesce_authorships,
     evaluate_membership,
+    has_only_external_works,
     normalize_ror,
     orcid_source_owner,
     refresh_authorship_membership,
@@ -27,6 +28,32 @@ class MembershipTest(unittest.TestCase):
         for row in person.authored:
             row.institution_source_person_id = person.id
             row.institution_source_id = row.publication_id
+
+    def test_only_complete_external_work_history_can_skip_profiles(self):
+        person = Person(id="A1", is_itmo=False, authored=[
+            Authorship(publication_id="W1", institution_rors=["012345678"]),
+        ])
+        self.inventory(person)
+        apply_membership(person)
+        self.assertTrue(has_only_external_works(person))
+        for rors in ([], None, ["invalid"], ["012345678", ITMO_ROR_ID]):
+            with self.subTest(rors=rors):
+                person.authored[0].institution_rors = rors
+                self.assertFalse(has_only_external_works(person))
+        person.authored[0].institution_rors = ["012345678"]
+        person.membership_owner_sources[0].work_ids.append("W2")
+        self.assertFalse(has_only_external_works(person))
+        person.membership_owner_sources[0].work_ids.remove("W2")
+        person.merged_ids = ["A2"]
+        self.assertFalse(has_only_external_works(person))
+
+    def test_known_orcid_employment_keeps_external_works_eligible(self):
+        person = Person(id="A1", is_itmo=False, authored=[
+            Authorship(publication_id="W1", institution_rors=["012345678"]),
+        ], affiliations=[Affiliation(name="ITMO", source="orcid", ror=ITMO_ROR_ID)])
+        self.inventory(person)
+        apply_membership(person)
+        self.assertFalse(has_only_external_works(person))
 
     def test_coalescing_keeps_distinct_original_authors_on_one_publication(self):
         person = Person(id="A1", is_itmo=False, merged_ids=["A2"], authored=[
