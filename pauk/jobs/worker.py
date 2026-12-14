@@ -347,10 +347,20 @@ class Worker:
                 store.requeue(self.db, job.id, delay_seconds=60)
                 return True
             logger.exception("job %s failed", job.id)
-            message = (
-                error.user_message if isinstance(error, PersonResolutionLimitExceeded)
-                else f"{type(error).__name__}: {error}"
-            )
+            if isinstance(error, PersonResolutionLimitExceeded):
+                title = (
+                    "Дедупликация авторов остановлена." if job.kind == JobKind.DEDUP
+                    else "Пайплайн остановлен на этапе дедупликации авторов."
+                )
+                message = (
+                    f"{title}\n"
+                    f"Пар без ответа в кэше: {error.pending:,}\n"
+                    f"Лимит пар: {error.limit:,}\n"
+                    f"Ответов из кэша: {error.cached:,}\n"
+                    "Запросы к LLM не отправлялись."
+                ).replace(",", " ")
+            else:
+                message = f"{type(error).__name__}: {error}"
             store.fail(self.db, job.id, message)
             return True
         finally:

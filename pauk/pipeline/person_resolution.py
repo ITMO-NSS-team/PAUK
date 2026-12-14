@@ -116,12 +116,9 @@ class PersonResolutionLimitExceeded(RuntimeError):
     """The uncached pairs exceed the configured budget for LLM adjudication."""
 
     def __init__(self, group: str, *, pending: int, cached: int, limit: int) -> None:
-        self.user_message = (
-            "Дедупликация авторов остановлена.\n"
-            f"Новых пар - {pending:,} при лимите {limit:,}.\n"
-            f"Ответов в кеше - {cached:,}.\n"
-            "Запросы к языковой модели не отправлялись."
-        ).replace(",", " ")
+        self.pending = pending
+        self.cached = cached
+        self.limit = limit
         super().__init__(
             f"Дедупликация авторов остановлена (группа {group}). Новых пар - {pending}, ответов в кеше - {cached}, "
             f"лимит PAUK_PERSON_RESOLUTION_MAX_PAIRS={limit}. Новых запросов к LLM - 0."

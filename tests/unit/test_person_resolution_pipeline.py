@@ -755,8 +755,9 @@ class ResolverCacheTest(unittest.TestCase):
             with self.assertRaises(PersonResolutionLimitExceeded) as caught:
                 models.first_many([(8, first), (9, other), (10, third)])
             chat.assert_not_called()
-        self.assertIn("Новых пар - 2 при лимите 1.", caught.exception.user_message)
-        self.assertIn("Ответов в кеше - 1.", caught.exception.user_message)
+        self.assertEqual(caught.exception.pending, 2)
+        self.assertEqual(caught.exception.limit, 1)
+        self.assertEqual(caught.exception.cached, 1)
         self.assertEqual(self.db.llm_logs_person_resolution.count_documents({}), 1)
 
         with patch("pauk.sources.OpenRouterClient.chat_json", return_value=self.answer(9)) as chat:
