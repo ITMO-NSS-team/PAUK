@@ -9,6 +9,12 @@ from pauk.graph.client import (
     _preserve_merged_person_lists,
 )
 from pauk.graph.extract import NODE_REGISTRY
+from pauk.graph.implementation_code import repository_code_urls
+from pauk.graph.implementation_edits import (
+    ImplementationChange,
+    ImplementationSnapshot,
+    updated_implementation_fields,
+)
 from pauk.graph.mutations import (
     NODE_FIELDS,
     RELATIONSHIPS,
@@ -104,6 +110,75 @@ class FakeGraph:
             return before, None
         self.upsert_nodes_batch(label, [(node_id, properties)])
         return before, dict(self.nodes[label, node_id])
+
+    def _implementation_snapshot(
+        self, key: tuple[str, str, str, str, str],
+    ) -> ImplementationSnapshot:
+        publication = self.fetch_node_properties("Publication", key[-1])
+        if publication is None or ("Repository", key[-2]) not in self.nodes:
+            raise NotFound("Publication or Repository no longer exists")
+        edge = self.relationships.get(key)
+        return ImplementationSnapshot(publication, dict(edge) if edge is not None else None)
+
+    def _write_implementation(
+        self,
+        key: tuple[str, str, str, str, str],
+        before: ImplementationSnapshot,
+        edge: dict | None,
+        fields: dict,
+    ) -> ImplementationChange:
+        if edge is None:
+            self.relationships.pop(key, None)
+        else:
+            self.relationships[key] = dict(edge)
+        publication = self.nodes["Publication", key[-1]]
+        if any(publication.get(name) != value for name, value in fields.items()):
+            for name, value in fields.items():
+                if value is None:
+                    publication.pop(name, None)
+                else:
+                    publication[name] = value
+            publication["updated_at"] = self._tick()
+        return ImplementationChange(before, self._implementation_snapshot(key))
+
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> ImplementationChange:
+        """Apply the same field projection as the transactional graph client."""
+        key = ("Repository", "IMPLEMENTS", "Publication", repository_id, publication_id)
+        before = self._implementation_snapshot(key)
+        if not mutate_edge and linked != (before.edge is not None):
+            return ImplementationChange(before, before)
+        others = {
+            src: self.nodes["Repository", src]
+            for src_label, rel_type, tgt_label, src, tgt in self.relationships
+            if (src_label, rel_type, tgt_label, tgt) == ("Repository", "IMPLEMENTS", "Publication", publication_id)
+            and src != repository_id
+        }
+        ambiguous_urls = [
+            url for (label, node_id), props in self.nodes.items() if label == "Repository" and node_id != repository_id
+            for url in repository_code_urls(props)
+        ]
+        fields = updated_implementation_fields(
+            before.publication, self.nodes["Repository", repository_id], others.values(),
+            linked=linked, ambiguous_urls=ambiguous_urls,
+        )
+        edge = (before.edge if before.edge is not None else edge_props or {}) if linked else None
+        return self._write_implementation(key, before, edge, fields)
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> ImplementationChange:
+        """Restore the fake graph only if the applied edit still owns the state."""
+        if not change.changed:
+            return change
+        key = ("Repository", "IMPLEMENTS", "Publication", repository_id, publication_id)
+        before = self._implementation_snapshot(key)
+        if before != change.after:
+            raise VersionConflict("Publication or implementation changed after the decision")
+        fields = {name: change.before.publication.get(name) for name in ("code_url", "has_code")}
+        return self._write_implementation(key, before, change.before.edge, fields)
 
     def delete_nodes_batch(self, label, ids, detach=True):
         self.calls.append("delete_nodes_batch")

@@ -31,6 +31,7 @@ from pauk.admin.deps import (
     templates,
 )
 from pauk.admin.nodes import _record
+from pauk.graph.implementation_edits import ImplementationWriteUncertain
 from pauk.graph.mutations import (
     MutationError,
     NotFound,
@@ -39,10 +40,12 @@ from pauk.graph.mutations import (
     create_relationship,
     delete_node,
     delete_relationship,
+    edit_implementation,
     find_repositories_by_url,
     folded_into,
     read_node,
     read_relationship,
+    rollback_implementation,
     update_node,
 )
 from pauk.graph.overrides import (
@@ -55,6 +58,7 @@ from pauk.graph.overrides import (
     SET,
     active_pdf_decisions,
     deactivate_override,
+    effective_implementation_overrides,
     override_generation,
     override_id,
     pdf_source_urls,
@@ -409,6 +413,43 @@ def _create_node_checked(
             raise
 
 
+def _resolve_or_create_implementation_repository(
+    graph,
+    db,
+    claimed: dict[str, Any],
+    *,
+    actor: str,
+    note: str,
+) -> tuple[str, bool]:
+    repo_id, _repo_props, ambiguous = _resolve_repository(
+        graph, claimed.get("repository_id"), claimed.get("repository_url")
+    )
+    if ambiguous:
+        raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
+    if repo_id is not None:
+        return repo_id, False
+    normalized_url = normalize_repo_url_query(claimed.get("repository_url"))
+    if normalized_url is None:
+        raise ValueError("Не удалось создать репозиторий: некорректный адрес репозитория.")
+    repo_id, repo_name = _new_repository_id(graph, normalized_url)
+    props = {"url": normalized_url, **({"name": repo_name} if repo_name else {})}
+    _create_node_checked(
+        graph, "Repository", repo_id, props,
+        uncertain_msg=(
+            "Связь с Neo4j оборвалась при создании узла репозитория; "
+            "проверьте и восстановите предложение после восстановления графа."
+        ),
+    )
+    _record(
+        undo=lambda: delete_node(graph, "Repository", repo_id),
+        write=lambda: record_override(
+            db, "Repository", repo_id, CREATE, props, actor=actor, note=note,
+            applied_suggestion_id=str(claimed["_id"]),
+        ),
+    )
+    return repo_id, True
+
+
 def _apply_implements(
     graph,
     db,
@@ -418,101 +459,39 @@ def _apply_implements(
     actor: str,
     note: str,
 ) -> dict[str, Any]:
-    repo_id, _repo_props, ambiguous = _resolve_repository(
-        graph, claimed.get("repository_id"), claimed.get("repository_url")
-    )
-    if ambiguous:
-        raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
-    created_repo = False
-    if repo_id is None:
-        normalized_url = normalize_repo_url_query(claimed.get("repository_url"))
-        if normalized_url is None:
-            raise ValueError("Не удалось создать репозиторий: некорректный адрес репозитория.")
-        repo_id, repo_name = _new_repository_id(graph, normalized_url)
-        props = {"url": normalized_url, **({"name": repo_name} if repo_name else {})}
-        _create_node_checked(
-            graph,
-            "Repository",
-            repo_id,
-            props,
-            uncertain_msg=(
-                "Связь с Neo4j оборвалась при создании узла репозитория; "
-                "проверьте и восстановите предложение после восстановления графа."
-            ),
-        )
-        _record(
-            undo=lambda: delete_node(graph, "Repository", repo_id),
-            write=lambda: record_override(
-                db, "Repository", repo_id, CREATE, props, actor=actor, note=note,
-                applied_suggestion_id=str(claimed["_id"]),
-            ),
-        )
-        created_repo = True
-
+    repo_id, created_repo = _resolve_or_create_implementation_repository(graph, db, claimed, actor=actor, note=note)
     try:
-        existed = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id) is not None
+        change = edit_implementation(graph, repo_id, pub_id, linked=True)
+    except ImplementationWriteUncertain as error:
+        raise _UncertainGraphState(
+            "Neo4j не подтвердила добавление IMPLEMENTS и обновление полей публикации. "
+            "Проверьте и восстановите предложение после восстановления графа."
+        ) from error
     except (MutationError, Neo4jError, DriverError):
         if created_repo and not _compensate_created_node(graph, db, "Repository", repo_id):
             raise _UncertainGraphState(
-                "Не удалось откатить созданный репозиторий после сбоя проверки связи IMPLEMENTS."
+                "Не удалось откатить созданный репозиторий после сбоя создания связи IMPLEMENTS."
             ) from None
         raise
-    if not existed:
-        created_edge = False
-        try:
-            create_relationship(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-            created_edge = True
-        except (MutationError, Neo4jError):
-            if created_repo and not _compensate_created_node(graph, db, "Repository", repo_id):
-                raise _UncertainGraphState(
-                    "Не удалось откатить созданный репозиторий после сбоя создания связи IMPLEMENTS."
-                ) from None
-            raise
-        except DriverError as error:
-            try:
-                probed = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-            except (MutationError, Neo4jError, DriverError):
-                raise _UncertainGraphState(
-                    "Связь с Neo4j оборвалась во время создания IMPLEMENTS; "
-                    "проверьте и восстановите предложение после восстановления графа."
-                ) from error
-            if probed is not None:
-                created_edge = True
-            else:
-                if created_repo and not _compensate_created_node(graph, db, "Repository", repo_id):
-                    raise _UncertainGraphState(
-                        "Связь IMPLEMENTS не создалась, но откат нового репозитория не завершился; "
-                        "проверьте и восстановите предложение."
-                    ) from error
-                raise
 
-        if created_edge:
-            def _undo_implements() -> None:
-                delete_relationship(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-                if created_repo and not _compensate_created_node(graph, db, "Repository", repo_id):
-                    raise MutationError("не удалось завершить откат созданного репозитория")
+    def undo() -> None:
+        rollback_implementation(graph, repo_id, pub_id, change)
+        if created_repo and not _compensate_created_node(graph, db, "Repository", repo_id):
+            raise MutationError("не удалось завершить откат созданного репозитория")
 
-            _record(
-                undo=_undo_implements,
-                write=lambda: record_relationship_override(
-                    db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-                    op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-                ),
-            )
-    else:
-        _record(
-            undo=lambda: None,
-            write=lambda: record_relationship_override(
-                db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
-            ),
-        )
+    _record(
+        undo=undo,
+        write=lambda: record_relationship_override(
+            db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
+            op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
+        ),
+    )
     return {
         "action": "implements",
         "publication_id": pub_id,
         "repository_id": repo_id,
         "created_repository": created_repo,
-        "created_edge": not existed,
+        "created_edge": change.before.edge is None,
     }
 
 
@@ -532,44 +511,29 @@ def _apply_not_implements(
         raise ValueError("По этому адресу найдено несколько репозиториев в графе; проверьте связь вручную.")
     if repo_id is None:
         return {"action": "noop_repo_absent", "publication_id": pub_id}
-    snapshot = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
+    try:
+        change = edit_implementation(graph, repo_id, pub_id, linked=False)
+    except ImplementationWriteUncertain as error:
+        raise _UncertainGraphState(
+            "Neo4j не подтвердила снятие IMPLEMENTS и обновление полей публикации. "
+            "Проверьте и восстановите предложение после восстановления графа."
+        ) from error
+    snapshot = change.before.edge
     if snapshot is not None:
-        try:
-            delete_relationship(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-        except DriverError as error:
-            try:
-                still_there = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-            except (MutationError, Neo4jError, DriverError):
-                raise _UncertainGraphState(
-                    "Связь с Neo4j оборвалась при снятии IMPLEMENTS; "
-                    "проверьте и восстановите предложение после восстановления графа."
-                ) from error
-            if still_there is not None:
-                raise
-        _record(
-            undo=lambda: create_relationship(
-                graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id, snapshot
-            ),
-            write=lambda: record_relationship_override(
-                db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-                op=DELETE, actor=actor, note=note, snapshot=snapshot,
-                applied_suggestion_id=str(claimed["_id"]),
-            ),
-        )
-        return {
-            "action": "removed_implements",
-            "publication_id": pub_id,
-            "repository_id": repo_id,
-        }
+        snapshot = {name: value for name, value in snapshot.items() if name not in ("created_at", "updated_at")}
     _record(
-        undo=lambda: None,
+        undo=lambda: rollback_implementation(graph, repo_id, pub_id, change),
         write=lambda: record_relationship_override(
             db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
-            op=DELETE, actor=actor, note=note, snapshot=None,
+            op=DELETE, actor=actor, note=note, snapshot=snapshot,
             applied_suggestion_id=str(claimed["_id"]),
         ),
     )
-    return {"action": "tombstoned_implements", "publication_id": pub_id, "repository_id": repo_id}
+    return {
+        "action": "removed_implements" if snapshot is not None else "tombstoned_implements",
+        "publication_id": pub_id,
+        "repository_id": repo_id,
+    }
 
 
 def _apply_mentions(
@@ -880,6 +844,33 @@ def _active_rel_override(
     )
 
 
+def _implementation_override_for_recovery(
+    db: Db,
+    publication: tuple[str, dict[str, Any]],
+    repository: tuple[str, dict[str, Any]],
+    *,
+    op: str,
+    suggestion_id: str,
+) -> dict[str, Any] | None:
+    """Find the effective decision attributable to this suggestion, if present."""
+    pub_id, pub_props = publication
+    repo_id, repo_props = repository
+    publications = {old: pub_id for old in pub_props.get("merged_ids") or () if old != pub_id}
+    repositories = {old: repo_id for old in repo_props.get("merged_ids") or () if old != repo_id}
+    overrides = list(db[OVERRIDES].find({
+        "kind": "rel", "src_label": "Repository", "rel_type": "IMPLEMENTS", "tgt_label": "Publication",
+        "active": True, "op": {"$in": [LINK, DELETE]},
+        "src_id": {"$in": [repo_id, *repositories]}, "target_id": {"$in": [pub_id, *publications]},
+    }))
+    effective = [
+        row for row in effective_implementation_overrides(overrides, repositories, publications) if row["op"] == op
+    ]
+    return next(
+        (row for row in effective if _has_suggestion_provenance(row, suggestion_id)),
+        effective[0] if effective else None,
+    )
+
+
 def _inspect_applied_state(
     graph,
     db,
@@ -897,12 +888,12 @@ def _inspect_applied_state(
     relation = suggestion.get("proposed_relation")
 
     if relation == link_suggestions.IMPLEMENTS:
-        repo_id, _repo_props, ambiguous = _resolve_repository(
+        repo_id, repo_props, ambiguous = _resolve_repository(
             graph, suggestion.get("repository_id"), suggestion.get("repository_url")
         )
         if ambiguous:
             return "partial", "По этому адресу найдено несколько репозиториев в графе; свяжите вручную."
-        if repo_id is None:
+        if repo_id is None or repo_props is None:
             normalized_url = normalize_repo_url_query(suggestion.get("repository_url"))
             if normalized_url:
                 cand_id, _ = _new_repository_id(graph, normalized_url)
@@ -916,14 +907,21 @@ def _inspect_applied_state(
                     )
             return "not_applied", None
         edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-        rel_ov = _active_rel_override(
-            db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id, op=LINK
+        rel_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=LINK, suggestion_id=sid)
+        node_overrides = db[OVERRIDES].find(
+            {
+                "_id": {"$in": [
+                    override_id("Repository", candidate)
+                    for candidate in (repo_id, *(repo_props.get("merged_ids") or ()))
+                ]},
+                "active": True, "op": CREATE,
+            }
         )
-        node_ov = db[OVERRIDES].find_one(
-            {"_id": override_id("Repository", repo_id), "active": True, "op": CREATE}
-        )
-        created_by_this = _has_suggestion_provenance(node_ov, sid)
+        created_by_this = any(_has_suggestion_provenance(row, sid) for row in node_overrides)
         if edge is not None and _has_suggestion_provenance(rel_ov, sid):
+            change = edit_implementation(graph, repo_id, pub_id, linked=True, mutate_edge=False)
+            if change.after.edge is None:
+                return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
             return (
                 "applied",
                 {
@@ -944,18 +942,19 @@ def _inspect_applied_state(
         )
 
     if relation == link_suggestions.NOT_IMPLEMENTS:
-        repo_id, _repo_props, ambiguous = _resolve_repository(
+        repo_id, repo_props, ambiguous = _resolve_repository(
             graph, suggestion.get("repository_id"), suggestion.get("repository_url")
         )
         if ambiguous:
             return "partial", "По этому адресу найдено несколько репозиториев в графе; проверьте связь вручную."
-        if repo_id is None:
+        if repo_id is None or repo_props is None:
             return "not_applied", None
         edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-        del_ov = _active_rel_override(
-            db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id, op=DELETE
-        )
+        del_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=DELETE, suggestion_id=sid)
         if edge is None and _has_suggestion_provenance(del_ov, sid):
+            change = edit_implementation(graph, repo_id, pub_id, linked=False, mutate_edge=False)
+            if change.after.edge is not None:
+                return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
             return (
                 "applied",
                 {"action": "removed_implements", "publication_id": pub_id, "repository_id": repo_id},
@@ -1217,6 +1216,12 @@ async def recover(
     token = claimed["apply_token"]
     try:
         state, detail = _inspect_applied_state(graph, db, claimed)
+    except MutationError as error:
+        _safe_mark_needs_recovery(db, suggestion_id, token, reason=prev_reason)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"Neo4j не подтвердила состояние реализации. Повторите восстановление ({error}).",
+        ) from None
     except (ServiceUnavailable, AuthError, DriverError, Neo4jError) as error:
         _safe_mark_needs_recovery(db, suggestion_id, token, reason=prev_reason)
         raise HTTPException(

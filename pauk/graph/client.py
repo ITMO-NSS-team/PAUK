@@ -2,12 +2,15 @@ import json
 import logging
 from collections.abc import Iterator
 from itertools import zip_longest
-from typing import LiteralString, cast
+from typing import TYPE_CHECKING, LiteralString, cast
 
 from neo4j import GraphDatabase, ManagedTransaction, Result
 
 from pauk.aliases import flatten_merges
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
+
+if TYPE_CHECKING:
+    from .implementation_edits import ImplementationChange
 
 logger = logging.getLogger(__name__)
 
@@ -530,6 +533,26 @@ class Neo4jClient:
 
         with self.driver.session() as session:
             return session.execute_write(update)
+
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> "ImplementationChange":
+        """Apply an implementation decision to the publication and its edge."""
+        from .implementation_edits import write_implementation
+
+        return write_implementation(
+            self.driver, repository_id, publication_id, linked=linked,
+            mutate_edge=mutate_edge, edge_props=edge_props,
+        )
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: "ImplementationChange",
+    ) -> "ImplementationChange":
+        """Restore the properties and edge from before a failed decision."""
+        from .implementation_edits import restore_implementation
+
+        return restore_implementation(self.driver, repository_id, publication_id, change)
 
     def upsert_person_nodes_batch(self, nodes: list[tuple[str, dict]]):
         """Upsert Person nodes, preserving lists contributed by graph folds.

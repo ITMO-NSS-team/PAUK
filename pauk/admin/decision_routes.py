@@ -26,10 +26,12 @@ from pauk.graph.mutations import (
     create_relationship,
     delete_node,
     delete_relationship,
+    edit_implementation,
     normalize_fields,
     read_node,
     read_relationship,
     restore_node,
+    rollback_implementation,
     snapshot_fields,
     update_node,
     validate_label,
@@ -166,6 +168,23 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
     return (target_id, before, back) if back else None
 
 
+def _implementation_to_restore(graph: Graph, db: Db, decision: dict) -> tuple[str, str] | None:
+    """Restore a removed edge only when the last deletion on its surviving pair is withdrawn."""
+    if decision.get("edge_was_absent"):
+        return None
+    repositories = graph.fetch_merged_id_map("Repository")
+    publications = graph.fetch_merged_id_map("Publication")
+    repo = repositories.get(decision["src_id"], decision["src_id"])
+    paper = publications.get(decision["target_id"], decision["target_id"])
+    remaining = db[COLLECTION].find_one({
+        "_id": {"$ne": decision["_id"]}, "active": True, "kind": "rel", "op": DELETE,
+        "src_label": "Repository", "rel_type": "IMPLEMENTS", "tgt_label": "Publication",
+        "src_id": {"$in": [repo, *(key for key, value in repositories.items() if value == repo)]},
+        "target_id": {"$in": [paper, *(key for key, value in publications.items() if value == paper)]},
+    })
+    return None if remaining else (repo, paper)
+
+
 async def _undo(request, user, db, graph):
     """Version undo commits before projection; generic edits keep compensation."""
     form = await request.form()
@@ -232,6 +251,17 @@ async def _undo(request, user, db, graph):
                     update_node(graph, label, target_id, {name: before.get(name) for name in back},
                                 expected_updated_at=after["updated_at"], from_snapshot=True)
                 restored = "field"
+        elif (op == DELETE and kind == "rel" and triple == ("Repository", "IMPLEMENTS", "Publication")
+              and row.get("applied_suggestion_ids")):
+            pair = _implementation_to_restore(graph, db, row)
+            if pair is not None:
+                repo, paper = pair
+                change = edit_implementation(graph, repo, paper, linked=True, edge_props=row.get("snapshot"))
+
+                def compensate():
+                    rollback_implementation(graph, repo, paper, change)
+
+                restored = "link"
         elif op == DELETE and kind == "rel":
             try:
                 read_relationship(graph, *triple, src_id, tgt_id)

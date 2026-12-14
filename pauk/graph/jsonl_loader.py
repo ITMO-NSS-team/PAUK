@@ -1020,6 +1020,12 @@ def load_prepared_rows(
         for src_label, rel_type, tgt_label, src_id, tgt_id in dropped_relationships or ()
         if (src_label, rel_type, tgt_label) == ("Repository", "IMPLEMENTS", "Publication")
     }
+    # A decision made on the survivor supersedes an older deletion inherited from an alias.
+    dropped_implements.difference_update(
+        (repo, paper) for src, rel, tgt, repo, paper in claimed_relationships or ()
+        if (src, rel, tgt) == ("Repository", "IMPLEMENTS", "Publication")
+        and (src, rel, tgt, repo, paper) not in (dropped_relationships or ())
+    )
     publications = rows_by_file.get("publications.jsonl") or []
     partial_mentions, other_publications, other_links = _mention_coverage(
         publications, repo_links_rows or [], publication_aliases, mentions_scope, prepared,
@@ -1201,11 +1207,12 @@ def load_prepared_rows(
             implements_by_id = (src_label, rel_type, tgt_label, tgt_match_prop) == (
                 "Repository", "IMPLEMENTS", "Publication", "id",
             )
-            kept = [(src_id, tgt_id, props) for src_id, tgt_id, props in rels
-                    if (src_label, rel_type, tgt_label, src_id, tgt_id) not in dropped_relationships
-                    and not (implements_by_id and (
-                        repository_aliases.get(src_id, src_id), publication_aliases.get(tgt_id, tgt_id),
-                    ) in dropped_implements)]
+            if implements_by_id:
+                kept = [(repo, pub, props) for repo, pub, props in rels
+                        if (repository_aliases.get(repo, repo), publication_aliases.get(pub, pub)) not in dropped_implements]
+            else:
+                kept = [(src_id, tgt_id, props) for src_id, tgt_id, props in rels
+                        if (src_label, rel_type, tgt_label, src_id, tgt_id) not in dropped_relationships]
             if len(kept) != len(rels):
                 logger.info("relationships (:%s)-[:%s]->(:%s): %d skipped as unlinked by hand",
                             src_label, rel_type, tgt_label, len(rels) - len(kept))

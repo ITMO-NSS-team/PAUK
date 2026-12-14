@@ -1,16 +1,19 @@
 """Unit tests for agent link suggestion moderation routes (`/suggestions`)."""
 
+import json
 import unittest
 from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
 from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
+from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.graph.implementation_edits import ImplementationWriteUncertain
 from pauk.graph.overrides import COLLECTION as OVERRIDES
 from pauk.graph.overrides import (
     CREATE,
@@ -19,6 +22,7 @@ from pauk.graph.overrides import (
     SET,
     active_overrides,
     apply_overrides,
+    deactivate_relationship_override,
     record_relationship_override,
 )
 from pauk.settings import Settings
@@ -105,6 +109,9 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertEqual(r1.status_code, 303)
         self.assertIn("done=approved", r1.headers["location"])
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", "r-existing", "W1"), self.graph.relationships)
+        publication = self.graph.nodes["Publication", "W1"]
+        self.assertTrue(publication["has_code"])
+        self.assertEqual(json.loads(publication["code_url"]), ["https://github.com/org/existing"])
         rel_claims = self.db[OVERRIDES].find_one(
             {"kind": "rel", "op": LINK, "src_id": "r-existing", "target_id": "W1"}
         )
@@ -147,11 +154,19 @@ class AdminSuggestionsTest(unittest.TestCase):
             ("Repository", "IMPLEMENTS", "Publication", "github_neworg_cooltool", "W1"),
             self.graph.relationships,
         )
+        self.assertEqual(
+            json.loads(publication["code_url"]),
+            ["https://github.com/org/existing", "https://github.com/org/target", "https://github.com/neworg/cooltool"],
+        )
         self.assertIsNotNone(self.db[OVERRIDES].find_one({"_id": "node:Repository:github_neworg_cooltool", "op": CREATE}))
 
     def test_approve_not_implements_deletes_and_tombstones(self) -> None:
         csrf = self.sign_in()
-        self.graph.relationships[("Repository", "IMPLEMENTS", "Publication", "r-existing", "W1")] = {}
+        self.graph.relationships[("Repository", "IMPLEMENTS", "Publication", "r-existing", "W1")] = {
+            "created_at": DateTime(2026, 8, 14), "manual_prop": "keep-me",
+        }
+        publication = self.graph.nodes["Publication", "W1"]
+        publication.update(has_code=True, code_url="http://www.github.com/Org/Existing.git")
         s_del = link_suggestions.submit(
             self.db,
             publication_id="W1",
@@ -167,6 +182,9 @@ class AdminSuggestionsTest(unittest.TestCase):
             {"kind": "rel", "op": DELETE, "src_id": "r-existing", "target_id": "W1", "active": True}
         )
         self.assertIsNotNone(tombstone)
+        self.assertEqual(tombstone["snapshot"], {"manual_prop": "keep-me"})
+        self.assertFalse(publication["has_code"])
+        self.assertNotIn("code_url", publication)
 
         s_noop = link_suggestions.submit(
             self.db,
@@ -198,6 +216,48 @@ class AdminSuggestionsTest(unittest.TestCase):
             {"kind": "rel", "op": DELETE, "src_id": "r-tomb", "target_id": "W1"}
         )
         self.assertEqual(kept_ov["snapshot"], {"manual_prop": "keep-me"})
+
+    def test_implementation_removal_preserves_other_links_on_surviving_nodes(self) -> None:
+        csrf = self.sign_in()
+        publication = self.graph.nodes["Publication", "W2"]
+        repository_url = "https://github.com/org/existing"
+        renamed_url = "https://github.com/old-org/existing"
+        other_url = "https://github.com/org/other"
+        standalone_url = "https://gitlab.com/org/standalone"
+        self.graph.nodes["Repository", "r-existing"].update(merged_ids=["r-old"], cited_urls=[renamed_url])
+        self.graph.add("Repository", "r-other", url=other_url)
+        publication.update(has_code=True, code_url=json.dumps([renamed_url, repository_url, other_url, standalone_url]))
+        for repository_id in ("r-existing", "r-other"):
+            self.graph.relationships["Repository", "IMPLEMENTS", "Publication", repository_id, "W2"] = {}
+        suggestion_id = link_suggestions.submit(
+            self.db, publication_id="W2_OLD", proposed_relation=link_suggestions.NOT_IMPLEMENTS,
+            repository_id="r-old", rationale="The old citation belongs to a different publication.",
+        )["suggestion_id"]
+        result = self.client.post(f"/suggestions/{suggestion_id}/approve", data={"csrf": csrf})
+        self.assertIn("done=approved", result.headers["location"])
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "r-existing", "W2"), self.graph.relationships)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "r-other", "W2"), self.graph.relationships)
+        self.assertTrue(publication["has_code"])
+        self.assertEqual(json.loads(publication["code_url"]), [other_url, standalone_url])
+
+    def test_not_implements_compensates_code_fields_when_override_fails(self) -> None:
+        csrf = self.sign_in()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "r-existing", "W1")
+        self.graph.relationships[edge] = {"manual_prop": "keep-me"}
+        publication = self.graph.nodes["Publication", "W1"]
+        url = "https://github.com/org/existing"
+        publication.update(has_code=True, code_url=url)
+        suggestion_id = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.NOT_IMPLEMENTS,
+            repository_id="r-existing", rationale="The publication mentions third-party code.",
+        )["suggestion_id"]
+        with patch("pauk.admin.suggestion_routes.record_relationship_override", side_effect=AutoReconnect("down")):
+            response = self.client.post(f"/suggestions/{suggestion_id}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.graph.relationships[edge], {"manual_prop": "keep-me"})
+        self.assertTrue(publication["has_code"])
+        self.assertEqual(publication["code_url"], url)
+        self.assertEqual(link_suggestions.get(self.db, suggestion_id)["status"], link_suggestions.PENDING)
 
     def test_approve_mentions_existing_and_link_candidate(self) -> None:
         csrf = self.sign_in()
@@ -434,6 +494,8 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertIsNone(
             self.db[OVERRIDES].find_one({"_id": "node:Repository:github_step2_rollback-impl", "active": True})
         )
+        self.assertNotIn("code_url", self.graph.nodes["Publication", "W1"])
+        self.assertNotIn("has_code", self.graph.nodes["Publication", "W1"])
         self.assertEqual(link_suggestions.get(self.db, s_step2_impl)["status"], link_suggestions.PENDING)
 
         s_step2_ment = link_suggestions.submit(
@@ -601,26 +663,10 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertNotIn("(None)", page_html)
         self.assertNotIn("Вернуть в ожидание", page_html)
 
-    def test_implements_driver_error_probing_and_compensation(self) -> None:
+    def test_implementation_approval_distinguishes_confirmed_and_uncertain_failure(self) -> None:
         from pauk.admin import suggestion_routes
 
         csrf = self.sign_in()
-
-        s_probe_err = link_suggestions.submit(
-            self.db,
-            publication_id="W1",
-            proposed_relation=link_suggestions.IMPLEMENTS,
-            repository_url="https://github.com/err/edge-exists-down",
-            rationale="Failure right after node creation.",
-        )["suggestion_id"]
-        with patch("pauk.admin.suggestion_routes._edge_exists", side_effect=ServiceUnavailable("down")):
-            resp = self.client.post(f"/suggestions/{s_probe_err}/approve", data={"csrf": csrf})
-        self.assertEqual(resp.status_code, 503)
-        self.assertNotIn(("Repository", "github_err_edge-exists-down"), self.graph.nodes)
-        self.assertIsNone(
-            self.db[OVERRIDES].find_one({"_id": "node:Repository:github_err_edge-exists-down", "active": True})
-        )
-        self.assertEqual(link_suggestions.get(self.db, s_probe_err)["status"], link_suggestions.PENDING)
 
         s_create_err = link_suggestions.submit(
             self.db,
@@ -629,7 +675,7 @@ class AdminSuggestionsTest(unittest.TestCase):
             repository_url="https://github.com/err/create-edge-down",
             rationale="Confirmed non-write during DriverError.",
         )["suggestion_id"]
-        with patch("pauk.admin.suggestion_routes.create_relationship", side_effect=ServiceUnavailable("timeout")):
+        with patch("pauk.admin.suggestion_routes.edit_implementation", side_effect=ServiceUnavailable("timeout")):
             resp = self.client.post(f"/suggestions/{s_create_err}/approve", data={"csrf": csrf})
         self.assertEqual(resp.status_code, 503)
         self.assertNotIn(("Repository", "github_err_create-edge-down"), self.graph.nodes)
@@ -638,40 +684,6 @@ class AdminSuggestionsTest(unittest.TestCase):
         )
         self.assertEqual(link_suggestions.get(self.db, s_create_err)["status"], link_suggestions.PENDING)
 
-        s_committed_err = link_suggestions.submit(
-            self.db,
-            publication_id="W1",
-            proposed_relation=link_suggestions.IMPLEMENTS,
-            repository_url="https://github.com/err/commit-lost-reply",
-            rationale="Edge committed despite lost DriverError reply.",
-        )["suggestion_id"]
-        orig_create_rel = suggestion_routes.create_relationship
-
-        def commit_then_drop(*args, **kwargs):
-            orig_create_rel(*args, **kwargs)
-            raise SessionExpired("reply lost")
-
-        with patch("pauk.admin.suggestion_routes.create_relationship", side_effect=commit_then_drop):
-            resp = self.client.post(f"/suggestions/{s_committed_err}/approve", data={"csrf": csrf})
-        self.assertEqual(resp.status_code, 303)
-        self.assertIn("done=approved", resp.headers["location"])
-        self.assertIn(("Repository", "github_err_commit-lost-reply"), self.graph.nodes)
-        self.assertIn(
-            ("Repository", "IMPLEMENTS", "Publication", "github_err_commit-lost-reply", "W1"),
-            self.graph.relationships,
-        )
-        self.assertIsNotNone(
-            self.db[OVERRIDES].find_one(
-                {
-                    "kind": "rel",
-                    "op": LINK,
-                    "src_id": "github_err_commit-lost-reply",
-                    "target_id": "W1",
-                    "active": True,
-                }
-            )
-        )
-
         s_uncertain = link_suggestions.submit(
             self.db,
             publication_id="W1",
@@ -679,24 +691,21 @@ class AdminSuggestionsTest(unittest.TestCase):
             repository_url="https://github.com/err/uncertain-outcome",
             rationale="Both write and probe drop connection.",
         )["suggestion_id"]
-        orig_edge_exists = suggestion_routes._edge_exists
-        fetch_calls = {"n": 0}
+        orig_edit = suggestion_routes.edit_implementation
 
-        def drop_on_second_fetch(*args, **kwargs):
-            fetch_calls["n"] += 1
-            if fetch_calls["n"] == 1:
-                return orig_edge_exists(*args, **kwargs)
-            raise ServiceUnavailable("probe failed too")
+        def commit_then_drop(*args, **kwargs):
+            orig_edit(*args, **kwargs)
+            raise ImplementationWriteUncertain("The result could not be verified")
 
-        with (
-            patch("pauk.admin.suggestion_routes.create_relationship", side_effect=commit_then_drop),
-            patch("pauk.admin.suggestion_routes._edge_exists", side_effect=drop_on_second_fetch),
-        ):
+        with patch("pauk.admin.suggestion_routes.edit_implementation", side_effect=commit_then_drop):
             resp = self.client.post(f"/suggestions/{s_uncertain}/approve", data={"csrf": csrf})
         self.assertEqual(resp.status_code, 503)
         stuck_doc = link_suggestions.get(self.db, s_uncertain)
         self.assertEqual(stuck_doc["status"], link_suggestions.APPLYING)
         self.assertTrue(stuck_doc["needs_recovery"])
+        publication = self.graph.nodes["Publication", "W1"]
+        self.assertTrue(publication["has_code"])
+        self.assertEqual(json.loads(publication["code_url"]), ["https://github.com/err/uncertain-outcome"])
         reject_stuck = self.client.post(f"/suggestions/{s_uncertain}/reject", data={"csrf": csrf})
         self.assertEqual(reject_stuck.status_code, 303)
         self.assertIn("problem=", reject_stuck.headers["location"])
@@ -781,7 +790,7 @@ class AdminSuggestionsTest(unittest.TestCase):
         )["suggestion_id"]
         with (
             patch("pauk.admin.suggestion_routes.record_relationship_override", side_effect=AutoReconnect("mongo")),
-            patch("pauk.admin.suggestion_routes.delete_relationship", side_effect=ServiceUnavailable("neo4j")),
+            patch("pauk.admin.suggestion_routes.rollback_implementation", side_effect=ServiceUnavailable("neo4j")),
         ):
             self.assertEqual(self.client.post(f"/suggestions/{s_undo_drv}/approve", data={"csrf": csrf}).status_code, 503)
         self.assertEqual(link_suggestions.get(self.db, s_undo_drv)["status"], link_suggestions.APPLYING)
@@ -986,6 +995,16 @@ class AdminSuggestionsTest(unittest.TestCase):
         )["suggestion_id"]
         with patch("pauk.admin.suggestion_routes.link_suggestions.complete_approval", side_effect=AutoReconnect("down")):
             self.assertEqual(self.client.post(f"/suggestions/{s_ni_rec}/approve", data={"csrf": csrf}).status_code, 503)
+        before_recover = link_suggestions.get(self.db, s_ni_rec)
+        with patch(
+            "pauk.admin.suggestion_routes.edit_implementation",
+            side_effect=ImplementationWriteUncertain("No confirmation from Neo4j"),
+        ):
+            response = self.client.post(f"/suggestions/{s_ni_rec}/recover", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        after_recover = link_suggestions.get(self.db, s_ni_rec)
+        self.assertTrue(after_recover["needs_recovery"])
+        self.assertEqual(after_recover["recovery_reason"], before_recover["recovery_reason"])
         self.assertIn(
             "done=recovered_approved",
             self.client.post(f"/suggestions/{s_ni_rec}/recover", data={"csrf": csrf}).headers["location"],
@@ -1066,6 +1085,86 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertEqual(decision["status"], link_suggestions.APPROVED)
         self.assertEqual(decision["applied_effect"]["publication_id"], "W3")
         self.assertEqual(decision["applied_effect"]["evidence_url"], url)
+
+    def test_implementation_recovery_uses_active_decisions_after_both_nodes_fold(self) -> None:
+        csrf = self.sign_in()
+        for relation in (link_suggestions.IMPLEMENTS, link_suggestions.NOT_IMPLEMENTS):
+            with self.subTest(relation=relation):
+                old_pub, survivor = f"W-old-{relation}", f"W-{relation}"
+                old_repo = f"github_org_{relation}-old"
+                repo, url = f"r-{relation}", f"https://github.com/org/{relation}"
+                old_url = url + "-old"
+                self.graph.add("Publication", old_pub)
+                edge_before = ("Repository", "IMPLEMENTS", "Publication", old_repo, old_pub)
+                linked = relation == link_suggestions.IMPLEMENTS
+                other_alias = f"r-other-{relation}"
+                record_relationship_override(
+                    self.db, "Repository", "IMPLEMENTS", "Publication", other_alias, old_pub,
+                    op=LINK if linked else DELETE, applied_suggestion_id="sug_other",
+                )
+                if not linked:
+                    self.graph.add("Repository", old_repo, url=old_url)
+                    self.graph.relationships[edge_before] = {"confirmed": True}
+                reference = {"repository_url": old_url} if linked else {"repository_id": old_repo}
+                suggestion = link_suggestions.submit(
+                    self.db, publication_id=old_pub, proposed_relation=relation,
+                    rationale="The decision was written before both endpoints folded.", **reference,
+                )["suggestion_id"]
+                with patch("pauk.admin.suggestion_routes.link_suggestions.complete_approval", side_effect=AutoReconnect):
+                    response = self.client.post(f"/suggestions/{suggestion}/approve", data={"csrf": csrf})
+                self.assertEqual(response.status_code, 503)
+                self.graph.nodes.pop(("Repository", old_repo))
+                self.graph.nodes.pop(("Publication", old_pub))
+                self.graph.add("Repository", repo, url=url, cited_urls=[old_url], merged_ids=[other_alias, old_repo])
+                self.graph.add("Publication", survivor, merged_ids=[old_pub], has_code=not linked,
+                               **({"code_url": old_url} if not linked else {}))
+                edge_after = ("Repository", "IMPLEMENTS", "Publication", repo, survivor)
+                if linked:
+                    self.graph.relationships[edge_after] = self.graph.relationships.pop(edge_before)
+                response = self.client.post(f"/suggestions/{suggestion}/recover", data={"csrf": csrf})
+                self.assertIn("done=recovered_approved", response.headers["location"])
+                effect = link_suggestions.get(self.db, suggestion)["applied_effect"]
+                self.assertEqual(effect["publication_id"], survivor)
+                self.assertEqual(effect["repository_id"], repo)
+                publication = self.graph.nodes["Publication", survivor]
+                self.assertEqual(publication["has_code"], linked)
+                if linked:
+                    self.assertTrue(effect["created_repository"])
+                    self.assertEqual(json.loads(publication["code_url"]), [url])
+                else:
+                    self.assertNotIn("code_url", publication)
+
+    def test_implementation_recovery_cannot_confirm_superseded_or_withdrawn_decisions(self) -> None:
+        csrf = self.sign_in()
+        relation_type = ("Repository", "IMPLEMENTS", "Publication")
+        for active_override in (LINK, DELETE, None):
+            with self.subTest(active_override=active_override):
+                alias = f"old-{active_override}"
+                canonical = f"canonical-{active_override}"
+                self.graph.add("Publication", canonical, merged_ids=[alias])
+                self.graph.add("Repository", canonical, merged_ids=[alias], url=f"https://github.com/org/{canonical}")
+                self.graph.relationships[(*relation_type, canonical, canonical)] = {}
+                suggestion = link_suggestions.submit(
+                    self.db, publication_id=alias, proposed_relation=link_suggestions.IMPLEMENTS,
+                    repository_id=alias, rationale="The earlier approval is no longer authoritative.",
+                )["suggestion_id"]
+                claim = link_suggestions.claim_for_apply(self.db, suggestion, "user:roman")
+                link_suggestions.mark_needs_recovery(self.db, suggestion, claim["apply_token"])
+                record_relationship_override(
+                    self.db, *relation_type, alias, alias, op=LINK, applied_suggestion_id=suggestion,
+                )
+                if active_override is not None:
+                    record_relationship_override(
+                        self.db, *relation_type, canonical, canonical, op=active_override,
+                        applied_suggestion_id="sug_other",
+                    )
+                else:
+                    deactivate_relationship_override(self.db, *relation_type, alias, alias)
+                response = self.client.post(f"/suggestions/{suggestion}/recover", data={"csrf": csrf})
+                self.assertEqual(response.status_code, 303)
+                self.assertNotIn("done=recovered_approved", response.headers["location"])
+                self.assertNotEqual(link_suggestions.get(self.db, suggestion)["status"], link_suggestions.APPROVED)
+                self.assertNotIn("code_url", self.graph.nodes["Publication", canonical])
 
     def test_full_text_recovery_keeps_graph_only_new_url_ambiguous(self) -> None:
         from datetime import timedelta

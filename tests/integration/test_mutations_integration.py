@@ -39,12 +39,22 @@ from pauk.graph.mutations import (
     NotFound,
     VersionConflict,
     delete_node,
+    edit_implementation,
     merge_nodes,
     restore_node,
     snapshot_fields,
     update_node,
 )
-from pauk.graph.overrides import deactivate_relationship_override, relationship_override_id
+from pauk.graph.overrides import (
+    DELETE,
+    LINK,
+    apply_overrides,
+    claimed_relationships,
+    deactivate_relationship_override,
+    record_relationship_override,
+    relationship_override_id,
+    tombstoned_relationships,
+)
 from pauk.graph.unmerge import split_person
 from pauk.graph.version_link import run_version_link
 from pauk.gui.graph_builder.builder import write_site_data
@@ -234,6 +244,77 @@ class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
         with _client.driver.session() as session:
             session.run("MATCH (n) DETACH DELETE n").consume()
+
+    def test_implementation_approval_on_survivor_supersedes_an_older_alias_deletion(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url = "https://github.com/org/shared"
+        _client.upsert_nodes_batch("Publication", [("paper", {}), ("old", {})])
+        _client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", "repo", "old",
+                                     op=DELETE, applied_suggestion_id="previous")
+        merge_nodes(_client, "Publication", "old", "paper")
+        edit_implementation(_client, "repo", "paper", linked=True)
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", "repo", "paper",
+                                     op=LINK, applied_suggestion_id="new")
+        stale = {
+            "publications.jsonl": [{"id": "paper", "merged_ids": ["old"], "has_code": False,
+                                    "_processing": {"link_relevance": {"status": "completed_empty"}}}],
+            "repositories.jsonl": [{"id": "repo", "url": url, "publication_ids": ["old"]}],
+        }
+        load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),
+                           claimed_relationships=claimed_relationships(db))
+        apply_overrides(_client, db)
+        paper = _client.fetch_node_properties("Publication", "paper")
+        self.assertIs(paper["has_code"], True)
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        pairs = _client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication", source_ids={"repo"})
+        self.assertEqual(set(pairs), {("repo", "paper")})
+
+    def test_removing_implementation_after_manual_repository_merge_removes_the_old_url(self) -> None:
+        before, after = "https://github.com/org/before", "https://github.com/org/after"
+        _client.upsert_nodes_batch("Publication", [("paper", {"has_code": True, "code_url": json.dumps([before])})])
+        _client.upsert_nodes_batch("Repository", [("old", {"url": before}), ("new", {"url": after})])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("old", "paper", {})])
+        merge_nodes(_client, "Repository", "old", "new")
+        change = edit_implementation(_client, "new", "paper", linked=False)
+        self.assertIsNotNone(change.before.edge)
+        self.assertIsNone(change.after.edge)
+        self.assertFalse(change.after.publication["has_code"])
+        self.assertNotIn("code_url", change.after.publication)
+
+    def test_republish_reconciles_reviewed_implementations_on_the_survivor(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        added, removed = "https://github.com/org/added", "https://github.com/org/removed"
+        independent = "https://gitlab.com/org/independent"
+        _client.upsert_nodes_batch("Publication", [("paper", {"merged_ids": ["old"]})])
+        _client.upsert_nodes_batch("Repository", [
+            ("added", {"url": added, "merged_ids": ["old-repo"]}), ("removed", {"url": removed}),
+        ])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("added", "paper", {})])
+        for repository, operation in [("old-repo", LINK), ("removed", DELETE)]:
+            record_relationship_override(
+                db, "Repository", "IMPLEMENTS", "Publication", repository, "old",
+                op=operation, applied_suggestion_id=repository,
+            )
+        stale = {
+            "publications.jsonl": [{"id": "paper", "merged_ids": ["old"], "title": "Paper", "has_code": True,
+                                    "code_url": json.dumps([removed, independent]),
+                                    "_processing": {"link_relevance": {"status": "completed"},
+                                                    "code_links": {"status": "completed"}}}],
+            "repositories.jsonl": [{"id": "removed", "url": removed, "publication_ids": ["paper"]}],
+        }
+        for _ in range(2):
+            load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),
+                               claimed_relationships=claimed_relationships(db))
+            self.assertIn(removed, json.loads(_client.fetch_node_properties("Publication", "paper")["code_url"]))
+            apply_overrides(_client, db)
+            paper = _client.fetch_node_properties("Publication", "paper")
+            self.assertIs(paper["has_code"], True)
+            self.assertCountEqual(json.loads(paper["code_url"]), [independent, added])
+            pairs = _client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication",
+                                                      source_ids={"added", "removed"})
+            self.assertEqual(set(pairs), {("added", "paper")})
+            self.assertEqual(apply_overrides(_client, db)["overrides_applied"], 0)
 
     def test_revoked_positive_source_is_not_rescued_by_folded_rejected_source(self):
         database = mongomock.MongoClient()["pauk_test"]

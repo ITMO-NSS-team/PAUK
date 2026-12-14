@@ -284,6 +284,48 @@ class UndoRestoresTest(unittest.TestCase):
         form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=target_id)
         return self.client.post(form["action"], data=form["fields"])
 
+    def test_undo_reviewed_implementation_restores_the_edge_and_code_together(self) -> None:
+        url = "https://github.com/org/repo"
+        self.graph.add("Publication", "W2", has_code=False, merged_ids=["old-paper"])
+        self.graph.add("Repository", "repo", url=url, merged_ids=["old-repo"])
+        decision = (self.db, "Repository", "IMPLEMENTS", "Publication", "old-repo", "old-paper")
+        record_relationship_override(*decision, snapshot={"source": "import"}, applied_suggestion_id="first")
+        record_relationship_override(*decision, snapshot=None, applied_suggestion_id="again")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "repo", "W2")
+        with patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("offline")):
+            self.assertEqual(self.undo("old-paper").status_code, 503)
+        self.assertNotIn(edge, self.graph.relationships)
+        self.assertFalse(self.graph.nodes["Publication", "W2"]["has_code"])
+        self.assertIsNone(self.graph.nodes["Publication", "W2"].get("code_url"))
+
+        self.assertEqual(self.undo("old-paper").status_code, 303)
+        self.assertEqual(self.graph.relationships[edge]["source"], "import")
+        self.assertTrue(self.graph.nodes["Publication", "W2"]["has_code"])
+        self.assertEqual(self.graph.nodes["Publication", "W2"]["code_url"], f'["{url}"]')
+
+    def test_undo_of_one_reviewed_deletion_respects_another_after_merge(self) -> None:
+        self.graph.add("Publication", "paper", has_code=False, merged_ids=["old", "other"])
+        self.graph.add("Repository", "repo", url="https://github.com/org/repo", merged_ids=["renamed"])
+        for undo, keep in [("old", "paper"), ("paper", "old"), ("old", "other")]:
+            with self.subTest(undo=undo, keep=keep):
+                self.db["graph_overrides"].delete_many({"rel_type": "IMPLEMENTS"})
+                for repo, pub in [("repo", undo), ("renamed", keep)]:
+                    record_relationship_override(self.db, "Repository", "IMPLEMENTS", "Publication", repo, pub,
+                                                 snapshot={}, applied_suggestion_id=pub)
+                self.assertEqual(self.undo(undo).status_code, 303)
+                self.assertFalse(self.graph.relationships)
+                self.assertFalse(self.graph.nodes["Publication", "paper"]["has_code"])
+                self.assertTrue(self.db["graph_overrides"].find_one({"target_id": keep})["active"])
+
+    def test_undo_not_implements_without_a_previous_edge_does_not_invent_one(self) -> None:
+        self.graph.add("Publication", "W2", has_code=False)
+        self.graph.add("Repository", "repo", url="https://github.com/org/repo")
+        record_relationship_override(self.db, "Repository", "IMPLEMENTS", "Publication", "repo", "W2",
+                                     snapshot=None, applied_suggestion_id="absent")
+        self.assertEqual(self.undo("W2").status_code, 303)
+        self.assertFalse(self.graph.relationships)
+        self.assertFalse(self.graph.nodes["Publication", "W2"]["has_code"])
+
     def test_failed_node_withdrawal_removes_the_restored_node(self):
         with patch.object(decision_routes, "deactivate_override", side_effect=AutoReconnect("before commit")):
             response = self.undo("D1")

@@ -78,6 +78,14 @@ array is always sent alongside the contexts,
 including empty strings for unknown sources, so republishing cannot leave old
 PDF ids attached to new evidence.
 
+Approving an `implements` or `not_implements` suggestion changes the
+`IMPLEMENTS` edge and the publication's `has_code` and `code_url` in one
+Neo4j transaction. The URL list retains unrelated evidence, including
+links without a `Repository` node. After publishing, active decisions are
+reapplied to the surviving nodes so an older snapshot cannot restore a
+rejected URL or hide a confirmed one. A decision recorded on the surviving
+pair takes precedence over decisions inherited from merged IDs.
+
 Person merges and repeated publication preserve accumulated names, emails and
 affiliations. An aggregated `AUTHORED.is_corresponding` stays true if any source
 record is true. Explicit edits and verified unmerge operations can restore or

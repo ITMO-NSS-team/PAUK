@@ -19,13 +19,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, LiteralString, Protocol, cast
+from typing import TYPE_CHECKING, Any, LiteralString, Protocol, cast
 
 from pymongo.database import Database
 
 from pauk.settings import Settings
 
 from .client import CandidatePromotion, Neo4jClient
+
+if TYPE_CHECKING:
+    from .implementation_edits import ImplementationChange
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +359,41 @@ class AuditedNeo4jClient:
         if after is not None:
             self._emit_diffs("upsert_nodes", label, {node_id: before}, {node_id: after})
         return before, after
+
+    def _emit_implementation_diffs(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> None:
+        before, after = change.before, change.after
+        if before.edge != after.edge:
+            pair = f"{repository_id} -> {publication_id}"
+            self._emit_diffs(
+                "delete_relationships" if after.edge is None else "upsert_relationships",
+                "(Repository)-[:IMPLEMENTS]->(Publication)",
+                {pair: before.edge} if before.edge is not None else {},
+                {pair: after.edge} if after.edge is not None else {},
+            )
+        self._emit_diffs(
+            "upsert_nodes", "Publication", {publication_id: before.publication}, {publication_id: after.publication},
+        )
+
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> ImplementationChange:
+        """Audit a committed manual implementation edit."""
+        change = self._client.edit_implementation(
+            repository_id, publication_id, linked=linked, mutate_edge=mutate_edge, edge_props=edge_props,
+        )
+        self._emit_implementation_diffs(repository_id, publication_id, change)
+        return change
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> ImplementationChange:
+        """Audit the compensation of a failed implementation decision."""
+        restored = self._client.rollback_implementation(repository_id, publication_id, change)
+        self._emit_implementation_diffs(repository_id, publication_id, restored)
+        return restored
 
     def upsert_person_nodes_batch(self, nodes: list[tuple[str, dict]]):
         if not nodes:

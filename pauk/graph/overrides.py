@@ -25,9 +25,11 @@ from pauk.storage import version_repair
 
 from .mutations import (
     MutationError,
+    NotFound,
     UnknownEntity,
     delete_node,
     delete_relationship,
+    edit_implementation,
     field_values_equal,
     normalize_fields,
     read_node,
@@ -409,6 +411,12 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
         }
         update = {"$set": fields, "$setOnInsert": {"created_at": _now()}}
+        if (src_label, rel_type, tgt_label) == ("Repository", "IMPLEMENTS", "Publication"):
+            repeated = existing.get("active") and existing.get("op") == DELETE
+            if op == DELETE and applied_suggestion_id and snapshot is None and not repeated:
+                fields["edge_was_absent"] = True
+            elif op == LINK or snapshot is not None:
+                update["$unset"] = {"edge_was_absent": ""}
         if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
             fields["manual_exists"] = bool(op == LINK or existing.get("manual_exists")
                                            or (existing.get("active") and existing.get("op") == LINK))
@@ -577,9 +585,60 @@ def _is_pdf_append(override: dict) -> bool:
             and bool((override.get("append_fields") or {}).get("pdf_urls")))
 
 
-def _is_implements_deletion(override: dict) -> bool:
-    return (override.get("kind"), override.get("op"), override.get("src_label"), override.get("rel_type"),
-            override.get("tgt_label")) == ("rel", DELETE, "Repository", "IMPLEMENTS", "Publication")
+def _is_implementation(override: dict) -> bool:
+    return (override.get("kind"), override.get("src_label"), override.get("rel_type"),
+            override.get("tgt_label")) == ("rel", "Repository", "IMPLEMENTS", "Publication")
+
+
+def _reviewed_implementation(override: dict) -> bool:
+    return _is_implementation(override) and bool(override.get("applied_suggestion_ids"))
+
+
+def effective_implementation_overrides(
+    overrides: list[dict], repositories: dict[str, str], publications: dict[str, str],
+) -> list[dict]:
+    """Prefer a decision on the surviving pair over decisions inherited from aliases.
+
+    Args:
+        overrides: Active IMPLEMENTS decisions with their original endpoint IDs.
+        repositories: Merged repository IDs mapped to survivors.
+        publications: Merged publication IDs mapped to survivors.
+
+    Returns:
+        Active decisions that still apply, keeping the original IDs for recovery.
+        Where only aliases exist, a deletion takes precedence over a claim.
+    """
+    def pair(item: dict) -> tuple[str, str]:
+        repo, paper = item["src_id"], item["target_id"]
+        return repositories.get(repo, repo), publications.get(paper, paper)
+
+    direct = {(item["src_id"], item["target_id"]) for item in overrides}
+    deleted = {pair(item) for item in overrides if item["op"] == DELETE}
+    effective = []
+    for item in overrides:
+        target = pair(item)
+        if target in direct:
+            if target != (item["src_id"], item["target_id"]):
+                continue
+        elif item["op"] == LINK and target in deleted:
+            continue
+        effective.append(item)
+    return effective
+
+
+def _apply_reviewed_implementation(
+    client, override: dict, repositories: dict[str, str], publications: dict[str, str],
+) -> bool:
+    """Reconcile the survivor after all publication and repository fields have settled."""
+    src, tgt = override["src_id"], override["target_id"]
+    repo, paper = repositories.get(src, src), publications.get(tgt, tgt)
+    linked = override["op"] == LINK
+    removed = 0
+    if not linked and (src, tgt) != (repo, paper):
+        removed = delete_relationship(client, "Repository", "IMPLEMENTS", "Publication", src, tgt)
+    # LINK protects an existing edge, but cannot recreate one that was independently removed.
+    change = edit_implementation(client, repo, paper, linked=linked, mutate_edge=not linked)
+    return change.changed or bool(removed)
 
 
 def active_pdf_decisions(db: Database, publication_ids: set[str]) -> list[dict]:
@@ -622,10 +681,24 @@ def apply_overrides(
     """
     applied = unchanged = missing = 0
     overrides = active_overrides(db, document_id=document_id)
-    implements_deletions = any(map(_is_implements_deletion, overrides))
-    aliases = client.fetch_merged_id_map("Publication") if implements_deletions or any(map(_is_pdf_append, overrides)) else {}
-    repository_aliases = client.fetch_merged_id_map("Repository") if implements_deletions else {}
+    implementations = [item for item in overrides if _is_implementation(item)]
+    aliases = client.fetch_merged_id_map("Publication") if implementations or any(map(_is_pdf_append, overrides)) else {}
+    repository_aliases = client.fetch_merged_id_map("Repository") if implementations else {}
+    if implementations:
+        effective = effective_implementation_overrides(implementations, repository_aliases, aliases)
+        unchanged += len(implementations) - len(effective)
+        overrides = [item for item in overrides if not _is_implementation(item)] + effective
     for override in overrides:
+        if _reviewed_implementation(override):
+            try:
+                changed = _apply_reviewed_implementation(client, override, repository_aliases, aliases)
+            except NotFound as error:
+                logger.warning("override %s skipped: %s", override["_id"], error)
+                missing += 1
+                continue
+            applied += changed
+            unchanged += not changed
+            continue
         if override.get("op") == LINK:
             # A claim, not an instruction: only a prune reads these.
             unchanged += 1
@@ -637,7 +710,7 @@ def apply_overrides(
                 removed = delete_relationship(
                     client, override["src_label"], override["rel_type"], override["tgt_label"],
                     src_id, tgt_id)
-                if _is_implements_deletion(override):
+                if _is_implementation(override):
                     survivor = (repository_aliases.get(src_id, src_id), aliases.get(tgt_id, tgt_id))
                     if survivor != (src_id, tgt_id):
                         removed += delete_relationship(client, "Repository", "IMPLEMENTS", "Publication", *survivor)
