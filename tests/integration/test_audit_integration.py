@@ -19,12 +19,16 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from neo4j.exceptions import ConstraintError
+from pymongo.database import Database
 
 from pauk.graph.audit import AuditedNeo4jClient, JSONLAuditSink, actor_context
 from pauk.graph.client import Neo4jClient
 from pauk.graph.schema import create_constraints
+from pauk.settings import Settings
+from pauk.storage import PreparedStore
 
 try:
     from testcontainers.community.neo4j import Neo4jContainer
@@ -268,6 +272,8 @@ class PromoteLinkCandidatesIntegrationTest(Neo4jIntegrationTestCase):
 
 
 class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
+    REVIEWED_REPOSITORY_ID = "github_org_shared"
+
     def _publish_groups(self, db, *groups):
         from unittest.mock import patch
 
@@ -508,6 +514,191 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         self.assertEqual(prepared.revoked_pdf_ids, [])
         publish(assessment_complete=True)
         self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
+
+    def test_withdrawn_code_evidence_during_failed_reassessment_after_fold(self) -> None:
+        import mongomock
+
+        db = mongomock.MongoClient().pauk
+        repository_url = "https://github.com/org/shared"
+        self._reassess_after_reviewer_pdf_withdrawal(db, repository_url)
+        self._assert_reviewer_pdf_withdrawal_replay(db, expected_code_url=None)
+
+    def test_manual_implementation_survives_reviewer_pdf_withdrawal_after_fold(self) -> None:
+        import mongomock
+
+        from pauk.graph.overrides import LINK, record_relationship_override
+
+        db = mongomock.MongoClient().pauk
+        repository_url = "https://github.com/org/shared"
+        self._reassess_after_reviewer_pdf_withdrawal(db, repository_url)
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", self.REVIEWED_REPOSITORY_ID, "W1",
+                                     op=LINK, actor="user:editor")
+        self._assert_reviewer_pdf_withdrawal_replay(db, expected_code_url=repository_url)
+
+    def test_successful_retry_can_confirm_retained_pdf_after_withdrawal(self) -> None:
+        self._assert_successful_retry_after_withdrawal(relevant=True)
+
+    def test_successful_retry_can_reject_retained_pdf_after_withdrawal(self) -> None:
+        self._assert_successful_retry_after_withdrawal(relevant=False)
+
+    def _assert_successful_retry_after_withdrawal(self, *, relevant: bool) -> None:
+        import mongomock
+
+        from pauk.models import Publication, Repository
+        from pauk.models.processing import ProcessingStatus
+        from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
+        from pauk.storage import RawStore
+
+        db = mongomock.MongoClient().pauk
+        repository_url = "https://github.com/org/shared"
+        second, config, model = self._reassess_after_reviewer_pdf_withdrawal(db, repository_url)
+        self._assert_reviewer_pdf_withdrawal_replay(db, expected_code_url=None)
+        model.last_error = None
+        model.chat_json.reset_mock()
+        model.chat_json.return_value = {
+            "is_authors_artifact": relevant, "confidence": 0.9, "reason": "Reassessed the retained PDF."
+        }
+        LinkRelevanceStage(second, RawStore(db, second.group), config).run()
+        model.chat_json.assert_called()
+        prompt = model.chat_json.call_args.args[0]
+        self.assertIn("External baseline", prompt)
+        self.assertNotIn("Authors released this code", prompt)
+        [publication] = second.read_models("publications", Publication)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.COMPLETED)
+        self._refresh_automatic_repository_claims(second, config, repository_url)
+        [repository] = second.read_models("repositories", Repository)
+        self.assertEqual(repository.automatic_publication_ids, ["W2"] if relevant else [])
+        self._assert_reviewer_pdf_withdrawal_replay(
+            db, expected_code_url=repository_url if relevant else None, assessed_relevance=relevant,
+            groups=("second", "first", "second"),
+        )
+
+    def _assert_reviewer_pdf_withdrawal_replay(
+        self, db: Database, *, expected_code_url: str | None, assessed_relevance: bool | None = None,
+        groups: tuple[str, ...] = ("second", "first", "first", "second"),
+    ) -> None:
+        repo_id = self.REVIEWED_REPOSITORY_ID
+        for group in groups:
+            with self.subTest(group=group):
+                self._publish_groups(db, group)
+                self.assertIsNone(self._node_props("W2"))
+                props = self._node_props("W1")
+                self.assertIs(props["has_code"], expected_code_url is not None)
+                if expected_code_url is None:
+                    self.assertNotIn("code_url", props)
+                    self.assertEqual(self._implementing_repositories(), set())
+                else:
+                    self.assertEqual(json.loads(props["code_url"]), [expected_code_url])
+                    self.assertEqual(self._implementing_repositories(), {repo_id})
+                mentions = self._mentions()
+                self.assertEqual(set(mentions), {("W1", repo_id)})
+                edge = mentions["W1", repo_id]
+                self.assertEqual(edge["pdf_id"], ["W2"])
+                self.assertIn("External baseline", edge["context"][0])
+                if assessed_relevance is None:
+                    self.assertIsNot(edge.get("is_relevant"), True)
+                    self.assertNotIn("positive", edge.get("source_relevance", []))
+                else:
+                    self.assertIs(edge.get("is_relevant"), assessed_relevance)
+                    self.assertEqual(edge["source_relevance"], ["positive" if assessed_relevance else "rejected"])
+
+    @staticmethod
+    def _implementing_repositories() -> set[str]:
+        with _raw_client.driver.session() as session:
+            return set(session.run(
+                "MATCH (r:Repository)-[:IMPLEMENTS]->(:Publication {id: 'W1'}) RETURN r.id AS id"
+            ).value("id"))
+
+    def _reassess_after_reviewer_pdf_withdrawal(self, db: Database, repo_url: str) -> tuple[PreparedStore, Settings, Mock]:
+        from pauk.graph.overrides import deactivate_override
+        from pauk.models import ClassificationStatus, Publication, RepoLink
+        from pauk.models.processing import ProcessingStatus
+        from pauk.pipeline.stages.code_links import CodeLinksStage
+        from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
+        from pauk.storage import RawStore
+
+        second, config, model, reviewed_pdf_id = self._prepare_two_pdfs(db, repo_url)
+        raw = RawStore(db, second.group)
+        CodeLinksStage(second, raw, config).run()
+        self._assert_extracted_pdf_ids(second, repo_url, ["W2", reviewed_pdf_id])
+        LinkRelevanceStage(second, raw, config).run()
+        self._refresh_automatic_repository_claims(second, config, repo_url)
+        self._publish_groups(db, "first", "second")
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        self.assertEqual(self._implementing_repositories(), {self.REVIEWED_REPOSITORY_ID})
+        self.assertIs(self._node_props("W1")["has_code"], True)
+        self.assertEqual(json.loads(self._node_props("W1")["code_url"]), [repo_url])
+        self.assertIs(self._mentions()["W1", self.REVIEWED_REPOSITORY_ID]["is_relevant"], True)
+
+        deactivate_override(db, "Publication", "W2")
+        CodeLinksStage(second, raw, config).run()
+        self._assert_extracted_pdf_ids(second, repo_url, ["W2"])
+        model.chat_json.reset_mock(side_effect=True)
+        model.chat_json.return_value = None
+        model.last_error = "provider timed out"
+        LinkRelevanceStage(second, raw, config).run()
+        model.chat_json.assert_called()
+        self.assertNotIn("Authors released this code", model.chat_json.call_args.args[0])
+        [publication] = second.read_models("publications", Publication)
+        self.assertEqual(publication.processing["link_relevance"].status, ProcessingStatus.FAILED)
+        [row] = second.read_models("repo_links", RepoLink)
+        self.assertEqual(row.revoked_pdf_ids, [reviewed_pdf_id])
+        [link] = row.links
+        self.assertEqual(link.classification_status, ClassificationStatus.FAILED)
+        return second, config, model
+
+    @staticmethod
+    def _refresh_automatic_repository_claims(store: PreparedStore, config: Settings, repo_url: str) -> None:
+        from unittest.mock import patch
+
+        from pauk.pipeline.stages.repositories import RepositoriesStage
+        from pauk.storage import RawStore
+
+        with patch("pauk.pipeline.stages.repositories.GitHubClient") as factory:
+            factory.return_value.get_repository.return_value = {
+                "id": 42, "name": "shared", "html_url": repo_url, "owner": {"login": "org"},
+            }
+            factory.return_value.has_readme.return_value = True
+            RepositoriesStage(store, RawStore(store.db, store.group), config).run()
+
+    def _prepare_two_pdfs(self, db: Database, repo_url: str) -> tuple[PreparedStore, Settings, Mock, str]:
+        from unittest.mock import patch
+
+        from pauk.graph.overrides import SET, record_override
+        from pauk.models import Publication
+        from pauk.storage import PdfStore
+        from pauk.urls import approved_pdf_id
+        from tests.unit.test_code_links_pdf import _make_pdf_bytes
+
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        config = Settings(data_dir=Path(temp), pdf_crawler_url="", link_relevance_provider="openrouter",
+                          openrouter_api_key="test", openrouter_proxy_url="")
+        first, second = PreparedStore(db, "first"), PreparedStore(db, "second")
+        native_pdf = "https://publisher.org/main.pdf"
+        reviewed_pdf = "https://publisher.org/reviewer.pdf"
+        first.write_models("publications", [Publication(id="W1", title="Paper")])
+        second.write_models("publications", [Publication(id="W2", title="Paper", pdf_urls=[native_pdf])])
+        PdfStore(db, config.pdf_dir).save("W2", _make_pdf_bytes(f"External baseline: {repo_url}"),
+                                         source_url=native_pdf)
+        record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [reviewed_pdf]})
+        self.enterContext(patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                                return_value=_make_pdf_bytes(f"Authors released this code: {repo_url}")))
+        model = Mock(model="test-model", last_usage=None, last_response=None, last_error=None)
+        model.chat_json.side_effect = lambda prompt: {
+            "is_authors_artifact": "Authors released this code" in prompt,
+            "confidence": 0.95,
+            "reason": "Based on the source text.",
+        }
+        self.enterContext(patch("pauk.pipeline.stages.link_relevance.llm_client", return_value=model))
+        return second, config, model, approved_pdf_id(reviewed_pdf)
+
+    def _assert_extracted_pdf_ids(self, store: PreparedStore, repo_url: str, pdf_ids: list[str]) -> None:
+        from pauk.models import RepoLink
+
+        [row] = store.read_models("repo_links", RepoLink)
+        [link] = row.links
+        self.assertEqual(link.url, repo_url)
+        self.assertEqual({occurrence.pdf_id for occurrence in link.occurrences}, set(pdf_ids))
 
     def test_withdrawal_filters_mixed_evidence_and_respects_claims_and_legacy_properties(self):
         _raw_client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {})])

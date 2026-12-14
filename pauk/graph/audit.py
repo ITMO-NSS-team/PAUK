@@ -449,7 +449,8 @@ class AuditedNeo4jClient:
 
     def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
         """Audit the effects of withdrawing PDF evidence after the graph commits."""
-        ids = [row["publication_id"] for row in publications if row.get("publication_props")]
+        ids = [row["publication_id"] for row in publications
+               if row.get("publication_props") or row.get("confirmed_code_urls")]
         pairs = [
             (repository_id, row["publication_id"])
             for row in publications for repository_id in row.get("withdrawn_repository_ids", ())

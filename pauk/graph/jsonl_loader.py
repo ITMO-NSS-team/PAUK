@@ -22,6 +22,14 @@ from pauk.urls import RepositoryCitation, RepositoryLookup, approved_pdf_id, nor
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, _merge_mention_occurrences, _seed_mention_verdict, chunked
 from .extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
+from .mention_assessments import (
+    ASSESSMENTS,
+    MentionAssessment,
+    assessment_for,
+    positive_source_state,
+    read_assessments,
+    replace_assessments,
+)
 from .overrides import appended_field_values, tombstoned_ids
 
 __all__ = ["extract_repo_links", "load_prepared_rows", "normalize_repo_url"]
@@ -192,6 +200,7 @@ def extract_repo_links(
     dropped_candidates: frozenset[str] | set[str] = frozenset(),
     synchronize_relevance: bool | None = None,
     revoked_pdf_ids: frozenset[str] | set[str] = frozenset(),
+    assessment_finished_at: object = None,
 ) -> tuple[
     list[tuple[str, dict]],
     list[tuple[str, str, dict]],
@@ -211,6 +220,7 @@ def extract_repo_links(
         synchronize_relevance: True replaces verdicts, including nulls;
             False preserves them during an incomplete classification; None applies
             the legacy non-null-only update.
+        assessment_finished_at: Time of the source version's completed assessment.
 
     Returns:
         Candidate nodes, repository edges matched by URL, candidate edges
@@ -273,6 +283,14 @@ def extract_repo_links(
                 ambiguous=ambiguous,
             )
             props["source_relevance"] = [source_tag] * len(occurrences)
+            if source_tag != "unknown":
+                assessment = assessment_for(
+                    publication_id, source_tag,
+                    ((item.get("pdf_id") or "", item.get("source") or "") for item in occurrences),
+                    assessment_finished_at,
+                    citation_url=normalize_repo_url(url),
+                )
+                props[ASSESSMENTS] = [assessment.encode()]
             if any(o.get("source") for o in occurrences):
                 props["context_source"] = [o.get("source") or "" for o in occurrences]
             elif revoked_pdf_ids or pub_links_row.get("revoked_pdf_ids"):
@@ -333,11 +351,15 @@ def _withdrawal_occurrences(properties: dict, withdrawn: set[str]) -> dict:
     indices = [index for index, value in enumerate(pdf_ids) if value in withdrawn]
     if not indices:
         return {}
-    return {
+    preserved = {
         name: [values[index] for index in indices]
         for name, values in _seed_mention_verdict(properties).items()
         if isinstance(values, list) and len(values) == len(pdf_ids)
+        and name != ASSESSMENTS
     }
+    if ASSESSMENTS in properties:
+        preserved[ASSESSMENTS] = properties[ASSESSMENTS]
+    return preserved
 
 
 def _preserve_partial_mentions(
@@ -437,7 +459,7 @@ def _revoked_mention_pdfs(rows: list[dict], publications: list[dict], aliases: d
 
 
 def _positive_link_state(link: dict, revoked: set[str]) -> tuple[bool, bool]:
-    """Return whether a positively classified link has revoked and surviving sources."""
+    """Treat the prepared link's positive decision as one joint assessment."""
     status = link.get("classification_status")
     occurrences = link.get("occurrences") or []
     ambiguous = link.get("url_ambiguous") is True or bool(occurrences) and all(
@@ -445,38 +467,22 @@ def _positive_link_state(link: dict, revoked: set[str]) -> tuple[bool, bool]:
     )
     if link.get("is_relevant") is not True or status not in (None, "classified") or ambiguous:
         return False, False
-    revoked_source = any(item.get("pdf_id") in revoked for item in occurrences)
-    surviving_source = any(
-        (item.get("pdf_id") and item.get("pdf_id") not in revoked)
-        or (not item.get("pdf_id") and item.get("source") in {"abstract", "deposit_title"})
-        for item in occurrences
+    assessment = assessment_for(
+        None, "positive", ((item.get("pdf_id") or "", item.get("source") or "") for item in occurrences),
     )
-    return revoked_source, surviving_source
+    return positive_source_state([assessment], revoked)
 
 
-def _graph_positive_source_state(row: dict, revoked: set[str]) -> tuple[bool, bool]:
-    """Use aligned per-source verdicts; only single-source legacy edges can fall back."""
-    pdf_ids, sources = row.get("pdf_ids") or [], row.get("sources") or []
-    contexts, pages = row.get("contexts") or [], row.get("pages") or []
-    if not pdf_ids or len(pdf_ids) != len(contexts) or len(pdf_ids) != len(pages):
-        return False, False
-    verdicts = row.get("source_relevance")
-    if isinstance(verdicts, list) and len(verdicts) == len(pdf_ids):
-        aligned_verdicts = verdicts
-    elif (len(pdf_ids) == 1 and row.get("is_relevant") is True
-          and row.get("url_ambiguous") is not True):
-        aligned_verdicts = ["positive"]
-    else:
-        return False, False
-    revoked_source = any(verdict == "positive" and pdf_id in revoked
-                         for pdf_id, verdict in zip(pdf_ids, aligned_verdicts, strict=True))
-    surviving_source = any(
-        verdict == "positive" and ((pdf_id and pdf_id not in revoked)
-                                    or (not pdf_id and source in {"abstract", "deposit_title"}))
-        for index, (pdf_id, verdict) in enumerate(zip(pdf_ids, aligned_verdicts, strict=True))
-        for source in [sources[index] if index < len(sources) else ""]
-    )
-    return revoked_source, surviving_source
+def _graph_positive_source_state(
+    row: dict, revoked: set[str], current: Iterable[MentionAssessment],
+) -> tuple[bool, bool]:
+    """Keep the original revocation cause and use current judgments for survival."""
+    props = {**row, "pdf_id": row.get("pdf_ids"), "context": row.get("contexts"),
+             "page_number": row.get("pages"), "context_source": row.get("sources")}
+    previous = read_assessments(props)
+    lost, _ = positive_source_state(previous, revoked)
+    _, active = positive_source_state(replace_assessments(previous, current), revoked)
+    return lost, active
 
 
 def _code_urls(value: object) -> list[str] | None:
@@ -532,12 +538,52 @@ def _repository_url_indexes(
         if repository_id and isinstance(url, str):
             url_to_repository[normalize_repo_url(url)].add(repository_id)
             repository_urls.setdefault(repository_id, url)
+            for assessment in read_assessments(row):
+                if assessment.citation_url:
+                    url_to_repository[assessment.citation_url].add(repository_id)
     return url_to_repository, repository_urls
+
+
+def _current_mention_assessments(
+    rows: list[dict], aliases: dict[str, str], revoked: dict[str, set[str]],
+    publication_times: dict[str, object], url_to_repository: dict[str, set[str]],
+) -> dict[str, dict[str, list[MentionAssessment]]]:
+    """Index prepared decisions by the published pair without conflating cited links."""
+    current: dict[str, dict[str, list[MentionAssessment]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        source_id = row["publication_id"]
+        publication_id = aliases.get(source_id, source_id)
+        if publication_id not in revoked:
+            continue
+        for link in row.get("links") or ():
+            assessment = _prepared_assessment(link, source_id, publication_times.get(source_id))
+            if assessment is not None and len(repositories := url_to_repository.get(assessment.citation_url, set())) == 1:
+                current[publication_id][next(iter(repositories))].append(assessment)
+    return current
+
+
+def _prepared_assessment(link: dict, source_id: str, finished_at: object) -> MentionAssessment | None:
+    """Read an assessed citation, including negative and undetermined decisions."""
+    url = link.get("url")
+    occurrences = link.get("occurrences") or []
+    ambiguous = link.get("url_ambiguous") is True or bool(occurrences) and all(
+        len(item.get("candidate_urls") or []) > 1 for item in occurrences
+    )
+    if not isinstance(url, str) or ambiguous or link.get("classification_status") in {"failed", "pending"}:
+        return None
+    verdict = _occurrence_relevance_tag(link, filtered=False, synchronize=True, ambiguous=False)
+    if verdict == "unclassified" and link.get("classification_status") != "classified":
+        return None
+    return assessment_for(
+        source_id, verdict, ((item.get("pdf_id") or "", item.get("source") or "") for item in occurrences),
+        finished_at, citation_url=normalize_repo_url(url),
+    )
 
 
 def _source_pair_sets(
     links: list[dict], graph_rows: list[dict], publication_aliases: dict[str, str],
     repository_aliases: dict[str, str], revoked: dict[str, set[str]], url_to_repository: dict[str, set[str]],
+    current: dict[str, dict[str, list[MentionAssessment]]],
 ) -> tuple[set[tuple[str, str]], set[tuple[str, str]], dict[str, set[str]], dict[str, set[str]],
            dict[str, set[str]], dict[str, set[str]]]:
     """Build automatic edge candidates and survivors from aligned, positive sources."""
@@ -558,12 +604,14 @@ def _source_pair_sets(
     }
     for row in graph_rows:
         publication_id = publication_aliases.get(row.get("publication_id", ""), row.get("publication_id", ""))
-        has_revoked, has_active = _graph_positive_source_state(row, revoked.get(publication_id, set()))
         url = row.get("repository_url")
         if not isinstance(url, str):
             continue
         normalized = normalize_repo_url(url)
         repository_id = repository_aliases.get(row.get("repository_id", ""), row.get("repository_id", ""))
+        has_revoked, has_active = _graph_positive_source_state(
+            row, revoked.get(publication_id, set()), current.get(publication_id, {}).get(repository_id, ()),
+        )
         if has_revoked:
             graph_revoked[publication_id].add(normalized)
             if repository_id:
@@ -572,7 +620,22 @@ def _source_pair_sets(
             graph_active[publication_id].add(normalized)
             if repository_id:
                 active.add((repository_id, publication_id))
+    _include_withdrawn_aliases(candidates - active, url_to_repository, graph_revoked)
     return candidates, active, link_revoked, link_active, graph_revoked, graph_active
+
+
+def _include_withdrawn_aliases(
+    withdrawn: set[tuple[str, str]], url_to_repository: dict[str, set[str]], revoked: dict[str, set[str]],
+) -> None:
+    """Remove earlier spellings of a withdrawn repository unless a URL was reused."""
+    if not withdrawn:
+        return
+    by_repository: dict[str, set[str]] = defaultdict(set)
+    for url, owners in url_to_repository.items():
+        if len(owners) == 1:
+            by_repository[next(iter(owners))].add(url)
+    for repo, paper in withdrawn:
+        revoked[paper].update(by_repository[repo])
 
 
 def _collect_existing_code_urls(
@@ -583,7 +646,9 @@ def _collect_existing_code_urls(
     """Collect old family URLs before node writes and flag malformed legacy values."""
     existing: dict[str, list[str]] = defaultdict(list)
     unknown: set[str] = set()
-    rows = [*publications, *other_publications]
+    rows = [row for row in [*publications, *other_publications]
+            if ((row.get("_processing") or {}).get("link_relevance") or {}).get("status")
+            not in {"not_started", "failed"}]
     rows.extend({"id": node_id, **props} for node_id, props in node_batches.get("Publication", []))
     fetch_props = getattr(client, "fetch_node_properties", None)
     for publication_id in sorted(family_ids):
@@ -637,17 +702,23 @@ def _reconcile_revoked_implements(
     node_batches: dict[str, list[tuple[str, dict]]],
     desired_implements: dict[str, set[str]],
     accepted_implements: Callable[[dict[str, set[str] | None]], Iterable[tuple[str, str]]] | None = None,
-) -> tuple[set[tuple[str, str]], dict[str, dict]]:
+) -> tuple[set[tuple[str, str]], dict[str, dict], dict[str, dict[str, list[MentionAssessment]]]]:
     """Remove automatic implementation claims whose only positive source was withdrawn."""
     if not revoked_sources:
-        return set(), {}
+        return set(), {}, {}
     family_ids = set(revoked_sources)
     family_ids.update(alias for alias, canonical in publication_aliases.items() if canonical in family_ids)
     fetch_sources = getattr(client, "fetch_positive_mention_sources_batch", None)
     graph_rows = fetch_sources(sorted(family_ids)) if callable(fetch_sources) else []
     url_to_repository, repository_urls = _repository_url_indexes(repositories, graph_rows, repository_aliases)
+    publication_times = {
+        row["id"]: ((row.get("_processing") or {}).get("link_relevance") or {}).get("finished_at")
+        for row in [*other_publications, *publications]
+    }
+    current = _current_mention_assessments(links, publication_aliases, revoked_sources,
+                                           publication_times, url_to_repository)
     candidates, active, link_revoked, link_active, graph_revoked, graph_active = _source_pair_sets(
-        links, graph_rows, publication_aliases, repository_aliases, revoked_sources, url_to_repository,
+        links, graph_rows, publication_aliases, repository_aliases, revoked_sources, url_to_repository, current,
     )
     withdrawn = candidates - active
     protected_claims = set(claimed_relationships or ())
@@ -668,7 +739,7 @@ def _reconcile_revoked_implements(
     )
     revoked_urls, active_urls = _combine_source_urls(link_revoked, graph_revoked, link_active, graph_active)
     props = _withdrawn_code_properties(revoked_urls, active_urls, existing, unknown, manual_urls)
-    return withdrawn, props
+    return withdrawn, props, current
 
 
 def _manual_implementation_sources(
@@ -1075,13 +1146,14 @@ def load_prepared_rows(
         )
         if not verified_consolidation:
             partial_implements.add(survivor)
-    if partial_implements:
-        for _label, nodes in node_batches.items():
-            if _label == "Publication":
-                for node_id, props in nodes:
-                    if publication_aliases.get(node_id, node_id) in partial_implements:
-                        props.pop("has_code", None)
-                        props.pop("code_url", None)
+    complete_siblings, incomplete_siblings, _ = _relevance_scopes(other_publications, other_links)
+    keep_published_code = partial_implements | {
+        publication_aliases.get(key, key) for key in complete_siblings | incomplete_siblings
+    }
+    for node_id, props in node_batches.get("Publication", []):
+        if publication_aliases.get(node_id, node_id) in keep_published_code:
+            props.pop("has_code", None)
+            props.pop("code_url", None)
     pdf_sources, replaced_pdf_sources = _published_pdf_sources(
         node_batches.get("Publication", []), publication_aliases,
         [row for row in other_publications if row["id"] not in deleted_publications],
@@ -1089,7 +1161,7 @@ def load_prepared_rows(
     revoked_pdfs, renewed = _revoked_mention_pdfs(
         repo_links_rows or [], [*publications, *other_publications], publication_aliases, other_links, prepared,
     )
-    withdrawn_implements, withdrawn_publication_props = _reconcile_revoked_implements(
+    withdrawn_implements, withdrawn_publication_props, current_assessments = _reconcile_revoked_implements(
         client,
         publication_aliases,
         repository_aliases,
@@ -1145,6 +1217,8 @@ def load_prepared_rows(
     if repo_links_rows:
         mentions_key = ("Publication", "LinkCandidate", "MENTIONS_LINK", "id")
         mentions_repo_key = ("Publication", "Repository", "MENTIONS_LINK", "url")
+        relevance_times = {row["id"]: ((row.get("_processing") or {}).get("link_relevance") or {}).get("finished_at")
+                           for row in publications}
         for row in repo_links_rows:
             publication_id = row["publication_id"]
             relevance_sync = (
@@ -1158,6 +1232,7 @@ def load_prepared_rows(
                 dropped_candidates=(dropped_candidates or set()) | ambiguous_urls[publication_id],
                 synchronize_relevance=relevance_sync,
                 revoked_pdf_ids=revoked_pdfs.get(publication_aliases.get(publication_id, publication_id), frozenset()),
+                assessment_finished_at=relevance_times.get(publication_id),
             )
             node_batches["LinkCandidate"].extend(candidate_nodes)
             rel_batches[mentions_repo_key].extend(repo_edges)
@@ -1290,6 +1365,17 @@ def load_prepared_rows(
     withdrawn_repositories: dict[str, list[str]] = defaultdict(list)
     for repository_id, publication_id in sorted(withdrawn_implements):
         withdrawn_repositories[publication_id].append(repository_id)
+    excluded_code = withdrawn_implements | dropped_implements
+    confirmed_code_urls: dict[str, dict[str, str]] = defaultdict(dict)
+    for source_id, citations in confirmed_links.items():
+        publication_id = publication_aliases.get(source_id, source_id)
+        if publication_id not in partial_implements or publication_id not in revoked_pdfs:
+            continue
+        for citation in sorted(citations, key=lambda value: (value[0], value[1] or 0)):
+            if repo_id := repositories_by_citation[source_id].get(citation):
+                repo_id = repository_aliases.get(repo_id, repo_id)
+                if (repo_id, publication_id) not in excluded_code:
+                    confirmed_code_urls[publication_id].setdefault(repo_id, citation[0])
     revocation_rows = []
     for key, ids in sorted(revoked_pdfs.items()):
         repositories, candidates = claimed_mentions[key]
@@ -1299,6 +1385,10 @@ def load_prepared_rows(
             row["withdrawn_repository_ids"] = withdrawn_repositories[key]
         if key in withdrawn_publication_props:
             row["publication_props"] = withdrawn_publication_props[key]
+        if assessments := current_assessments.get(key):
+            row["prepared_assessments"] = {repo: [item.encode() for item in items] for repo, items in assessments.items()}
+        if urls := confirmed_code_urls.get(key):
+            row["confirmed_code_urls"] = urls
         revocation_rows.append(row)
     for chunk in chunked(revocation_rows):
         client.revoke_mention_pdfs_batch(chunk)

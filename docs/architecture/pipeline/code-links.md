@@ -378,7 +378,11 @@ preserve the prepared/Neo4j contract, and the GUI generator decodes it into a
 plain list while still accepting the legacy single-string form. Third-party
 and undetermined links are not in the list. If at least one model request
 failed, publication-level `has_code` and `code_url` keep the last fully
-classified state until a successful retry.
+classified state until a successful retry. An explicit PDF withdrawal
+also invalidates any graph verdict that depended on that PDF, even if
+reassessment fails. A surviving occurrence of the same URL can still
+be shown as a mention. It needs an independent positive assessment or
+a manual confirmation to count as the authors' code.
 
 `link_relevance` processes up to `PAUK_LINK_RELEVANCE_CONCURRENCY`
 publications at a time (default 8). Each worker has its own client and checks

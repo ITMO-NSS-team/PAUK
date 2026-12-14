@@ -78,6 +78,18 @@ array is always sent alongside the contexts,
 including empty strings for unknown sources, so republishing cannot leave old
 PDF ids attached to new evidence.
 
+One relevance assessment covers all occurrences of a link in one source
+publication. The parallel `source_relevance` tags describe those occurrences.
+Two positive tags from the same assessment count as one decision.
+`MENTIONS_LINK.source_assessments` stores a list of JSON strings. Each
+entry identifies the source publication, the cited URL, the verdict,
+the sources assessed together, and the assessment time. Graph merges
+preserve independent assessments even when their occurrences overlap.
+Withdrawing a PDF invalidates every assessment that used it. Remaining
+contexts stay visible, and only independent evidence or a manual claim
+can keep the implementation. For older edges without assessment history,
+matching positive tags are conservatively treated as a single assessment.
+
 Approving an `implements` or `not_implements` suggestion changes the
 `IMPLEMENTS` edge and the publication's `has_code` and `code_url` in one
 Neo4j transaction. The URL list retains unrelated evidence, including
