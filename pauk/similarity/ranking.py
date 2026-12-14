@@ -24,4 +24,3 @@ def select_pairs(ids: list[str], scores: np.ndarray, ranks: np.ndarray, *, top_k
                       "rank_a": int(ranks[a, b]) if nearest[a, b] else None,
                       "rank_b": int(ranks[b, a]) if nearest[b, a] else None})
     return sorted(pairs, key=lambda pair: (-pair["score"], pair["a"], pair["b"]))
-
