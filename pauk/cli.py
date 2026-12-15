@@ -432,9 +432,8 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
     elif args.command == "publish":
         _cmd_publish(args)
     elif args.command == "search":
-        # Reads the graph only; never opens Mongo.
         search_cli.run(args, settings)
-    elif args.command == "rag":  # <-- Добавить этот блок
+    elif args.command == "rag":
         rag_cli.run(args, settings)
     elif args.command == "dedup":
         _cmd_dedup()

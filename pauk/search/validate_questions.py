@@ -1,4 +1,4 @@
-"""Валидатор разметки test_questions.csv (схема из labeling_instruction.md)"""
+"""Validate the labels in test_questions.csv."""
 from __future__ import annotations
 
 import argparse

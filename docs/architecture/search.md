@@ -571,10 +571,6 @@ Labelled test questions are stored as CSV files under
 This directory is excluded from Git because it contains
 sensitive data.
 
-For the dataset format, template-specific parameters and
-labelling rules, see
-[Search labelling instruction](search-labeling-instruction.md).
-
 The labelled dataset can be checked using
 `pauk/search/validate_questions.py`.
 

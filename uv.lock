@@ -895,7 +895,6 @@ dependencies = [
 
 [package.optional-dependencies]
 rag = [
-    { name = "numpy" },
     { name = "sentence-transformers" },
 ]
 search = [
@@ -917,7 +916,6 @@ requires-dist = [
     { name = "neo4j", specifier = ">=6.2.0" },
     { name = "networkx", specifier = ">=3.6.1" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "numpy", marker = "extra == 'rag'", specifier = ">=2.0" },
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "pymongo", specifier = ">=4.17.0" },
     { name = "pymupdf", specifier = ">=1.27.2.3" },
