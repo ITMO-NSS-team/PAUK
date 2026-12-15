@@ -8,12 +8,14 @@ explicitly approves (writing to Neo4j + `graph_overrides`) or rejects it.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import datetime
 from hashlib import sha256
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from neo4j.exceptions import AuthError, DriverError, Neo4jError, ServiceUnavailable
 from pymongo.errors import PyMongoError
@@ -31,6 +33,7 @@ from pauk.admin.deps import (
     templates,
 )
 from pauk.admin.nodes import _record
+from pauk.graph.implementation_code import removed_code_urls
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
 from pauk.graph.mutations import (
     MutationError,
@@ -66,6 +69,8 @@ from pauk.graph.overrides import (
     record_relationship_override,
     relationship_override_id,
 )
+from pauk.jobs.locks import Busy, held
+from pauk.jobs.models import GRAPH
 from pauk.mcp.contracts import normalize_repo_url_query, safe_evidence_url, safe_url
 from pauk.storage import link_suggestions
 
@@ -526,6 +531,8 @@ def _apply_not_implements(
         write=lambda: record_relationship_override(
             db, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id,
             op=DELETE, actor=actor, note=note, snapshot=snapshot,
+            removed_urls=removed_code_urls(change.before.publication.get("code_url"),
+                                           change.after.publication.get("code_url")),
             applied_suggestion_id=str(claimed["_id"]),
         ),
     )
@@ -1066,6 +1073,22 @@ def _inspect_applied_state(
     return "not_applied", None
 
 
+def _locked_suggestion(suggestion_id: str, db: Db) -> Iterator[dict[str, Any]]:
+    """Serialize implementation approval and recovery before claiming a suggestion."""
+    try:
+        row = link_suggestions.get(db, suggestion_id)
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "такого предложения нет")
+        implementation = row.get("proposed_relation") in (link_suggestions.IMPLEMENTS, link_suggestions.NOT_IMPLEMENTS)
+        with held(db, GRAPH) if implementation else nullcontext():
+            yield row
+    except Busy:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите операцию позже.") from None
+    except PyMongoError as error:
+        logger.warning("mongo failed while locking suggestion %s: %s", suggestion_id, error)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, MONGO_SILENT) from None
+
+
 @router.post("/suggestions/{suggestion_id}/approve")
 async def approve(
     suggestion_id: str,
@@ -1075,15 +1098,13 @@ async def approve(
     graph: Graph,
     _: CsrfChecked,
     __: StoresReady,
+    current: Annotated[dict[str, Any], Depends(_locked_suggestion)],
 ):
     """Apply an agent suggestion to Neo4j and persist a surviving override/claim."""
     form = await request.form()
     note = str(form.get("note", "")).strip()[:500]
     tab = _tab(form.get("tab"), link_suggestions.PENDING)
     try:
-        current = link_suggestions.get(db, suggestion_id)
-        if current is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "такого предложения нет")
         claimed = link_suggestions.claim_for_apply(db, suggestion_id, user.actor)
         latest = current if claimed is not None else (link_suggestions.get(db, suggestion_id) or current)
     except PyMongoError as error:
@@ -1193,15 +1214,13 @@ async def recover(
     graph: Graph,
     _: CsrfChecked,
     __: StoresReady,
+    previous: Annotated[dict[str, Any], Depends(_locked_suggestion)],
 ):
     """Reconcile a stuck `applying` suggestion against Neo4j and `graph_overrides`."""
     form = await request.form()
     note = str(form.get("note", "")).strip()[:500]
     tab = _tab(form.get("tab"), link_suggestions.PENDING)
     try:
-        previous = link_suggestions.get(db, suggestion_id)
-        if previous is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "такого предложения нет")
         prev_reason = _safe_str(previous.get("recovery_reason")) or ""
         claimed = link_suggestions.claim_for_recovery(db, suggestion_id, user.actor)
     except PyMongoError as error:

@@ -25,6 +25,8 @@ from pauk.graph.overrides import (
     deactivate_relationship_override,
     record_relationship_override,
 )
+from pauk.jobs.locks import held
+from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import link_suggestions
 from tests.unit.test_admin_nodes import FakePanelGraph
@@ -216,6 +218,51 @@ class AdminSuggestionsTest(unittest.TestCase):
             {"kind": "rel", "op": DELETE, "src_id": "r-tomb", "target_id": "W1"}
         )
         self.assertEqual(kept_ov["snapshot"], {"manual_prop": "keep-me"})
+
+    def test_busy_implementation_paths_do_not_claim_suggestions_or_change_the_graph(self) -> None:
+        csrf = self.sign_in()
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_id="r-existing", rationale="Confirmed by authors.",
+        )["suggestion_id"]
+        with held(self.db, GRAPH):
+            for method in ("approve", "recover"):
+                result = self.client.post(f"/suggestions/{sid}/{method}", data={"csrf": csrf})
+                self.assertEqual(result.status_code, 409)
+            for action in ("add", "delete"):
+                result = self.client.post(f"/nodes/Publication/rel/{action}/W1", data={
+                    "csrf": csrf, "triple": "Repository|IMPLEMENTS|Publication", "other_id": "r-existing",
+                })
+                self.assertEqual(result.status_code, 409)
+        self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.PENDING)
+        self.assertFalse(self.graph.relationships)
+        self.assertEqual(active_overrides(self.db), [])
+
+    def test_url_only_rejection_restores_code_without_creating_an_implementation(self) -> None:
+        csrf = self.sign_in()
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.NOT_IMPLEMENTS,
+            repository_id="r-existing", rationale="Only cited.",
+        )["suggestion_id"]
+        publication = self.graph.nodes["Publication", "W1"]
+        url = "http://www.github.com/Org/Existing.git"
+        publication.update(has_code=True, code_url=url)
+        self.assertEqual(self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf}).status_code, 303)
+        self.assertFalse(publication["has_code"])
+        decision, = active_overrides(self.db)
+        data = {"csrf": csrf, "seen_write": decision["write_id"], **{
+            key: decision[key] for key in ("kind", "src_label", "rel_type", "tgt_label", "src_id", "target_id", "op")
+        }}
+        with held(self.db, GRAPH):
+            self.assertEqual(self.client.post("/overrides/undo", data=data).status_code, 409)
+        with patch("pauk.admin.decision_routes.deactivate_relationship_override", side_effect=AutoReconnect()):
+            self.assertEqual(self.client.post("/overrides/undo", data=data).status_code, 503)
+        self.assertFalse(publication["has_code"])
+        self.assertIsNone(publication.get("code_url"))
+        self.assertEqual(self.client.post("/overrides/undo", data=data).status_code, 303)
+        self.assertEqual(json.loads(publication["code_url"]), [url])
+        self.assertTrue(publication["has_code"])
+        self.assertFalse(self.graph.relationships)
 
     def test_implementation_removal_preserves_other_links_on_surviving_nodes(self) -> None:
         csrf = self.sign_in()

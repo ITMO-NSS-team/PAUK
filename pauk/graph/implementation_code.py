@@ -28,6 +28,12 @@ def _stored_urls(code_url: object) -> list[str]:
     return [url for url in code_url if isinstance(url, str)]
 
 
+def removed_code_urls(before: object, after: object) -> list[str]:
+    """Return original URL spellings lost in an edit, ignoring normalization changes."""
+    retained = {_url_key(url) for url in _stored_urls(after)}
+    return [url for url in _stored_urls(before) if _url_key(url) not in retained and url.strip()]
+
+
 def implementation_code_properties(
     code_url: object,
     *,

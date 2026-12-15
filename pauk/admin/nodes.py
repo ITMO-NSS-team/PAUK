@@ -63,12 +63,14 @@ from pauk.graph.mutations import (
 )
 from pauk.graph.overrides import (
     CREATE,
+    IMPLEMENTATION_RELATIONSHIP,
     LINK,
     VERSION_RELATIONSHIP,
     deactivate_override,
     override_generation,
     record_override,
     record_relationship_override,
+    save_implementation_edit,
 )
 from pauk.graph.version_repair import try_apply_version_override_locked, version_mutation_lock
 from pauk.jobs.locks import Busy
@@ -474,6 +476,11 @@ def _link_locked(label, node_id, user, db, graph, form, choice):
                     label, node_id,
                     f"У этого узла не заполнено поле {match_prop}, а связь ищет по нему. "
                     f"Заполните {match_prop} и повторите.")
+        if (src_label, rel_type, tgt_label) == IMPLEMENTATION_RELATIONSHIP:
+            save_implementation_edit(
+                graph, db, src_id, tgt_id, linked=True, actor=user.actor, persist=decisions.record_change,
+            )
+            return RedirectResponse(_node_url(label, node_id, "linked=1"), status_code=status.HTTP_303_SEE_OTHER)
         if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
             with suppress(NotFound):
                 read_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
@@ -547,6 +554,12 @@ def _unlink_locked(label, node_id, user, db, graph, form, choice):
         src_id = other
         tgt_id = node_id if match_prop == "id" else _self_match_value(graph, label, node_id, match_prop)
     try:
+        if (src_label, rel_type, tgt_label) == IMPLEMENTATION_RELATIONSHIP:
+            save_implementation_edit(
+                graph, db, src_id, tgt_id, linked=False, actor=user.actor,
+                note=str(form.get("note", "")).strip(), persist=decisions.record_change, require_existing=True,
+            )
+            return RedirectResponse(_node_url(label, node_id, "unlinked=1"), status_code=status.HTTP_303_SEE_OTHER)
         snapshot = read_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
         removed = delete_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
         if not removed:

@@ -69,6 +69,11 @@ _DELETE_EDGE = """
     MATCH (:Repository {id: $repository_id})-[edge:IMPLEMENTS]->(:Publication {id: $publication_id})
     DELETE edge
 """
+_REPLACE_EDGE = """
+    MATCH (:Repository {id: $repository_id})-[edge:IMPLEMENTS]->(:Publication {id: $publication_id})
+    SET edge = $properties, edge.updated_at = coalesce($properties.updated_at, datetime())
+    RETURN properties(edge) AS edge
+"""
 _WRITE_PUBLICATION = """
     MATCH (p:Publication {id: $publication_id})
     WITH p, datetime.realtime() AS stamp
@@ -123,18 +128,34 @@ def updated_implementation_fields(
     current = repository.get("url")
     removed = set() if linked else set(repository_code_urls(repository, ambiguous_urls=ambiguous_urls))
     removed_keys = {normalize_repo_url_query(url) for url in removed} - {None}
+    remaining = tuple(others)
     supported = [
         url
-        for other in others
+        for other in remaining
         for index, url in enumerate(repository_code_urls(other))
         if index == 0 or normalize_repo_url_query(url) in removed_keys
     ]
-    return implementation_code_properties(
+    fields = implementation_code_properties(
         publication.get("code_url"),
         added_urls=(current,) if linked and isinstance(current, str) else (),
         removed_urls=removed,
         supported_urls=supported,
     )
+    # A manually linked repository can confirm authorship before its URL is known.
+    if linked or remaining:
+        fields["has_code"] = True
+    return fields
+
+
+def implementation_edge_properties(
+    existing: dict[str, Any] | None, fields: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply explicit edge edits without letting CLI input override database timestamps."""
+    updates = {key: value for key, value in (fields or {}).items() if key not in ("created_at", "updated_at")}
+    result = {key: value for key, value in {**(existing or {}), **updates}.items() if value is not None}
+    if result != existing:
+        result.pop("updated_at", None)
+    return result
 
 
 def _write_pair(
@@ -149,6 +170,9 @@ def _write_pair(
         edge = record["edge"]
     elif before.edge is not None and edge is None:
         tx.run(_DELETE_EDGE, **ids).consume()
+    elif edge != before.edge:
+        record = tx.run(_REPLACE_EDGE, **ids, properties=edge).single(strict=True)
+        edge = record["edge"]
     publication = before.publication
     if fields != _implementation_fields(publication):
         record = tx.run(_WRITE_PUBLICATION, publication_id=ids["publication_id"], properties=fields).single(strict=True)
@@ -193,7 +217,7 @@ def write_implementation(
             fields = updated_implementation_fields(
                 before.publication, repository, others, linked=linked, ambiguous_urls=blocked,
             )
-            edge = (before.edge if before.edge is not None else edge_props or {}) if linked else None
+            edge = implementation_edge_properties(before.edge, edge_props) if linked else None
             after = _write_pair(tx, ids, before, edge, fields)
             change = ImplementationChange(before, after)
             tx.commit()

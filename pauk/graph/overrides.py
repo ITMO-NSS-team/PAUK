@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
@@ -21,8 +22,12 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from pauk.jobs.locks import held
+from pauk.jobs.models import GRAPH
 from pauk.storage import version_repair
 
+from .implementation_code import implementation_code_properties, removed_code_urls, repository_code_urls
+from .implementation_edits import updated_implementation_fields
 from .mutations import (
     MutationError,
     NotFound,
@@ -31,8 +36,11 @@ from .mutations import (
     delete_relationship,
     edit_implementation,
     field_values_equal,
+    find_repositories_by_url,
     normalize_fields,
     read_node,
+    read_relationship,
+    rollback_implementation,
     update_node,
     validate_fields,
     validate_label,
@@ -51,6 +59,7 @@ CREATE = "create"
 LINK = "link"
 OPERATIONS = (SET, DELETE, CREATE)
 VERSION_RELATIONSHIP = ("Publication", "IS_VERSION", "Publication")
+IMPLEMENTATION_RELATIONSHIP = ("Repository", "IMPLEMENTS", "Publication")
 
 
 class DecisionWriteUncertain(PyMongoError):
@@ -379,11 +388,13 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                                  src_id: str, tgt_id: str, op: str = DELETE,
                                  actor: str = "unknown", note: str = "",
                                  snapshot: dict | None = None,
-                                 applied_suggestion_id: str | None = None) -> dict:
+                                 applied_suggestion_id: str | None = None, *,
+                                 removed_urls: list[str] | None = None) -> dict:
     """Record a manual edge deletion or a claim protecting an added edge from prune.
 
     Args:
         snapshot: Properties saved before deletion so undo can restore the edge's data.
+        removed_urls: Code URLs removed from a publication without a pre-existing edge.
 
     Raises:
         UnknownEntity: Unknown relationship triple or operation.
@@ -411,12 +422,26 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
         }
         update = {"$set": fields, "$setOnInsert": {"created_at": _now()}}
-        if (src_label, rel_type, tgt_label) == ("Repository", "IMPLEMENTS", "Publication"):
+        if (src_label, rel_type, tgt_label) == IMPLEMENTATION_RELATIONSHIP:
             repeated = existing.get("active") and existing.get("op") == DELETE
-            if op == DELETE and applied_suggestion_id and snapshot is None and not repeated:
+            if op == DELETE and existing.get("active") and existing.get("op") == LINK:
+                fields["restore_link"] = {
+                    "actor": existing.get("actor", "unknown"), "note": existing.get("note", ""),
+                    "applied_suggestion_ids": existing.get("applied_suggestion_ids") or [],
+                }
+            elif op == LINK or not repeated:
+                update.setdefault("$unset", {})["restore_link"] = ""
+            if op == DELETE and snapshot is None and (not repeated or existing.get("edge_was_absent")):
                 fields["edge_was_absent"] = True
+                previous = existing.get("removed_code_urls", []) if repeated else []
+                fields["removed_code_urls"] = list(dict.fromkeys([*previous, *(removed_urls or [])]))
             elif op == LINK or snapshot is not None:
-                update["$unset"] = {"edge_was_absent": ""}
+                update.setdefault("$unset", {})["removed_code_urls"] = ""
+                if op == DELETE:
+                    # A propertyless edge and a legacy CLI tombstone both have snapshot={}.
+                    fields["edge_was_absent"] = False
+                else:
+                    update["$unset"]["edge_was_absent"] = ""
         if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
             fields["manual_exists"] = bool(op == LINK or existing.get("manual_exists")
                                            or (existing.get("active") and existing.get("op") == LINK))
@@ -436,6 +461,78 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                 "unlink" if op == DELETE else "link",
                 src_label, src_id, rel_type, tgt_label, tgt_id)
     return cast(dict, stored)
+
+
+def save_implementation_edit(
+    client: Any, db: Database | None, repository_id: str, publication_id: str, *, linked: bool,
+    actor: str, note: str = "", fields: dict | None = None, persist: Callable = persist_decision,
+    once: bool = False, require_existing: bool = False,
+) -> None:
+    """Keep GRAPH through the graph edit, decision write and any compensation."""
+    with held(db, GRAPH) if db is not None else nullcontext():
+        if require_existing:
+            read_relationship(client, *IMPLEMENTATION_RELATIONSHIP, repository_id, publication_id)
+        change = edit_implementation(client, repository_id, publication_id, linked=linked, edge_props=fields)
+        if db is None or once:
+            return
+        snapshot = change.before.edge
+        if snapshot is not None:
+            snapshot = {name: value for name, value in snapshot.items() if name not in ("created_at", "updated_at")}
+        persist(
+            undo=lambda: rollback_implementation(client, repository_id, publication_id, change),
+            write=lambda: record_relationship_override(
+                db, *IMPLEMENTATION_RELATIONSHIP, repository_id, publication_id, op=LINK if linked else DELETE,
+                actor=actor, note=note, snapshot=snapshot,
+                removed_urls=removed_code_urls(change.before.publication.get("code_url"),
+                                               change.after.publication.get("code_url")),
+            ),
+        )
+
+
+def _restore_code_urls(client: Any, paper: str, urls: list[str]) -> Callable[[], None] | None:
+    """Undo a URL-only deletion without overwriting later edits or creating an edge."""
+    if not urls:
+        return None
+    before = read_node(client, "Publication", paper)
+    fields = implementation_code_properties(before.get("code_url"), added_urls=urls)
+    if all(field_values_equal(name, before.get(name), value) for name, value in fields.items()):
+        return None
+    after = update_node(client, "Publication", paper, fields,
+                        expected_updated_at=before.get("updated_at"), from_snapshot=True)
+
+    def compensate() -> None:
+        update_node(client, "Publication", paper, {name: before.get(name) for name in fields},
+                    expected_updated_at=after["updated_at"], from_snapshot=True)
+
+    return compensate
+
+
+def restore_implementation_deletion(client: Any, db: Database, decision: dict) -> Callable[[], None] | None:
+    """Restore a removed implementation on its surviving pair and return its compensation."""
+    repositories = client.fetch_merged_id_map("Repository")
+    publications = client.fetch_merged_id_map("Publication")
+    repo = repositories.get(decision["src_id"], decision["src_id"])
+    paper = publications.get(decision["target_id"], decision["target_id"])
+    direct_claim = decision.get("restore_link") and (repo, paper) == (decision["src_id"], decision["target_id"])
+    if not direct_claim and db[COLLECTION].find_one({
+        "_id": {"$ne": decision["_id"]}, "active": True, "kind": "rel", "op": DELETE,
+        "src_label": "Repository", "rel_type": "IMPLEMENTS", "tgt_label": "Publication",
+        "src_id": {"$in": [repo, *(key for key, value in repositories.items() if value == repo)]},
+        "target_id": {"$in": [paper, *(key for key, value in publications.items() if value == paper)]},
+    }):
+        return None
+    if decision.get("edge_was_absent"):
+        return _restore_code_urls(client, paper, decision.get("removed_code_urls") or [])
+    snapshot = decision.get("snapshot")
+    if snapshot:
+        try:
+            read_relationship(client, *IMPLEMENTATION_RELATIONSHIP, repo, paper)
+        except NotFound:
+            pass
+        else:
+            snapshot = None
+    change = edit_implementation(client, repo, paper, linked=True, edge_props=snapshot)
+    return lambda: rollback_implementation(client, repo, paper, change)
 
 
 def deactivate_relationship_override(db: Database, src_label: str, rel_type: str, tgt_label: str,
@@ -463,6 +560,11 @@ def deactivate_relationship_override(db: Database, src_label: str, rel_type: str
         if not existing.get("active") or (only_op is not None and existing.get("op") != only_op):
             return None
         fields: dict = {"active": False}
+        if _is_implementation(existing) and existing["op"] == DELETE and existing.get("restore_link"):
+            prior = existing["restore_link"]
+            fields.update(op=LINK, active=True, snapshot={}, actor=prior["actor"], note=prior["note"],
+                          applied_suggestion_ids=prior["applied_suggestion_ids"])
+            return {"$set": fields, "$unset": {"restore_link": "", "edge_was_absent": "", "removed_code_urls": ""}}
         if version_edge and existing.get("op") == DELETE:
             intent = version_repair.make_intent((src_id, tgt_id))
             fields.update({version_repair.FIELD: intent,
@@ -586,12 +688,9 @@ def _is_pdf_append(override: dict) -> bool:
 
 
 def _is_implementation(override: dict) -> bool:
-    return (override.get("kind"), override.get("src_label"), override.get("rel_type"),
-            override.get("tgt_label")) == ("rel", "Repository", "IMPLEMENTS", "Publication")
-
-
-def _reviewed_implementation(override: dict) -> bool:
-    return _is_implementation(override) and bool(override.get("applied_suggestion_ids"))
+    return override.get("kind") == "rel" and (
+        override.get("src_label"), override.get("rel_type"), override.get("tgt_label")
+    ) == IMPLEMENTATION_RELATIONSHIP
 
 
 def effective_implementation_overrides(
@@ -626,7 +725,7 @@ def effective_implementation_overrides(
     return effective
 
 
-def _apply_reviewed_implementation(
+def _apply_implementation(
     client, override: dict, repositories: dict[str, str], publications: dict[str, str],
 ) -> bool:
     """Reconcile the survivor after all publication and repository fields have settled."""
@@ -641,6 +740,45 @@ def _apply_reviewed_implementation(
     return change.changed or bool(removed)
 
 
+def _project_code_fields(client: Any, current: dict, fields: dict, decisions: dict[str, str]) -> dict:
+    """Reconcile a field edit with the links that will survive the active relationship decisions."""
+    linked = {row["other_id"]: row["other_props"]
+              for row in client.fetch_node_relationships("Publication", current["id"])
+              if row["type"] == "IMPLEMENTS" and not row["outgoing"] and "Repository" in row["labels"]
+              and decisions.get(row["other_id"]) != DELETE}
+    publication = {**current, **fields}
+    for repo_id, op in decisions.items():
+        if op != DELETE:
+            continue
+        repo = client.fetch_node_properties("Repository", repo_id)
+        if repo is None:
+            continue
+        ambiguous = [url for url in repository_code_urls(repo)[1:]
+                     if any(other["id"] != repo_id for other in find_repositories_by_url(client, url))]
+        publication.update(updated_implementation_fields(
+            publication, repo, linked.values(), linked=False, ambiguous_urls=ambiguous,
+        ))
+    if linked:
+        publication.update(updated_implementation_fields(publication, {}, linked.values(), linked=True))
+    return {**fields, **{key: publication[key] for key in ("code_url", "has_code") if key in publication}}
+
+
+def restored_publication_fields(client: Any, db: Database, current: dict, fields: dict) -> dict:
+    """Restore a publication's source fields without undoing separate implementation decisions."""
+    paper = current["id"]
+    aliases = {old: paper for old in current.get("merged_ids") or ()}
+    rows = list(db[COLLECTION].find({
+        "kind": "rel", "src_label": "Repository", "rel_type": "IMPLEMENTS", "tgt_label": "Publication",
+        "active": True, "target_id": {"$in": [paper, *aliases]},
+    }))
+    if not rows:
+        return fields
+    repositories = client.fetch_merged_id_map("Repository")
+    effective = effective_implementation_overrides(rows, repositories, aliases)
+    decisions = {repositories.get(row["src_id"], row["src_id"]): row["op"] for row in effective}
+    return _project_code_fields(client, current, fields, decisions)
+
+
 def active_pdf_decisions(db: Database, publication_ids: set[str]) -> list[dict]:
     """Return active PDF additions for the recorded ids of one publication."""
     return list(db[COLLECTION].find({
@@ -653,6 +791,24 @@ def pdf_source_urls(override: dict) -> list[str]:
     """Return independently recorded source URLs for a PDF decision."""
     urls = (override.get("source_value") or {}).get("pdf_urls", (override.get("auto_value") or {}).get("pdf_urls"))
     return [url for url in urls if isinstance(url, str)] if isinstance(urls, list) else []
+
+
+def _include_folded_pdfs(overrides: list[dict], aliases: dict[str, str]) -> list[dict]:
+    """Apply survivor replacements with all reviewed additions before replaying the folded rows."""
+    additions: dict[str, list[str]] = {}
+    folded, direct = [], []
+    for row in overrides:
+        if _is_pdf_append(row) and row["target_id"] in aliases:
+            additions.setdefault(aliases[row["target_id"]], []).extend(row["append_fields"]["pdf_urls"])
+            folded.append(row)
+        else:
+            direct.append(row)
+    for index, row in enumerate(direct):
+        if (row.get("label") == "Publication" and row["op"] in (SET, CREATE)
+                and "pdf_urls" in (row.get("fields") or {}) and row["target_id"] in additions):
+            appends = _merge_append_fields(row, {"pdf_urls": additions[row["target_id"]]})
+            direct[index] = {**row, "append_fields": appends}
+    return direct + folded
 
 
 def apply_overrides(
@@ -684,14 +840,21 @@ def apply_overrides(
     implementations = [item for item in overrides if _is_implementation(item)]
     aliases = client.fetch_merged_id_map("Publication") if implementations or any(map(_is_pdf_append, overrides)) else {}
     repository_aliases = client.fetch_merged_id_map("Repository") if implementations else {}
+    if aliases:
+        overrides = _include_folded_pdfs(overrides, aliases)
+    decisions_by_paper: dict[str, dict[str, str]] = {}
     if implementations:
         effective = effective_implementation_overrides(implementations, repository_aliases, aliases)
+        for row in effective:
+            paper = aliases.get(row["target_id"], row["target_id"])
+            repo = repository_aliases.get(row["src_id"], row["src_id"])
+            decisions_by_paper.setdefault(paper, {})[repo] = row["op"]
         unchanged += len(implementations) - len(effective)
         overrides = [item for item in overrides if not _is_implementation(item)] + effective
     for override in overrides:
-        if _reviewed_implementation(override):
+        if _is_implementation(override):
             try:
-                changed = _apply_reviewed_implementation(client, override, repository_aliases, aliases)
+                changed = _apply_implementation(client, override, repository_aliases, aliases)
             except NotFound as error:
                 logger.warning("override %s skipped: %s", override["_id"], error)
                 missing += 1
@@ -710,10 +873,6 @@ def apply_overrides(
                 removed = delete_relationship(
                     client, override["src_label"], override["rel_type"], override["tgt_label"],
                     src_id, tgt_id)
-                if _is_implementation(override):
-                    survivor = (repository_aliases.get(src_id, src_id), aliases.get(tgt_id, tgt_id))
-                    if survivor != (src_id, tgt_id):
-                        removed += delete_relationship(client, "Repository", "IMPLEMENTS", "Publication", *survivor)
             except MutationError as error:
                 logger.warning("override %s skipped: %s", override["_id"], error)
                 missing += 1
@@ -757,8 +916,7 @@ def apply_overrides(
             desired = dict(fields)
             source_updates: dict[str, Any] = {}
             if (label == "Publication" and published_pdf_urls is not None
-                    and target_id in published_pdf_urls and append_fields.get("pdf_urls")
-                    and "pdf_urls" not in fields):
+                    and target_id in published_pdf_urls and append_fields.get("pdf_urls")):
                 urls = published_pdf_urls[target_id]
                 if publications_with_replaced_pdf_urls is not None:
                     confirmed = set(urls)
@@ -774,7 +932,7 @@ def apply_overrides(
                     continue
                 if name in desired and isinstance(desired[name], list):
                     base_list = list(desired[name])
-                elif isinstance(current.get(name), list):
+                elif name not in desired and isinstance(current.get(name), list):
                     base_list = list(current[name])
                 else:
                     base_list = []
@@ -782,9 +940,13 @@ def apply_overrides(
                     if item not in base_list:
                         base_list.append(item)
                 desired[name] = base_list
+            if label == "Publication" and target_id in decisions_by_paper and fields.keys() & {"code_url", "has_code"}:
+                desired = _project_code_fields(client, current, desired, decisions_by_paper[target_id])
             source_updates.update(
-                (name, current.get(name)) for name, value in fields.items()
-                if not field_values_equal(name, current.get(name), value)
+                (name, current.get(name)) for name in fields
+                if name not in source_updates
+                and not field_values_equal(name, current.get(name), desired[name])
+                and not field_values_equal(name, current.get(name), fields[name])
             )
             stated = override.get("source_value") or {}
             changed_sources = {

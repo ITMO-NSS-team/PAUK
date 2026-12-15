@@ -41,8 +41,10 @@ from pauk.graph.mutations import (
 from pauk.graph.overrides import (
     CREATE,
     DELETE,
+    IMPLEMENTATION_RELATIONSHIP,
     LINK,
     VERSION_RELATIONSHIP,
+    DecisionWriteConflict,
     active_overrides,
     apply_overrides,
     deactivate_override,
@@ -52,6 +54,8 @@ from pauk.graph.overrides import (
     record_override,
     record_relationship_override,
     relationship_override_id,
+    restore_implementation_deletion,
+    save_implementation_edit,
 )
 from pauk.graph.version_repair import try_apply_version_override_locked, version_mutation_lock
 from pauk.jobs.locks import Busy, held
@@ -173,7 +177,7 @@ def add_parser(subparsers) -> None:
     undo.add_argument("label", choices=sorted(NODE_FIELDS))
     undo.add_argument("id")
     undo_rel = overrides.add_parser(
-        "undo-rel", help="restore a link removed by hand; the next publish rebuilds it")
+        "undo-rel", help="withdraw a manual deletion and restore IMPLEMENTS immediately")
     for argument in ("src_label", "rel_type", "tgt_label", "src_id", "tgt_id"):
         undo_rel.add_argument(argument)
 
@@ -482,6 +486,30 @@ def _delete(args, client, db, actor: str) -> None:
     logger.info("deleted %d node(s)", removed)
 
 
+def _undo_implementation(client: object, db: Database, repo: str, paper: str) -> None:
+    """Undo an implementation deletion with the same version check as the panel."""
+    document_id = relationship_override_id(*IMPLEMENTATION_RELATIONSHIP, repo, paper)
+    row = db.graph_overrides.find_one({"_id": document_id, "op": DELETE, "active": True})
+    if row is None:
+        raise SystemExit("no override recorded for that relationship")
+    undo_change = None
+    # Older CLI deletions could record an empty snapshot even when no edge existed.
+    if "edge_was_absent" in row or row.get("snapshot") or row.get("applied_suggestion_ids") or row.get("restore_link"):
+        try:
+            undo_change = restore_implementation_deletion(client, db, row)
+        except NotFound:
+            logger.info("implementation endpoint gone; withdrawing the deletion without recreating the edge")
+
+    def withdraw() -> None:
+        if not deactivate_relationship_override(
+            db, *IMPLEMENTATION_RELATIONSHIP, repo, paper, only_op=DELETE, expected_write_id=row.get("write_id") or "",
+        ):
+            raise DecisionWriteConflict("the relationship decision changed")
+
+    decisions.record_change(undo=undo_change or (lambda: None), write=withdraw)
+    print("implementation deletion withdrawn")
+
+
 def _run_overrides(args, client, db) -> None:
     if db is None:
         raise SystemExit("overrides live in MongoDB; none is configured")
@@ -507,6 +535,10 @@ def _run_overrides(args, client, db) -> None:
             raise SystemExit(f"no override recorded for {args.label} {args.id}")
     elif args.overrides_command == "undo-rel":
         triple = (args.src_label, args.rel_type, args.tgt_label)
+        if triple == IMPLEMENTATION_RELATIONSHIP:
+            with held(db, GRAPH):
+                _undo_implementation(client, db, args.src_id, args.tgt_id)
+            return
         if triple == VERSION_RELATIONSHIP:
             document_id = relationship_override_id(*triple, args.src_id, args.tgt_id)
             row = db.graph_overrides.find_one({"_id": document_id})
@@ -549,6 +581,12 @@ def _run_relationship(args, client, db, actor: str) -> None:
 def _run_relationship_locked(args, client, db, actor: str) -> None:
     """The version-specific caller holds GRAPH across reads, persistence and compensation."""
     fields = _parse_assignments(args.assignments) if args.rel_command == "add" else {}
+    if (args.src_label, args.rel_type, args.tgt_label) == IMPLEMENTATION_RELATIONSHIP:
+        save_implementation_edit(
+            client, db, args.src_id, args.tgt_id, linked=args.rel_command == "add",
+            actor=actor, note=args.note or "", fields=fields, once=args.once,
+        )
+        return
     before = None
     if db is not None and not args.once:
         with suppress(NotFound):

@@ -654,6 +654,22 @@ class RelationshipOverrideTest(unittest.TestCase):
 
         self.assertEqual(apply_overrides(self.graph, self.db)["overrides_unchanged"], 1)
 
+    def test_manual_claim_reconciles_only_an_existing_implementation_after_folds(self) -> None:
+        url = "https://github.com/lab/tool"
+        self.graph.add("Publication", "W2", merged_ids=["W1-old"], has_code=False)
+        self.graph.add("Repository", "R2", merged_ids=["R1-old"], url=url)
+        triple = ("Repository", "IMPLEMENTS", "Publication")
+        record_relationship_override(self.db, *triple, "R1-old", "W1-old", op=LINK)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_unchanged"], 1)
+        self.assertNotIn((*triple, "R2", "W2"), self.graph.relationships)
+        paper = self.graph.nodes["Publication", "W2"]
+        self.assertFalse(paper["has_code"])
+        self.graph.relationships[*triple, "R2", "W2"] = {}
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(paper["code_url"], f'["{url}"]')
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_unchanged"], 1)
+
     def test_a_row_the_registry_no_longer_knows_does_not_break_a_publish(self):
         # apply_overrides runs inside publish; a relationship type dropped
         # in a refactor, or a hand-edited document, must not take a whole
@@ -970,6 +986,20 @@ class AdditiveListOverridesTest(unittest.TestCase):
         apply_overrides(self.graph, self.db)
         self.assertEqual(self.graph.nodes[("Publication", "W1")]["pdf_urls"], ["https://example.org/p1.pdf"])
         self.assertNotIn("source_value", {k: v for k, v in doc.items() if v})
+
+    def test_folded_approval_does_not_make_a_survivor_edit_its_own_source(self) -> None:
+        approved = "https://example.org/approved.pdf"
+        original = "https://example.org/original.pdf"
+        manual = "https://example.org/manual.pdf"
+        self.graph.nodes["Publication", "W1"].update(pdf_urls=[manual], merged_ids=["W2"])
+        record_override(self.db, "Publication", "W2", SET, append_fields={"pdf_urls": [approved]})
+        record_override(self.db, "Publication", "W1", SET, {"pdf_urls": [manual]}, auto_value={"pdf_urls": [original]})
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 0)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [manual, approved])
+        stored = self.db[COLLECTION].find_one({"_id": "node:Publication:W1"})
+        self.assertEqual(overrides.pdf_source_urls(stored), [original])
+        self.assertNotIn("append_fields", stored)
 
     def test_append_fields_apply_overrides_records_source_value_even_when_unchanged(self) -> None:
         already = "https://example.org/p1.pdf"

@@ -26,12 +26,10 @@ from pauk.graph.mutations import (
     create_relationship,
     delete_node,
     delete_relationship,
-    edit_implementation,
     normalize_fields,
     read_node,
     read_relationship,
     restore_node,
-    rollback_implementation,
     snapshot_fields,
     update_node,
     validate_label,
@@ -41,6 +39,7 @@ from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
     DELETE,
+    IMPLEMENTATION_RELATIONSHIP,
     LINK,
     SET,
     VERSION_RELATIONSHIP,
@@ -51,6 +50,8 @@ from pauk.graph.overrides import (
     deactivate_relationship_override,
     override_id,
     relationship_override_id,
+    restore_implementation_deletion,
+    restored_publication_fields,
     tombstoned_ids,
 )
 from pauk.graph.version_repair import apply_pending_version_repair_locked
@@ -111,6 +112,14 @@ async def retry_version(request: Request, user: Editor, db: Db, graph: MaybeGrap
 async def undo(request: Request, user: Editor, db: Db, graph: Graph,
                _: CsrfChecked, __: StoresReady):
     """Keep the existing graph-required boundary for ordinary manual decisions."""
+    form = await request.form()
+    triple = tuple(form.get(key) for key in ("src_label", "rel_type", "tgt_label"))
+    if form.get("kind") == "rel" and triple == IMPLEMENTATION_RELATIONSHIP:
+        try:
+            with held(db, GRAPH):
+                return await _undo(request, user, db, graph)
+        except Busy:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите отмену позже.") from None
     return await _undo(request, user, db, graph)
 
 
@@ -125,15 +134,42 @@ async def undo_version(request: Request, user: Editor, db: Db, graph: MaybeGraph
     return await _undo(request, user, db, graph)
 
 
-def _retained_pdf_urls(db: Db, identities: set[str], document_id: str) -> set[str]:
+def _retained_pdf_urls(db: Db, identities: set[str], target_id: str, document_id: str) -> set[str]:
     """Find PDF URLs still supported after withdrawing the selected decision."""
     retained = {url for decision in active_pdf_decisions(db, identities) if decision["_id"] != document_id
                 for url in decision["append_fields"]["pdf_urls"] if isinstance(url, str)}
+    survivor = override_id("Publication", target_id)
+    if survivor != document_id:
+        row = db[COLLECTION].find_one({"_id": survivor, "active": True, "op": {"$in": [SET, CREATE]}})
+        if row:
+            retained.update((row.get("fields") or {}).get("pdf_urls") or [])
     if len(identities) > 1:
         rows = PreparedStore(db, "").get_rows("publications", identities - tombstoned_ids(db, "Publication"))
         retained.update(url for row in rows if isinstance(row.get("pdf_urls"), list)
                         for url in row["pdf_urls"] if isinstance(url, str))
     return retained
+
+
+def _restore_pdf_fields(graph: Graph, db: Db, node_id: str, document_id: str,
+                        back: dict, appended: dict) -> tuple[str, dict, dict]:
+    """Keep independent approvals and source URLs when one member of a publication family is withdrawn."""
+    aliases = graph.fetch_merged_id_map("Publication")
+    target_id = aliases.get(node_id, node_id)
+    identities = {target_id, *(old for old, survivor in aliases.items() if survivor == target_id)}
+    if target_id != node_id:
+        back = {}
+        appended = {"pdf_urls": appended.get("pdf_urls", [])}
+    if "pdf_urls" in back:
+        additions = [url for row in active_pdf_decisions(db, identities) if row["_id"] != document_id
+                     for url in row["append_fields"]["pdf_urls"]]
+        if additions:
+            back["pdf_urls"] = list(dict.fromkeys([*(back["pdf_urls"] or []), *additions]))
+    elif "pdf_urls" in appended:
+        retained = _retained_pdf_urls(db, identities, target_id, document_id)
+        removed = [url for url in appended.pop("pdf_urls") if url not in retained]
+        if removed:
+            appended["pdf_urls"] = removed
+    return target_id, back, appended
 
 
 def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
@@ -142,23 +178,16 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
     back = normalize_fields(label, decisions.source_of_truth(db, label, node_id), from_snapshot=True)
     appended = decisions.manual_appends(db, label, node_id)
     target_id = node_id
-    if label == "Publication" and "pdf_urls" in appended:
-        aliases = graph.fetch_merged_id_map("Publication")
-        target_id = aliases.get(node_id, node_id)
-        if target_id != node_id:
-            back = {}
-            appended = {"pdf_urls": appended["pdf_urls"]}
-        identities = {target_id, *(old for old, survivor in aliases.items() if survivor == target_id)}
-        retained = _retained_pdf_urls(db, identities, document_id)
-        removed = [url for url in appended.pop("pdf_urls") if url not in retained]
-        if removed:
-            appended["pdf_urls"] = removed
+    if label == "Publication" and ("pdf_urls" in appended or "pdf_urls" in back):
+        target_id, back, appended = _restore_pdf_fields(graph, db, node_id, document_id, back, appended)
     if not back and not appended:
         return None
     try:
         before = read_node(graph, label, target_id)
     except NotFound:
         return None
+    if label == "Publication" and back.keys() & {"code_url", "has_code"}:
+        back = restored_publication_fields(graph, db, before, back)
     for name in appended.keys() - back.keys():
         existing = before.get(name)
         if isinstance(existing, list):
@@ -166,23 +195,6 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
             if filtered != existing:
                 back[name] = filtered
     return (target_id, before, back) if back else None
-
-
-def _implementation_to_restore(graph: Graph, db: Db, decision: dict) -> tuple[str, str] | None:
-    """Restore a removed edge only when the last deletion on its surviving pair is withdrawn."""
-    if decision.get("edge_was_absent"):
-        return None
-    repositories = graph.fetch_merged_id_map("Repository")
-    publications = graph.fetch_merged_id_map("Publication")
-    repo = repositories.get(decision["src_id"], decision["src_id"])
-    paper = publications.get(decision["target_id"], decision["target_id"])
-    remaining = db[COLLECTION].find_one({
-        "_id": {"$ne": decision["_id"]}, "active": True, "kind": "rel", "op": DELETE,
-        "src_label": "Repository", "rel_type": "IMPLEMENTS", "tgt_label": "Publication",
-        "src_id": {"$in": [repo, *(key for key, value in repositories.items() if value == repo)]},
-        "target_id": {"$in": [paper, *(key for key, value in publications.items() if value == paper)]},
-    })
-    return None if remaining else (repo, paper)
 
 
 async def _undo(request, user, db, graph):
@@ -251,17 +263,11 @@ async def _undo(request, user, db, graph):
                     update_node(graph, label, target_id, {name: before.get(name) for name in back},
                                 expected_updated_at=after["updated_at"], from_snapshot=True)
                 restored = "field"
-        elif (op == DELETE and kind == "rel" and triple == ("Repository", "IMPLEMENTS", "Publication")
-              and row.get("applied_suggestion_ids")):
-            pair = _implementation_to_restore(graph, db, row)
-            if pair is not None:
-                repo, paper = pair
-                change = edit_implementation(graph, repo, paper, linked=True, edge_props=row.get("snapshot"))
-
-                def compensate():
-                    rollback_implementation(graph, repo, paper, change)
-
-                restored = "link"
+        elif op == DELETE and kind == "rel" and triple == IMPLEMENTATION_RELATIONSHIP:
+            undo_change = restore_implementation_deletion(graph, db, row)
+            if undo_change is not None:
+                compensate = undo_change
+                restored = "field" if row.get("edge_was_absent") else "link"
         elif op == DELETE and kind == "rel":
             try:
                 read_relationship(graph, *triple, src_id, tgt_id)

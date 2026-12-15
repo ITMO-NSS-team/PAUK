@@ -22,6 +22,7 @@ from pauk.graph.overrides import (
     record_override,
     record_relationship_override,
     relationship_override_id,
+    save_implementation_edit,
     tombstoned_ids,
     tombstoned_relationships,
 )
@@ -303,6 +304,32 @@ class UndoRestoresTest(unittest.TestCase):
         self.assertTrue(self.graph.nodes["Publication", "W2"]["has_code"])
         self.assertEqual(self.graph.nodes["Publication", "W2"]["code_url"], f'["{url}"]')
 
+    def test_undo_card_removal_restores_approved_claim_and_code(self) -> None:
+        url = "https://github.com/org/tool"
+        self.graph.add("Publication", "W2", code_url=url, has_code=True)
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W2")
+        self.graph.relationships[edge] = {"note": "prior"}
+        record_relationship_override(self.db, *edge, op="link", actor="user:editor", note="approved",
+                                     applied_suggestion_id="approval")
+        response = self.client.post("/nodes/Publication/rel/delete/W2", data={
+            "csrf": self.csrf, "triple": "|".join(edge[:3]), "other_id": "R1", "note": "removed",
+        })
+        self.assertEqual(response.status_code, 303)
+        paper = self.graph.nodes["Publication", "W2"]
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+        self.assertEqual(self.undo("W2").status_code, 303)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(paper["code_url"], f'["{url}"]')
+        self.assertEqual(self.graph.relationships[edge], {"note": "prior"})
+        claim = self.db["graph_overrides"].find_one({"_id": relationship_override_id(*edge)})
+        self.assertTrue(claim["active"])
+        self.assertEqual(claim["op"], "link")
+        self.assertEqual(claim["actor"], "user:editor")
+        self.assertEqual(claim["note"], "approved")
+        self.assertEqual(claim["applied_suggestion_ids"], ["approval"])
+
     def test_undo_of_one_reviewed_deletion_respects_another_after_merge(self) -> None:
         self.graph.add("Publication", "paper", has_code=False, merged_ids=["old", "other"])
         self.graph.add("Repository", "repo", url="https://github.com/org/repo", merged_ids=["renamed"])
@@ -325,6 +352,57 @@ class UndoRestoresTest(unittest.TestCase):
         self.assertEqual(self.undo("W2").status_code, 303)
         self.assertFalse(self.graph.relationships)
         self.assertFalse(self.graph.nodes["Publication", "W2"]["has_code"])
+
+    def test_undo_code_edit_preserves_separate_link_and_rejection_in_either_order(self) -> None:
+        manual = "https://example.org/manual"
+        confirmed = "https://github.com/org/confirmed"
+        rejected = "https://github.com/org/rejected"
+        independent = "https://example.org/native"
+        self.graph.add("Repository", "accepted", url=confirmed)
+        self.graph.add("Repository", "rejected", url=rejected, merged_ids=["old-repo"])
+        for paper_id, edit_first in (("W2", True), ("W3", False)):
+            with self.subTest(edit_first=edit_first):
+                initial = f'["{independent}", "{rejected}"]'
+                self.graph.add("Publication", paper_id, code_url=initial, has_code=True, merged_ids=[f"old-{paper_id}"])
+                paper = self.graph.nodes["Publication", paper_id]
+                if edit_first:
+                    paper.update(code_url=f'["{manual}"]', has_code=True)
+                save_implementation_edit(self.graph, self.db, "accepted", paper_id, linked=True, actor="editor")
+                record_relationship_override(self.db, "Repository", "IMPLEMENTS", "Publication",
+                                             "old-repo", f"old-{paper_id}", op="delete")
+                if not edit_first:
+                    paper.update(code_url=f'["{manual}"]', has_code=True)
+                row = record_override(self.db, "Publication", paper_id, "set", {"code_url": manual, "has_code": True},
+                                      auto_value={"code_url": initial, "has_code": True})
+                apply_overrides(self.graph, self.db)
+                self.assertEqual(paper["code_url"], f'["{manual}", "{confirmed}"]')
+                self.assertEqual(decisions.source_of_truth(self.db, "Publication", paper_id)["code_url"], initial)
+                response = self.client.post("/overrides/undo", data={
+                    "csrf": self.csrf, "kind": "node", "label": "Publication", "target_id": paper_id,
+                    "seen_write": row["write_id"],
+                })
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(paper["code_url"], f'["{independent}", "{confirmed}"]')
+                self.assertTrue(paper["has_code"])
+                self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 0)
+
+    def test_undo_code_edit_cannot_clear_a_live_manual_implementation(self) -> None:
+        confirmed = "https://github.com/org/confirmed"
+        manual = "https://example.org/manual"
+        self.graph.add("Repository", "R1", url=confirmed)
+        self.graph.add("Publication", "W2", code_url=f'["{manual}"]', has_code=True)
+        row = record_override(self.db, "Publication", "W2", "set", {"code_url": manual, "has_code": True},
+                              auto_value={"code_url": None, "has_code": False})
+        save_implementation_edit(self.graph, self.db, "R1", "W2", linked=True, actor="editor")
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 0)
+        self.assertEqual(self.client.post("/overrides/undo", data={
+            "csrf": self.csrf, "kind": "node", "label": "Publication", "target_id": "W2",
+            "seen_write": row["write_id"],
+        }).status_code, 303)
+        paper = self.graph.nodes["Publication", "W2"]
+        self.assertEqual(paper["code_url"], f'["{confirmed}"]')
+        self.assertTrue(paper["has_code"])
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "R1", "W2"), self.graph.relationships)
 
     def test_failed_node_withdrawal_removes_the_restored_node(self):
         with patch.object(decision_routes, "deactivate_override", side_effect=AutoReconnect("before commit")):
@@ -1115,6 +1193,24 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         )
         self.assertEqual(active_overrides(self.db), [])
 
+    def test_replay_does_not_make_an_edited_and_appended_pdf_list_the_source(self) -> None:
+        source = ["https://example.org/source.pdf"]
+        manual = ["https://example.org/manual.pdf"]
+        added = "https://example.org/added.pdf"
+        for published, expected in ((None, source), ({"W2": [*manual, added]}, [*manual, added])):
+            with self.subTest(published=published):
+                self.graph.add("Publication", "W2", pdf_urls=[*manual, added])
+                record_override(self.db, "Publication", "W2", "set", {"pdf_urls": manual},
+                                auto_value={"pdf_urls": source})
+                record_override(self.db, "Publication", "W2", "set", append_fields={"pdf_urls": [added]})
+                apply_overrides(self.graph, self.db, published_pdf_urls=published)
+                apply_overrides(self.graph, self.db)
+                response = self.post_undo({
+                    "csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication", "target_id": "W2",
+                })
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(self.graph.nodes["Publication", "W2"]["pdf_urls"], expected)
+
     def test_undo_when_fields_and_append_fields_coexist_restores_both(self) -> None:
         record_override(
             self.db,
@@ -1263,6 +1359,48 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
 
         self.assertEqual(self.post_undo({**form, "target_id": "W3"}).status_code, 303)
         self.assertEqual(canonical["pdf_urls"], [native])
+
+    def test_folded_pdf_and_survivor_replacement_are_independent_in_either_order(self) -> None:
+        reviewed = "https://example.org/review.pdf"
+        manual = "https://example.org/manual.pdf"
+        native = "https://example.org/native.pdf"
+        for alias_first in (True, False):
+            for undo_alias_first in (True, False):
+                with self.subTest(alias_first=alias_first, undo_alias_first=undo_alias_first):
+                    case = f"{int(alias_first)}{int(undo_alias_first)}"
+                    alias, survivor = f"W2{case}", f"W3{case}"
+                    self.graph.add("Publication", alias, title="Old paper")
+                    self.graph.add("Publication", survivor, pdf_urls=[manual])
+                    if alias_first:
+                        self.approve_pdf(alias, reviewed)
+                    record_override(self.db, "Publication", survivor, "set", {"pdf_urls": [manual]},
+                                    auto_value={"pdf_urls": []})
+                    if not alias_first:
+                        self.approve_pdf(alias, reviewed)
+                    self.publish_rows([{"id": survivor, "merged_ids": [alias], "pdf_urls": [native]}])
+                    paper = self.graph.nodes["Publication", survivor]
+                    self.assertEqual(paper["pdf_urls"], [manual, reviewed])
+                    self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 0)
+                    self.assertEqual(decisions.source_of_truth(self.db, "Publication", survivor)["pdf_urls"], [native])
+                    form = {"csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication"}
+                    first, second = (alias, survivor) if undo_alias_first else (survivor, alias)
+                    self.assertEqual(self.post_undo({**form, "target_id": first}).status_code, 303)
+                    self.assertEqual(paper["pdf_urls"], [manual] if undo_alias_first else [native, reviewed])
+                    self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 0)
+                    self.assertEqual(self.post_undo({**form, "target_id": second}).status_code, 303)
+                    self.assertEqual(paper["pdf_urls"], [native])
+
+    def test_undo_folded_approval_keeps_the_same_pdf_in_an_explicit_survivor_list(self) -> None:
+        shared = "https://example.org/shared.pdf"
+        self.graph.add("Publication", "W2", title="Old paper")
+        self.approve_pdf("W2", shared)
+        record_override(self.db, "Publication", "W3", "set", {"pdf_urls": [shared]}, auto_value={"pdf_urls": []})
+        self.publish_rows([{"id": "W3", "merged_ids": ["W2"], "pdf_urls": []}])
+        form = {"csrf": self.csrf, "kind": "node", "op": "set", "label": "Publication"}
+        self.assertEqual(self.post_undo({**form, "target_id": "W2"}).status_code, 303)
+        self.assertEqual(self.graph.nodes["Publication", "W3"]["pdf_urls"], [shared])
+        self.assertEqual(self.post_undo({**form, "target_id": "W3"}).status_code, 303)
+        self.assertEqual(self.graph.nodes["Publication", "W3"]["pdf_urls"], [])
 
     def test_undo_for_folded_id_keeps_pdf_published_by_survivor(self) -> None:
         reviewed = "https://example.org/reviewed.pdf"

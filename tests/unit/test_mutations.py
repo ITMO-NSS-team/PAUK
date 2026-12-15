@@ -13,6 +13,7 @@ from pauk.graph.implementation_code import repository_code_urls
 from pauk.graph.implementation_edits import (
     ImplementationChange,
     ImplementationSnapshot,
+    implementation_edge_properties,
     updated_implementation_fields,
 )
 from pauk.graph.mutations import (
@@ -164,7 +165,7 @@ class FakeGraph:
             before.publication, self.nodes["Repository", repository_id], others.values(),
             linked=linked, ambiguous_urls=ambiguous_urls,
         )
-        edge = (before.edge if before.edge is not None else edge_props or {}) if linked else None
+        edge = implementation_edge_properties(before.edge, edge_props) if linked else None
         return self._write_implementation(key, before, edge, fields)
 
     def rollback_implementation(
