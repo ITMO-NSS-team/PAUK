@@ -14,6 +14,34 @@ class GitHubMatchEffectsTest(unittest.TestCase):
         self.match = GitHubMatchResult(login="coder42", email="account@lab.test",
                                        contributed_to=[self.contribution])
 
+    def test_email_follows_primary_account_and_then_ranked_matches(self):
+        first = GitHubMatchResult(login="alpha", email="alpha@lab.test")
+        second = GitHubMatchResult(login="bravo", email="bravo@lab.test", repository_count=10)
+        primary = GitHubMatchResult(login="zulu", email="zulu@lab.test", profile_name_matches=True)
+        for existing, primary_email, expected in (
+            (None, primary.email, primary.email),
+            (None, None, second.email),
+            ("BRAVO", primary.email, second.email),
+            ("unknown", primary.email, primary.email),
+        ):
+            with self.subTest(existing=existing, primary_email=primary_email):
+                person = Person(id="A1", is_itmo=True, github=existing)
+                matches = [first, second, primary.model_copy(update={"email": primary_email})]
+                apply_matches(person, matches)
+
+                self.assertEqual(person.github, existing or primary.login)
+                self.assertEqual(person.email, expected)
+                self.assertEqual(person.github_match.email, expected)
+                retract_matches(person)
+                self.assertIsNone(person.email)
+
+    def test_matching_preserves_independent_email(self):
+        self.person.email = "source@lab.test"
+        apply_matches(self.person, [self.match])
+
+        self.assertEqual(self.person.email, "source@lab.test")
+        self.assertIsNone(self.person.github_match.email)
+
     def test_later_independent_changes_survive_retraction(self):
         apply_matches(self.person, [self.match])
         self.person.github = "other-login"

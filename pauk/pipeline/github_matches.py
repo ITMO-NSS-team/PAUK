@@ -84,9 +84,13 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
         person.github = person.github_accounts[0]
         if not independent:
             state.github = person.github
+    if not person.email:
+        primary = combined.get((person.github or "").strip().casefold())
+        email = primary.email if primary else None
+        email = email or next((match.email for match in ranked if match.email), None)
+        if email:
+            person.email = state.email = email
     for match in state.matches:
-        if not person.email and match.email:
-            person.email = state.email = match.email
         for contribution in match.contributed_to:
             if contribution not in person.contributed_to:
                 person.contributed_to.append(contribution.model_copy(deep=True))
