@@ -94,6 +94,12 @@ PDF_POLL_SECONDS = 0.05
 PDF_CACHE_WRITE_ATTEMPTS = 2
 
 
+def _arxiv_pdf_url(doi: str | None) -> str | None:
+    """Resolve native arXiv DOIs independently of supplemental discovery."""
+    identity = arxiv_doi_identity(doi or "")
+    return f"https://arxiv.org/pdf/{''.join(identity)}" if identity else None
+
+
 def _normalize_ligatures(text: str) -> str:
     """Decompose typographic ligatures ("ﬀ", "ﬁ") back to plain letters.
 
@@ -766,8 +772,7 @@ def _invalidate_automatic_verdict(link: CodeLink) -> bool:
 
 def _is_manual_link(link: CodeLink) -> bool:
     """Recognize the evidence-free positive verdict written by the manual-add recipe."""
-    return (not link.occurrences and link.is_relevant is True
-            and link.llm_confidence is None and link.llm_reason is None)
+    return not link.occurrences and link.is_relevant is True
 
 
 def _legacy_abstract(occurrence: LinkOccurrence) -> bool:
@@ -942,6 +947,7 @@ class CodeLinksStage(EnrichmentStage):
         return [Publication.model_validate(row) for row in rows]
 
     def run(self) -> dict[str, int]:
+        """Save evidence before completion, leaving forced retries resumable too."""
         publications = list(self.prepared.read_models("publications", Publication))
         links_by_publication = {
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
@@ -1833,6 +1839,18 @@ class CodeLinksStage(EnrichmentStage):
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
+        if previous is not None:
+            supplemental = {source.url for source in pub.arxiv_sources}
+            for link in previous.links:
+                for occurrence in link.occurrences:
+                    pdf_id = occurrence.pdf_id
+                    if (
+                        pdf_id
+                        and pdf_id.startswith(("http://", "https://"))
+                        and pdf_id not in supplemental
+                        and self.pdf_store.exists(pdf_id)
+                    ):
+                        version_ids.setdefault(pdf_id, None)
         inputs = publication_pdf_inputs(pub)
         primary_inputs = publication_pdf_inputs(pub, primary_only=True) if pub.arxiv_sources else inputs
         legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, primary_inputs)

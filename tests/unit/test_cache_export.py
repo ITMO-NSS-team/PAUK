@@ -148,6 +148,38 @@ class LoadDbTest(unittest.TestCase):
         self.assertIn("AS is_itmo", persons_query)
         self.assertIn("MATCH (p:Person)-[rel:AUTHORED]->", authorship_query)
 
+    def test_authorship_preserves_work_specific_institution_evidence(self):
+        base = dict.fromkeys(EXPORT_COLUMNS["authorship"])
+        rows = [
+            {**base, "pid": "P1", "per": "A1", "institution_rors": ["04txgxn49"]},
+            {**base, "pid": "P2", "per": "A1", "institution_rors": []},
+            {**base, "pid": "P3", "per": "A1", "institution_rors": None},
+        ]
+        driver = SequentialFakeDriver([rows])
+        result = load_db(driver, {"authorship"})
+        self.assertIn("rel.institution_rors AS institution_rors", driver.queries[0])
+        self.assertEqual(result["authorship"], rows)
+
+    def test_repositories_export_owner_profile_identity_fields(self):
+        rows = [
+            {
+                **dict.fromkeys(EXPORT_COLUMNS["repositories"]),
+                "id": "R1",
+                "owner": "CTLab-ITMO",
+                "owner_type": "Organization",
+                "owner_name": "CTLab",
+                "owner_description": "ITMO University lab",
+                "owner_company": "ITMO",
+            }
+        ]
+        driver = SequentialFakeDriver([rows])
+        result = load_db(driver, {"repositories"})
+        query = driver.queries[0]
+        self.assertIn("gh.name AS owner_name", query)
+        self.assertIn("gh.description AS owner_description", query)
+        self.assertIn("gh.company AS owner_company", query)
+        self.assertEqual(result["repositories"], rows)
+
 
 class LoadDbSubsetTest(unittest.TestCase):
     def test_runs_only_the_requested_queries(self):
@@ -171,7 +203,8 @@ class SnapshotGroupsTest(unittest.TestCase):
         # Deleting a repository removes its IMPLEMENTS/CONTRIBUTED_TO/
         # DEVELOPED_BY/MENTIONS_LINK edges too - all of those must be re-read.
         self.assertTrue(
-            {"repositories", "repo_pubs", "repo_persons", "repo_depts", "mentions_repos"} <= set(SNAPSHOT_GROUPS["repos"])
+            {"repositories", "repo_pubs", "repo_persons", "repo_depts", "mentions_repos"}
+            <= set(SNAPSHOT_GROUPS["repos"])
         )
         self.assertTrue({"persons", "authorship", "person_depts", "repo_persons"} <= set(SNAPSHOT_GROUPS["persons"]))
 
@@ -207,8 +240,13 @@ class PartialExportTest(unittest.TestCase):
 
     def test_repos_replaces_repo_tables_and_keeps_the_rest_from_the_newest_snapshot(self):
         # One repository was deleted along with its edges.
-        fresh = {"repositories": [{"id": "R1"}], "repo_pubs": [], "mentions_repos": [], "repo_persons": [], "repo_depts": []}
-        fresh = {name: complete_snapshot(fresh)[name] for name in fresh}
+        fresh = {
+            "repositories": [{**dict.fromkeys(EXPORT_COLUMNS["repositories"]), "id": "R1"}],
+            "repo_pubs": [],
+            "mentions_repos": [],
+            "repo_persons": [],
+            "repo_depts": [],
+        }
         order = [name for name in TABLE_ORDER if name in fresh]
         output = self.cache_dir / "graph_snapshot_02-09-2026.json"
 

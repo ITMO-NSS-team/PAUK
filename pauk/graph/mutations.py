@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # back exactly as the pipeline published them.
 RESERVED_FIELDS = frozenset({
     "id", "created_at", "updated_at", "schema_version", "identifiers",
-    "source_records", "sources", "source_keys", "openalex_url", "versions",
+    "source_records", "sources", "source_keys", "openalex_url", "versions", "abstract_provenance",
 })
 SERVICE_FIELDS = frozenset({"id", "created_at", "updated_at"})
 
