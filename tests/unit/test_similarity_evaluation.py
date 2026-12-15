@@ -13,7 +13,8 @@ import numpy as np
 
 from pauk.cli import _build_parser, _dispatch
 from pauk.similarity.evaluation import create_pool, score_pool
-from pauk.similarity.profile import SELECTED_PROFILE
+from pauk.similarity.index import DIMENSIONS, encoder_settings
+from pauk.similarity.review_data import MAP_METHOD, map_profile
 from tests.unit.similarity_fixtures import write_index
 
 
@@ -38,14 +39,13 @@ class SelectedReviewTests(unittest.TestCase):
         payload = json.dumps({"schema_version": 1, "snapshot_sha256": "b" * 64,
                               "cleaner_version": 4, "repositories": repos}).encode()
         (self.corpus / "manifest.json").write_bytes(payload)
-        matrix = np.zeros((4, SELECTED_PROFILE.dimensions), dtype=np.float32)
+        matrix = np.zeros((4, DIMENSIONS), dtype=np.float32)
         matrix[:, :2] = [[1, 0], [.8, .6], [.9, np.sqrt(.19)], [-1, 0]]
         rows = [{"id": row["id"], "text_sha256": sha256(f"{row['id']}\ngraphs\n{row['text']}".encode()).hexdigest()}
                 for row in repos[:4]]
         self.matrix_path, self.manifest = write_index(
             self.index, rows, matrix, corpus_sha256=sha256(payload).hexdigest(), snapshot_sha256="b" * 64,
-            cleaner_version=4, encoder={key: SELECTED_PROFILE.as_dict()[key]
-                                       for key in ("model", "revision", "max_tokens", "text_variant")})
+            cleaner_version=4, encoder=encoder_settings())
         self.graph = self.root / "graph.json"
         self.graph_data = {"repos": [{"key": row["id"]} for row in repos],
                            "repo_edges": [{"s": "a", "t": "b", "via": ["pub"]}]}
@@ -56,8 +56,8 @@ class SelectedReviewTests(unittest.TestCase):
         self.assertEqual(result, {"semantic_pairs": 3, "new_pairs": 2})
         meta = json.loads((self.out / "pool.json").read_bytes())
         self.assertEqual({(pair["a"], pair["b"]) for pair in meta["pairs"]}, {("a", "c"), ("b", "c")})
-        self.assertEqual(meta["profile"], SELECTED_PROFILE.as_dict())
-        self.assertEqual(meta["methods"], [SELECTED_PROFILE.name])
+        self.assertEqual(meta["profile"], map_profile())
+        self.assertEqual(meta["methods"], [MAP_METHOD])
         review = list(csv.DictReader(io.StringIO((self.out / "review.csv").read_text(encoding="utf-8-sig"))))
         self.assertTrue(all(not row["judgment"] and not row["duplicate_or_fork"] for row in review))
         self.assertFalse({"score", "rank", "method", "already_linked"} & set(review[0]))
@@ -69,8 +69,8 @@ class SelectedReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new or empty"):
             create_pool(self.corpus, self.index, self.graph, self.out)
         scores = score_pool(self.out / "pool.json", self.out / "review.csv", self.root / "scores.json")
-        self.assertIsNone(scores[SELECTED_PROFILE.name]["primary_precision"])
-        self.assertEqual(scores[SELECTED_PROFILE.name]["unjudged"], 2)
+        self.assertIsNone(scores[MAP_METHOD]["primary_precision"])
+        self.assertEqual(scores[MAP_METHOD]["unjudged"], 2)
 
     def test_semantic_previews_are_new_but_mixed_edges_remain_baseline(self):
         for via, expected in ((["semantic"], 3), (["semantic", "pub"], 2)):
@@ -79,6 +79,15 @@ class SelectedReviewTests(unittest.TestCase):
             with self.subTest(via=via):
                 result = create_pool(self.corpus, self.index, self.graph, self.root / str(expected))
                 self.assertEqual(result["new_pairs"], expected)
+
+    def test_review_includes_a_pair_above_the_qwen_threshold_and_rejects_one_below(self):
+        matrix = np.eye(4, DIMENSIONS, dtype=np.float32)
+        matrix[2, :3] = [.65, .63, np.sqrt(1 - .65**2 - .63**2)]
+        write_index(self.index, self.manifest["rows"], matrix, encoder=encoder_settings(),
+                    corpus_sha256=self.manifest["corpus_sha256"], snapshot_sha256=self.manifest["snapshot_sha256"])
+        create_pool(self.corpus, self.index, self.graph, self.out)
+        meta = json.loads((self.out / "pool.json").read_bytes())
+        self.assertEqual([(p["a"], p["b"]) for p in meta["pairs"]], [("a", "c")])
 
     def test_overlap_corrupt_inputs_and_mismatched_profiles_fail_without_writing(self):
         before = (self.corpus / "manifest.json").read_bytes()
@@ -128,8 +137,8 @@ class SelectedReviewTests(unittest.TestCase):
         self.graph.write_text(json.dumps(self.graph_data), encoding="utf-8")
         create_pool(self.corpus, self.index, self.graph, self.out)
         scores = score_pool(self.out / "pool.json", self.out / "review.csv", self.root / "scores.json")
-        self.assertEqual(scores[SELECTED_PROFILE.name]["new_retrieved"], 0)
-        self.assertIsNone(scores[SELECTED_PROFILE.name]["primary_precision"])
+        self.assertEqual(scores[MAP_METHOD]["new_retrieved"], 0)
+        self.assertIsNone(scores[MAP_METHOD]["primary_precision"])
 
     def test_cli_exports_selected_review_and_rejects_removed_research_flags(self):
         parser = _build_parser()

@@ -283,12 +283,12 @@ rows from it. The snapshot defaults to the newest in `cache_dir`. See
 ## `similarity build`
 
 ```powershell
-uv sync --frozen --extra similarity
-uv run --frozen --extra similarity pauk similarity build --snapshot <graph_snapshot.json> --out <new-run-directory>
+uv sync --frozen --extra rag
+uv run --frozen --extra rag pauk similarity build --snapshot <graph_snapshot.json> --out <new-run-directory>
 ```
 
-Builds GUI data with the selected experimental profile: pinned BGE-M3,
-`metadata-cleaned`, 512 tokens, union top-K 3, cosine >= 0.66, semantic
+Builds GUI data with pinned Qwen3-Embedding-0.6B,
+`metadata-cleaned`, 512 tokens, union top-K 3, cosine >= 0.639392, semantic
 layout enabled. Generic command defaults are unchanged. This profile was
 chosen on one snapshot with model judgments; its threshold is provisional
 for new corpora.
@@ -302,7 +302,8 @@ uv run pauk similarity build --snapshot <graph_snapshot.json> --corpus <corpus-d
 
 `--index` requires `--corpus`. Both must match the snapshot, each other and
 the profile's text representation, model, revision, dimensions and token
-limit. `--corpus` alone skips collection but encodes a new index. `--refresh`
+limit. To migrate an older index, supply only `--corpus` and use `--extra rag`.
+This skips collection and encodes a new Qwen3 index. `--refresh`
 is valid only when collecting a new corpus. `--batch-size` defaults to 8
 and `--seed` to 42. A corpus cleaned before version 2 is rejected.
 
@@ -349,9 +350,11 @@ pauk similarity collect --snapshot <graph_snapshot.json> --out <corpus-dir> [--r
 Builds a standalone corpus for repository similarity. The input supplies
 canonical repository IDs, URLs and metadata. Collection uses the README
 response cache populated by repository enrichment and backfills missing
-entries through GitHub. The snapshot's historical `has_readme` value is
-informational. A 404 is cached until refresh or a later enrichment.
-Transient failures and unusable payloads are retried on the next run.
+entries through GitHub. When the snapshot reports `has_readme=true`, a
+cached 404 is rechecked. A false or absent flag keeps the cached 404 but
+never suppresses a first fetch or discards available text. `--refresh`
+bypasses the cache. Transient failures and inconsistent cached bodies are
+retried on the next run.
 Backfill may request a Git blob by SHA for files whose inline bytes are
 omitted and whose declared size is within the 2 MiB limit.
 
@@ -386,16 +389,18 @@ inside comments and comment delimiters inside code examples cannot hide later
 prose. RST directive bodies are also masked before HTML matching. Comment
 removal precedes HTML and navigation matching. Both CRLF and CR
 line endings retain their source line numbers.
+Cleaner version 5 protects comment delimiters and HTML tags in inline
+backtick examples. Single-line triple-backtick examples no longer open
+multiline blocks. Recollect to apply these changes to previously saved texts.
 
 ## `similarity index`
 
 ```
-uv sync --extra similarity
-pauk similarity index --corpus <corpus-dir-or-version.json> --out <index-dir> [--batch-size 8] [--max-tokens 512]
+uv run --extra rag pauk similarity index --corpus <corpus-dir-or-version.json> --out <index-dir> [--batch-size 8] [--max-tokens 512]
 ```
 
-The command encodes prepared corpus texts with the pinned BGE-M3 revision
-`5617a9f61b028005a4858fdac845db406aefb181`, with 512 input tokens by
+The command encodes prepared corpus texts with the pinned Qwen3-Embedding-0.6B revision
+`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`, with 512 input tokens by
 default. The first use downloads the model. `--max-tokens` accepts 3–8192
 and changes the cache identity; longer inputs increase memory requirements.
 The model and optional dependencies must run on the chosen machine.
@@ -443,8 +448,8 @@ This command does not modify the graph.
 pauk similarity pool --corpus <corpus-dir> --index <index-dir> --graph <graph-data.json> --out <new-dir>
 ```
 
-Prepares all previously unlinked pairs from the selected metadata-v2 profile:
-BGE-M3, metadata-cleaned, union top-K 3, cosine >= 0.66. It uses the same
+Prepares all previously unlinked pairs from the `qwen3-metadata-v2` profile
+using metadata-cleaned, union top-K 3 and cosine >= 0.639392. It uses the same
 selection as `similarity build`, without sampling or alternative methods.
 Corpus, selected encoder settings, text hashes and graph repository coverage
 are verified. Semantic-only preview edges do not count as existing baseline

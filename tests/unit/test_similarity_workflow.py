@@ -13,7 +13,6 @@ import numpy as np
 from pauk.cli import _build_parser, main
 from pauk.gui.graph_builder.tests import test_graph_builder
 from pauk.similarity.index import DIMENSIONS, build_index
-from pauk.similarity.profile import SELECTED_PROFILE
 from pauk.similarity.workflow import build_map
 
 
@@ -58,10 +57,15 @@ class SelectedProfileBuildTests(unittest.TestCase):
             result = self.build()
         collector.assert_not_called()
         encoder.assert_not_called()
-        self.assertEqual(result["profile"], "metadata-v2")
+        self.assertEqual(result["profile"], "qwen3-metadata-v2")
         self.assertEqual(result["semantic_pairs"], 3)
         report = json.loads((self.out / "build.json").read_bytes())
-        self.assertEqual(report["profile"], SELECTED_PROFILE.as_dict())
+        self.assertEqual(report["profile"]["name"], result["profile"])
+        self.assertEqual(report["profile"]["model"], "Qwen/Qwen3-Embedding-0.6B")
+        neighbors = json.loads((self.out / "neighbors/manifest.json").read_bytes())
+        for field, value in (("top_k", 3), ("min_score", 0.639392), ("mutual", False)):
+            self.assertEqual(report["profile"][field], value)
+            self.assertEqual(neighbors[field], value)
         self.assertTrue(report["reused_index"])
         self.assertTrue(report["reused_corpus"])
         self.assertEqual(len(report["artifacts_sha256"]), 8)
@@ -69,7 +73,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
             graph = json.loads((self.out / "site" / scope / "graph-data.json").read_bytes())
             semantic = [edge for edge in graph["repo_edges"] if "semantic" in edge.get("via", [])]
             self.assertEqual(len(semantic), 3)
-            self.assertTrue(all(edge["semantic_score"] >= .66 for edge in semantic))
+            self.assertTrue(all(edge["semantic_score"] >= 0.639392 for edge in semantic))
             repos = json.loads((self.out / "site" / scope / "repos-detail.json").read_bytes())
             self.assertEqual(sum(len(row.get("similar_repos", [])) for row in repos), 6)
         self.assertEqual(before, (self.corpus_file.read_bytes(), (self.index / "manifest.json").read_bytes()))
@@ -78,7 +82,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
         path = self.index / "manifest.json"
         original = path.read_bytes()
         for field, value in (("model", "other"), ("revision", "other"), ("max_tokens", 1024),
-                             ("text_variant", "cleaned")):
+                             ("text_variant", "cleaned"), ("document_prefix", "Query: ")):
             data = json.loads(original)
             data["encoder"][field] = value
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -202,7 +206,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
         argv = ["pauk", "similarity", "build", "--snapshot", str(self.snapshot), "--out", str(self.out),
                 "--corpus", str(self.corpus), "--index", str(self.index)]
         with patch("sys.argv", argv), patch("pauk.sources.github.GitHubClient") as client, \
-                patch("pauk.similarity.workflow.build_map", return_value={"profile": "metadata-v2"}) as build, \
+                patch("pauk.similarity.workflow.build_map", return_value={"profile": "qwen3-metadata-v2"}) as build, \
                 contextlib.redirect_stdout(io.StringIO()):
             main()
         client.assert_not_called()

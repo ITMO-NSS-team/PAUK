@@ -12,14 +12,13 @@ import numpy as np
 from pauk.storage.atomic import atomic_write_bytes
 
 from .index import _json
+from .paths import manifest_root
 from .ranking import neighbor_ranks, select_pairs
 
 
 def _load_index(index: Path) -> tuple[dict, np.ndarray, str, Path]:
     manifest_path = index / "manifest.json" if index.is_dir() else index
-    root = (manifest_path.parent.parent
-            if manifest_path.parent.name == "versions" and manifest_path.name != "manifest.json"
-            else manifest_path.parent)
+    root = manifest_root(manifest_path)
     payload = manifest_path.read_bytes()
     manifest = json.loads(payload)
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:

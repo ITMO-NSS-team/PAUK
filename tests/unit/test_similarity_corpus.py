@@ -232,8 +232,52 @@ class CorpusTests(unittest.TestCase):
     def build(self, **kwargs):
         return collect(self.snapshot, self.out, self.cache, self.client, **kwargs)
 
+    def test_positive_snapshot_rechecks_cached_404_and_reuses_recovered_bytes(self):
+        url = "https://github.com/Org/Graphs.git"
+        row = {"id": "graphs", "url": url, "has_readme": False}
+        self.snapshot_rows([row])
+        body = b"Use `<!--` for comments.\r\n\r\nThis tool analyzes generated graphs."
+        recovered = Readme(status="available", path="README.md", body=body)
+        self.client.get_readme.side_effect = [Readme(status="missing"), recovered]
+        self.assertEqual(self.build()["missing"], 1)
+        for flag in (False, None):
+            self.snapshot_rows([{**row, "has_readme": flag}])
+            self.assertEqual(self.build()["missing"], 1)
+        self.client.get_readme.assert_called_once()
+        self.snapshot_rows([{**row, "has_readme": True}])
+        self.assertEqual(self.build()["prepared"], 1)
+        self.assertEqual(cached_readme(self.cache, "https://github.com/org/graphs"), recovered)
+        record = json.loads((self.out / "manifest.json").read_bytes())["repositories"][0]
+        self.assertEqual(record["fragments"][-1], {"source": "readme", "line": 3,
+                                                  "text": "This tool analyzes generated graphs."})
+        self.assertEqual(self.build()["available"], 1)
+        self.assertEqual(self.client.get_readme.call_count, 2)
+
+    def test_disputed_missing_readme_can_be_retried_after_http_failure_or_another_404(self):
+        url = "https://github.com/org/graphs"
+        self.snapshot_rows([{"id": "graphs", "url": url, "has_readme": True, "description": "Analyze graphs"}])
+        store_readme(self.cache, url, Readme(status="missing"))
+        self.client.get_readme.side_effect = [HttpRequestError("GET", url, status_code=503),
+                                              Readme(status="missing"), Readme(status="empty")]
+        first = self.build()
+        self.assertEqual((first["http_503"], first["prepared"]), (1, 1))
+        self.assertEqual(self.build()["missing"], 1)
+        self.assertEqual(self.build()["empty"], 1)
+        self.assertEqual(self.build()["empty"], 1)
+        self.assertEqual(self.client.get_readme.call_count, 3)
+
+    def test_inconsistent_cached_status_and_body_are_refetched(self):
+        url = "https://github.com/org/graphs"
+        self.snapshot_rows([{"id": "graphs", "url": url}])
+        self.client.get_readme.return_value = Readme(status="available", body=b"Analyze graphs")
+        for entry in (Readme(status="available"), Readme(status="missing", body=b"Stale text")):
+            with self.subTest(status=entry.status):
+                store_readme(self.cache, url, entry)
+                self.assertEqual(self.build()["prepared"], 1)
+                self.assertEqual(cached_readme(self.cache, url), self.client.get_readme.return_value)
+
     def test_collect_keeps_description_after_commented_fence_eligible_for_index(self):
-        from pauk.similarity.index import _read_corpus
+        from pauk.similarity.index import _metadata_texts, _read_corpus
 
         self.snapshot_rows([{"id": "graphs", "url": "https://github.com/org/graphs"}])
         body = b"<!--\n```\n-->\nThis tool analyzes generated graphs."
@@ -244,8 +288,9 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(row["fragments"], [{"source": "readme", "text": "This tool analyzes generated graphs.", "line": 4}])
         self.assertIsNone(row["skip_reason"])
         self.assertEqual((self.out / row["readme"]["blob"]).read_bytes(), body)
-        _, documents, texts, skipped = _read_corpus(self.out / "manifest.json")
-        self.assertEqual(skipped, 0)
+        _, rows = _read_corpus(self.out / "manifest.json")
+        documents, texts = _metadata_texts(rows)
+        self.assertEqual(len(documents), len(rows))
         self.assertEqual([(doc.id, texts[doc.text_sha256]) for doc in documents],
                          [("graphs", "This tool analyzes generated graphs.")])
 

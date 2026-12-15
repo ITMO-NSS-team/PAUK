@@ -4,6 +4,34 @@ from pauk.similarity.documents import fragments, prepare_document
 
 
 class DocumentMarkupTests(unittest.TestCase):
+    def test_inline_comment_literals_do_not_hide_description_or_real_comments(self):
+        for literal in ("`<!--`", "``a ` <!--``", "```<!--```"):
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(literal=literal, newline=newline):
+                    text = newline.join((literal, "", "This tool analyzes generated graphs.",
+                                         "Exports `JSON` <!-- internal note --> files."))
+                    self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                                     [("This tool analyzes generated graphs.", 3), ("Exports JSON files.", 4)])
+
+    def test_inline_examples_cannot_pair_tags_across_prose(self):
+        for tag in ("nav", "script", "style"):
+            with self.subTest(tag=tag):
+                text = f"Open with `<{tag}>`.\nExtracts audio features.\nClose with `</{tag}>`."
+                self.assertIn(("Extracts audio features.", 2), [(p.text, p.line) for p in fragments("README.md", text)])
+
+    def test_single_line_triple_backticks_do_not_start_a_multiline_block(self):
+        text = ("```python train.py --epochs 12```\n"
+                "```main.py``` trains the model.\n"
+                "```python\nprint('hidden example')\n```\nEvaluates route costs.")
+        self.assertEqual([(p.text, p.line) for p in fragments("README.md", text)],
+                         [("main.py trains the model.", 2), ("Evaluates route costs.", 6)])
+
+    def test_inline_literals_and_unpaired_ticks_do_not_mask_real_comment_boundaries(self):
+        text = ("<!-- ` -->\nUse `<!--` for comments. <!-- actual comment\n"
+                "Hidden words. --> Exports graph statistics.\n"
+                "Unmatched ` marker. <!-- more hidden words -->")
+        self.assertEqual(self.texts(text), ["Use for comments.", "Exports graph statistics.", "Unmatched marker."])
+
     def test_commented_fences_preserve_following_description_and_line(self):
         for path, fence in (("README.md", "```"), ("README.md", "~~~~"),
                             ("README.adoc", "----"), ("README.rst", "```")):

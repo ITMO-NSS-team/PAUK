@@ -12,9 +12,8 @@ from pauk.storage.atomic import atomic_write_bytes
 
 from .index import _json
 from .paths import separate_output
-from .profile import SELECTED_PROFILE
 from .ranking import neighbor_ranks, select_pairs
-from .review_data import ReviewCorpus, review_csv, review_graph
+from .review_data import MAP_METHOD, MAP_NEIGHBORS, ReviewCorpus, map_profile, review_csv, review_graph
 from .review_metrics import _summary
 
 
@@ -27,12 +26,10 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path) -> dict:
     linked = review_graph(json.loads(graph_bytes), set(display.rows))
     ids = [row["id"] for row in manifest["rows"]]
     scores = np.clip(vectors.astype(np.float64) @ vectors.astype(np.float64).T, -1.0, 1.0)
-    profile = SELECTED_PROFILE
-    selected = select_pairs(ids, scores, neighbor_ranks(ids, scores), top_k=profile.top_k,
-                            min_score=profile.min_score, mutual=profile.mutual)
+    selected = select_pairs(ids, scores, neighbor_ranks(ids, scores), **MAP_NEIGHBORS)
     new = [pair for pair in selected if (pair["a"], pair["b"]) not in linked]
     records = [{**pair, "pair_id": sha256(_json([pair["a"], pair["b"]])).hexdigest(), "already_linked": False,
-                "sources": [{"method": profile.name, "query": pair[side], "rank": pair[f"rank_{side}"],
+                "sources": [{"method": MAP_METHOD, "query": pair[side], "rank": pair[f"rank_{side}"],
                              "score": pair["score"]} for side in ("a", "b") if pair[f"rank_{side}"] is not None],
                 "selection_sources": [{"kind": "retrieval"}]} for pair in new]
     records.sort(key=lambda record: record["pair_id"])
@@ -40,7 +37,7 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path) -> dict:
     raw = display.raw_readmes(sorted({rid for pair in pairs for rid in pair}))
     metadata = {"schema_version": 2, "purpose": "complete_selected_new_edges", **display.provenance,
                 "index_sha256": index_digest, "graph_sha256": sha256(graph_bytes).hexdigest(),
-                "profile": profile.as_dict(), "methods": [profile.name], "sampling": {"control_order": []},
+                "profile": map_profile(), "methods": [MAP_METHOD], "sampling": {"control_order": []},
                 "pairs": records}
     review_bytes = review_csv(pairs, display.rows, display.texts, raw)
     instructions = files("pauk.similarity").joinpath("labeling.md").read_bytes()

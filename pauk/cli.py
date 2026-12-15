@@ -21,6 +21,7 @@ from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.rag import cli as rag_cli
 from pauk.settings import settings
+from pauk.similarity.index import DEFAULT_MAX_TOKENS
 from pauk.sources import OpenAlexClient
 from pauk.sources.llm import CliUnusableError, SubscriptionLimitError, check_providers
 from pauk.storage import PreparedStore, RawStore, ensure_indexes, get_mongo_client
@@ -217,7 +218,7 @@ def _build_parser() -> argparse.ArgumentParser:
     index.add_argument("--corpus", type=Path, required=True, help="corpus directory or a versioned manifest")
     index.add_argument("--out", type=Path, required=True, help="index output directory")
     index.add_argument("--batch-size", type=int, default=8)
-    index.add_argument("--max-tokens", type=int, default=512)
+    index.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     neighbors = similarity.add_parser("neighbors", help="rank similar repositories from an embedding index")
     neighbors.add_argument("--index", type=Path, required=True)
     neighbors.add_argument("--out", type=Path, required=True)
@@ -233,11 +234,11 @@ def _build_parser() -> argparse.ArgumentParser:
     score.add_argument("--pool", type=Path, required=True)
     score.add_argument("--review", type=Path, required=True)
     score.add_argument("--out", type=Path, required=True)
-    build = similarity.add_parser("build", help="build a map with the selected experimental metadata-v2 profile")
+    build = similarity.add_parser("build", help="build a map with Qwen3 repository embeddings")
     build.add_argument("--snapshot", type=Path, required=True)
     build.add_argument("--out", type=Path, required=True, help="new directory for neighbors, site data and build manifest")
     build.add_argument("--corpus", type=Path, help="reuse a verified corpus for this exact snapshot")
-    build.add_argument("--index", type=Path, help="reuse a matching metadata-cleaned BGE-M3 index; requires --corpus")
+    build.add_argument("--index", type=Path, help="reuse a matching metadata-cleaned Qwen3 index; requires --corpus")
     build.add_argument("--batch-size", type=int, default=8)
     build.add_argument("--seed", type=int, default=42)
     build.add_argument("--refresh", action="store_true", help="refresh README responses when collecting a new corpus")

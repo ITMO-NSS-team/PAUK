@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from html import unescape
 from pathlib import PurePosixPath
 
-CLEANER_VERSION = 4
+CLEANER_VERSION = 5
 
 _SKIP_SECTION = re.compile(
     r"^(?:cit(?:ation|ing)|how to cite|references|licen[cs]e|authors?|contributors?|"
@@ -150,6 +150,44 @@ def _without_visual_markup(text: str) -> str:
     return _without_images(text)
 
 
+def _mask_inline_markup(line: str, comment: bool) -> tuple[str, bool]:
+    """Only interpret comments outside matched code spans, and vice versa."""
+    stripped = line.strip()
+    if not comment and "<" not in line and "![" not in line and not stripped.startswith("```"):
+        return line, False
+    # Pair equal-length backtick runs without rescanning the rest of a malformed line.
+    previous, ends = {}, {}
+    for run in re.finditer(r"`+", line):
+        size = len(run[0])
+        if size in previous:
+            ends[previous[size]] = run.end()
+        previous[size] = run.start()
+
+    chunks = []
+    start = 0
+    for token in re.finditer(r"`+|<!--|-->", line):
+        if token.start() < start:
+            continue
+        if comment:
+            if token[0] == "-->":
+                chunks.append(_blank(line[start:token.end()]))
+                start, comment = token.end(), False
+        elif token[0] == "<!--":
+            chunks.append(line[start:token.start()])
+            start, comment = token.start(), True
+        elif token.start() in ends:
+            end = ends[token.start()]
+            span = line[token.start():end]
+            chunks.append(line[start:token.start()])
+            standalone = len(token[0]) >= 3 and stripped == span
+            if standalone or "<!--" in span or _HTML_HIDDEN_TAG.search(span) or _HTML_VISUAL.search(span) or "![" in span:
+                span = _blank(span)
+            chunks.append(span)
+            start = end
+    chunks.append(_blank(line[start:]) if comment else line[start:])
+    return "".join(chunks), comment
+
+
 def _without_code_and_comments(text: str, *, adoc: bool, rst: bool) -> str:
     """Mask comments and delimited examples without interpreting markup inside either."""
     lines = []
@@ -168,25 +206,10 @@ def _without_code_and_comments(text: str, *, adoc: bool, rst: bool) -> str:
             lines.append(_blank(original))
             continue
         directive = False
-        chunks = []
-        start = 0
-        while start < len(original):
-            if comment:
-                closing = original.find("-->", start)
-                end = len(original) if closing < 0 else closing + 3
-                chunks.append(_blank(original[start:end]))
-                comment = closing < 0
-                start = end
-            else:
-                opening = original.find("<!--", start)
-                if opening < 0:
-                    chunks.append(original[start:])
-                    break
-                chunks.append(original[start:opening])
-                start, comment = opening, True
-        masked = "".join(chunks)
+        masked, comment = _mask_inline_markup(original, comment)
         line = masked.strip()
-        if (match := _FENCE.match(line)) and not (rst and line.startswith("~")):
+        if ((match := _FENCE.match(line)) and not (rst and line.startswith("~"))
+                and not (line.startswith("`") and "`" in line[match.end():])):
             fence = match[1]
             comment = False
             lines.append(_blank(original))

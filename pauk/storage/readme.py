@@ -22,6 +22,9 @@ def store_readme(root: Path, url: str, readme: Readme) -> None:
 
 def cached_readme(root: Path, url: str) -> Readme | None:
     try:
-        return Readme.model_validate_json(cache_path(root, url).read_bytes())
+        readme = Readme.model_validate_json(cache_path(root, url).read_bytes())
     except (FileNotFoundError, ValidationError):
         return None
+    if (readme.status == "available") != bool(readme.body):
+        return None
+    return readme

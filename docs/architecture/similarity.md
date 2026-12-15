@@ -12,11 +12,16 @@ repository name, cleaned description, topics and cleaned README fragments,
 separated by newlines. Description is included once; missing names and topics
 are allowed. Fragments must reconstruct the verified prepared corpus text.
 
-`profile.py::SELECTED_PROFILE` records BGE-M3 at the pinned Hugging Face revision,
-1024 dimensions, 512 tokens, `metadata-cleaned`, union top-K 3, cosine >= 0.66,
-and semantic layout enabled. Corpora must use cleaner version 2 or later.
-The profile was calibrated on one snapshot with model judgments; it is not a
-human-validated classifier or a universally optimal threshold.
+`index.py` uses the `qwen3` entry in the RAG model registry and the shared
+`rag` extra. The map pins a Qwen3-Embedding-0.6B revision and encodes bare
+documents in float32 with 512 input tokens and 1024 dimensions. Changing
+`PAUK_RAG_EMBEDDING_MODEL` affects search only. The map's raw cosine threshold
+is specific to these document vectors and independent of RAG query scores.
+
+`review_data.py` shares selection settings between the map and its review.
+`qwen3-metadata-v2` uses union top-K 3, cosine >= 0.639392 and semantic layout.
+That threshold matched the previous 46 new edges in count on one snapshot.
+Quality estimates used model judgments and still need human validation.
 
 `index.py` caches normalized float32 vectors per text and encoder identity.
 It checks encoder output and writes the latest manifest only after the complete
@@ -38,8 +43,9 @@ encodes, selects neighbors and runs the ordinary public/private GUI export.
 Supplied corpus and index inputs are reused without GitHub requests or model
 inference. `review_data.py::ReviewCorpus` verifies the exact snapshot and corpus
 fingerprints, prepared text hashes, repository coverage and selected encoder
-settings before reusing vectors. Historical metadata-cleaned indexes are reused
-without re-cleaning or changing their provenance.
+settings before reusing vectors. Existing corpora from cleaner version 2
+onward can be re-encoded without downloading README files. Indexes from a
+different model or revision must be rebuilt even when dimensions match.
 
 The output must be new or empty and disjoint from all inputs and the README
 cache. `build.json` is written last and records the profile, source fingerprints,

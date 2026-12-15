@@ -95,6 +95,22 @@ class NeighborsTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertFalse((self.index / "neighbors").exists())
 
+    def test_version_alias_uses_real_matrix_root_and_protects_input(self):
+        self.make_index([("a", (1, 0)), ("b", (0, 1))])
+        payload = (self.index / "manifest.json").read_bytes()
+        version = self.index / "versions" / f"{sha256(payload).hexdigest()}.json"
+        version.parent.mkdir()
+        version.write_bytes(payload)
+        alias = self.root / "selected.json"
+        try:
+            alias.symlink_to(version)
+        except OSError as exc:
+            self.skipTest(f"file symlinks unavailable: {exc}")
+        with self.assertRaisesRegex(ValueError, "separate"):
+            build_neighbors(alias, self.index, top_k=1)
+        self.assertEqual((self.index / "manifest.json").read_bytes(), payload)
+        self.assertEqual(build_neighbors(alias, self.out, top_k=1)["pairs"], 1)
+
     def test_cli(self):
         self.make_index([("b", (1, 0)), ("a", (0, 1))])
         parser = _build_parser()

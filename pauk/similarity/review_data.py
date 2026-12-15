@@ -1,8 +1,7 @@
-"""Verified corpus inputs and method-blind review records shared by evaluation commands."""
+"""Shared map settings, verified corpus inputs and blinded review records."""
 
 import csv
 import io
-import json
 import re
 from dataclasses import dataclass
 from hashlib import sha256
@@ -10,9 +9,20 @@ from pathlib import Path
 
 import numpy as np
 
-from .index import _corpus_root, _json, _metadata_texts, _read_corpus
+from .index import _json, _metadata_texts, _read_corpus, encoder_settings
 from .neighbors import _load_index
-from .profile import SELECTED_PROFILE
+from .paths import manifest_root
+
+MAP_METHOD = "qwen3-metadata-v2"
+MAP_NEIGHBORS = {"top_k": 3, "min_score": 0.639392, "mutual": False}
+MIN_CLEANER_VERSION = 2
+SIMILARITY_LAYOUT = True
+
+
+def map_profile() -> dict:
+    """Record the same settings in the map and its blinded review."""
+    return {"name": MAP_METHOD, **encoder_settings(), **MAP_NEIGHBORS,
+            "minimum_cleaner_version": MIN_CLEANER_VERSION, "similarity_layout": SIMILARITY_LAYOUT}
 
 
 def baseline_pairs(edges: list[dict], graph_ids: set[str]) -> set[tuple[str, str]]:
@@ -50,13 +60,14 @@ class ReviewCorpus:
 
     @property
     def root(self) -> Path:
-        return _corpus_root(self.source)
+        return manifest_root(self.source)
 
     @classmethod
     def load(cls, path: Path) -> "ReviewCorpus":
         source = path / "manifest.json" if path.is_dir() else path
-        provenance, documents, texts, _ = _read_corpus(source)
-        rows = {row["id"]: row for row in json.loads(source.read_bytes())["repositories"]}
+        provenance, rows = _read_corpus(source)
+        if provenance["cleaner_version"] < MIN_CLEANER_VERSION:
+            raise ValueError(f"selected profile requires cleaner version {MIN_CLEANER_VERSION} or later")
         for rid, row in rows.items():
             if any(row.get(key) is not None and not isinstance(row[key], str)
                    for key in ("url", "name", "description", "language")):
@@ -65,25 +76,21 @@ class ReviewCorpus:
             if readme is not None and (not isinstance(readme, dict) or any(
                     readme.get(key) is not None and not isinstance(readme[key], str) for key in ("path", "sha", "blob"))):
                 raise ValueError(f"invalid review README metadata for {rid}")
-        return cls(source, provenance, rows, {doc.id: texts[doc.text_sha256] for doc in documents})
+        return cls(source, provenance, rows, {rid: row["text"] for rid, row in rows.items() if row.get("text_sha256")})
 
     def verified_index(self, path: Path) -> tuple[dict, np.ndarray, str, Path]:
         """Check every vector row against reconstructed variant text, never just matching IDs."""
-        if self.provenance["cleaner_version"] < SELECTED_PROFILE.minimum_cleaner_version:
-            raise ValueError("selected profile requires cleaner version 2 or later")
         manifest, matrix, digest, root = _load_index(path)
-        expected = SELECTED_PROFILE.as_dict()
-        for field in ("model", "revision", "dimensions", "max_tokens", "text_variant"):
-            if manifest["encoder"].get(field) != expected[field]:
-                raise ValueError(f"index {field} does not match selected profile {SELECTED_PROFILE.name}")
+        for field, value in encoder_settings().items():
+            if manifest["encoder"].get(field) != value:
+                raise ValueError(f"index {field} does not match {MAP_METHOD}; rebuild the index from the corpus")
         if any(manifest[key] != self.provenance[key] for key in ("snapshot_sha256", "corpus_sha256")):
             raise ValueError("comparison corpus and index do not match")
         if manifest.get("cleaner_version", self.provenance["cleaner_version"]) != self.provenance["cleaner_version"]:
             raise ValueError("comparison cleaner versions do not match")
-        provenance, documents, _, _ = _read_corpus(self.source)
-        if provenance != self.provenance:
+        if sha256(self.source.read_bytes()).hexdigest() != self.provenance["corpus_sha256"]:
             raise ValueError("corpus changed while preparing comparison")
-        documents, _ = _metadata_texts(self.source, documents)
+        documents, _ = _metadata_texts(self.rows)
         expected = {doc.id: doc.text_sha256 for doc in documents}
         if {row["id"]: row["text_sha256"] for row in manifest["rows"]} != expected:
             raise ValueError("comparison index rows do not match prepared variant texts")

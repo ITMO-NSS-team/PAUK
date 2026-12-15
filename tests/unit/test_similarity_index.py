@@ -39,6 +39,24 @@ class IndexTests(unittest.TestCase):
             result = build_index(self.corpus, self.out, **kwargs)
         return result, loader
 
+    def test_map_encoder_loads_pinned_qwen_in_float32_without_a_query_prompt(self):
+        self.write_corpus([("a", "Extract audio features.")])
+        torch, transformers = Mock(), Mock()
+        transformers.SentenceTransformer.side_effect = [OSError("not cached"), self.model]
+        with patch.dict("sys.modules", torch=torch, sentence_transformers=transformers):
+            build_index(self.corpus, self.out)
+        encoder = json.loads((self.out / "manifest.json").read_bytes())["encoder"]
+        self.assertEqual(encoder["model"], "Qwen/Qwen3-Embedding-0.6B")
+        self.assertEqual(encoder["revision"], "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3")
+        local, download = transformers.SentenceTransformer.call_args_list
+        self.assertEqual(local.kwargs, dict(download.kwargs, local_files_only=True))
+        self.assertEqual(download.args, (encoder["model"],))
+        self.assertEqual(download.kwargs["revision"], encoder["revision"])
+        self.assertEqual(download.kwargs["model_kwargs"]["dtype"], torch.float32)
+        self.assertEqual(self.model.max_seq_length, 512)
+        self.assertEqual(self.model.encode.call_args.kwargs["prompt"], "")
+        self.assertEqual(encoder["document_prefix"], "")
+
     def test_sorted_rows_empty_and_cache_reuse(self):
         self.write_corpus([("z", "one"), ("a", "two"), ("skip", "")])
         result, _ = self.build(batch_size=1)
@@ -171,6 +189,26 @@ class IndexTests(unittest.TestCase):
         result, loader = self.build()
         loader.assert_not_called()
         self.assertEqual(result["cached_texts"], 1)
+
+    def test_concurrent_manifest_replacement_cannot_mix_text_and_provenance(self):
+        self.write_corpus([("a", "Extracts audio features.")])
+        path = self.corpus / "manifest.json"
+        original = path.read_bytes()
+        replacement = json.loads(original)
+        replacement["repositories"][0]["name"] = "Different snapshot"
+        read = Path.read_bytes
+
+        def replace_after_read(source):
+            data = read(source)
+            if source == path:
+                path.write_text(json.dumps(replacement), encoding="utf-8")
+            return data
+
+        with patch.object(Path, "read_bytes", replace_after_read):
+            self.build()
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertEqual(manifest["corpus_sha256"], sha256(original).hexdigest())
+        self.assertEqual(self.model.encode.call_args.args[0], ["Extracts audio features."])
 
     def test_metadata_variant_allows_missing_metadata_but_validates_fragments(self):
         self.write_corpus([("a", "Extracts audio features.")])

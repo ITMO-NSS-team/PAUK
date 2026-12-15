@@ -31,8 +31,6 @@ rag = [
     "sentence-transformers>=5.0",
 ]
 
-similarity = ["sentence-transformers>=5.1,<6", "torch>=2.6"]
-
 [project.scripts]
 pauk = "pauk.cli:main"
 

@@ -10,10 +10,10 @@ from pauk.sources.github import GitHubClient
 from pauk.storage.atomic import atomic_write_bytes
 
 from .corpus import _repositories, collect
-from .index import _corpus_root, _json, build_index
-from .neighbors import _load_index, build_neighbors
-from .profile import SELECTED_PROFILE
-from .review_data import ReviewCorpus
+from .index import _json, build_index
+from .neighbors import build_neighbors
+from .paths import manifest_root
+from .review_data import MAP_METHOD, MAP_NEIGHBORS, SIMILARITY_LAYOUT, ReviewCorpus, map_profile
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +31,6 @@ def _verify_corpus(source: Path, snapshot_digest: str, repository_ids: set[str])
         raise ValueError("corpus belongs to a different snapshot")
     if set(corpus.rows) != repository_ids:
         raise ValueError("corpus repository IDs differ from the snapshot")
-    if corpus.provenance["cleaner_version"] < SELECTED_PROFILE.minimum_cleaner_version:
-        raise ValueError("selected profile requires cleaner version 2 or later")
     return corpus
 
 
@@ -62,9 +60,9 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
     snapshot, out = snapshot.resolve(), out.resolve()
     sources = [snapshot]
     if corpus is not None:
-        sources.append(_corpus_root(corpus / "manifest.json" if corpus.is_dir() else corpus))
+        sources.append(manifest_root(corpus))
     if index is not None:
-        sources.append(_load_index(index)[3].resolve())
+        sources.append(manifest_root(index))
     if readme_cache is not None:
         sources.append(readme_cache.resolve())
     _separate_output(out, sources)
@@ -85,14 +83,13 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
     index_source = index
     if index_source is None:
         index_source = out / "index"
-        logger.info("similarity build: encoding %s texts", SELECTED_PROFILE.text_variant)
-        build_index(corpus_source, index_source, batch_size=batch_size, max_tokens=SELECTED_PROFILE.max_tokens)
+        logger.info("similarity build: encoding texts with %s", MAP_METHOD)
+        build_index(corpus_source, index_source, batch_size=batch_size)
         verified_index = _verify_index(display, index_source)
     index_manifest, index_digest = verified_index
     neighbors_root = out / "neighbors"
-    logger.info("similarity build: union top-%d, cosine >= %s", SELECTED_PROFILE.top_k, SELECTED_PROFILE.min_score)
-    build_neighbors(index_source, neighbors_root, top_k=SELECTED_PROFILE.top_k,
-                    min_score=SELECTED_PROFILE.min_score, mutual=SELECTED_PROFILE.mutual)
+    logger.info("similarity build: selecting neighbors with %s", MAP_NEIGHBORS)
+    build_neighbors(index_source, neighbors_root, **MAP_NEIGHBORS)
     neighbors_file = neighbors_root / "manifest.json"
     neighbors_bytes = neighbors_file.read_bytes()
     neighbors = json.loads(neighbors_bytes)
@@ -102,8 +99,7 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
         raise ValueError("source index or corpus changed during the build")
     site = out / "site"
     logger.info("similarity build: exporting the map with semantic layout enabled")
-    counts = write_site_data(snapshot, site, seed, similarity=neighbors_file,
-                             similarity_layout=SELECTED_PROFILE.similarity_layout)
+    counts = write_site_data(snapshot, site, seed, similarity=neighbors_file, similarity_layout=SIMILARITY_LAYOUT)
     if (sha256(snapshot.read_bytes()).hexdigest() != snapshot_digest
             or sha256(display.source.read_bytes()).hexdigest() != display.provenance["corpus_sha256"]
             or sha256((index_source / "manifest.json" if index_source.is_dir() else index_source).read_bytes()).hexdigest()
@@ -113,7 +109,7 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
     new_edges = sum(edge.get("via") == ["semantic"] for edge in graph["repo_edges"])
     artifacts = {path.relative_to(out).as_posix(): sha256(path.read_bytes()).hexdigest()
                  for path in sorted(site.rglob("*.json")) if path.is_file()}
-    report = {"schema_version": 1, "profile": SELECTED_PROFILE.as_dict(),
+    report = {"schema_version": 1, "profile": map_profile(),
               "status": "experimental_user_selected_profile", "seed": seed,
               "snapshot_sha256": snapshot_digest, "corpus_sha256": display.provenance["corpus_sha256"],
               "cleaner_version": display.provenance["cleaner_version"], "index_sha256": index_digest,
@@ -124,5 +120,5 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
               "semantic_pairs": len(neighbors["pairs"]), "new_semantic_edges": new_edges,
               "site": "site", "counts": counts, "artifacts_sha256": artifacts}
     atomic_write_bytes(out / "build.json", _json(report))
-    return {"profile": SELECTED_PROFILE.name, "semantic_pairs": len(neighbors["pairs"]),
+    return {"profile": MAP_METHOD, "semantic_pairs": len(neighbors["pairs"]),
             "new_semantic_edges": new_edges, "site": str(site), **counts}

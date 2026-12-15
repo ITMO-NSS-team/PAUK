@@ -48,7 +48,7 @@ def _repositories(snapshot: dict) -> list[dict]:
     return sorted(rows, key=lambda row: row["id"])
 
 
-def _fetch(client: GitHubClient, cache: Path, url: str, refresh: bool) -> tuple[Readme | None, str]:
+def _fetch(client: GitHubClient, cache: Path, url: str, *, refresh: bool, has_readme: bool) -> tuple[Readme | None, str]:
     try:
         parsed = urlsplit(normalize_repo_url(url))
     except ValueError:
@@ -58,7 +58,8 @@ def _fetch(client: GitHubClient, cache: Path, url: str, refresh: bool) -> tuple[
             or any(part in {".", ".."} for part in parts.groups())):
         return None, "unsupported_url"
     readme = None if refresh else cached_readme(cache, url)
-    if readme is None or readme.status in {"unavailable", "invalid"}:
+    if (readme is None or readme.status in {"unavailable", "invalid"}
+            or (has_readme and readme.status == "missing")):
         try:
             readme = client.get_readme(*parts.groups(), allow_blob=True)
         except (HttpRequestError, ValueError) as exc:
@@ -78,7 +79,7 @@ def collect(snapshot: Path, out: Path, cache: Path, client: GitHubClient, *, ref
     counts: Counter[str] = Counter()
     for row in rows:
         url = row.get("url") or ""
-        readme, status = _fetch(client, cache, url, refresh)
+        readme, status = _fetch(client, cache, url, refresh=refresh, has_readme=row.get("has_readme") is True)
         counts[status] += 1
         path = readme.path if readme else ""
         body = readme.body if readme else b""
