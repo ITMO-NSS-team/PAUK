@@ -585,6 +585,8 @@ def build_universe() -> dict:
         FEDOROVA_ORCIDS[58]: {"person": {"emails": {"email": []}}},
         FEDOROVA_ORCIDS[59]: {"person": {"emails": {"email": []}}},
     }
+    for record in orcid_records.values():
+        record["activities-summary"] = {"employments": {"affiliation-group": []}}
 
     # The complete record of the consortium paper, as the single-work
     # endpoint serves it: all fillers, the organization in an author slot,

@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 import mongomock
 
-from pauk.models import Authorship, Person
-from pauk.pipeline.membership import ITMO_ROR_ID
+from pauk.models import Affiliation, Authorship, Person
+from pauk.pipeline.membership import ITMO_ROR_ID, apply_membership
 from pauk.pipeline.membership_rebuild import build_membership_source_index, rebuild_from_global_sources
 from pauk.pipeline.normalize import _merge_person
 
@@ -59,6 +59,41 @@ class MembershipRebuildTest(unittest.TestCase):
         result = rebuild_from_global_sources(self.db, self.people[0], source_index=index)
         self.assertEqual(result.membership_status, "unknown")
         self.assertTrue(result.is_itmo)
+
+    def test_orcid_rebuild_requires_complete_resolved_employments_before_retraction(self):
+        identifier = "0000-0001"
+        name_only = {"employment-summary": {"organization": {"name": "Unresolved university"}}}
+        resolved_other = {"employment-summary": {"organization": {
+            "name": "Other university", "disambiguated-organization": {
+                "disambiguation-source": "ROR", "disambiguated-organization-identifier": "00000000a",
+            },
+        }}}
+        cases = [({}, False), ({"activities-summary": {"employments": {}}}, False)]
+        cases.extend(
+            ({"activities-summary": {"employments": {"affiliation-group": groups}}}, complete)
+            for groups, complete in (
+                ([{}], False), ([{"summaries": []}], False),
+                ([{"summaries": [resolved_other, {}]}], False),
+                ([{"summaries": [name_only]}], False),
+                ([], True), ([{"summaries": [resolved_other]}], True),
+            )
+        )
+        for payload, complete in cases:
+            for supported in (False, True):
+                with self.subTest(payload=payload, prior_support=supported):
+                    person = Person(id="A1", is_itmo=False, orcid=identifier)
+                    if supported:
+                        person.affiliations = [Affiliation(name="ITMO", source="orcid", ror=ITMO_ROR_ID,
+                                                           source_id=identifier, source_person_id="A1")]
+                        apply_membership(person)
+                    before = person.model_copy(deep=True)
+                    raw = [{"source": "orcid", "group": "another_group", "request": {"orcid": identifier},
+                            "fetched_at": datetime(2026, 11, 1, tzinfo=UTC), "payload": payload}]
+                    rebuilt = rebuild_from_global_sources(self.db, person, raw_rows=raw)
+                    self.assertEqual(rebuilt.membership_status,
+                                     "unsupported" if complete else "supported" if supported else "unknown")
+                    self.assertEqual(rebuilt.is_itmo, supported and not complete)
+                    self.assertEqual(person, before)
 
     def test_merge_does_not_add_unknown_inventories_to_the_input_source(self):
         extra = self.people[1]

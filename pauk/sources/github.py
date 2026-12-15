@@ -305,6 +305,10 @@ class GitHubClient(HttpClient):
             return prefetched[0]
         return self.get_json(f"{self.API_URL}/repos/{owner}/{name}")
 
+    def get_repository_by_id(self, github_id: int) -> dict:
+        """Fetch the current address of a known repository."""
+        return self.get_json(f"{self.API_URL}/repositories/{github_id}")
+
     def get_readme(self, owner: str, name: str, *, allow_blob: bool = False) -> Readme:
         """Read the Contents response. Only corpus backfill requests the optional blob."""
         root = f"{self.API_URL}/repos/{owner}/{name}"

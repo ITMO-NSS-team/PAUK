@@ -530,7 +530,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertIsNone(updated.is_relevant)
         self.assertEqual(updated.availability, "available")
         self.assertEqual([o.pdf_id for o in updated.occurrences], ["W1", source])
-        self.assertNotIn("link_relevance", self._work().processing)
+        self.assertEqual(self._work().processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         LinkRelevanceStage(self.prepared, self.raw, config=self.config).run()
         self.assertEqual(llm.return_value.chat_json.call_count, 2)
         links_after = self._links()
@@ -764,7 +764,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertIn("New", now[path + "changed"].occurrences[0].context)
         self.assertEqual(now[path + "same"], previous[path + "same"])
         self.assertEqual([now[link.url] for link in (manual, kept, unread)], [manual, kept, unread])
-        self.assertNotIn("link_relevance", self._work().processing)
+        self.assertEqual(self._work().processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertEqual(self._source_state(unavailable).status, ProcessingStatus.FAILED)
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
@@ -1084,7 +1084,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
                 [occurrence] = kept.occurrences
                 self.assertEqual((occurrence.text_start, occurrence.text_end), (4, 4 + len(kept.url)))
                 if expect_reopen:
-                    self.assertNotIn("link_relevance", work.processing)
+                    self.assertEqual(work.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
                     self.assertEqual(
                         links["https://github.com/org/pdf-repo"].classification_status,
                         ClassificationStatus.PENDING,
@@ -1388,7 +1388,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
             self.assertIsNone(link.is_relevant)
             self.assertIsNone(link.llm_confidence)
             self.assertIsNone(link.llm_reason)
-            self.assertNotIn("link_relevance", self._work().processing)
+            self.assertEqual(self._work().processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
 
             LinkRelevanceStage(self.prepared, self.raw, config=config, selection=self.selection).run()
             llm.return_value.chat_json.assert_called_once()
@@ -1423,7 +1423,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
             self.assertEqual([occ.source for occ in link.occurrences], ["abstract"])
             self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
             self.assertIsNone(link.llm_reason)
-            self.assertNotIn("link_relevance", self._work().processing)
+            self.assertEqual(self._work().processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
 
     @mock.patch("pauk.pipeline.stages.link_relevance.llm_client")
     def test_refined_deposit_title_promotes_existing_rejected_link_without_force(
@@ -1464,7 +1464,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
             self.prepared.upsert_models("publications", [work])
 
             CodeLinksStage(self.prepared, self.raw, config=config, selection=self.selection).run()
-            self.assertNotIn("link_relevance", self._work().processing)
+            self.assertEqual(self._work().processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
             LinkRelevanceStage(self.prepared, self.raw, config=config, selection=self.selection).run()
 
             llm.return_value.chat_json.assert_not_called()

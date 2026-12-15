@@ -8,7 +8,7 @@ from pathlib import Path
 from pauk.graph.extract import JSON_TEXT_FIELDS
 from pauk.ingest.aggregate import build_publication
 from pauk.ingest.identity import IdentityStore
-from pauk.models import ExternalIdentifier, Person, Publication, PublicationSourceRecord
+from pauk.models import ExternalIdentifier, Person, Publication, PublicationSourceRecord, Repository
 from pauk.models.identity import verified_orcid
 from pauk.models.relations import Authorship
 from pauk.pipeline.normalize import _merge_person
@@ -1076,12 +1076,11 @@ class SourceNeutralMigration:
                 self.db.repo_links.replace_one({"_id": canonical_id}, replacement, upsert=True)
                 self.db.repo_links.delete_one({"_id": duplicate_link["_id"]})
         for repository in self.db.repositories.find({"publication_ids": duplicate_id}):
-            publication_ids = list(dict.fromkeys(
-                canonical_id if value == duplicate_id else value
-                for value in repository.get("publication_ids") or []
-            ))
+            repo = Repository.model_validate({**repository, "id": repository["_id"]})
+            repo.repoint_publication_claims({duplicate_id: canonical_id})
             self.db.repositories.update_one(
-                {"_id": repository["_id"]}, {"$set": {"publication_ids": publication_ids}}
+                {"_id": repository["_id"]},
+                {"$set": repo.model_dump(include={"publication_ids", "automatic_publication_ids", "curated_publication_ids"})},
             )
 
     def _backfill_identity_keys(self) -> int:

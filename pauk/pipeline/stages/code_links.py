@@ -94,6 +94,12 @@ PDF_POLL_SECONDS = 0.05
 PDF_CACHE_WRITE_ATTEMPTS = 2
 
 
+def _arxiv_pdf_url(doi: str | None) -> str | None:
+    """Resolve native arXiv DOIs independently of supplemental discovery."""
+    identity = arxiv_doi_identity(doi or "")
+    return f"https://arxiv.org/pdf/{''.join(identity)}" if identity else None
+
+
 def _normalize_ligatures(text: str) -> str:
     """Decompose typographic ligatures ("ﬀ", "ﬁ") back to plain letters.
 
@@ -753,10 +759,7 @@ def _pdf_record_ids(pub: Publication, primary_id: str) -> dict[str, None]:
 
 def _clear_verdict(link: CodeLink) -> bool:
     """Reset a link verdict to pending so relevance is re-assessed."""
-    link.classification_status = ClassificationStatus.PENDING
-    link.is_relevant = None
-    link.llm_confidence = None
-    link.llm_reason = None
+    link.set_verdict(ClassificationStatus.PENDING)
     return True
 
 
@@ -769,8 +772,7 @@ def _invalidate_automatic_verdict(link: CodeLink) -> bool:
 
 def _is_manual_link(link: CodeLink) -> bool:
     """Recognize the evidence-free positive verdict written by the manual-add recipe."""
-    return (not link.occurrences and link.is_relevant is True
-            and link.llm_confidence is None and link.llm_reason is None)
+    return not link.occurrences and link.is_relevant is True
 
 
 def _legacy_abstract(occurrence: LinkOccurrence) -> bool:
@@ -797,6 +799,10 @@ def _remove_stale_evidence(
         normalize_repo_url(url): {o.context for o in occurrences if o.source == "abstract"}
         for url, occurrences in fresh.items()
     }
+    bindings = defaultdict(set)
+    for link in row.links:
+        url, github_id = link.repository_citation
+        bindings[url].add(github_id)
     retained = []
     reopen = False
     for link in row.links:
@@ -827,7 +833,7 @@ def _remove_stale_evidence(
         if len(occurrences) != len(link.occurrences):
             link.occurrences = occurrences
             keep_archived = link.llm_reason == ARCHIVED_DEPOSIT_REASON and not stale_archived
-            if not occurrences and not known and not keep_archived:
+            if not occurrences and (not known or len(bindings[identity]) > 1) and not keep_archived:
                 reopen = True
                 continue
             reopen |= _clear_verdict(link) if stale_archived else _invalidate_automatic_verdict(link)
@@ -842,22 +848,27 @@ def _merge_additional_evidence(
     row: RepoLink, evidence: dict[str, list[LinkOccurrence]], archived: str | None,
 ) -> bool:
     """Append distinct occurrences and reopen only verdicts touched by new evidence."""
-    by_url: dict[str, CodeLink] = {}
+    by_url: dict[str, list[CodeLink]] = defaultdict(list)
     for link in row.links:
-        key = normalize_repo_url(link.url)
-        if key not in by_url or (_is_manual_link(by_url[key]) and not _is_manual_link(link)):
-            by_url[key] = link
+        by_url[normalize_repo_url(link.url)].append(link)
     archived_identity = normalize_repo_url(archived) if archived else None
     reopen = False
     for url, occurrences in evidence.items():
         identity = normalize_repo_url(url)
-        link = by_url.get(identity)
+        links = by_url[identity]
+        if len({link.repository_github_id for link in links}) > 1:
+            seen = {o.model_dump_json() for link in links for o in link.occurrences}
+            occurrences = [o for o in occurrences if o.model_dump_json() not in seen]
+            if not occurrences:
+                continue
+            links = [link for link in links if link.repository_github_id is None]
+        link = min(links, key=_is_manual_link, default=None)
         if link is not None and _is_manual_link(link):
             continue
         if link is None:
             link = CodeLink(url=url, host=urlparse(url).netloc)
             row.links.append(link)
-            by_url[identity] = link
+            by_url[identity].append(link)
             reopen = True
         if archived_identity and identity == archived_identity and (
             link.classification_status != ClassificationStatus.CLASSIFIED
@@ -865,10 +876,7 @@ def _merge_additional_evidence(
             or link.llm_confidence != 1.0
             or link.llm_reason != ARCHIVED_DEPOSIT_REASON
         ):
-            link.classification_status = ClassificationStatus.CLASSIFIED
-            link.is_relevant = True
-            link.llm_confidence = 1.0
-            link.llm_reason = ARCHIVED_DEPOSIT_REASON
+            link.set_verdict(ClassificationStatus.CLASSIFIED, True, 1.0, ARCHIVED_DEPOSIT_REASON)
             reopen = True
         seen = {occ.model_dump_json() for occ in link.occurrences}
         legacy_abstract = {
@@ -939,6 +947,7 @@ class CodeLinksStage(EnrichmentStage):
         return [Publication.model_validate(row) for row in rows]
 
     def run(self) -> dict[str, int]:
+        """Save evidence before completion, leaving forced retries resumable too."""
         publications = list(self.prepared.read_models("publications", Publication))
         links_by_publication = {
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
@@ -1511,6 +1520,7 @@ class CodeLinksStage(EnrichmentStage):
 
         def update_links(row: RepoLink) -> None:
             nonlocal checkpoint
+            previous = [link.model_copy(update={"occurrences": list(link.occurrences)}) for link in row.links]
             fresh = evidence
             if replace and fetched.error:
                 fresh = _preserve_pdf_occurrences(
@@ -1528,6 +1538,7 @@ class CodeLinksStage(EnrichmentStage):
                     reconcile_abstract=fetched.run_main, archived=archived,
                 )
             reopen |= _merge_additional_evidence(row, fresh, archived if fetched.run_main else None)
+            row.restore_repository_state(previous)
 
             def begin(current: Publication) -> None:
                 self._check_inputs(checkpoint, current)
@@ -1538,7 +1549,7 @@ class CodeLinksStage(EnrichmentStage):
                     if item.url in fetched.arxiv_states and not self._can_retry(item.state):
                         item.state = ProcessingState(attempts=item.state.attempts, request_key=item.state.request_key)
                 if reopen:
-                    current.processing.pop("link_relevance", None)
+                    current.invalidate_link_relevance()
 
             # Make the publication retryable before replacing evidence. A
             # conditional retry can repeat the same invalidation.
@@ -1828,6 +1839,18 @@ class CodeLinksStage(EnrichmentStage):
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
+        if previous is not None:
+            supplemental = {source.url for source in pub.arxiv_sources}
+            for link in previous.links:
+                for occurrence in link.occurrences:
+                    pdf_id = occurrence.pdf_id
+                    if (
+                        pdf_id
+                        and pdf_id.startswith(("http://", "https://"))
+                        and pdf_id not in supplemental
+                        and self.pdf_store.exists(pdf_id)
+                    ):
+                        version_ids.setdefault(pdf_id, None)
         inputs = publication_pdf_inputs(pub)
         primary_inputs = publication_pdf_inputs(pub, primary_only=True) if pub.arxiv_sources else inputs
         legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, primary_inputs)

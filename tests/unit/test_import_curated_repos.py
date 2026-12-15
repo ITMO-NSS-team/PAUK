@@ -14,6 +14,7 @@ from pathlib import Path
 
 import mongomock
 
+from pauk.models import Publication, Repository
 from pauk.storage import PreparedStore
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "import_curated_repos.py"
@@ -98,6 +99,48 @@ class RenamedRepositoryTest(unittest.TestCase):
         self.assertEqual(documents[0]["document"]["merged_ids"], ["github_nccr-itmo_fedot"])
 
 
+class BackfillCuratedClaimsTest(unittest.TestCase):
+    def test_old_plan_marks_only_existing_selected_claims_after_renames(self):
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "curated-2025")
+        planned_id = "github_aimclub_fedot"
+        repository_id = "github_current_fedot"
+        chosen = [selected_row("nccr-itmo", "FEDOT", pub_id) for pub_id in ("W0", "W3", "W4")]
+        plan = {
+            "group": store.group,
+            "selected": chosen,
+            "failures": [chosen[-1] | {"reason": "github_fetch_failed"}],
+            "documents": [{
+                "id": planned_id,
+                "added_publication_ids": [],
+                "document": {
+                    "id": planned_id, "name": "FEDOT", "url": "https://github.com/aimclub/FEDOT",
+                    "cited_urls": ["https://github.com/nccr-itmo/FEDOT"],
+                    "publication_ids": ["W0", "W2", "W3", "W4"],
+                },
+            }],
+        }
+        PreparedStore(db, "papers").upsert_models("publications", [
+            Publication(id="W1", title="Paper", merged_ids=["W0"]),
+            *(Publication(id=pub_id, title=pub_id) for pub_id in ("W2", "W3", "W4")),
+        ])
+        store.upsert_models("repositories", [Repository(
+            id=repository_id, name="FEDOT", url="https://github.com/current/FEDOT", merged_ids=[planned_id],
+            publication_ids=["W1", "W2", "W4"], automatic_publication_ids=["W1", "W2"],
+        )])
+        location = Path(self.enterContext(tempfile.TemporaryDirectory())) / "plan.json"
+        location.write_text(json.dumps(plan), encoding="utf-8")
+        args = Namespace(plan=location, group=None, yes=True)
+        import_curated_repos.command_backfill(args, None, db)
+        saved = db.repositories.find_one(repository_id)
+        self.assertEqual(saved["curated_publication_ids"], ["W1"])
+        self.assertEqual(saved["automatic_publication_ids"], ["W2"])
+        self.assertEqual(saved["publication_ids"], ["W1", "W2", "W4"])
+        self.assertEqual(saved["groups"], [store.group])
+        import_curated_repos.command_backfill(args, None, db)
+        self.assertEqual(db.repositories.find_one(repository_id), saved)
+
+
 class ApplyRetiresSupersededRowsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
@@ -130,6 +173,65 @@ class ApplyRetiresSupersededRowsTest(unittest.TestCase):
         survivor = self.collection.find_one({"_id": "github_aimclub_fedot"})
         self.assertEqual(survivor["merged_ids"], ["github_nccr-itmo_fedot"])
         self.assertEqual(survivor["url"], "https://github.com/aimclub/FEDOT")
+
+    def test_import_of_reused_address_updates_only_its_current_github_id(self):
+        former, current = "github_lab_tool", "github-id:2"
+        self.collection.insert_many([
+            {**stored(former, "https://github.com/lab/moved", github_id=1, keep_id_on_rename=True),
+             "_id": former, "publication_ids": ["W1"], "automatic_publication_ids": ["W1"]},
+            {**stored(current, "https://github.com/lab/tool", github_id=2), "_id": current},
+        ])
+        before = self.collection.find_one(former)
+        selected = selected_row("lab", "tool", "W2")
+        documents, failures = import_curated_repos.build_documents(
+            self.db, [selected], {former: payload_for("lab", "tool", repo_id=2)},
+        )
+        self.assertEqual(failures, [])
+        self.apply(documents)
+        self.assertEqual(self.collection.find_one(former), before)
+        self.assertEqual(self.collection.find_one(current)["curated_publication_ids"], ["W2"])
+
+    def test_apply_refuses_a_plan_if_the_key_now_belongs_to_a_different_github_id(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        documents, _ = import_curated_repos.build_documents(
+            self.db, [selected], {key: payload_for("lab", "tool")},
+        )
+        self.collection.insert_one({**stored(key, "https://github.com/lab/tool", github_id=2), "_id": key})
+        before = self.collection.find_one(key)
+
+        with self.assertRaisesRegex(ValueError, "GitHub ID changed"):
+            self.apply(documents)
+
+        self.assertEqual(self.collection.find_one(key), before)
+
+    def test_reapplying_a_plan_keeps_claims_added_after_it_was_built(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        self.collection.insert_one({**stored(key, "https://github.com/lab/tool", github_id=1), "_id": key})
+        documents, _ = import_curated_repos.build_documents(self.db, [selected], {key: payload_for("lab", "tool")})
+        self.collection.update_one({"_id": key}, {"$set": {
+            "publication_ids": ["W2"], "automatic_publication_ids": ["W2"], "contributors": ["alice"],
+        }})
+        self.apply(documents)
+        self.apply(documents)
+        row = self.collection.find_one(key)
+        self.assertCountEqual(row["publication_ids"], ["W1", "W2"])
+        self.assertEqual(row["automatic_publication_ids"], ["W2"])
+        self.assertEqual(row["curated_publication_ids"], ["W1"])
+        self.assertEqual(row["contributors"], ["alice"])
+
+    def test_apply_refuses_to_duplicate_an_identity_that_now_has_another_key(self):
+        selected = selected_row("lab", "tool")
+        key = selected["repo_id"]
+        documents, _ = import_curated_repos.build_documents(self.db, [selected], {key: payload_for("lab", "tool")})
+        moved = "github_lab_moved"
+        self.collection.insert_one({**stored(moved, "https://github.com/lab/moved", github_id=1), "_id": moved})
+
+        with self.assertRaisesRegex(ValueError, "GitHub ID is stored under another key"):
+            self.apply(documents)
+
+        self.assertIsNone(self.collection.find_one(key))
 
     def test_a_plan_that_supersedes_nothing_deletes_nothing(self):
         self.collection.insert_one(

@@ -1,11 +1,7 @@
-// localize() picks a language from bilingual data fields; t() returns
-// static UI strings.
-
 import type { NodeKind } from "../contracts/graph";
 
 export type Lang = "ru" | "en";
 
-/** Falls back to `ru` when there is no `en` variant (e.g. repo names). */
 export function localize(ru: string, en: string | undefined, lang: Lang): string {
   return lang === "en" && en ? en : ru;
 }
@@ -15,6 +11,14 @@ export type LocaleKey =
   | "filter.repoHint"
   | "edge.disabled"
   | "edge.unknownReason"
+  | "filter.displayOptions"
+  | "filter.revealed"
+  | "mobile.list"
+  | "mobile.details"
+  | "mobile.close"
+  | "details.failed"
+  | "details.unavailable"
+  | "details.retry"
   | "tab.authors"
   | "tab.repos"
   | "tab.pubs"
@@ -49,6 +53,8 @@ export type LocaleKey =
   | `via.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
   | "field.semanticScore"
   | "field.report"
+  | "field.video"
+  | "action.watchVideo"
   | "field.openalexId"
   | "field.googleScholar"
   | "field.email"
@@ -64,6 +70,24 @@ export type LocaleKey =
   | "field.edgeFrom"
   | "field.edgeTo"
   | "field.edgeWeight"
+  | "field.publicationVersion"
+  | "field.versionOf"
+  | "field.hasVersions"
+  | `version.bucket.${
+      | "normalizedTitle"
+      | "doiRevision"
+      | "preprint"
+      | "translation"
+      | "strongSimilarity"
+      | "similarity"
+      | "conferenceJournal"
+      | "erratum"
+      | "series"
+      | "supplement"
+      | "cover"
+      | "related"
+      | "unknown"
+      | "other"}`
   | "field.sharedPubs"
   | "field.sharedAuthors"
   | "field.topCoauthors"
@@ -89,14 +113,14 @@ export type LocaleKey =
   | "field.corresponding"
   | "field.authorPosition"
   | "section.general"
+  | "section.authorConnections"
   | "section.private"
   | "section.service"
-  | "panel.showMore"
-  | "panel.showLess"
-  | "panel.readMore"
   | "search.placeholder"
   | "search.pubsCountShort"
   | "search.trigger"
+  | "list.showMore"
+  | "list.showLess"
   | "search.browseDepts"
   | "tab.searchPlaceholder"
   | "tab.noResults"
@@ -108,7 +132,12 @@ export type LocaleKey =
   | "filter.showNoDept"
   | "filter.showExternal"
   | "filter.showIsolated"
+  | "filter.showIsolatedHint"
   | "filter.edgeZoom"
+  | "filter.labelZoom"
+  | "map.zoomIn"
+  | "map.zoomOut"
+  | "map.zoomReset"
   | "filter.showRegions"
   | "filter.regionZoom"
   | "filter.regionMinNodes"
@@ -137,6 +166,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "Ребро видно, пока включена хотя бы одна причина. Пунктир — только сходство. Точки не перемещаются.",
     "edge.disabled": "фильтр выключен",
     "edge.unknownReason": "Причина связи не указана",
+    "filter.displayOptions": "Настройки отображения",
+    "filter.revealed": "Фильтры изменены, чтобы показать выбранную запись.",
+    "mobile.list": "Список и фильтры",
+    "mobile.details": "Обзор и карточка",
+    "mobile.close": "Закрыть панель",
+    "details.unavailable": "Подробности недоступны.",
+    "details.failed": "Не удалось загрузить подробности.",
+    "details.retry": "Повторить",
     "tab.authors": "Авторы",
     "tab.repos": "Репозитории",
     "tab.pubs": "Публикации",
@@ -182,6 +219,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.semantic": "сходство описаний",
     "field.semanticScore": "Косинус сходства",
     "field.report": "Отчет",
+    "field.video": "Видео",
+    "action.watchVideo": "Смотреть видео",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",
@@ -197,6 +236,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "От",
     "field.edgeTo": "К",
     "field.edgeWeight": "Вес",
+    "field.publicationVersion": "Версия публикации (IS_VERSION)",
+    "field.versionOf": "Является версией",
+    "field.hasVersions": "Связанные версии",
+    "version.bucket.normalizedTitle": "Совпадающие названия с разным оформлением",
+    "version.bucket.doiRevision": "Редакции публикации со связанными DOI",
+    "version.bucket.preprint": "Препринт и опубликованная статья",
+    "version.bucket.translation": "Русская и английская версии",
+    "version.bucket.strongSimilarity": "Близкие названия и общие авторы",
+    "version.bucket.similarity": "Сходные публикации",
+    "version.bucket.conferenceJournal": "Доклад и журнальная статья",
+    "version.bucket.erratum": "Исправление к публикации",
+    "version.bucket.series": "Части серии публикаций",
+    "version.bucket.supplement": "Дополнительные материалы или рецензия",
+    "version.bucket.cover": "Обложка выпуска и статья",
+    "version.bucket.related": "Сопутствующие публикации",
+    "version.bucket.unknown": "Тип версии не указан",
+    "version.bucket.other": "Другая связь версий",
     "field.sharedPubs": "Общие публикации",
     "field.sharedAuthors": "Общие авторы",
     "field.topCoauthors": "Топ соавторов",
@@ -214,11 +270,9 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "автор для переписки",
     "field.authorPosition": "{n}-й автор",
     "section.general": "Общее",
+    "section.authorConnections": "Связи автора",
     "section.private": "Приватное",
     "section.service": "Служебное",
-    "panel.showMore": "+ ещё {n}",
-    "panel.showLess": "− свернуть",
-    "panel.readMore": "+ читать полностью",
     "overview.title": "Обзор",
     "overview.avgPubsPerAuthor": "Публикаций на автора (среднее)",
     "overview.itmoAuthors": "Из ИТМО",
@@ -230,6 +284,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "search.placeholder": "Поиск по авторам, репозиториям, публикациям, департаментам…",
     "search.pubsCountShort": "публ.",
     "search.trigger": "Поиск по всему",
+    "list.showMore": "Показать еще",
+    "list.showLess": "Свернуть",
     "search.browseDepts": "Департаменты",
     "tab.searchPlaceholder": "Поиск…",
     "tab.noResults": "Ничего не найдено",
@@ -240,8 +296,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.yearMax": "До года",
     "filter.showNoDept": "Показывать без департамента",
     "filter.showExternal": "Показывать внешних авторов",
-    "filter.showIsolated": "Показывать авторов без связей",
+    "filter.showIsolated": "Показывать изолированных авторов",
+    "filter.showIsolatedHint":
+      "Не больше одной публикации, без соавторов и репозиториев. Внешние соавторы учитываются, если включен их показ.",
     "filter.edgeZoom": "Порог показа рёбер",
+    "filter.labelZoom": "Порог показа подписей",
+    "map.zoomIn": "Приблизить",
+    "map.zoomOut": "Отдалить",
+    "map.zoomReset": "Сбросить масштаб",
     "filter.showRegions": "Регионы департаментов",
     "filter.regionZoom": "Порог показа регионов",
     "filter.regionMinNodes": "Мин. узлов в регионе",
@@ -255,8 +317,6 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "start.cta": "Смотреть карту",
     "start.loading": "Загрузка данных…",
     "start.rendering": "Отрисовка графа…",
-    // Deliberately neutral: the boot screen hides at once and the banner
-    // below shows the real cause.
     "start.error": "Ошибка загрузки.",
     "start.errorFetch": "Не удалось загрузить данные графа",
     "start.errorFetchHint":
@@ -274,6 +334,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "An edge stays visible while any reason is enabled. Dashed: similarity only. Points stay in place.",
     "edge.disabled": "filter off",
     "edge.unknownReason": "Connection reason unavailable",
+    "filter.displayOptions": "Display settings",
+    "filter.revealed": "Filters changed to show the selected record.",
+    "mobile.list": "List and filters",
+    "mobile.details": "Overview and details",
+    "mobile.close": "Close panel",
+    "details.unavailable": "Details unavailable.",
+    "details.failed": "Could not load details.",
+    "details.retry": "Retry",
     "tab.authors": "Authors",
     "tab.repos": "Repositories",
     "tab.pubs": "Publications",
@@ -318,6 +386,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.semantic": "similar descriptions",
     "field.semanticScore": "Cosine similarity",
     "field.report": "Report",
+    "field.video": "Video",
+    "action.watchVideo": "Watch video",
     "field.openalexId": "OpenAlex",
     "field.googleScholar": "Google Scholar",
     "field.email": "Email",
@@ -333,6 +403,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "From",
     "field.edgeTo": "To",
     "field.edgeWeight": "Weight",
+    "field.publicationVersion": "Publication version (IS_VERSION)",
+    "field.versionOf": "Version of",
+    "field.hasVersions": "Related versions",
+    "version.bucket.normalizedTitle": "Matching titles with different formatting",
+    "version.bucket.doiRevision": "Publication revisions with related DOIs",
+    "version.bucket.preprint": "Preprint and published article",
+    "version.bucket.translation": "Russian and English versions",
+    "version.bucket.strongSimilarity": "Similar titles and shared authors",
+    "version.bucket.similarity": "Similar publications",
+    "version.bucket.conferenceJournal": "Conference paper and journal article",
+    "version.bucket.erratum": "Correction to a publication",
+    "version.bucket.series": "Parts of a publication series",
+    "version.bucket.supplement": "Supplementary material or review",
+    "version.bucket.cover": "Issue cover and article",
+    "version.bucket.related": "Related publications",
+    "version.bucket.unknown": "Version type not specified",
+    "version.bucket.other": "Other version relationship",
     "field.sharedPubs": "Shared publications",
     "field.sharedAuthors": "Shared authors",
     "field.topCoauthors": "Top co-authors",
@@ -350,11 +437,9 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.corresponding": "corresponding",
     "field.authorPosition": "author #{n}",
     "section.general": "General",
+    "section.authorConnections": "Author connections",
     "section.private": "Private",
     "section.service": "Service",
-    "panel.showMore": "+ {n} more",
-    "panel.showLess": "− show less",
-    "panel.readMore": "+ read more",
     "overview.title": "Overview",
     "overview.avgPubsPerAuthor": "Publications per author (avg.)",
     "overview.itmoAuthors": "From ITMO",
@@ -366,6 +451,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "search.placeholder": "Search authors, repositories, publications, departments…",
     "search.pubsCountShort": "pubs",
     "search.trigger": "Search everything",
+    "list.showMore": "Show more",
+    "list.showLess": "Show less",
     "search.browseDepts": "Departments",
     "tab.searchPlaceholder": "Search…",
     "tab.noResults": "No results found",
@@ -376,8 +463,14 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "filter.yearMax": "Up to year",
     "filter.showNoDept": "Show without department",
     "filter.showExternal": "Show external authors",
-    "filter.showIsolated": "Show authors without links",
+    "filter.showIsolated": "Show isolated authors",
+    "filter.showIsolatedHint":
+      "At most one publication, no co-authors or repositories. External co-authors count when shown.",
     "filter.edgeZoom": "Edge visibility threshold",
+    "filter.labelZoom": "Label visibility threshold",
+    "map.zoomIn": "Zoom in",
+    "map.zoomOut": "Zoom out",
+    "map.zoomReset": "Reset zoom",
     "filter.showRegions": "Department regions",
     "filter.regionZoom": "Region visibility threshold",
     "filter.regionMinNodes": "Min. nodes per region",
@@ -402,6 +495,28 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
 
 export function t(key: LocaleKey, lang: Lang): string {
   return LOCALES[lang][key];
+}
+
+const VERSION_BUCKET_KEYS = new Map<string, LocaleKey>([
+  ["MISSED_BY_NORM", "version.bucket.normalizedTitle"],
+  ["DOI_SIBLING", "version.bucket.doiRevision"],
+  ["PREPRINT_PUBLISHED", "version.bucket.preprint"],
+  ["RU_EN_TRANSLATION", "version.bucket.translation"],
+  ["STRONG_FUZZY", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_STRONG", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY_LLM_SAME", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_CONF_JOURNAL", "version.bucket.conferenceJournal"],
+  ["ERRATUM", "version.bucket.erratum"],
+  ["SERIES_NOT_VERSION", "version.bucket.series"],
+  ["SUPPLEMENT_OR_REVIEW", "version.bucket.supplement"],
+  ["COVER", "version.bucket.cover"],
+  ["MEDIUM_FUZZY_RELATED", "version.bucket.related"],
+]);
+
+/** Machine bucket IDs stay out of reader-facing cards, including unknown future buckets. */
+export function publicationVersionBucketLabel(bucket: string | undefined, lang: Lang): string {
+  return t(VERSION_BUCKET_KEYS.get(bucket ?? "") ?? (bucket ? "version.bucket.other" : "version.bucket.unknown"), lang);
 }
 
 export function kindLabel(kind: NodeKind | "dept", lang: Lang): string {
