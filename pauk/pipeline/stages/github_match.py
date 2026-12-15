@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from typing import NamedTuple
 
+from pymongo.collation import Collation
+
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH
 from pauk.models import Contribution, GitHubMatchResult, GitHubProfile, Person, Repository
@@ -434,18 +436,19 @@ class GitHubMatchStage(EnrichmentStage):
         answered_ids = {member for members in answers if any(value.casefold() in known_logins for value in members)
                         for member in members if member.casefold() not in known_logins}
         # Older rows and author-supplied links can use different casing from GitHub.
-        owner_logins = [re.compile(f"^{re.escape(login)}$", re.IGNORECASE)
-                        for login in sorted(known_logins)]
-        owners = self.prepared.db["persons"].distinct("id", {"$or": [
-            {"github": {"$in": owner_logins}},
-            {"github_accounts": {"$in": owner_logins}},
-            {"github_match.matches.login": {"$in": owner_logins}},
-            {"github_match.withdrawn_logins": {"$in": owner_logins}},
-        ]}) if owner_logins else []
+        owner_logins = sorted(known_logins)
+        # Keep person IDs case-sensitive even when matching logins without regard to case.
+        owners = self.prepared.db["persons"].find(
+            {"$or": [{field: {"$in": owner_logins}} for field in (
+                "github", "github_accounts", "github_match.matches.login", "github_match.withdrawn_logins",
+            )]},
+            {"id": 1, "_id": 0},
+            collation=Collation(locale="en", strength=2),
+        ) if owner_logins else []
         local_ids = {person.id for person in people}
         # Answers are global: an owner in another group must still compete with this group's candidates.
         context = [person for person in self.prepared.get_models(
-            "persons", (answered_ids | set(owners)) - local_ids, Person,
+            "persons", (answered_ids | {row["id"] for row in owners if "id" in row}) - local_ids, Person,
             include_merged=True) if person.id not in local_ids]
         candidates = [*people, *context]
         aliases = folded_ids(candidates)

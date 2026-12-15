@@ -1242,9 +1242,21 @@ class GitHubReviewTest(unittest.TestCase):
         owner.github_accounts = ["primary", "Coder42"]
         PreparedStore(self.db, "original").write_models("persons", [owner])
 
-        _, people = self.run_stage([person("A2", "Ivan Petrov", email="account@lab.test")], [
-            profile("coder42", name="Ivan Petrov", company="ITMO", emails=["account@lab.test"]),
-        ])
+        # mongomock accepts collation but ignores it when comparing strings.
+        find = self.db.persons.find
+
+        def find_owners(query, *args, **kwargs):
+            if "collation" in kwargs:
+                self.assertEqual(kwargs["collation"].document, {"locale": "en", "strength": 2})
+                for clause in query["$or"]:
+                    if "github_accounts" in clause and "coder42" in clause["github_accounts"]["$in"]:
+                        return iter([{"id": owner.id}])
+            return find(query, *args, **kwargs)
+
+        with mock.patch.object(self.db.persons, "find", side_effect=find_owners):
+            _, people = self.run_stage([person("A2", "Ivan Petrov", email="account@lab.test")], [
+                profile("coder42", name="Ivan Petrov", company="ITMO", emails=["account@lab.test"]),
+            ])
 
         self.assertIsNone(people["A2"].github)
         saved, = PreparedStore(self.db, "original").read_models("persons", Person)
