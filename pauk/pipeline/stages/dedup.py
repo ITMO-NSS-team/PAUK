@@ -111,7 +111,7 @@ from .author_names import (
     catalog_path,
 )
 from .base import EnrichmentStage
-from .code_links import ARCHIVED_DEPOSIT_REASON
+from .code_links import ARCHIVED_DEPOSIT_REASON, merged_pdf_request_key
 
 logger = logging.getLogger(__name__)
 
@@ -1177,6 +1177,19 @@ def _arxiv_source_rank(source: ArxivSource) -> tuple[int, int, float]:
     return _ARXIV_SOURCE_STATUS_RANK[state.status], state.attempts, timestamp
 
 
+def _merge_publication_pdfs(base: Publication, extra: Publication) -> None:
+    """Keep PDF approvals for inherited links even when the survivor keeps its own text."""
+    if base.full_text is None:
+        base.full_text = extra.full_text
+    current = base.processing.get("code_links")
+    donor = extra.processing.get("code_links")
+    if current is None or donor is None or not donor.request_key:
+        return
+    merged = merged_pdf_request_key(current.request_key, donor.request_key)
+    if merged != current.request_key:
+        base.processing["code_links"] = ProcessingState(attempts=current.attempts, request_key=merged)
+
+
 def _merge_publication(
     base: Publication, extra: Publication, extra_authors: Iterable[VersionAuthor] = ()
 ) -> Publication:
@@ -1203,8 +1216,7 @@ def _merge_publication(
         if current is None or _arxiv_source_rank(source) > _arxiv_source_rank(current):
             arxiv_sources[source.url] = source
     base.arxiv_sources = list(arxiv_sources.values())
-    if base.full_text is None:
-        base.full_text = extra.full_text
+    _merge_publication_pdfs(base, extra)
     base.versions = _merge_versions(base.versions, extra.versions, [_version_of(extra, extra_authors)])
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
     base.department_ids = _union(base.department_ids, extra.department_ids)

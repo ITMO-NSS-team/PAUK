@@ -461,6 +461,7 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
 
     def test_graph_only_alias_supplies_approved_pdf_and_later_withdrawal(self) -> None:
         import tempfile
+        from dataclasses import replace
         from pathlib import Path
 
         import mongomock
@@ -492,6 +493,9 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
             download.assert_called_once()
             [links] = prepared.read_models("repo_links", RepoLink)
             self.assertEqual(links.links[0].occurrences[0].pdf_id, _approved_pdf_id(approved))
+            disconnected = replace(config, neo4j_password="")
+            self.assertEqual(CodeLinksStage(prepared, raw, config=disconnected).run()["publications"], 0)
+            self.assertEqual(list(prepared.read_models("repo_links", RepoLink)), [links])
             lookup.side_effect = ServiceUnavailable("offline")
             self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 0)
             lookup.side_effect = None
@@ -686,9 +690,9 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
 
             pdf_w1 = _make_pdf_bytes("Code released at https://github.com/org/override-repo")
             pdf_w3 = _make_pdf_bytes("Merged code at https://github.com/org/merged-repo")
-            with patch("pauk.pipeline.stages.code_links.download_public_pdf") as download:
+            with patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url") as download:
                 download.side_effect = lambda url, timeout: (
-                    pdf_w1 if "00001" in url else pdf_w3
+                    pdf_w1 if "00001" in url else pdf_w3, url
                 )
                 CodeLinksStage(
                     prepared,
@@ -752,6 +756,360 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         self.prepared = PreparedStore(self.db, "sample")
         self.raw = RawStore(self.db, "sample")
+
+    def test_approved_arxiv_pdf_requires_matching_work_and_revision(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        url = "https://arxiv.org/pdf/2501.12345v1"
+        repo = "https://github.com/org/repo"
+        pdf = _make_pdf_bytes(repo)
+        store = PdfStore(self.db, self.config.pdf_dir)
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper")])
+        record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+        with (
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=pdf) as unchecked,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url") as public_fetch,
+        ):
+            for other in ("https://arxiv.org/pdf/2501.54321v1", "https://arxiv.org/pdf/2501.12345v2"):
+                with self.subTest(final_url=other):
+                    public_fetch.return_value = (pdf, other)
+                    CodeLinksStage(self.prepared, self.raw, self.config).run()
+                    [pub] = self.prepared.read_models("publications", Publication)
+                    [row] = self.prepared.read_models("repo_links", RepoLink)
+                    self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)
+                    self.assertIsNone(pub.full_text)
+                    self.assertEqual(row.links, [])
+                    self.assertFalse(store.exists(approved_pdf_id(url)))
+            public_fetch.return_value = (pdf, f"{url}.pdf")
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        unchecked.assert_not_called()
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in row.links], [repo])
+        self.assertTrue(store.exists(approved_pdf_id(url)))
+
+    def test_withdrawal_after_dedup_reopens_unchanged_survivor(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        urls = {key: f"https://publisher.org/{key}.pdf" for key in ("W1", "W2")}
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal") for key in urls
+        ])
+        for key, url in urls.items():
+            record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        documents = {url: _make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            merged = DedupStage(self.prepared, self.raw, self.config)._dedup_publications()
+            [(duplicate, survivor)] = merged.items()
+            deactivate_override(self.db, "Publication", duplicate)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual([link.url for link in row.links], [f"https://github.com/org/{survivor}"])
+        self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(urls[duplicate])])
+
+    def test_dedup_keeps_graph_alias_approval_until_withdrawal(self) -> None:
+        from dataclasses import replace
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        config = replace(self.config, neo4j_password="test-only")
+        url = "https://publisher.org/W3.pdf"
+        repo = "https://github.com/org/approved"
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal") for key in ("W1", "W2")
+        ])
+        for key in ("W3", "W4"):
+            record_override(self.db, "Publication", key, SET,
+                            append_fields={"pdf_urls": [f"https://publisher.org/{key}.pdf"]})
+        with (
+            patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=_make_pdf_bytes(repo)) as fetch,
+        ):
+            client.return_value.fetch_merged_id_map.return_value = {"W3": "W2", "W4": "W5"}
+            CodeLinksStage(self.prepared, self.raw, config).run()
+            self.assertEqual(DedupStage(self.prepared, self.raw, config)._dedup_publications(), {"W2": "W1"})
+            CodeLinksStage(self.prepared, self.raw, config).run()
+            [pub] = self.prepared.read_models("publications", Publication)
+            [row] = self.prepared.read_models("repo_links", RepoLink)
+            self.assertEqual((pub.full_text or "").strip(), repo)
+            self.assertEqual(pub.processing["code_links"].request_key, f"{approved_pdf_id(url)},pdf-owner-W3")
+            self.assertEqual([link.url for link in row.links], [repo])
+            self.assertEqual(row.revoked_pdf_ids, [])
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+            deactivate_override(self.db, "Publication", "W3")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+        fetch.assert_called_once_with(url, config.request_timeout)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(row.links, [])
+        self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(url)])
+
+    def test_offline_dedup_keeps_graph_alias_approval_when_survivor_has_text(self) -> None:
+        from dataclasses import replace
+
+        from neo4j.exceptions import ServiceUnavailable
+
+        from pauk.graph.overrides import SET, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        config = replace(self.config, neo4j_password="test-only")
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal") for key in ("W1", "W2")
+        ])
+        urls = {key: f"https://publisher.org/{key}.pdf" for key in ("W1", "W3", "W4")}
+        for key, url in urls.items():
+            record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        repos = {key: f"https://github.com/org/{key}" for key in ("W1", "W3")}
+        documents = {urls[key]: _make_pdf_bytes(repo) for key, repo in repos.items()}
+        with (
+            patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]) as fetch,
+        ):
+            lookup = client.return_value.fetch_merged_id_map
+            lookup.return_value = {"W3": "W2", "W4": "W5"}
+            CodeLinksStage(self.prepared, self.raw, config).run()
+            self.assertEqual(DedupStage(self.prepared, self.raw, config)._dedup_publications(), {"W2": "W1"})
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+        self.assertCountEqual([call.args[0] for call in fetch.call_args_list], documents)
+        [pub] = self.prepared.read_models("publications", Publication)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        expected = [approved_pdf_id(url) for url in documents] + ["pdf-owner-W1", "pdf-owner-W3"]
+        self.assertEqual(pub.processing["code_links"].request_key, ",".join(sorted(expected)))
+        self.assertCountEqual([link.url for link in row.links], repos.values())
+        self.assertEqual(row.revoked_pdf_ids, [])
+
+    def test_other_group_detects_withdrawn_evidence_inherited_by_dedup(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        urls = {key: f"https://publisher.org/{key}.pdf" for key in ("W1", "W2")}
+        self.prepared.write_models("publications", [
+            *(Publication(id=key, title="Paper", doi="10.1/X", journal="Journal") for key in urls),
+            Publication(id="W9", title="Unchanged", abstract="https://github.com/org/other"),
+        ])
+        for key, url in urls.items():
+            record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        documents = {url: _make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
+            other, raw = PreparedStore(self.db, "other"), RawStore(self.db, "other")
+            other.write_models("publications", self.prepared.read_models("publications", Publication))
+            deactivate_override(self.db, "Publication", "W2")
+            result = CodeLinksStage(other, raw, self.config).run()
+            self.assertEqual(result, {"publications": 1, "repo_links": 1})
+            self.assertEqual(CodeLinksStage(other, raw, self.config).run()["publications"], 0)
+        [row] = other.read_models("repo_links", RepoLink)
+        self.assertEqual(row.publication_id, "W1")
+        self.assertEqual([link.url for link in row.links], ["https://github.com/org/W1"])
+        self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(urls["W2"])])
+        self.assertEqual(self.db.repo_links.find_one({"_id": "W9"})["groups"], ["sample"])
+
+    def test_withdrawal_after_dedup_removes_inherited_text_without_code_links(self) -> None:
+        self.assertIsNone(self._withdraw_inherited_pdf([]).full_text)
+
+    def test_withdrawal_after_dedup_preserves_independent_primary_text(self) -> None:
+        publication = self._withdraw_inherited_pdf(["https://publisher.org/native.pdf"])
+        self.assertEqual(publication.full_text.strip(), "Native text")
+
+    def _withdraw_inherited_pdf(self, native_urls: list[str]) -> Publication:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal",
+                        pdf_urls=native_urls if key == "W2" else [])
+            for key in ("W1", "W2")
+        ])
+        for key in ("W1", "W2"):
+            record_override(self.db, "Publication", key, SET,
+                            append_fields={"pdf_urls": [f"https://publisher.org/{key}.pdf"]})
+        with (
+            patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=_make_pdf_bytes("Native text")),
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=_make_pdf_bytes("Reviewed text")),
+        ):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            deactivate_override(self.db, "Publication", "W1")
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
+            [merged] = self.prepared.read_models("publications", Publication)
+            self.assertIn("Reviewed text", merged.full_text)
+            deactivate_override(self.db, "Publication", "W2")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+        [publication] = self.prepared.read_models("publications", Publication)
+        [links] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertIn(approved_pdf_id("https://publisher.org/W2.pdf"), links.revoked_pdf_ids)
+        return publication
+
+    def test_approved_pdf_does_not_hide_primary_download_failure(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+
+        primary = "https://publisher.org/main.pdf"
+        extra = "https://publisher.org/additional.pdf"
+        repo = "https://github.com/org/native"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", pdf_urls=[primary])])
+        record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [extra]})
+        with (
+            patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes",
+                  side_effect=[TimeoutError("timeout"), _make_pdf_bytes(repo)]) as download,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                  return_value=_make_pdf_bytes("Additional text")) as approved,
+        ):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            [pub] = self.prepared.read_models("publications", Publication)
+            self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.FAILED)
+            self.assertIn("timeout", pub.processing["code_links"].error)
+            self.assertIn("Additional text", pub.full_text)
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        self.assertEqual([call.args[0] for call in download.call_args_list], [primary, primary])
+        approved.assert_called_once()
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertIn("Additional text", pub.full_text)
+        self.assertIn(repo, pub.full_text)
+
+    def test_offline_withdrawal_ignores_same_pdf_approved_for_unrelated_publication(self) -> None:
+        from dataclasses import replace
+
+        from neo4j.exceptions import ServiceUnavailable
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.urls import approved_pdf_id
+
+        config = replace(self.config, neo4j_password="test-only")
+        url = "https://publisher.org/shared.pdf"
+        self.prepared.write_models("publications", [Publication(id=key, title=key) for key in ("W1", "W2")])
+        for key in ("W1", "W3"):
+            record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
+        with (
+            patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                  return_value=_make_pdf_bytes("https://github.com/org/repo")),
+        ):
+            lookup = client.return_value.fetch_merged_id_map
+            lookup.return_value = {"W3": "W2"}
+            CodeLinksStage(self.prepared, self.raw, config).run()
+            deactivate_override(self.db, "Publication", "W1")
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+        publications = {pub.id: pub for pub in self.prepared.read_models("publications", Publication)}
+        rows = {row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(rows["W1"].links, [])
+        self.assertEqual(rows["W1"].revoked_pdf_ids, [approved_pdf_id(url)])
+        self.assertIsNone(publications["W1"].full_text)
+        self.assertEqual(rows["W2"].revoked_pdf_ids, [])
+        self.assertEqual(rows["W2"].links[0].occurrences[0].pdf_id, approved_pdf_id(url))
+        self.assertIn("https://github.com/org/repo", publications["W2"].full_text)
+
+    def test_offline_legacy_key_retains_graph_only_approval_until_alias_lookup_recovers(self) -> None:
+        from dataclasses import replace
+
+        from neo4j.exceptions import ServiceUnavailable
+
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        config = replace(self.config, neo4j_password="test-only")
+        url = "https://publisher.org/shared.pdf"
+        key = approved_pdf_id(url)
+        record_override(self.db, "Publication", "W3", SET, append_fields={"pdf_urls": [url]})
+        state = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY, request_key=key)
+        self.prepared.write_models("publications", [
+            Publication(id="W2", title="Paper", full_text="Original", processing={"code_links": state}),
+        ])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W2")])
+        PdfStore(self.db, config.pdf_dir).save(key, _make_pdf_bytes("Original"), source_url=url)
+        with patch("pauk.pipeline.stages.code_links.Neo4jClient") as client:
+            lookup = client.return_value.fetch_merged_id_map
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+            lookup.side_effect = None
+            lookup.return_value = {"W3": "W2"}
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 1)
+            [pub] = self.prepared.read_models("publications", Publication)
+            self.assertIn("Original", pub.full_text)
+            self.assertIn("pdf-owner-W3", pub.processing["code_links"].request_key.split(","))
+            lookup.side_effect = ServiceUnavailable("offline")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, config).run()["publications"], 0)
+
+    def test_offline_dedup_with_legacy_donor(self) -> None:
+        self._check_mixed_pdf_approvals(legacy="W2", tracked="W1")
+
+    def test_offline_dedup_with_legacy_survivor(self) -> None:
+        self._check_mixed_pdf_approvals(legacy="W1", tracked="W2")
+
+    def _check_mixed_pdf_approvals(self, legacy: str, tracked: str) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.urls import approved_pdf_id
+
+        old, shared = "https://publisher.org/old.pdf", "https://publisher.org/shared.pdf"
+        for owner, url in (("W3", old), (tracked, shared), ("W4", shared)):
+            record_override(self.db, "Publication", owner, SET, append_fields={"pdf_urls": [url]})
+        store = PdfStore(self.db, self.config.pdf_dir)
+        for url, repo in ((old, legacy), (shared, tracked)):
+            store.save(approved_pdf_id(url), _make_pdf_bytes(f"https://github.com/org/{repo}"), source_url=url)
+        keys = {legacy: approved_pdf_id(old), tracked: f"{approved_pdf_id(shared)},pdf-owner-{tracked}"}
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal",
+                        processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED, request_key=value)})
+            for key, value in keys.items()
+        ])
+        self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
+        stage = CodeLinksStage(self.prepared, self.raw, self.config)
+        with patch("pauk.pipeline.stages.code_links._published_aliases", return_value=None) as lookup:
+            self.assertEqual(stage.run()["publications"], 1)
+            self.assertEqual(stage.run()["publications"], 0)
+            [row] = self.prepared.read_models("repo_links", RepoLink)
+            self.assertCountEqual([link.url for link in row.links], [f"https://github.com/org/{k}" for k in keys])
+            deactivate_override(self.db, "Publication", tracked)
+            self.assertEqual(stage.run()["publications"], 1)
+            self.assertEqual(stage.run()["publications"], 0)
+            [row] = self.prepared.read_models("repo_links", RepoLink)
+            self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(shared)])
+            self.assertEqual([link.url for link in row.links], [f"https://github.com/org/{legacy}"])
+            lookup.return_value = {legacy: {legacy, "W3"}}
+            self.assertEqual(stage.run()["publications"], 1)
+            self.assertEqual(stage.run()["publications"], 0)
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertEqual(pub.processing["code_links"].request_key, f"{approved_pdf_id(old)},pdf-owner-W3")
+
+    def test_approved_retry_keeps_positive_abstract_verdict(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+        from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
+
+        repo = "https://github.com/org/repo"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", abstract=repo)])
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        row.links[0].classification_status = ClassificationStatus.CLASSIFIED
+        row.links[0].is_relevant = True
+        self.prepared.write_models("repo_links", [row])
+        LinkRelevanceStage(self.prepared, self.raw, self.config).run()
+        record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": ["https://publisher.org/a.pdf"]})
+        with patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                   side_effect=[TimeoutError("timeout"), _make_pdf_bytes("No code")]):
+            for expected in (ProcessingStatus.FAILED, ProcessingStatus.COMPLETED):
+                CodeLinksStage(self.prepared, self.raw, self.config).run()
+                LinkRelevanceStage(self.prepared, self.raw, self.config).run()
+                [pub] = self.prepared.read_models("publications", Publication)
+                self.assertEqual(pub.processing["code_links"].status, expected)
+                self.assertEqual(pub.processing["link_relevance"].status, ProcessingStatus.COMPLETED)
+                self.assertTrue(pub.has_code)
+                self.assertEqual(pub.code_url, f'["{repo}"]')
 
     def test_automatic_retries_preserve_independent_positive_links_after_rediscovery(self):
         manual = CodeLink(url="http://github.com/Org/Manual.git/", is_relevant=True,

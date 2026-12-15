@@ -5,7 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Collection, Generator, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
@@ -16,7 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import NamedTuple, cast
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 import pymupdf as fitz
 from neo4j.exceptions import DriverError, Neo4jError
@@ -667,7 +667,8 @@ class _PdfResult:
 
     @property
     def has_primary(self) -> bool:
-        return any(document is not None for document in self.primary.values())
+        """A reviewed supplement cannot substitute for a failed native download."""
+        return any(document is not None and not key.startswith("approved-") for key, document in self.primary.items())
 
     def missing_evidence_for(self, key: str, missing: set[str]) -> bool:
         return key in missing or self.legacy_primary_aliases.get(key) in missing
@@ -938,6 +939,11 @@ def _compatible_arxiv_pdf(requested: str, actual: str | None) -> bool:
                 and (not expected[1] or expected[1] == observed[1]))
 
 
+def _validate_arxiv_redirect(requested: str, actual: str) -> None:
+    if not _compatible_arxiv_pdf(requested, actual):
+        raise ValueError("arXiv PDF response does not match the requested work or revision")
+
+
 _ARXIV_PREPRINT_QUERY = {
     "$or": [
         {"doi": {"$regex": "arxiv", "$options": "i"}},
@@ -951,7 +957,7 @@ _ARXIV_PREPRINT_QUERY = {
 def _published_aliases(config: Settings) -> dict[str, set[str]] | None:
     """Find each publication's graph identities, or signal an unavailable lookup."""
     if not config.neo4j_password:
-        return {}
+        return None
     try:
         client = Neo4jClient(config.neo4j_uri, config.neo4j_user, config.neo4j_password,
                             connection_timeout=2, retry_time=0)
@@ -968,14 +974,67 @@ def _published_aliases(config: Settings) -> dict[str, set[str]] | None:
     return {node_id: ids for ids in by_id.values() for node_id in ids}
 
 
-def _previous_approved_pdfs(
-    state: ProcessingState | None, previous: RepoLink | None, active: dict[str, str],
-) -> dict[str, str]:
-    """Keep verified active inputs when a graph outage hides the original alias."""
+def _publication_pdf_aliases(publication: Publication, published: Mapping[str, set[str]] | None) -> list[str]:
+    """Resolve graph identities even when a prepared merge has not yet been published."""
+    prepared = {
+        publication.id, *publication.merged_ids, *publication.source_keys,
+        *(record.source_id for record in publication.source_records if record.source == "openalex"),
+        *(version.openalex_id for version in publication.versions),
+    }
+    if not published:
+        return sorted(prepared)
+    return sorted(prepared.union(*(published[key] for key in prepared if key in published)))
+
+
+def _unowned_pdf_ids(keys: set[str]) -> set[str]:
+    """Legacy keys lack owners for every PDF. Mixed keys mark just those still unresolved."""
+    if any(key.startswith("pdf-owner-") for key in keys):
+        return {key.removeprefix("unowned-") for key in keys if key.startswith("unowned-approved-")}
+    return {key for key in keys if key.startswith("approved-")}
+
+
+def merged_pdf_request_key(current: str | None, donor: str) -> str | None:
+    """Keep unknown owner information before combining approvals from two publications."""
+    known = set(current.split(",")) if current else set()
+    inherited = {key for key in donor.split(",") if key.startswith(("approved-", "pdf-owner-", "unowned-approved-"))}
+    if not inherited - known:
+        return current
+    combined = known | inherited
+    if any(key.startswith("pdf-owner-") for key in combined):
+        combined.update("unowned-" + key for key in _unowned_pdf_ids(known) | _unowned_pdf_ids(inherited))
+    return ",".join(sorted(combined))
+
+
+def _approved_pdf_inputs(
+    aliases: list[str], approved: Mapping[str, Iterable[object]], state: ProcessingState | None,
+    previous: RepoLink | None, offline_urls: dict[str, str] | None,
+) -> tuple[dict[str, str], set[str]]:
+    """Keep graph-only approvals scoped to their original targets during an outage."""
+    if not approved:
+        return {}, set()
     known = set((state.request_key or "").split(",")) if state else set()
-    if previous:
-        known.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
-    return {source_id: active[source_id] for source_id in known & active.keys()}
+    targets = {unquote(key.removeprefix("pdf-owner-")) for key in known if key.startswith("pdf-owner-")}
+    current = set(aliases)
+    if offline_urls is not None:
+        current.update(targets)
+    extra: dict[str, str] = {}
+    owners: set[str] = set()
+    for alias in sorted(current):
+        for url in approved.get(alias, ()):
+            if not isinstance(url, str):
+                continue
+            source_id = _approved_pdf_id(url)
+            if alias in aliases or source_id in known:
+                extra[source_id] = url
+                owners.add("pdf-owner-" + quote(alias, safe=""))
+    if offline_urls:
+        if previous and not targets:
+            known.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
+        untracked = (_unowned_pdf_ids(known) & offline_urls.keys()) - extra.keys()
+        extra.update((key, offline_urls[key]) for key in sorted(untracked))
+        if owners:
+            owners.update("unowned-" + key for key in untracked)
+    return extra, owners
 
 
 def _pdf_decision_history(mongo_db: Database | None) -> tuple[dict[str, datetime | None], dict[str, set[str]]]:
@@ -1016,6 +1075,15 @@ class _PublicationPdfs(NamedTuple):
     legacy: set[str]
     historical_approvals: set[str]
 
+    def reviews_changed(self, state: ProcessingState | None, previous: RepoLink | None) -> bool:
+        """A dedup survivor may inherit occurrences absent from its own request key."""
+        if self.request_key != (state.request_key if state else None):
+            return True
+        return previous is not None and any(
+            occ.pdf_id and occ.pdf_id.startswith("approved-") and occ.pdf_id not in self.approved
+            for link in previous.links for occ in link.occurrences
+        )
+
 
 class CodeLinksStage(EnrichmentStage):
     name = "code_links"
@@ -1033,30 +1101,24 @@ class CodeLinksStage(EnrichmentStage):
         history, source_ids = _pdf_decision_history(mongo_db)
         published = _published_aliases(self.config) if publications and (approved_pdfs or history) else {}
         active = {_approved_pdf_id(url): url for urls in approved_pdfs.values() for url in urls
-                  if isinstance(url, str)} if published is None else {}
+                  if isinstance(url, str)} if published is None else None
         self.reviewed_inputs: dict[str, _PublicationPdfs] = {}
         candidates = []
         for publication in publications:
             if not self.selected("publications", publication.id):
                 continue
             state = publication.processing.get(self.name)
-            aliases = sorted({publication.id, *publication.merged_ids, *publication.source_keys, *(record.source_id for record in publication.source_records if record.source == "openalex"),
-                              *(v.openalex_id for v in publication.versions),
-                              *((published or {}).get(publication.id) or ())})
-            extra = {
-                _approved_pdf_id(url): url for alias in aliases for url in approved_pdfs.get(alias, ())
-                if isinstance(url, str)
-            }
+            aliases = _publication_pdf_aliases(publication, published)
             previous = links_by_publication.get(publication.id)
-            if active:
-                extra.update(_previous_approved_pdfs(state, previous, active))
+            extra, owners = _approved_pdf_inputs(aliases, approved_pdfs, state, previous, active)
             legacy = self._unattributed_ids(publication, previous, aliases, history)
-            request_key = ",".join(sorted([*extra, *("excluded-" + key for key in legacy)])) or None
+            request_key = ",".join(sorted([*extra, *owners, *("excluded-" + key for key in legacy)])) or None
             if not request_key and state and state.request_key:
                 request_key = "reviewed"
             past = {source_id for alias in aliases for source_id in source_ids.get(alias, ())}
-            self.reviewed_inputs[publication.id] = _PublicationPdfs(publication, extra, request_key, legacy, past)
-            if (self.needs_attempt(state) or request_key != (state.request_key if state else None)
+            inputs = _PublicationPdfs(publication, extra, request_key, legacy, past)
+            self.reviewed_inputs[publication.id] = inputs
+            if (self.needs_attempt(state) or inputs.reviews_changed(state, previous)
                     or any(self.needs_attempt(source.state) for source in publication.arxiv_sources)):
                 candidates.append(publication)
         return candidates
@@ -1102,11 +1164,15 @@ class CodeLinksStage(EnrichmentStage):
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
         }
         self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
-        candidates = self._candidates(publications, links_by_publication)
-        other_groups = self.prepared.get_models(
-            "repo_links", (pub.id for pub in candidates if pub.id not in links_by_publication), RepoLink,
+        # A merged publication can inherit evidence absent from its own request
+        # key even when only another group has processed its links so far.
+        missing = (
+            pub.id for pub in publications
+            if pub.id not in links_by_publication and self.selected("publications", pub.id)
         )
+        other_groups = self.prepared.get_models("repo_links", missing, RepoLink)
         previous_links = links_by_publication | {row.publication_id: row for row in other_groups}
+        candidates = self._candidates(publications, previous_links)
         self.preprints = (
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
@@ -1137,6 +1203,10 @@ class CodeLinksStage(EnrichmentStage):
             self._save_pdf(task)
             return None
         if task.reviewed:
+            if arxiv_pdf_identity(task.url):
+                data, actual_url = download_public_pdf_with_url(task.url, self.config.request_timeout)
+                _validate_arxiv_redirect(task.url, actual_url)
+                return data
             return download_public_pdf(task.url, self.config.request_timeout)
         approved = self.reviewed_inputs[task.publication.id].approved
         if task.url in approved.values() or (_canonical_arxiv_pdf(task.url) and any(
@@ -1713,7 +1783,7 @@ class CodeLinksStage(EnrichmentStage):
                 for item in current.arxiv_sources:
                     if item.url in fetched.arxiv_states and not self._can_retry(item.state):
                         item.state = ProcessingState(attempts=item.state.attempts, request_key=item.state.request_key)
-                if reopen:
+                if reopen or (fetched.reviewed_revocations and (current.has_code or current.code_url)):
                     current.invalidate_link_relevance()
 
             # Make the publication retryable before replacing evidence. A
@@ -1913,7 +1983,7 @@ class CodeLinksStage(EnrichmentStage):
     ) -> _PdfWorkflow:
         inputs = self.reviewed_inputs[pub.id]
         state = pub.processing.get(self.name)
-        run_main = self.needs_attempt(state) or inputs.request_key != (state.request_key if state else None)
+        run_main = self.needs_attempt(state) or inputs.reviews_changed(state, previous)
         result = _PdfResult(run_main=run_main)
         partial[pub.id] = pub, result
         if run_main:
@@ -2206,6 +2276,5 @@ class CodeLinksStage(EnrichmentStage):
         self, pub: Publication, url: str, options: dict[str, int],
     ) -> Generator[_PdfTask, _PdfResume, tuple[bytes, str | None]]:
         data, actual_url = cast(tuple[bytes, str], (yield _PdfRequest(pub, url, options)))
-        if not _compatible_arxiv_pdf(url, actual_url):
-            raise ValueError("arXiv PDF response does not match the requested work or revision")
+        _validate_arxiv_redirect(url, actual_url)
         return data, _canonical_arxiv_pdf(actual_url)
