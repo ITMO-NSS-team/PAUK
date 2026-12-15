@@ -5,6 +5,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from pauk.urls import normalize_repo_url
+
 ASSESSMENTS = "source_assessments"
 _VERDICTS = {"positive", "rejected", "unclassified"}
 _NON_PDF_SOURCES = {"abstract", "deposit_title"}
@@ -25,6 +27,11 @@ class MentionAssessment:
     def key(self) -> tuple[str | None, str]:
         """Identify judgments of the same originally cited link."""
         return self.publication_id, self.citation_url
+
+    @property
+    def repository_url(self) -> str:
+        """Resolve the repository independently of the spelling used for this assessment."""
+        return normalize_repo_url(self.citation_url) if self.citation_url else ""
 
     def encode(self) -> str:
         """Serialize a judgment into a Neo4j string-list entry."""
@@ -106,12 +113,15 @@ def replace_assessments(
     previous: list[MentionAssessment], current: Iterable[MentionAssessment],
 ) -> list[MentionAssessment]:
     """Replace published judgments when the same citation has newer prepared data."""
-    updates = {item.key: item for item in current}
-    return [
-        replacement if (replacement := updates.get(item.key)) is not None
-        and replacement.finished_at >= item.finished_at else item
-        for item in previous
-    ]
+    updates: dict[tuple[str | None, str], list[MentionAssessment]] = {}
+    for item in current:
+        updates.setdefault((item.publication_id, item.repository_url), []).append(item)
+    result: dict[MentionAssessment, None] = {}
+    for item in previous:
+        matches = updates.get((item.publication_id, item.repository_url), ())
+        replacements = [new for new in matches if new.finished_at >= item.finished_at]
+        result.update(dict.fromkeys(replacements or [item]))
+    return list(result)
 
 
 def _legacy_assessments(properties: dict) -> list[MentionAssessment]:
@@ -150,11 +160,13 @@ def merge_assessments(sources: list[dict]) -> list[str]:
                 legacy[assessment] = None
             elif assessment.key not in current or assessment.finished_at >= current[assessment.key].finished_at:
                 current[assessment.key] = assessment
-    covered = {(assessment.pdf_ids, assessment.other_sources) for assessment in current.values()}
-    return [
-        assessment.encode()
-        for assessment in [*current.values(), *(item for item in legacy if (item.pdf_ids, item.other_sources) not in covered)]
-    ]
+    latest: dict[tuple[str | None, str], str] = {}
+    for item in current.values():
+        key = item.publication_id, item.repository_url
+        latest[key] = max(latest.get(key, ""), item.finished_at)
+    active = [item for item in current.values() if item.finished_at == latest[item.publication_id, item.repository_url]]
+    covered = {(item.pdf_ids, item.other_sources) for item in active}
+    return [item.encode() for item in [*active, *(x for x in legacy if (x.pdf_ids, x.other_sources) not in covered)]]
 
 
 def withdraw_assessments(
@@ -181,6 +193,9 @@ def withdraw_assessments(
     tracked_flag = type(edge_verdict) is bool and (has_ledger or (tag == "positive" and lost_automatic))
     if (invalidated or tracked_flag) and not any(item.verdict == tag for item in kept):
         patch.update(dict.fromkeys(("is_relevant", "classification_status", "llm_confidence", "llm_reason")))
+    elif invalidated:
+        # The edge has one explanation and cannot attribute it to a surviving assessment.
+        patch.update(llm_confidence=None, llm_reason=None)
     return patch
 
 

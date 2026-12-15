@@ -245,6 +245,33 @@ class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
         with _client.driver.session() as session:
             session.run("MATCH (n) DETACH DELETE n").consume()
 
+    def test_batch_counts_both_citations_and_keeps_a_manual_mention_after_rename(self) -> None:
+        old, new = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("R1", {"url": new, "cited_urls": [old]})])
+        citations = [("W1", new, {"pdf_id": [key], "context": [text], "page_number": [1],
+                                    "is_relevant": relevant, "manual_evidence": [text]})
+                     for key, text, relevant in (("A", "first", True), ("B", "second", False))]
+        matched = _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", citations, "url")
+        self.assertEqual(matched, 2)
+        props = _client.fetch_mention_occurrences_batch("Repository", [("W1", new)])["W1", new]
+        self.assertCountEqual(zip(props["pdf_id"], props["source_relevance"], strict=True),
+                              [("A", "positive"), ("B", "rejected")])
+        rows = {
+            "publications.jsonl": [{"id": "W1", "_processing": {
+                stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+            }}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": [], "revoked_pdf_ids": ["A", "B"]}],
+        }
+        load_prepared_rows(_client, rows, repository_references=_client.fetch_repository_references(),
+                           claimed_relationships={("Publication", "MENTIONS_LINK", "Repository", "W1", old)})
+        with _client.driver.session() as session:
+            [record] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->(:Repository) RETURN properties(r) AS props"
+            ).data()
+        self.assertCountEqual(record["props"]["manual_evidence"], ["first", "second"])
+        self.assertEqual(record["props"]["pdf_id"], [])
+
     def test_implementation_approval_on_survivor_supersedes_an_older_alias_deletion(self) -> None:
         db = mongomock.MongoClient()["pauk_test"]
         url = "https://github.com/org/shared"

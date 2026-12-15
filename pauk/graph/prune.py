@@ -18,10 +18,11 @@ from pymongo.database import Database
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
 from pauk.storage.prepared import PreparedStore
+from pauk.urls import RepositoryLookup
 
 from .client import chunked
 from .extract import GRAPH_OWNED_RELATIONSHIPS
-from .jsonl_loader import _repository_write_levels, load_prepared_rows
+from .jsonl_loader import _repository_write_levels, _resolved_mention_claims, load_prepared_rows
 from .load import (
     ENTITY_FILES,
     FILE_LABELS,
@@ -241,11 +242,16 @@ def plan(client, mongo_db: Database) -> Plan:
 
     pending_publications = load_prepared_rows(
         would, rows_by_file, dropped_edges, dropped_nodes["LinkCandidate"],
-        repository_references=references, accepted_implements=accepted,
+        # The preview spans all groups. The loader only uses ID lookups and live decisions here.
+        prepared=PreparedStore(mongo_db, group=""), repository_references=references, accepted_implements=accepted,
         repository_write_levels=write_levels,
     )
     known = _rows_by_label(rows_by_file)
     claimed_nodes, claimed_edges = _claimed(mongo_db)
+    if any(rel == "MENTIONS_LINK" for _, rel, *_ in claimed_edges):
+        claimed_edges.update(_resolved_mention_claims(
+            claimed_edges, RepositoryLookup.from_rows(references), {row["id"]: row for row in references},
+        ))
     # A fold moves edges onto the survivor, and no row asks for them there.
     aliases = {label: client.fetch_merged_id_map(label)
                for label in ("Person", "Publication", "Repository")}

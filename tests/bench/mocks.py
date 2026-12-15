@@ -17,6 +17,7 @@ from pauk.graph.client import (
     _person_membership_update,
     _preserve_merged_person_lists,
 )
+from pauk.graph.implementation_code import implementation_code_properties
 from pauk.models import Person
 from pauk.pipeline.stages.author_names import (
     _CYR_TO_LAT,
@@ -378,6 +379,24 @@ class RecordingNeo4jClient:
 
     def fetch_mention_occurrences_batch(self, label, pairs):
         return {pair: dict(self.edges.get(("Publication", "MENTIONS_LINK", label, *pair), {})) for pair in pairs}
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Record additions from partial publishes without simulating PDF removal."""
+        for row in publications:
+            if row["pdf_ids"]:
+                raise NotImplementedError("PDF withdrawal requires the Neo4j integration tests")
+            paper = row["publication_id"]
+            urls = []
+            for citation in row["confirmed_code_urls"]:
+                repo, url = citation["repository_id"], citation["url"]
+                edge = (("Repository", "IMPLEMENTS", "Publication", repo, paper) if repo is not None
+                        else ("Publication", "MENTIONS_LINK", "LinkCandidate", paper, url))
+                if edge in self.edges:
+                    urls.append(url)
+            if urls:
+                node = self.nodes["Publication"][paper]
+                self._set_properties(node, implementation_code_properties(node.get("code_url"), added_urls=sorted(urls)))
+        return 0
 
     def sync_mentions_links_batch(self, publications) -> int:
         removed = 0

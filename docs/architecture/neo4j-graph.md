@@ -83,16 +83,23 @@ publication. The parallel `source_relevance` tags describe those occurrences.
 Two positive tags from the same assessment count as one decision.
 `MENTIONS_LINK.source_assessments` stores a list of JSON strings. Each
 entry identifies the source publication, the cited URL, the verdict,
-the sources assessed together, and the assessment time. Graph merges
-preserve independent assessments even when their occurrences overlap.
+the sources assessed together, and the assessment time. The loader groups
+citations by publication and resolved target before batching. Old and new
+URLs of one repository share an edge but keep separate assessments. A
+pinned GitHub ID distinguishes repositories that reused the same URL.
+Graph merges preserve independent assessments even when their occurrences
+overlap. Publishing and pruning resolve manual mentions through unambiguous
+repository aliases and defer cleanup while a renewed PDF awaits extraction.
 Withdrawing a PDF invalidates every assessment that used it. Remaining
 contexts stay visible, and only independent evidence or a manual claim
 can keep the implementation. For older edges without assessment history,
 matching positive tags are conservatively treated as a single assessment.
 
-Approving an `implements` or `not_implements` suggestion changes the
-`IMPLEMENTS` edge and the publication's `has_code` and `code_url` in one
-Neo4j transaction. The URL list retains unrelated evidence, including
+Approving an `implements` or `not_implements` suggestion, editing the
+relationship in the panel, and using the CLI all update `IMPLEMENTS`
+and the publication's `has_code` and `code_url` in one Neo4j transaction.
+Undo restores an earlier manual claim. When only a URL was removed, undo
+restores it without creating an edge. The URL list retains unrelated evidence, including
 links without a `Repository` node. After publishing, active decisions are
 reapplied to the surviving nodes so an older snapshot cannot restore a
 rejected URL or hide a confirmed one. A decision recorded on the surviving

@@ -284,6 +284,42 @@ def _merge_mention_occurrences(
     return props
 
 
+def _mention_priority(source: dict) -> tuple:
+    """Rank simultaneous assessments of one endpoint, keeping their metadata together."""
+    confidence = source.get("llm_confidence")
+    return (
+        "is_relevant" in source, source.get("is_relevant") is True, source.get("is_relevant") is None,
+        confidence if isinstance(confidence, (int, float)) else 0,
+        source.get("llm_reason") or "", source.get("classification_status") or "", source.get("availability") or "",
+    )
+
+
+def merge_mention_properties(sources: list[dict]) -> dict:
+    """Combine citations for one endpoint without mixing their verdict metadata."""
+    if len(sources) == 1:
+        return sources[0]
+    # The last classified row also supplies the tag for an identical occurrence.
+    sources = sorted(sources, key=_mention_priority)
+    props = {key: value for source in sources for key, value in source.items()}
+    props.update(_merge_mention_occurrences(sources))
+    if "manual_evidence" in props:
+        props["manual_evidence"] = list(dict.fromkeys(
+            quote for source in sources for quote in source.get("manual_evidence") or [] if isinstance(quote, str)
+        ))
+    if "candidate_urls" in props:
+        props["candidate_urls"] = sorted({url for source in sources for url in source.get("candidate_urls") or []})
+    if "url_ambiguous" in props:
+        props["url_ambiguous"] = all(
+            source.get("url_ambiguous") is True for source in sources if "url_ambiguous" in source or "context" in source
+        )
+    winner = sources[-1]
+    if "is_relevant" in winner:
+        for field in ("classification_status", "llm_confidence", "llm_reason"):
+            if field in props:
+                props[field] = winner.get(field)
+    return props
+
+
 def _seed_mention_verdict(source: dict) -> dict:
     """Assign a legacy edge verdict only to a single, fully aligned PDF occurrence."""
     if source.get("source_relevance") is not None or type(source.get("is_relevant")) is not bool:
@@ -1239,12 +1275,17 @@ class Neo4jClient:
             return 0
 
         batch = []
-        authored_rows: dict[tuple[str, str], dict] = {}
+        combined_rows: dict[tuple[str, str], dict] = {}
         for src_id, tgt_id, rel_properties in relationships:
             rel_props_clean = {k: v for k, v in rel_properties.items() if k not in ("created_at", "updated_at")}
             key = (src_id, tgt_id)
-            if rel_type == "AUTHORED" and key in authored_rows:
-                row = authored_rows[key]
+            if rel_type == "MENTIONS_LINK" and key in combined_rows:
+                row = combined_rows[key]
+                row["rel_properties"] = merge_mention_properties([row["rel_properties"], rel_props_clean])
+                row["input_count"] += 1
+                continue
+            if rel_type == "AUTHORED" and key in combined_rows:
+                row = combined_rows[key]
                 previous = row["rel_properties"].get("is_corresponding")
                 incoming = rel_props_clean.get("is_corresponding")
                 old_rors = row["rel_properties"].get("institution_rors")
@@ -1264,8 +1305,8 @@ class Neo4jClient:
                 continue
             row = {"src_id": src_id, "tgt_id": tgt_id, "rel_properties": rel_props_clean, "input_count": 1}
             batch.append(row)
-            if rel_type == "AUTHORED":
-                authored_rows[key] = row
+            if rel_type in {"AUTHORED", "MENTIONS_LINK"}:
+                combined_rows[key] = row
 
         corresponding_snapshot = ""
         corresponding_merge = ""
@@ -1562,14 +1603,15 @@ class Neo4jClient:
             })
 
     def fetch_positive_mention_sources_batch(self, publication_ids: list[str]) -> list[dict]:
-        """Read positively classified repository mentions before a withdrawal mutates them."""
+        """Read both kinds of citation evidence before a withdrawal mutates them."""
         if not publication_ids:
             return []
         query = """
-            MATCH (publication:Publication)-[mention:MENTIONS_LINK]->(repository:Repository)
-            WHERE publication.id IN $publication_ids
-            RETURN publication.id AS publication_id, repository.id AS repository_id,
-                   repository.url AS repository_url,
+            MATCH (publication:Publication)-[mention:MENTIONS_LINK]->(target)
+            WHERE publication.id IN $publication_ids AND (target:Repository OR target:LinkCandidate)
+            RETURN publication.id AS publication_id,
+                   CASE WHEN target:Repository THEN target.id END AS repository_id,
+                   CASE WHEN target:Repository THEN target.url ELSE coalesce(target.url, target.id) END AS repository_url,
                    coalesce(mention.is_relevant, false) AS is_relevant,
                    coalesce(mention.url_ambiguous, false) AS url_ambiguous,
                    CASE WHEN mention.pdf_id IS :: LIST<STRING NOT NULL> THEN mention.pdf_id ELSE [] END AS pdf_ids,
@@ -1615,7 +1657,7 @@ class Neo4jClient:
 
     @staticmethod
     def _pdf_withdrawal_code_changes(tx: ManagedTransaction, publications: list[dict]) -> list[dict]:
-        """Include new published implementations when an alias can only be updated in part."""
+        """Add confirmed URLs with a surviving implementation or an unresolved candidate mention."""
         changes = {row["publication_id"]: row for row in publications
                    if row.get("publication_props") or row.get("withdrawn_repository_ids")}
         pending = [row for row in publications if row.get("confirmed_code_urls")]
@@ -1623,10 +1665,16 @@ class Neo4jClient:
             return list(changes.values())
         records = tx.run("""
             UNWIND $batch AS row
-            MATCH (repository:Repository)-[:IMPLEMENTS]->(publication:Publication {id: row.publication_id})
-            WHERE repository.id IN keys(row.confirmed_code_urls)
+            MATCH (publication:Publication {id: row.publication_id})
+            UNWIND row.confirmed_code_urls AS citation
+            WITH publication, citation
+            WHERE (citation.repository_id IS NOT NULL AND EXISTS {
+                MATCH (:Repository {id: citation.repository_id})-[:IMPLEMENTS]->(publication)
+            }) OR (citation.repository_id IS NULL AND EXISTS {
+                MATCH (publication)-[:MENTIONS_LINK]->(:LinkCandidate {id: citation.url})
+            })
             RETURN publication.id AS id, publication.code_url AS code_url,
-                   collect(row.confirmed_code_urls[repository.id]) AS urls
+                   collect(DISTINCT citation.url) AS urls
         """, batch=pending)
         for record in records:
             publication_id = record["id"]
@@ -1667,7 +1715,9 @@ class Neo4jClient:
             RETURN count(*) AS changed
         """
         def revoke(tx: ManagedTransaction) -> int:
-            self._withdraw_mention_assessments(tx, publications)
+            withdrawals = [row for row in publications if row["pdf_ids"]]
+            if withdrawals:
+                self._withdraw_mention_assessments(tx, withdrawals)
             if author_code_changes := self._pdf_withdrawal_code_changes(tx, publications):
                 tx.run(
                     """
@@ -1682,7 +1732,7 @@ class Neo4jClient:
                     """,
                     batch=author_code_changes,
                 ).consume()
-            return tx.run(query, batch=publications).single()["changed"]
+            return tx.run(query, batch=withdrawals).single()["changed"] if withdrawals else 0
 
         with self.driver.session() as session:
             return session.execute_write(revoke)

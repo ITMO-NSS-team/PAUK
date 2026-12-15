@@ -515,6 +515,124 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         publish(assessment_complete=True)
         self.assertEqual(self._mentions()["W1", removed]["pdf_id"], [source_id])
 
+    def test_completed_empty_sibling_does_not_prevent_rejecting_the_last_claim(self) -> None:
+        import mongomock
+
+        db = mongomock.MongoClient().pauk
+        first, second = PreparedStore(db, "first"), PreparedStore(db, "second")
+        url = "https://github.com/org/shared"
+        second.write_rows("publications", [{"id": "W2", "title": "Sibling", "has_code": False,
+                                            "_processing": {s: {"status": "completed_empty"}
+                                                            for s in ("code_links", "link_relevance")}}])
+        second.write_rows("repo_links", [{"publication_id": "W2", "links": []}])
+        for positive in (True, False):
+            first.write_rows("publications", [{
+                "id": "W1", "title": "Work", "has_code": positive, "code_url": json.dumps([url]) if positive else None,
+                "_processing": {s: {"status": "completed"} for s in ("code_links", "link_relevance")},
+            }])
+            first.write_rows("repo_links", [{"publication_id": "W1", "links": [{
+                "url": url, "is_relevant": positive, "classification_status": "classified",
+                "occurrences": [{"pdf_id": "W1", "context": "release" if positive else "comparison", "page_number": 2}],
+            }]}])
+            ids = ["W1"] if positive else []
+            first.write_rows("repositories", [{"id": "R1", "name": "shared", "url": url,
+                                               "publication_ids": ids, "automatic_publication_ids": ids}])
+            self._publish_groups(db, "first", "second")
+            if positive:
+                _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+                self.assertEqual(self._implementing_repositories(), {"R1"})
+        self._publish_groups(db, "second", "first")
+        self.assertEqual(self._implementing_repositories(), set())
+        self.assertIs(self._node_props("W1")["has_code"], False)
+        self.assertNotIn("code_url", self._node_props("W1"))
+        edge = self._mentions()["W1", "R1"]
+        self.assertEqual(edge["source_relevance"], ["rejected"])
+        self.assertEqual(edge["context"], ["comparison"])
+
+    def test_reassessment_of_reused_url_follows_the_pinned_github_repository(self) -> None:
+        import mongomock
+
+        from pauk.models import CodeLink, Publication, RepoLink, Repository
+        from pauk.models.processing import ProcessingState, ProcessingStatus
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "papers")
+        cited, moved = "https://github.com/org/repo", "https://github.com/org/moved"
+        reviewed = approved_pdf_id("https://publisher.org/review.pdf")
+        store.write_models("repositories", [
+            Repository(id="former", name="former", url=moved, github_id=1, cited_urls=[cited],
+                       publication_ids=["W1"], automatic_publication_ids=["W1"]),
+            Repository(id="occupant", name="occupant", url=cited, github_id=2, cited_urls=[cited]),
+        ])
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        pub = Publication(id="W1", title="paper", has_code=True, code_url=json.dumps([cited]),
+                          processing={"code_links": done})
+        for sources in ([reviewed, "W1"], ["W1"]):
+            link = CodeLink(url=cited, repository_github_id=1, is_relevant=True, classification_status="classified",
+                            occurrences=[{"pdf_id": key, "context": "code", "page_number": 1} for key in sources])
+            row = RepoLink(publication_id="W1", links=[link], revoked_pdf_ids=[] if reviewed in sources else [reviewed])
+            pub.processing["link_relevance"] = done.model_copy(update={"request_key": row.relevance_key(pub.title)})
+            store.upsert_models("repo_links", [row])
+            store.upsert_models("publications", [pub])
+            self._publish_groups(db, store.group)
+            self.assertEqual(self._implementing_repositories(), {"former"})
+            edge = self._mentions()["W1", "former"]
+            self.assertIs(edge["is_relevant"], True)
+            self.assertCountEqual(edge["pdf_id"], sources)
+            self.assertEqual(json.loads(self._node_props("W1")["code_url"]), [cited])
+
+    def test_withdrawing_one_of_two_citations_of_a_renamed_repository(self) -> None:
+        import mongomock
+
+        from pauk.graph.mention_assessments import read_assessments
+        from pauk.graph.overrides import deactivate_override
+        from pauk.pipeline.stages.code_links import CodeLinksStage
+        from pauk.storage import RawStore
+
+        db = mongomock.MongoClient().pauk
+        current, former = "https://github.com/org/shared", "https://github.com/org/before"
+        store, config, _, reviewed = self._prepare_two_pdfs(db, current, reviewed_url=former)
+        CodeLinksStage(store, RawStore(db, store.group), config).run()
+        [row] = store.read_rows("repo_links")
+        by_url = {link["url"]: link for link in row["links"]}
+        self.assertEqual(set(by_url), {current, former})
+        for url, link in by_url.items():
+            link.update(repository_github_id=42, classification_status="classified", is_relevant=url == former)
+        store.write_rows("repositories", [{
+            "id": self.REVIEWED_REPOSITORY_ID, "url": current, "name": "shared", "github_id": 42,
+            "cited_urls": [former], "publication_ids": ["W2"], "automatic_publication_ids": ["W2"],
+        }])
+        self._write_link_assessment(store, former, [by_url[former], by_url[current]])
+        self._publish_groups(db, "first", "second")
+        edge = self._mentions()["W2", self.REVIEWED_REPOSITORY_ID]
+        with self.subTest(stage="initial"):
+            self.assertCountEqual(zip(edge["pdf_id"], edge["source_relevance"], strict=True),
+                                  [(reviewed, "positive"), ("W2", "rejected")])
+            self.assertCountEqual([(item.citation_url, item.verdict) for item in read_assessments(edge)],
+                                  [(former, "positive"), (current, "rejected")])
+            self.assertIs(edge["is_relevant"], True)
+        _raw_client.merge_publication_nodes_batch([("W2", "W1")])
+        self.assertEqual(self._implementing_repositories(), {self.REVIEWED_REPOSITORY_ID})
+        deactivate_override(db, "Publication", "W2")
+        retained = dict(by_url[current], classification_status="failed", is_relevant=None)
+        self._write_link_assessment(store, former, [retained], revoked=[reviewed])
+        self._assert_reviewer_pdf_withdrawal_replay(db, expected_code_url=None)
+        retained_edge = self._mentions()["W1", self.REVIEWED_REPOSITORY_ID]
+        self.assertEqual([(item.citation_url, item.verdict) for item in read_assessments(retained_edge)],
+                         [(current, "rejected")])
+
+    @staticmethod
+    def _write_link_assessment(
+        store: PreparedStore, code_url: str, links: list[dict], *, revoked: list[str] | None = None,
+    ) -> None:
+        store.write_rows("publications", [{
+            "id": "W2", "title": "Paper", "has_code": True, "code_url": json.dumps([code_url]),
+            "_processing": {"code_links": {"status": "completed"},
+                            "link_relevance": {"status": "failed" if revoked else "completed"}},
+        }])
+        store.write_rows("repo_links", [{"publication_id": "W2", "links": links, "revoked_pdf_ids": revoked or []}])
+
     def test_withdrawn_code_evidence_during_failed_reassessment_after_fold(self) -> None:
         import mongomock
 
@@ -661,7 +779,9 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
             factory.return_value.has_readme.return_value = True
             RepositoriesStage(store, RawStore(store.db, store.group), config).run()
 
-    def _prepare_two_pdfs(self, db: Database, repo_url: str) -> tuple[PreparedStore, Settings, Mock, str]:
+    def _prepare_two_pdfs(
+        self, db: Database, repo_url: str, *, reviewed_url: str | None = None,
+    ) -> tuple[PreparedStore, Settings, Mock, str]:
         from unittest.mock import patch
 
         from pauk.graph.overrides import SET, record_override
@@ -682,7 +802,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
                                          source_url=native_pdf)
         record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [reviewed_pdf]})
         self.enterContext(patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                                return_value=_make_pdf_bytes(f"Authors released this code: {repo_url}")))
+                                return_value=_make_pdf_bytes(f"Authors released this code: {reviewed_url or repo_url}")))
         model = Mock(model="test-model", last_usage=None, last_response=None, last_error=None)
         model.chat_json.side_effect = lambda prompt: {
             "is_authors_artifact": "Authors released this code" in prompt,
@@ -757,6 +877,43 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
             self.assertEqual(session.run("MATCH (:Publication {id: 'pub2'})-[r:MENTIONS_LINK]->() "
                                          "RETURN count(r) AS count").single()["count"], 4)
         self.assertEqual([entry.operation for entry in sink.entries], ["sync_mentions_links"] * 2)
+
+    def test_partial_publish_adds_only_confirmed_candidates_and_respects_manual_rejection(self) -> None:
+        import mongomock
+
+        from pauk.graph.overrides import record_relationship_override
+
+        db = mongomock.MongoClient().pauk
+        store = PreparedStore(db, "current")
+        sibling = PreparedStore(db, "sibling")
+        accepted, rejected, ambiguous, blocked = [
+            f"https://github.com/org/{name}" for name in ("accepted", "rejected", "ambiguous", "blocked")
+        ]
+        _raw_client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"], "has_code": False})])
+        _raw_client.upsert_nodes_batch("Repository", [("R1", {"url": blocked, "github_id": 1})])
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        empty = {"status": "completed_empty"}
+        sibling.write_rows("publications", [{"id": "W2", "_processing": {"link_relevance": empty, "code_links": empty}}])
+        sibling.write_rows("repo_links", [{"publication_id": "W2", "links": []}])
+        complete = {"status": "completed"}
+        store.write_rows("publications", [{
+            "id": "W1", "has_code": True, "code_url": json.dumps([accepted, blocked]),
+            "_processing": {"link_relevance": complete, "code_links": complete},
+        }])
+        store.write_rows("repo_links", [{"publication_id": "W1", "links": [
+            {"url": url, "availability": "not_found", "classification_status": "classified",
+             "is_relevant": url != rejected, "occurrences": [{
+                 "pdf_id": "W1", "page_number": 2, "context": url,
+                 "candidate_urls": [url, accepted] if url == ambiguous else [],
+             }]}
+            for url in (accepted, rejected, ambiguous, blocked)
+        ]}])
+        for _ in range(2):
+            self._publish_groups(db, "current")
+            self.assertTrue(self._mentions()["W1", accepted]["is_relevant"])
+            self.assertTrue(self._node_props("W1")["has_code"])
+            self.assertEqual(json.loads(self._node_props("W1")["code_url"]), [accepted])
+            self.assertEqual(_raw_client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication"), set())
 
 
 class SyncImplementsIntegrationTest(Neo4jIntegrationTestCase):
@@ -1009,6 +1166,114 @@ class ActorContextIntegrationTest(Neo4jIntegrationTestCase):
         self.assertEqual(inner.source, "admin-ui")
         self.assertEqual(outer.actor, "etl-pipeline")
         self.assertEqual(outer.source, "jsonl_loader")
+
+
+class PublicationCodeWithdrawalIntegrationTest(Neo4jIntegrationTestCase):
+    A = "https://github.com/org/a"
+    B = "https://github.com/org/b"
+
+    def test_candidate_withdrawal_clears_its_code_url_during_pending_assessment(self) -> None:
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        _raw_client.upsert_nodes_batch("Publication", [
+            ("W1", {"has_code": True, "code_url": json.dumps([self.A, self.B])}),
+        ])
+        _raw_client.upsert_nodes_batch("LinkCandidate", [(self.A, {"url": self.A})])
+        _raw_client.upsert_nodes_batch("Repository", [(self.A, {"url": self.B})])
+        _raw_client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [(self.A, "W1", {})])
+        _raw_client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
+            ("W1", self.A, {"pdf_id": ["approved-X"], "page_number": [1], "context": ["code"], "is_relevant": True}),
+        ])
+        load_prepared_rows(_raw_client, {
+            "publications.jsonl": [{"id": "W1", "has_code": False, "code_url": None,
+                                    "_processing": {"link_relevance": {"status": "not_started"}}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": [], "revoked_pdf_ids": ["approved-X"]}],
+        })
+        self.assertEqual(_raw_client.fetch_relationship_pairs("Publication", "MENTIONS_LINK", "LinkCandidate"), set())
+        self.assertEqual(_raw_client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication"), {(self.A, "W1")})
+        props = self._node_props("W1")
+        self.assertTrue(props["has_code"])
+        self.assertEqual(json.loads(props["code_url"]), [self.B])
+
+    def test_reassessment_and_withdrawal_do_not_restore_a_rejected_code_url(self) -> None:
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        _raw_client.upsert_nodes_batch("Publication", [
+            ("W1", {"has_code": True, "code_url": json.dumps([self.A, self.B])}),
+        ])
+        repos = [{"id": "R1", "url": self.A}, {"id": "R2", "url": self.B}]
+        _raw_client.upsert_nodes_batch("Repository", [(row["id"], {"url": row["url"]}) for row in repos])
+        _raw_client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("R1", "W1", {}), ("R2", "W1", {}),
+        ])
+        _raw_client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "R1", {"pdf_id": ["approved-X"], "page_number": [1], "context": ["code"], "is_relevant": True}),
+            ("W1", "R2", {"pdf_id": ["W1"], "page_number": [2], "context": ["other"], "is_relevant": True}),
+        ])
+        state = {"status": "completed"}
+        load_prepared_rows(_raw_client, {
+            "publications.jsonl": [{"id": "W1", "has_code": False, "code_url": None,
+                                    "_processing": {"link_relevance": state, "code_links": state}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "revoked_pdf_ids": ["approved-X"], "links": [{
+                "url": self.B, "classification_status": "classified", "is_relevant": False,
+                "occurrences": [{"pdf_id": "W1", "context": "other", "page_number": 2}],
+            }]}],
+        }, repository_references=repos)
+        self.assertEqual(_raw_client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication"), set())
+        props = self._node_props("W1")
+        self.assertFalse(props["has_code"])
+        self.assertNotIn("code_url", props)
+
+    def test_withdrawing_one_address_preserves_an_independent_confirmation_of_the_same_repository(self) -> None:
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        repo = {"id": "R1", "name": "b", "url": self.B, "github_id": 1, "cited_urls": [self.A],
+                "publication_ids": ["W1"], "automatic_publication_ids": ["W1"]}
+        links = [{"url": url, "repository_github_id": 1, "classification_status": "classified", "is_relevant": True,
+                  "occurrences": [{"pdf_id": pdf_id, "context": url, "page_number": 2}]}
+                 for url, pdf_id in [(self.A, "approved-X"), (self.B, "W1")]]
+        state = {"status": "completed"}
+        load_prepared_rows(_raw_client, {
+            "publications.jsonl": [{"id": "W1", "has_code": True, "code_url": json.dumps([self.A, self.B]),
+                                    "_processing": {"link_relevance": state, "code_links": state}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": links}],
+            "repositories.jsonl": [repo],
+        })
+        for _ in range(2):
+            load_prepared_rows(_raw_client, {
+                "publications.jsonl": [{"id": "W1", "has_code": False, "code_url": None,
+                                        "_processing": {"link_relevance": {"status": "failed"}}}],
+                "repo_links.jsonl": [{"publication_id": "W1", "links": links[1:], "revoked_pdf_ids": ["approved-X"]}],
+            }, repository_references=[repo])
+            self.assertEqual(_raw_client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication"), {("R1", "W1")})
+            self.assertEqual(json.loads(self._node_props("W1")["code_url"]), [self.B])
+
+    def test_partial_publication_adds_both_confirmed_addresses_but_only_for_existing_edges(self) -> None:
+        from pauk.graph.jsonl_loader import load_prepared_rows
+
+        other = "https://github.com/org/other"
+        absent = "https://github.com/org/absent"
+        _raw_client.upsert_nodes_batch("Publication", [
+            ("W1", {"merged_ids": ["W2"], "has_code": True, "code_url": json.dumps([other])}),
+        ])
+        state = {"status": "completed"}
+        rows = {
+            "publications.jsonl": [{"id": "W1", "has_code": True, "code_url": json.dumps([self.A, self.B, absent]),
+                                    "_processing": {"link_relevance": state, "code_links": state}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": [
+                {"url": url, "classification_status": "classified", "is_relevant": True,
+                 "repository_github_id": github_id, "occurrences": [{"pdf_id": "W1", "context": url}]}
+                for url, github_id in [(self.A, 1), (self.B, 1), (absent, 2)]
+            ]}],
+            "repositories.jsonl": [
+                {"id": "R1", "name": "b", "url": self.B, "github_id": 1, "cited_urls": [self.A],
+                 "publication_ids": ["W1"], "automatic_publication_ids": ["W1"]},
+                {"id": "R2", "name": "absent", "url": absent, "github_id": 2, "publication_ids": []},
+            ],
+        }
+        for _ in range(2):
+            load_prepared_rows(_raw_client, rows)
+            self.assertCountEqual(json.loads(self._node_props("W1")["code_url"]), [other, self.A, self.B])
 
 
 if __name__ == "__main__":
