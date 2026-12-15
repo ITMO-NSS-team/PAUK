@@ -850,6 +850,21 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         self.assertEqual(row.links, [])
         self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(url)])
 
+    def test_single_legacy_owner_is_resolved_before_an_unrelated_approval(self) -> None:
+        from pauk.pipeline.stages.code_links import _approved_pdf_inputs, _offline_pdf_sources
+        from pauk.urls import approved_pdf_id
+
+        url = "https://publisher.org/shared.pdf"
+        key = approved_pdf_id(url)
+        active = {"W1": [url]}
+        state = ProcessingState(request_key=key)
+        inputs, owners = _approved_pdf_inputs(["W1"], active, state, None, _offline_pdf_sources(active))
+        self.assertEqual(inputs, {key: url})
+        self.assertEqual(owners, {"pdf-owner-W1"})
+        state.request_key = ",".join(sorted([*inputs, *owners]))
+        unrelated = {"W2": [url]}
+        self.assertEqual(_approved_pdf_inputs(["W1"], unrelated, state, None, _offline_pdf_sources(unrelated)), ({}, set()))
+
     def test_known_approval_does_not_hide_unresolved_legacy_owners_of_the_same_pdf(self) -> None:
         from pauk.pipeline.stages.code_links import _approved_pdf_inputs, merged_pdf_request_key
         from pauk.urls import approved_pdf_id
@@ -860,16 +875,18 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         for initial in (key, merged_pdf_request_key(known, key), merged_pdf_request_key(key, known)):
             with self.subTest(initial=initial):
                 state = ProcessingState(request_key=initial)
-                offline = {key: url}
-                inputs, owners = _approved_pdf_inputs(["W1"], {"W1": [url], "W3": [url]}, state, None, offline)
-                self.assertEqual(inputs, offline)
+                inputs, owners = _approved_pdf_inputs(
+                    ["W1"], {"W1": [url], "W3": [url]}, state, None, {key: (url, {"W1", "W3"})},
+                )
+                self.assertEqual(inputs, {key: url})
                 self.assertIn("unowned-" + key, owners)
                 state.request_key = ",".join(sorted([*inputs, *owners]))
                 remaining = {"W3": [url]}
-                self.assertEqual(_approved_pdf_inputs(["W1"], remaining, state, None, offline)[0], offline)
+                self.assertEqual(_approved_pdf_inputs(["W1"], remaining, state, None, {key: (url, {"W3"})})[0],
+                                 {key: url})
                 self.assertEqual(_approved_pdf_inputs(["W1"], remaining, state, None, None)[0], {})
                 self.assertEqual(_approved_pdf_inputs(["W1", "W3"], remaining, state, None, None),
-                                 (offline, {"pdf-owner-W3"}))
+                                 ({key: url}, {"pdf-owner-W3"}))
 
     def test_offline_dedup_keeps_graph_alias_approval_when_survivor_has_text(self) -> None:
         from dataclasses import replace

@@ -1005,9 +1005,19 @@ def merged_pdf_request_key(current: str | None, donor: str) -> str | None:
     return ",".join(sorted(combined))
 
 
+def _offline_pdf_sources(approved: Mapping[str, Iterable[object]]) -> dict[str, tuple[str, set[str]]]:
+    """Index active approvals once when the graph cannot resolve publication aliases."""
+    sources: dict[str, tuple[str, set[str]]] = {}
+    for alias, urls in approved.items():
+        for url in urls:
+            if isinstance(url, str):
+                sources.setdefault(_approved_pdf_id(url), (url, set()))[1].add(alias)
+    return sources
+
+
 def _approved_pdf_inputs(
     aliases: list[str], approved: Mapping[str, Iterable[object]], state: ProcessingState | None,
-    previous: RepoLink | None, offline_urls: dict[str, str] | None,
+    previous: RepoLink | None, offline_urls: dict[str, tuple[str, set[str]]] | None,
 ) -> tuple[dict[str, str], set[str]]:
     """Keep graph-only approvals scoped to their original targets during an outage."""
     if not approved:
@@ -1030,11 +1040,12 @@ def _approved_pdf_inputs(
     if offline_urls:
         if previous and not targets:
             known.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
-        # A local approval cannot rule out another owner hidden by the outage.
-        untracked = _unowned_pdf_ids(known) & offline_urls.keys()
-        extra.update((key, offline_urls[key]) for key in sorted(untracked))
-        if owners:
-            owners.update("unowned-" + key for key in untracked)
+        for key in sorted(_unowned_pdf_ids(known) & offline_urls.keys()):
+            url, approving_ids = offline_urls[key]
+            if approving_ids - current:
+                extra[key] = url
+                if owners:
+                    owners.add("unowned-" + key)
     return extra, owners
 
 
@@ -1101,8 +1112,7 @@ class CodeLinksStage(EnrichmentStage):
         )
         history, source_ids = _pdf_decision_history(mongo_db)
         published = _published_aliases(self.config) if publications and (approved_pdfs or history) else {}
-        active = {_approved_pdf_id(url): url for urls in approved_pdfs.values() for url in urls
-                  if isinstance(url, str)} if published is None else None
+        active = _offline_pdf_sources(approved_pdfs) if published is None else None
         self.reviewed_inputs: dict[str, _PublicationPdfs] = {}
         candidates = []
         for publication in publications:
