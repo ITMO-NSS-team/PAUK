@@ -997,7 +997,7 @@ def merged_pdf_request_key(current: str | None, donor: str) -> str | None:
     """Keep unknown owner information before combining approvals from two publications."""
     known = set(current.split(",")) if current else set()
     inherited = {key for key in donor.split(",") if key.startswith(("approved-", "pdf-owner-", "unowned-approved-"))}
-    if not inherited - known:
+    if not inherited:
         return current
     combined = known | inherited
     if any(key.startswith("pdf-owner-") for key in combined):
@@ -1030,7 +1030,8 @@ def _approved_pdf_inputs(
     if offline_urls:
         if previous and not targets:
             known.update(occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id)
-        untracked = (_unowned_pdf_ids(known) & offline_urls.keys()) - extra.keys()
+        # A local approval cannot rule out another owner hidden by the outage.
+        untracked = _unowned_pdf_ids(known) & offline_urls.keys()
         extra.update((key, offline_urls[key]) for key in sorted(untracked))
         if owners:
             owners.update("unowned-" + key for key in untracked)
