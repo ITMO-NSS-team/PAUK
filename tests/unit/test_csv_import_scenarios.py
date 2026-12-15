@@ -87,6 +87,39 @@ class CsvImportScenariosTest(unittest.TestCase):
     def edges(self, filename, rows):
         return self.write(filename, ["start_id", "end_id", "src_label", "tgt_label", "type", "properties"], rows)
 
+    def test_bad_file_preserves_complete_records_and_continues_directory(self):
+        for invalid, reason in (
+            ("ошибка".encode("cp1251"), "UTF-8"),
+            (b"x" * (csv.field_size_limit() + 1), "field larger"),
+            (b'"{}', "unexpected end"),
+        ):
+            with self.subTest(reason=reason):
+                graph = StrictPropertyGraph()
+                nodes = self.nodes("a_nodes.csv", [("P", "Person", {})])
+                self.nodes("b_nodes.csv", [("W", "Publication", {}), ("Q", "Person", {})])
+                edge = ("W", "Person", "Publication", "AUTHORED", {})
+                edges = self.edges("a_rels.csv", [("P", *edge)])
+                self.edges("b_rels.csv", [("Q", *edge)])
+                with nodes.open("ab") as stream:
+                    stream.write(b"X,Person," + invalid)
+                with edges.open("ab") as stream:
+                    stream.write(b"X,W,Person,Publication,AUTHORED," + invalid)
+
+                report = load_csv_dir(graph, self.directory)
+
+                self.assertEqual((report.nodes_loaded, report.relationships_loaded), (3, 2))
+                self.assertEqual({key[1] for key in graph.edges}, {"P", "Q"})
+                self.assertEqual([(issue["file"], issue["line"]) for issue in report.issues],
+                                 [(str(nodes), 3), (str(edges), 3)])
+                for issue in report.issues:
+                    self.assertIn(reason, issue["reason"])
+
+    def test_reader_errors_from_database_are_not_treated_as_bad_input(self):
+        self.nodes("a_nodes.csv", [("P", "Person", {})])
+        self.graph.upsert_csv_node = Mock(side_effect=csv.Error("database adapter"))
+        with self.assertRaisesRegex(csv.Error, "database adapter"):
+            load_csv_dir(self.graph, self.directory)
+
     def test_create_repair_and_retry_preserve_existing_fields_and_edges(self):
         self.graph.upsert_nodes_batch("Repository:Reviewed", [("R", {
             "name": "Kept", "description": "Old", "url": "https://github.com/org/repo",

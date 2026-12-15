@@ -59,6 +59,9 @@ Malformed `AUTHORED` evidence is rejected per row before aggregation:
 and source identifiers strings; each also accepts null.
 Correct rows and subsequent files continue; the final report counts loaded
 and skipped node/relationship rows, including edges with missing endpoints.
+Invalid UTF-8 or a CSV parsing error stops only the affected file. Complete
+records before the error are imported. The report lists the file, physical
+line and cause without counting unread records as skipped rows.
 Uniqueness conflicts reject only the affected node row; database failures
 abort the import rather than being hidden as bad input rows.
 Admin forms treat repository names as text, including numeric-looking strings.

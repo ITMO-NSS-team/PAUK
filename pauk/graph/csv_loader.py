@@ -4,7 +4,9 @@ import csv
 import json
 import logging
 import math
+import re
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +38,26 @@ class CsvImportReport:
     def issue(self, path: str, line: int, row_id: str, reason: str) -> None:
         self.issues.append({"file": str(path), "line": line, "id": row_id, "reason": reason})
         logger.warning("%s:%s: id=%s: %s", path, line, row_id, reason)
+
+
+def _csv_rows(stream: Iterable[str], path: str, report: CsvImportReport) -> Iterator[tuple[int, dict]]:
+    """Keep complete records before a bad line without catching database errors."""
+    line = 0
+
+    def checked_lines() -> Iterator[str]:
+        nonlocal line
+        # A buffered UTF-8 decoder can fail on a later row while reading the header.
+        for text in stream:
+            line += 1
+            if re.search(r"[\udc80-\udcff]", text):
+                raise csv.Error("invalid UTF-8")
+            yield text
+
+    try:
+        for row in csv.DictReader(checked_lines(), strict=True):
+            yield line, row
+    except (UnicodeDecodeError, csv.Error) as exc:
+        report.issue(path, line, "", f"{exc}; skipped remainder of file")
 
 
 def _properties(row: dict) -> dict:
@@ -112,10 +134,8 @@ def load_nodes_from_csv(client: Neo4jClient, csv_path: str, batch_size: int = CH
             write_one(batch_labels, line, node_id, properties)
         batch.clear()
 
-    with open(csv_path, encoding="utf-8", newline="") as file:
-        reader = csv.DictReader(file)
-        for row in reader:
-            line = reader.line_num
+    with open(csv_path, encoding="utf-8-sig", errors="surrogateescape", newline="") as file:
+        for line, row in _csv_rows(file, csv_path, report):
             try:
                 node_id = _required(row, "id")
                 labels = _labels(row, "labels")
@@ -166,10 +186,8 @@ def load_relationships_from_csv(client: Neo4jClient, csv_path: str, batch_size: 
                 raise RuntimeError(f"Unknown CSV relationship result: {status!r}")
         batch.clear()
 
-    with open(csv_path, encoding="utf-8", newline="") as file:
-        reader = csv.DictReader(file)
-        for row in reader:
-            line = reader.line_num
+    with open(csv_path, encoding="utf-8-sig", errors="surrogateescape", newline="") as file:
+        for line, row in _csv_rows(file, csv_path, report):
             try:
                 src_id = _required(row, "start_id")
                 tgt_id = _required(row, "end_id")
