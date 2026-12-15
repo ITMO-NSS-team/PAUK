@@ -200,6 +200,35 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         self.assertEqual(result.github, "Main")
         self.assertEqual(result.github_accounts, ["Main", "secondary"])
 
+    def test_legacy_match_only_survives_if_confirmed_by_orcid(self):
+        for login, expected in (("other", ["other"]), ("Coder42", ["coder42"])):
+            with self.subTest(login=login):
+                person = Person.model_validate({
+                    "id": "A1", "openalex_id": "A1", "is_itmo": True, "orcid": "0000-1",
+                    "github": "coder42",
+                    "github_match": {"github": "coder42", "matches": [{"login": "coder42"}]},
+                })
+                result = self.run_orcid(self.orcid_urls(f"https://github.com/{login}"), person)
+                retract_matches(result)
+                self.assertEqual(result.github_accounts, expected)
+
+                apply_matches(result, [])
+                retract_matches(result)
+                self.assertEqual(result.github_accounts, expected)
+                self.assertEqual(result.github, expected[0])
+
+    def test_orcid_can_confirm_a_legacy_match_after_the_primary_login_changes(self):
+        person = Person.model_validate({
+            "id": "A1", "openalex_id": "A1", "is_itmo": True, "orcid": "0000-1",
+            "github": "primary",
+            "github_match": {"github": "coder42", "matches": [{"login": "coder42"}]},
+        })
+        result = self.run_orcid(self.orcid_urls("https://github.com/Coder42"), person)
+        retract_matches(result)
+
+        self.assertEqual(result.github, "primary")
+        self.assertEqual(result.github_accounts, ["primary", "Coder42"])
+
     def test_later_orcid_confirmation_survives_removing_the_match(self):
         person = Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1")
         apply_matches(person, [GitHubMatchResult(login="coder42", email="account@lab.test")])

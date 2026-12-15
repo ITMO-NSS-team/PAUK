@@ -260,10 +260,11 @@ class _OrcidProfile:
             )
             if person.github_match:
                 claimed = {login.casefold() for login in accounts}
-                if person.github.casefold() in claimed:
+                matched = person.github_match.github
+                if matched and matched.casefold() in claimed:
                     person.github_match.github = None
-                    if "github" in person.github_match.cleared_fields:
-                        person.github_match.cleared_fields.remove("github")
+                if person.github.casefold() in claimed and "github" in person.github_match.cleared_fields:
+                    person.github_match.cleared_fields.remove("github")
                 person.github_match.github_accounts = [
                     login for login in person.github_match.github_accounts if login.casefold() not in claimed
                 ]

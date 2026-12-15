@@ -27,6 +27,8 @@ def retract_matches(person: Person) -> list[GitHubMatchResult]:
         person.github = None
         cleared.add("github")
     generated = {login.casefold() for login in state.github_accounts}
+    if state.github:
+        generated.add(state.github.casefold())
     person.github_accounts = distinct_github_logins(
         person.github, *(login for login in person.github_accounts if login.casefold() not in generated)
     )
