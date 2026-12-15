@@ -34,6 +34,49 @@ class _ProgressInterrupted(BaseException):
         self.error = error
 
 
+class _ReportingBar(tqdm):
+    """Report intermediate counts on update and completion only on explicit report."""
+
+    def __init__(self, *, total: int | None, label: str, unit: str,
+                 callback: OnProgress | None, interval: float) -> None:
+        super().__init__(total=total, desc=label, unit=unit, dynamic_ncols=True, disable=None)
+        self._label = label
+        self._done = 0
+        self._callback = callback
+        self._interval = interval
+        self._last_at: float | None = None
+        self._last_report: tuple[str, int, int] | None = None
+
+    def report(self, *, force: bool = True) -> None:
+        if self._callback is None:
+            return
+        moment = monotonic()
+        if not force and self._last_at is not None and moment - self._last_at < self._interval:
+            return
+        state = self._label, self._done, self.total or 0
+        if state != self._last_report:
+            self._callback(*state)
+            self._last_report = state
+            self._last_at = moment
+
+    def set_description_str(self, desc: str | None = None, refresh: bool = True) -> None:
+        self._label = desc or ""
+        super().set_description_str(desc, refresh)
+
+    def update(self, n: int = 1):
+        refreshed = super().update(n)
+        self._done += n
+        if self.total is None or self._done < self.total:
+            self.report(force=False)
+        return refreshed
+
+    def track(self, items: Iterable[T]) -> Iterator[T]:
+        """Count items after the caller has considered them, including skips."""
+        for item in items:
+            yield item
+            self.update()
+
+
 class EnrichmentStage(ABC):
     name: str
     progress_label: str | None = None
@@ -104,7 +147,7 @@ class EnrichmentStage(ABC):
 
     @contextmanager
     def request_window(
-        self, client: HttpClient, *, label: str, done: int, total: int,
+        self, client: HttpClient, *, label: str, done: int, total: int, show_elapsed: bool = False,
     ) -> Iterator[None]:
         """Use the existing reporter at HTTP admission and retry-wait seams.
 
@@ -114,6 +157,7 @@ class EnrichmentStage(ABC):
         if self.on_progress is None:
             yield
             return
+        started = monotonic()
         said: float | None = None
 
         def report() -> None:
@@ -123,7 +167,8 @@ class EnrichmentStage(ABC):
                 return
             said = moment
             try:
-                self.on_progress(label, done, total)
+                description = f"{label} ({int(moment - started)}s)" if show_elapsed else label
+                self.on_progress(description, done, total)
             except Exception as exc:
                 raise _ProgressInterrupted(exc) from exc
 
@@ -138,10 +183,10 @@ class EnrichmentStage(ABC):
             client.on_wait = previous
 
     def progress_bar(self, *, total: int | None, label: str | None = None,
-                     unit: str = "item") -> tqdm:
-        """Create a throttled progress bar for work that is not iterable."""
-        return tqdm(total=total, desc=label or self.progress_label or self.name, unit=unit,
-                    dynamic_ncols=True, disable=None)
+                     unit: str = "item", report_progress: bool = False) -> _ReportingBar:
+        """Create a manual bar, optionally reporting progress without a terminal."""
+        return _ReportingBar(total=total, label=label or self.progress_label or self.name, unit=unit,
+                             callback=self.on_progress if report_progress else None, interval=self.REPORT_SECONDS)
 
     @abstractmethod
     def run(self) -> dict[str, int]:

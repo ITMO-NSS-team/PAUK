@@ -1259,9 +1259,10 @@ class DedupStage(EnrichmentStage):
             ("repositories", self._dedup_repositories),
             ("authors", self._dedup_persons),
         )
-        with self.progress_bar(total=len(steps), unit="step") as progress:
+        with self.progress_bar(total=len(steps), unit="step", report_progress=True) as progress:
             for entity, step in steps:
                 progress.set_description_str(f"{self.progress_label}: {entity}")
+                progress.report()
                 result = step()
                 if entity == "publications":
                     publication_merges = result
@@ -1270,6 +1271,7 @@ class DedupStage(EnrichmentStage):
                 else:
                     merged_persons, candidates, component_conflicts = result
                 progress.update()
+            progress.report()
         return {
             "dedup_publications_merged": len(publication_merges),
             "dedup_repositories_merged": len(repository_merges),
