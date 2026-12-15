@@ -110,7 +110,9 @@ contributor, author of related papers, owner and semantic similarity. An
 edge stays visible while any of its reasons is enabled. Ordinary reasons
 start enabled and semantic similarity starts disabled. Legacy edges without
 reasons remain visible. Filters operate on exported pairs, without reranking,
-recalculating weights or moving nodes. A selected edge is cleared if hidden.
+recalculating weights or moving nodes. A direct link to a hidden repository
+edge enables its first reason and announces the change. Explicitly hiding
+the selected edge clears the selection.
 Semantic-only edges are dashed and use the theme accent; mixed edges are
 solid. Hover shows all reasons (including disabled ones) and the original
 cosine; only a selected repository edge has a persistent map label.

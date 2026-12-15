@@ -47,7 +47,8 @@ class SelectedReviewTests(unittest.TestCase):
             self.index, rows, matrix, corpus_sha256=sha256(payload).hexdigest(), snapshot_sha256="b" * 64,
             cleaner_version=4, encoder=encoder_settings())
         self.graph = self.root / "graph.json"
-        self.graph_data = {"repos": [{"key": row["id"]} for row in repos],
+        self.graph_data = {"snapshot_sha256": self.manifest["snapshot_sha256"],
+                           "repos": [{"key": row["id"]} for row in repos],
                            "repo_edges": [{"s": "a", "t": "b", "via": ["pub"]}]}
         self.graph.write_text(json.dumps(self.graph_data), encoding="utf-8")
 
@@ -71,6 +72,20 @@ class SelectedReviewTests(unittest.TestCase):
         scores = score_pool(self.out / "pool.json", self.out / "review.csv", self.root / "scores.json")
         self.assertIsNone(scores[MAP_METHOD]["primary_precision"])
         self.assertEqual(scores[MAP_METHOD]["unjudged"], 2)
+
+    def test_same_repository_ids_do_not_allow_a_stale_or_unverifiable_graph(self):
+        # The older graph predates the shared publication linking a and b.
+        self.graph_data["repo_edges"] = []
+        for digest in ("a" * 64, None):
+            if digest is None:
+                del self.graph_data["snapshot_sha256"]
+            else:
+                self.graph_data["snapshot_sha256"] = digest
+            self.graph.write_text(json.dumps(self.graph_data), encoding="utf-8")
+            with self.subTest(digest=digest):
+                with self.assertRaisesRegex(ValueError, "snapshot.*gui build"):
+                    create_pool(self.corpus, self.index, self.graph, self.out)
+                self.assertFalse(self.out.exists())
 
     def test_semantic_previews_are_new_but_mixed_edges_remain_baseline(self):
         for via, expected in ((["semantic"], 3), (["semantic", "pub"], 2)):
@@ -131,6 +146,20 @@ class SelectedReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new or empty"):
             create_pool(self.corpus, self.index, self.graph, self.out)
         self.assertEqual((self.out / "review.csv").read_bytes(), original)
+
+    def test_score_rejects_ambiguous_or_truncated_review_rows(self):
+        create_pool(self.corpus, self.index, self.graph, self.out)
+        pool = self.out / "pool.json"
+        ids = [row["pair_id"] for row in json.loads(pool.read_bytes())["pairs"]]
+        review = self.root / "edited.csv"
+        scores = self.root / "scores.json"
+        for header, values, error in (("judgment", "same_function,no,unrelated", "duplicate columns"),
+                                      ("comment", "same_function,no", "malformed rows")):
+            review.write_text(f"pair_id,judgment,duplicate_or_fork,{header}\n"
+                              + "".join(f"{key},{values}\n" for key in ids), encoding="utf-8")
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, error):
+                score_pool(pool, review, scores)
+            self.assertFalse(scores.exists())
 
     def test_empty_selected_output_is_a_valid_empty_review(self):
         self.graph_data["repo_edges"] = [{"s": a, "t": b} for a, b in (("a", "b"), ("a", "c"), ("b", "c"))]

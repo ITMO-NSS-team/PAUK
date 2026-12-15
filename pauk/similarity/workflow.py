@@ -5,6 +5,7 @@ import logging
 from hashlib import sha256
 from pathlib import Path
 
+from pauk.cache.snapshot_schema import validate_snapshot
 from pauk.gui.graph_builder.builder import write_site_data
 from pauk.sources.github import GitHubClient
 from pauk.storage.atomic import atomic_write_bytes
@@ -12,17 +13,10 @@ from pauk.storage.atomic import atomic_write_bytes
 from .corpus import _repositories, collect
 from .index import _json, build_index
 from .neighbors import build_neighbors
-from .paths import manifest_root
+from .paths import manifest_root, separate_output
 from .review_data import MAP_METHOD, MAP_NEIGHBORS, SIMILARITY_LAYOUT, ReviewCorpus, map_profile
 
 logger = logging.getLogger(__name__)
-
-
-def _separate_output(out: Path, sources: list[Path]) -> None:
-    if any(out.is_relative_to(source) or source.is_relative_to(out) for source in sources):
-        raise ValueError("build output must be separate from the snapshot, corpus, index and README cache")
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ValueError("build output must be new or empty; preserve previous runs")
 
 
 def _verify_corpus(source: Path, snapshot_digest: str, repository_ids: set[str]) -> ReviewCorpus:
@@ -65,11 +59,14 @@ def build_map(snapshot: Path, out: Path, *, corpus: Path | None = None, index: P
         sources.append(manifest_root(index))
     if readme_cache is not None:
         sources.append(readme_cache.resolve())
-    _separate_output(out, sources)
+    separate_output(out, sources, label="build", new_or_empty=True)
     payload = snapshot.read_bytes()
     snapshot_digest = sha256(payload).hexdigest()
-    repository_ids = {row["id"] for row in _repositories(json.loads(payload))}
+    graph = json.loads(payload)
     del payload
+    validate_snapshot(graph)
+    repository_ids = {row["id"] for row in _repositories(graph)}
+    del graph
     display = _verify_corpus(corpus, snapshot_digest, repository_ids) if corpus is not None else None
     verified_index = _verify_index(display, index) if index is not None else None
 

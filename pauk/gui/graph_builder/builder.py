@@ -22,7 +22,6 @@ import time
 from hashlib import sha256
 from pathlib import Path
 
-from pauk.cache import read_snapshot
 from pauk.cache.snapshot_schema import validate_snapshot
 from pauk.storage import AtomicWriter
 
@@ -176,22 +175,21 @@ def write_site_data(snapshot: Path, out_dir: Path, seed: int, *, similarity: Pat
         raise ValueError("--similarity-layout requires --similarity")
     if similarity_edges and not similarity:
         raise ValueError("--similarity-edges requires --similarity")
+    # Hash the exact bytes used for the layout, even if a concurrent export replaces the file.
+    raw_snapshot = snapshot.read_bytes()
+    snapshot_digest = sha256(raw_snapshot).hexdigest()
+    db = json.loads(raw_snapshot)
+    del raw_snapshot
     if similarity:
-        raw_snapshot = snapshot.read_bytes()
-        db = json.loads(raw_snapshot)
-        if not isinstance(db, dict):
-            raise ValueError("graph snapshot is not a JSON object")
-        similar = _similar_repositories(sha256(raw_snapshot).hexdigest(), db, similarity)
-        del raw_snapshot
-    else:
-        db = read_snapshot(snapshot)
-        similar = {}
+        validate_snapshot(db, tables={"repositories"})
+    similar = _similar_repositories(snapshot_digest, db, similarity) if similarity else {}
     edge_pairs = {(a, row["key"]): row["score"] for a, items in similar.items() for row in items
                   if a < row["key"]} if similarity_layout or similarity_edges else {}
     if any(score <= 0 for score in edge_pairs.values()):
         raise ValueError("similarity map edges require positive scores")
     summary, detail = GraphDataBuilder(db, seed=seed, similarity=edge_pairs,
                                       similarity_layout=similarity_layout).build()
+    summary["snapshot_sha256"] = snapshot_digest
     for row in detail["repos"]:
         if row["key"] in similar:
             row["similar_repos"] = similar[row["key"]]

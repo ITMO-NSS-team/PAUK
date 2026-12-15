@@ -59,7 +59,9 @@ selects the run's `site/` root and public mode uses its `public/` subdirectory.
 excluding baseline links. It no longer samples anchors, adds diagnostic controls
 or compares methods. Semantic-only preview links are excluded from the baseline;
 mixed and legacy edges remain existing links. The graph must cover exactly the
-corpus's repository IDs. Repositories without prepared text do not get vectors.
+corpus's repository IDs and carry its `snapshot_sha256`. Both GUI exports
+include this hash. Rebuild older maps before creating a review. Repositories
+without prepared text do not get vectors.
 
 The output contains a blinded `review.csv`, the packaged
 [labeling guide](../../pauk/similarity/labeling.md), and private `pool.json`

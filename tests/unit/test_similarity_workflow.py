@@ -105,6 +105,16 @@ class SelectedProfileBuildTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.out.exists())
 
+    def test_incomplete_snapshot_fails_before_github_encoding_or_output(self):
+        del self.db["publications"]
+        self.snapshot.write_text(json.dumps(self.db), encoding="utf-8")
+        client = Mock()
+        with self.assertRaisesRegex(ValueError, "missing tables.*publications"):
+            build_map(self.snapshot, self.out, client=client, readme_cache=self.cache)
+        client.get_readme.assert_not_called()
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(self.out.exists())
+
     def test_protects_inputs_and_rejects_nonempty_output(self):
         before = {str(p): p.read_bytes() for folder in (self.corpus, self.index) for p in folder.rglob("*") if p.is_file()}
         for out in (self.root, self.corpus, self.corpus / "child", self.index, self.index / "child"):

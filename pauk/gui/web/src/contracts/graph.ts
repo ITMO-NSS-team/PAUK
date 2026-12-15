@@ -160,6 +160,8 @@ export interface PublicationVersionEdge extends UnweightedEdge {
 }
 
 export interface GraphData {
+  /** Absent on older maps that predate snapshot verification. */
+  snapshot_sha256?: string;
   departments: Department[];
   repo_groups?: RepoGroup[];
   dept_edges: DeptEdge[];

@@ -1,6 +1,7 @@
 """Prepare and score a blinded review of all new pairs from the selected map profile."""
 
 import csv
+import io
 import json
 from hashlib import sha256
 from importlib.resources import files
@@ -23,7 +24,7 @@ def create_pool(corpus: Path, index: Path, graph: Path, out: Path) -> dict:
     manifest, vectors, index_digest, index_root = display.verified_index(index)
     separate_output(out, [display.root, index_root, graph], label="review", new_or_empty=True)
     graph_bytes = graph.read_bytes()
-    linked = review_graph(json.loads(graph_bytes), set(display.rows))
+    linked = review_graph(json.loads(graph_bytes), set(display.rows), display.provenance["snapshot_sha256"])
     ids = [row["id"] for row in manifest["rows"]]
     scores = np.clip(vectors.astype(np.float64) @ vectors.astype(np.float64).T, -1.0, 1.0)
     selected = select_pairs(ids, scores, neighbor_ranks(ids, scores), **MAP_NEIGHBORS)
@@ -53,7 +54,8 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
     """Summarize judgments only for genuinely retrieved, previously unlinked pairs."""
     if output.exists():
         raise ValueError("output already exists; choose a new path")
-    metadata = json.loads(pool.read_bytes())
+    pool_bytes = pool.read_bytes()
+    metadata = json.loads(pool_bytes)
     if (not isinstance(metadata, dict) or type(metadata.get("schema_version")) is not int
             or metadata["schema_version"] not in (1, 2) or not isinstance(metadata.get("pairs"), list)):
         raise ValueError("invalid pool metadata")
@@ -79,10 +81,13 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
                     or source["kind"] not in {"retrieval", "control"}
                     or source["kind"] == "control" and source.get("stratum") not in controls for source in sources):
                 raise ValueError("invalid pool selection sources")
-    with review.open(encoding="utf-8-sig", newline="") as fh:
+    review_bytes = review.read_bytes()
+    with io.TextIOWrapper(io.BytesIO(review_bytes), encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames or not {"pair_id", "judgment", "duplicate_or_fork"}.issubset(reader.fieldnames):
             raise ValueError("review CSV is missing required columns")
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("review CSV contains duplicate columns")
         labels = {}
         allowed = {"same_function", "related", "unrelated", "insufficient"}
         if metadata["schema_version"] == 2:
@@ -90,7 +95,7 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
 
             allowed = JUDGMENTS
         for row in reader:
-            if None in row or any(row.get(key) is None for key in ("pair_id", "judgment", "duplicate_or_fork")):
+            if None in row or None in row.values():
                 raise ValueError("review CSV contains malformed rows")
             key = row["pair_id"]
             judgment = row["judgment"].strip().lower()
@@ -102,12 +107,13 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
     ids = [pair["pair_id"] for pair in pairs]
     if len(ids) != len(set(ids)) or set(ids) != set(labels):
         raise ValueError("review IDs do not match the pool")
+    provenance = {"schema_version": metadata["schema_version"], "pool_sha256": sha256(pool_bytes).hexdigest(),
+                  "review_sha256": sha256(review_bytes).hexdigest()}
     if metadata["schema_version"] == 2:
         from .review_metrics import comparison_metrics
 
         metrics, diagnostics = comparison_metrics(metadata, labels)
-        report = {"schema_version": 2, "pool_sha256": sha256(pool.read_bytes()).hexdigest(),
-                  "review_sha256": sha256(review.read_bytes()).hexdigest(), "metrics": metrics,
+        report = {**provenance, "metrics": metrics,
                   "diagnostics": diagnostics, "scope": "descriptive_labeled_pool_only",
                   "notes": ["Diagnostic controls are excluded from retrieval precision.",
                             "Insufficient evidence and undecided duplicate status are excluded from precision.",
@@ -128,7 +134,6 @@ def score_pool(pool: Path, review: Path, output: Path) -> dict:
         legacy_fields = ("judged", "awaiting_duplicate_decision", "eligible", "insufficient",
                          "same_function", "precision", "wilson_95")
         metrics[method] = {"new_retrieved": len(retrieved), **{key: summary[key] for key in legacy_fields}}
-    report = {"schema_version": 1, "pool_sha256": sha256(pool.read_bytes()).hexdigest(),
-              "review_sha256": sha256(review.read_bytes()).hexdigest(), "metrics": metrics}
+    report = {**provenance, "metrics": metrics}
     atomic_write_bytes(output, _json(report))
     return metrics

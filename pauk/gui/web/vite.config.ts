@@ -3,7 +3,8 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig(({ mode }) => {
   const publicBuild = mode === "public";
-  const dataRoot = loadEnv(mode, ".", "PAUK_GUI_DATA_DIR").PAUK_GUI_DATA_DIR ?? "../../../data/gui";
+  const dataRoot =
+    loadEnv(mode, ".", "PAUK_GUI_DATA_DIR").PAUK_GUI_DATA_DIR?.trim() || "../../../data/gui";
   return {
     root: ".",
     base: publicBuild ? "./" : "/",

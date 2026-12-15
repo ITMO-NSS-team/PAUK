@@ -373,7 +373,7 @@ GUI uses its usual department links in the layout, unlike the research
 report's visible-edge-only comparison.
 The ordinary server image installs core dependencies. Reusing a verified
 corpus and index works without the neural encoder; generating new vectors
-requires the `similarity` extra and a machine supported by its PyTorch build.
+requires the `rag` extra and a machine supported by its PyTorch build.
 The weights are downloaded separately and are not stored in Git. Ordinary
 `gui build`, Docker rebuilds and site publishing do not automatically select
 this profile: run `similarity build` and explicitly use its `site/` output.
@@ -490,7 +490,10 @@ using metadata-cleaned, union top-K 3 and cosine >= 0.639392. It uses the same
 selection as `similarity build`, without sampling or alternative methods.
 Corpus, selected encoder settings, text hashes and graph repository coverage
 are verified. Semantic-only preview edges do not count as existing baseline
-links; mixed and legacy edges do. Use the graph built from the same snapshot.
+links; mixed and legacy edges do. Both public and private `graph-data.json`
+files carry the SHA-256 of the exact snapshot bytes. If the hash is missing
+or differs, rebuild the graph with `pauk gui build` from the corpus snapshot
+before creating a new review. Existing review packets remain usable.
 
 The new output directory contains a blinded `review.csv`, `instructions.md`
 and private schema-2 `pool.json` with profile, scores/ranks and source hashes.

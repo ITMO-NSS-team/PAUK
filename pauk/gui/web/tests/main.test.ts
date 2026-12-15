@@ -518,6 +518,27 @@ describe("entrypoint URL hydration", () => {
     },
   );
 
+  it.each([
+    ["semantic only", ["semantic"], true],
+    ["mixed", ["pub", "semantic"], false],
+  ] as const)("restores a %s repository edge from a shared URL", async (_, via, reveal) => {
+    const page = await boot("?tab=repos&sel=edge&s=R2&t=R1");
+    await page.render({
+      ...(await graphFixture()),
+      repo_edges: [{ s: "R1", t: "R2", w: 1, via: [...via], semantic_score: 0.7 }],
+    });
+    expectApp(2, { kind: "edge", s: "R1", t: "R2", w: 1 });
+    expectSelectedEdgeVisible("R1", "R2");
+    expect(location.search).toBe("?tab=repos&sel=edge&s=R1&t=R2");
+    const checkbox = filterInput(t("filter.repo.semantic", "en"));
+    expect(checkbox.checked).toBe(reveal);
+    if (reveal) {
+      checkbox.click();
+      expect(store().get().selection).toBeNull();
+      expect(location.search).toBe("?tab=repos");
+    }
+  });
+
   it("updates the graph and clears the selected edge when toggling similar descriptions", async () => {
     const page = await boot("?tab=repos");
     const data = await graphFixture();

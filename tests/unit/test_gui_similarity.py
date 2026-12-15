@@ -38,7 +38,9 @@ class GuiSimilarityTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.snapshot = self.root / "snapshot.json"
-        self.db = {"repositories": [{"id": "a"}, {"id": "b"}], "persons": []}
+        self.db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        repo = self.db["repositories"][0]
+        self.db["repositories"] = [{**repo, "id": rid} for rid in ("a", "b")]
         self.snapshot.write_text(json.dumps(self.db), encoding="utf8")
         self.result = self.root / "neighbors.json"
         self.data = {"schema_version": 1, "snapshot_sha256": sha256(self.snapshot.read_bytes()).hexdigest(),
@@ -139,6 +141,8 @@ class GuiSimilarityTest(unittest.TestCase):
         for scope in ("private", "public"):
             base = json.loads((self.root / "base" / scope / "graph-data.json").read_bytes())
             overlay = json.loads((self.root / "overlay" / scope / "graph-data.json").read_bytes())
+            self.assertEqual(base["snapshot_sha256"], sha256(self.snapshot.read_bytes()).hexdigest())
+            self.assertEqual(overlay["snapshot_sha256"], base["snapshot_sha256"])
             for kind in ("authors", "pubs", "repos"):
                 self.assertEqual(base[kind], overlay[kind])
             self.assertEqual(overlay["repo_edges"][0]["semantic_score"], 0.7)

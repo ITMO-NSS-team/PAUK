@@ -115,10 +115,13 @@ class ReviewCorpus:
         return result
 
 
-def review_graph(data: object, expected_ids: set[str]) -> set[tuple[str, str]]:
+def review_graph(data: object, expected_ids: set[str], snapshot_sha256: str) -> set[tuple[str, str]]:
     """Validate repository graph shape before interpreting its baseline reasons."""
     if not isinstance(data, dict) or not isinstance(data.get("repos"), list):
         raise ValueError("invalid review graph")
+    if data.get("snapshot_sha256") != snapshot_sha256:
+        raise ValueError("graph snapshot hash is missing or differs from the corpus; "
+                         "run 'pauk gui build' with the same snapshot")
     if any(not isinstance(row, dict) or not isinstance(row.get("key"), str) for row in data["repos"]):
         raise ValueError("invalid review graph repository IDs")
     ids = [row["key"] for row in data["repos"]]
