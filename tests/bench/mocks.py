@@ -94,8 +94,7 @@ class MockGitHubClient:
         key = self.renamed.get(key, key)
         payload = self.repos.get(key)
         if payload is None:
-            url = f"https://api.github.com/repos/{owner}/{name}"
-            raise HttpRequestError("GET", url, status_code=404)
+            raise _http_404(f"https://api.github.com/repos/{owner}/{name}")
         return payload
 
     def has_readme(self, owner: str, name: str) -> bool:
