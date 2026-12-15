@@ -38,8 +38,9 @@ from pauk.models.processing import ProcessingStatus
 from pauk.pipeline.stages.code_links import ARCHIVED_DEPOSIT_REASON
 from pauk.pipeline.stages.link_relevance import _format_contexts, _model_occurrences
 from pauk.settings import settings
-from pauk.storage import PreparedStore
+from pauk.storage import PdfStore, PreparedStore
 from pauk.storage.mongo import get_mongo_client
+from pauk.storage.pdf import PdfCacheMismatch, legacy_pdf_source_check, publication_pdf_inputs
 from pauk.urls import normalize_repo_url
 
 LINK_COLUMNS = [
@@ -229,13 +230,18 @@ def export_papers(
     for repo_link in store.read_models("repo_links", RepoLink):
         extracted[repo_link.publication_id] = [link.url for link in repo_link.links]
 
+    pdfs = PdfStore(store.db, settings.pdf_dir)
     rows: list[dict] = []
+    pdf_lookups: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
     for pub in store.read_models("publications", Publication):
         # Only papers whose PDF the annotator can actually open - a recall
         # sample over papers with no retrievable full text measures nothing.
         if not (pub.pdf_urls or pub.full_text):
             continue
-        local_pdf = settings.pdf_dir / f"{pub.id}.pdf"
+        inputs = publication_pdf_inputs(pub)
+        candidates = {key: inputs[key] for key in (*pub.source_keys, pub.id) if key in inputs}
+        primary_inputs = publication_pdf_inputs(pub, primary_only=True) if pub.arxiv_sources else inputs
+        pdf_lookups[pub.id] = candidates, primary_inputs
         row = {
             "ground_truth_urls": "",
             "notes": "",
@@ -243,14 +249,26 @@ def export_papers(
             "title": pub.title or "",
             "doi": pub.doi or "",
             "pdf_urls": " ".join(pub.pdf_urls),
-            "local_pdf": str(local_pdf) if local_pdf.exists() else "",
+            "local_pdf": "",
             "has_abstract": "yes" if pub.abstract else "no",
         }
         if show_extracted:
             row["extracted_urls"] = " ".join(extracted.get(pub.id, []))
         rows.append(row)
 
-    return _sample(rows, limit, seed)
+    sampled = _sample(rows, limit, seed)
+    for row in sampled:
+        publication_id = row["publication_id"]
+        candidates, primary_inputs = pdf_lookups[publication_id]
+        legacy_changed = legacy_pdf_source_check(store.db, publication_id, primary_inputs)
+        for key, inputs_key in candidates.items():
+            try:
+                path = pdfs.verified_cache_path(key, inputs_key=inputs_key, legacy_changed=legacy_changed)
+            except (OSError, PdfCacheMismatch):
+                continue
+            row["local_pdf"] = str(path)
+            break
+    return sampled
 
 
 def _row_key(row: dict) -> str:

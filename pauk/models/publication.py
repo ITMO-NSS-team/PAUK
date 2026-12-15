@@ -42,6 +42,7 @@ class PublicationVersion(BaseModel):
     openalex_url: str | None = None
     pdf_urls: list[str] = Field(default_factory=list)
     abstract: str | None = None
+    abstract_provenance: str | None = None
     authors: list[VersionAuthor] = Field(default_factory=list)
 
 
@@ -57,8 +58,7 @@ class Publication(BaseModel):
 
     id: str
     title: str
-    # Internal ids are opaque. Existing OpenAlex W ids remain valid legacy
-    # ids, while newly ingested entities use a PAUK-generated id.
+    # Internal ids are opaque; legacy OpenAlex ids remain valid.
     schema_version: int = 1
     identifiers: list[ExternalIdentifier] = Field(default_factory=list)
     source_records: list[PublicationSourceRecord] = Field(default_factory=list)
@@ -89,6 +89,7 @@ class Publication(BaseModel):
     pdf_urls: list[str] = Field(default_factory=list)
     arxiv_sources: list[ArxivSource] = Field(default_factory=list, exclude_if=lambda sources: not sources)
     abstract: str | None = None
+    abstract_provenance: str | None = None
     full_text: str | None = None
     department_ids: list[str] = Field(default_factory=list)
     mentions_links: list[MentionsLink] = Field(default_factory=list)
@@ -97,6 +98,11 @@ class Publication(BaseModel):
     versions: list[PublicationVersion] = Field(default_factory=list)
     merged_ids: list[str] = Field(default_factory=list)
     processing: dict[str, ProcessingState] = Field(default_factory=dict, alias="_processing")
+
+    def invalidate_link_relevance(self) -> None:
+        """Keep link assessment pending until the new evidence is judged."""
+        previous = self.processing.get("link_relevance")
+        self.processing["link_relevance"] = ProcessingState(attempts=previous.attempts if previous else 0)
 
     @model_validator(mode="before")
     @classmethod
@@ -109,47 +115,50 @@ class Publication(BaseModel):
             record.model_dump(mode="python") if isinstance(record, BaseModel) else record
             for record in (values.get("source_records") or [])
         ]
-        if not records:
+        if not records and values.get("schema_version", 1) in (1, "1"):
             for version in values.get("versions") or []:
                 source_id = version.get("openalex_id") if isinstance(version, dict) else None
                 if not source_id:
                     continue
-                records.append({
-                    "key": f"openalex:{source_id}",
-                    "source": "openalex",
-                    "source_id": source_id,
-                    "source_url": version.get("openalex_url"),
-                    "title": version.get("title"),
-                    "type": values.get("type"),
-                    "fields": values.get("fields") or [],
-                    "journal": version.get("journal"),
-                    "venue_type": values.get("venue_type"),
-                    "doi": version.get("doi"),
-                    "publication_date": version.get("publication_date"),
-                    "year": version.get("year"),
-                    "pdf_urls": version.get("pdf_urls") or [],
-                    "abstract": version.get("abstract"),
-                    "authors": version.get("authors") or [],
-                })
+                records.append(
+                    {
+                        "key": f"openalex:{source_id}",
+                        "source": "openalex",
+                        "source_id": source_id,
+                        "source_url": version.get("openalex_url"),
+                        "title": version.get("title"),
+                        "type": values.get("type"),
+                        "fields": values.get("fields") or [],
+                        "journal": version.get("journal"),
+                        "venue_type": values.get("venue_type"),
+                        "doi": version.get("doi"),
+                        "publication_date": version.get("publication_date"),
+                        "year": version.get("year"),
+                        "pdf_urls": version.get("pdf_urls") or [],
+                        "abstract": version.get("abstract"),
+                        "abstract_provenance": version.get("abstract_provenance"),
+                        "authors": version.get("authors") or [],
+                    }
+                )
+        records = [PublicationSourceRecord.model_validate(record).model_dump(mode="python") for record in records]
         values["source_records"] = records
         if records:
             values.setdefault("sources", list(dict.fromkeys(r.get("source") for r in records if r.get("source"))))
             values.setdefault("source_keys", list(dict.fromkeys(r.get("key") for r in records if r.get("key"))))
         identifiers = list(values.get("identifiers") or [])
-        identifiers = [
-            item.model_dump(mode="python") if isinstance(item, BaseModel) else item
-            for item in identifiers
-        ]
+        identifiers = [item.model_dump(mode="python") if isinstance(item, BaseModel) else item for item in identifiers]
         known = {i.get("normalized_key") for i in identifiers if isinstance(i, dict)}
         for record in records:
             key = record.get("key")
             if key and key not in known:
-                identifiers.append({
-                    "scheme": record.get("source"),
-                    "value": record.get("source_id"),
-                    "normalized_key": key,
-                    "url": record.get("source_url"),
-                })
+                identifiers.append(
+                    {
+                        "scheme": record.get("source"),
+                        "value": record.get("source_id"),
+                        "normalized_key": key,
+                        "url": record.get("source_url"),
+                    }
+                )
                 known.add(key)
             doi = record.get("doi")
             if doi:
@@ -172,12 +181,14 @@ class Publication(BaseModel):
         known_identifiers = {identifier.normalized_key for identifier in self.identifiers}
         for record in self.source_records:
             if record.key not in known_identifiers:
-                self.identifiers.append(ExternalIdentifier(
-                    scheme=record.source,
-                    value=record.source_id,
-                    normalized_key=record.key,
-                    url=record.source_url,
-                ))
+                self.identifiers.append(
+                    ExternalIdentifier(
+                        scheme=record.source,
+                        value=record.source_id,
+                        normalized_key=record.key,
+                        url=record.source_url,
+                    )
+                )
                 known_identifiers.add(record.key)
         # V2 source records are authoritative. Legacy rows can still rebuild
         # their version ledger from raw OpenAlex payloads during dedup, so an
@@ -195,11 +206,15 @@ class Publication(BaseModel):
                     openalex_url=record.source_url,
                     pdf_urls=record.pdf_urls,
                     abstract=record.abstract,
-                    authors=[VersionAuthor(
-                        person_id=author.person_id,
-                        name=author.name,
-                        position=author.position,
-                    ) for author in record.authors],
+                    abstract_provenance=record.abstract_provenance,
+                    authors=[
+                        VersionAuthor(
+                            person_id=author.person_id,
+                            name=author.name,
+                            position=author.position,
+                        )
+                        for author in record.authors
+                    ],
                 )
                 for record in self.source_records
                 if record.source == "openalex"

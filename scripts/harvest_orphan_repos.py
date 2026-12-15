@@ -21,7 +21,6 @@ import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from pauk.models import GitHubProfile, RepoLink, Repository
 from pauk.pipeline.stages.repo_people import RepoPeopleStage
@@ -29,18 +28,9 @@ from pauk.settings import settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.mongo import get_mongo_client
-from pauk.urls import GITHUB_HOSTS
+from pauk.urls import RepositoryLookup, github_owner_name
 
 logger = logging.getLogger("harvest_orphan_repos")
-
-
-def repo_id_from_url(url: str) -> str | None:
-    """`github_{owner}_{name}` for a plain repository URL, else None."""
-    parsed = urlparse((url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() not in GITHUB_HOSTS or len(parts) != 2:
-        return None
-    return f"github_{parts[0].lower()}_{parts[1].lower()}"
 
 
 def reachable_ids(db) -> set[str]:
@@ -49,21 +39,23 @@ def reachable_ids(db) -> set[str]:
     Group-wide because a repository reached while running a different group is
     not an orphan, only harvested later.
     """
+    repositories = db[PreparedStore.COLLECTIONS["repositories"]]
+    lookup = RepositoryLookup.from_rows(
+        repositories.find({"url": {"$type": "string"}}, {"url": 1, "cited_urls": 1, "merged_ids": 1, "github_id": 1}),
+    )
     found: set[str] = set()
     for row in db[PreparedStore.COLLECTIONS["repo_links"]].find({}, {"links": 1}):
         for link in row.get("links") or []:
-            repo_id = repo_id_from_url(link.get("url") or "")
-            if repo_id:
-                found.add(repo_id)
+            if url := link.get("url"):
+                identity = link.get("repository_github_id")
+                found.update(lookup.matches(url, identity) if identity is not None else lookup.citation_matches(url))
     return found
 
 
 def owner_and_name(repo: Repository) -> tuple[str, str] | None:
     """Owner and name to query GitHub with, preferring the canonical URL."""
-    parsed = urlparse((repo.url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() in GITHUB_HOSTS and len(parts) == 2:
-        return parts[0], parts[1]
+    if parts := github_owner_name(repo.url):
+        return parts
     if repo.owner_login and repo.name:
         return repo.owner_login, repo.name
     return None

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from pauk.graph.dedup import (
     dedup_graph_repositories,
 )
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
+from pauk.graph.load import ENTITY_FILES, load_jsonl_group
 from pauk.graph.person_resolution import ModelVerdict
 from pauk.models import (
     Affiliation,
@@ -30,9 +31,11 @@ from pauk.models import (
 )
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.relations import Contribution
+from pauk.models.repository import relevance_title_key
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.stages.author_names import RussianNamesCatalog
 from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _paired_persons
+from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.bench.mocks import RecordingNeo4jClient
@@ -295,13 +298,44 @@ class DedupStageTest(unittest.TestCase):
         self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 0))
         self.assertEqual(len(people), 2)
 
-    def test_same_name_with_different_emails_stays_separate(self):
+    def test_same_name_with_different_emails_still_needs_corroboration(self):
         result, people = self.run_stage([
             person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru"),
             person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru"),
         ])
-        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 0))
+        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 1))
         self.assertEqual(len(people), 2)
+
+    def test_disjoint_emails_and_shared_department_need_review(self):
+        result, people = self.run_stage([
+            person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",)),
+            person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",)),
+        ])
+        self.assertEqual((result["dedup_merged"], result["dedup_candidates"]), (0, 1))
+        self.assertEqual(len(people), 2)
+        (question,) = self.journal("held")
+        self.assertIn("distinct contact emails with only department or field corroboration", question["held_because"])
+
+    def test_shared_secondary_email_removes_weak_email_disagreement(self):
+        first = person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",))
+        second = person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",))
+        first.emails = ["one@itmo.ru", "shared@gmail.com"]
+        second.emails = ["two@itmo.ru", "SHARED@gmail.com"]
+        result, people = self.run_stage([first, second])
+        self.assertEqual(result["dedup_merged"], 1)
+        self.assertEqual(len(people), 1)
+
+    def test_email_free_bridge_cannot_merge_disjoint_contact_records(self):
+        result, people = self.run_stage([
+            person("A1", "Ivan Petrov", ["W1"], email="one@itmo.ru", departments=("D",)),
+            person("A2", "Ivan Petrov", ["W2"], email="two@itmo.ru", departments=("D",)),
+            person("A3", "Ivan Petrov", ["W3"], departments=("D",)),
+        ])
+
+        self.assertEqual(result["dedup_merged"], 0)
+        self.assertEqual(len(people), 3)
+        self.assertTrue(any("component has disjoint contact emails" in row.get("reason", "")
+                            for row in self.journal("held")))
 
     def test_same_name_with_external_half_is_only_a_candidate(self):
         result, _ = self.run_stage([
@@ -350,6 +384,22 @@ class DedupStageTest(unittest.TestCase):
         self.assertEqual(sorted(people["A2"].merged_ids), ["A1", "A3"])
         self.assertEqual({a.publication_id for a in people["A2"].authored},
                          {"W1", "W2", "W3", "W4"})
+
+    def test_source_owned_orcid_generates_a_candidate_across_different_surnames(self):
+        for resolver_enabled in (False, True):
+            with self.subTest(resolver_enabled=resolver_enabled):
+                db = mongomock.MongoClient().pauk
+                store, raw = PreparedStore(db, "sample"), RawStore(db, "sample")
+                persons = []
+                for identifier, external, name in (("per_1", "A1", "Anna Brown"), ("per_2", "A2", "Anna Miles")):
+                    persons.append(Person(id=identifier, name_raw=name, is_itmo=True, email=f"{external}@example.org",
+                                          identifiers=[{"scheme": "openalex", "value": external}]))
+                    raw.append("openalex_authors", {"id": external, "orcid": "0000-0002-1825-0097"},
+                               {"author_id": external})
+                store.write_models("persons", persons)
+                config = replace(self.config, person_resolution_enabled=resolver_enabled)
+                merged, _, _ = DedupStage(store, raw, config)._dedup_persons()
+                self.assertEqual(merged, 1)
 
     def test_raw_openalex_orcid_overrides_poisoned_prepared_orcid(self):
         # The crossref backfill can stamp a namesake's ORCID onto the wrong
@@ -425,6 +475,34 @@ class PublicationDedupTest(unittest.TestCase):
         result = DedupStage(self.prepared, self.raw, self.config).run()
         rows = {p.id: p for p in self.prepared.read_models("publications", Publication)}
         return result, rows
+
+    def test_publishing_folded_versions_keeps_both_repositories_at_a_reused_url(self):
+        cited, moved = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        publications = [
+            Publication(id=work, title="A study", doi="10.1/x", journal="Journal",
+                        processing={"link_relevance": done, "code_links": done})
+            for work in ("W1", "W2")
+        ]
+        repos = [
+            Repository(id=key, name=key, url=url, github_id=identity, cited_urls=[cited],
+                       publication_ids=[work], automatic_publication_ids=[work],
+                       processing={"repositories": done})
+            for key, url, identity, work in (("former", moved, 1, "W1"), ("occupant", cited, 2, "W2"))
+        ]
+        links = [RepoLink(publication_id=work, links=[
+            CodeLink(url=cited, repository_github_id=identity, is_relevant=True, classification_status="classified"),
+        ]) for work, identity in (("W1", 1), ("W2", 2))]
+        self.run_stage(publications, repositories=repos, repo_links=links)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertCountEqual([link.repository_github_id for link in row.links], [1, 2])
+
+        graph = RecordingNeo4jClient()
+        with patch("pauk.graph.load.audited_client", return_value=graph), patch("pauk.graph.load.create_constraints"):
+            load_jsonl_group(self.config, self.db, self.prepared.group)
+            load_jsonl_group(self.config, self.db, self.prepared.group)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("former", "W1"), ("occupant", "W1")})
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", moved), ("W1", cited)})
 
     def test_same_doi_under_two_work_ids_is_one_publication(self):
         # OpenAlex re-indexing leaves a second record for one DOI, often
@@ -541,7 +619,9 @@ class PublicationDedupTest(unittest.TestCase):
         DedupStage(prepared, raw, self.config).run()
         (row,) = prepared.read_models("publications", Publication)
         ledger = {v.openalex_id: v for v in row.versions}
-        self.assertEqual([a.person_id for a in ledger["W1"].authors], ["A1"])
+        # Without that record's raw payload, the merged author union cannot
+        # establish who appeared on the surviving source record itself.
+        self.assertEqual(ledger["W1"].authors, [])
         # The folded record's own author list is rebuilt from its raw payload,
         # without the organization sitting in an author slot.
         self.assertEqual([a.person_id for a in ledger["W2"].authors], ["A1"])
@@ -615,6 +695,9 @@ class PublicationDedupTest(unittest.TestCase):
         newer.code_url = (
             '["https://github.com/org/repo", "https://github.com/org/other"]'
         )
+        for row in (older, newer):
+            row.processing["link_relevance"] = ProcessingState(status=ProcessingStatus.COMPLETED)
+        title_key = relevance_title_key(older.title)
 
         _, publications = self.run_stage(
             [older, newer],
@@ -624,18 +707,25 @@ class PublicationDedupTest(unittest.TestCase):
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Preprint context", page_number=2)],
+                    llm_confidence=0.7,
+                    llm_title_key=title_key,
                 )]),
                 RepoLink(publication_id="W2", links=[CodeLink(
                     url="https://github.com/org/repo",
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Journal context", page_number=5)],
+                    llm_confidence=0.9,
+                    llm_title_key=title_key,
                 )]),
             ],
         )
 
         (links,) = self.prepared.read_models("repo_links", RepoLink)
         self.assertEqual(len(links.links), 1)
+        self.assertEqual(links.links[0].classification_status, ClassificationStatus.PENDING)
+        self.assertIsNone(links.links[0].llm_title_key)
+        self.assertEqual(publications["W2"].processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertEqual(
             [occurrence.context for occurrence in links.links[0].occurrences],
             ["Preprint context", "Journal context"],
@@ -644,6 +734,40 @@ class PublicationDedupTest(unittest.TestCase):
             "https://github.com/org/repo",
             "https://github.com/org/other",
         ])
+        with patch("pauk.pipeline.stages.link_relevance.llm_client") as llm:
+            llm.return_value.model = "test-model"
+            llm.return_value.last_usage = llm.return_value.last_response = None
+            llm.return_value.chat_json.return_value = {"is_authors_artifact": True, "confidence": 0.9}
+            config = Settings(data_dir=self.config.data_dir, openrouter_api_key="test-key",
+                              link_relevance_provider="openrouter")
+            stage = LinkRelevanceStage(self.prepared, self.raw, config)
+            self.assertEqual(stage.run(), {"publications": 1})
+            llm.return_value.chat_json.assert_called_once()
+            prompt = llm.return_value.chat_json.call_args.args[0]
+            self.assertIn("Preprint context", prompt)
+            self.assertIn("Journal context", prompt)
+            self.assertEqual(stage.run(), {"publications": 0})
+
+    def test_merge_keeps_the_verdict_that_covers_all_occurrences(self):
+        context = LinkOccurrence(context="Shared context")
+        additional = LinkOccurrence(context="Only in the journal")
+        url = "https://github.com/org/repo"
+        works = [publication(key, "One work", doi="10.1/x") for key in ("W1", "W2")]
+        self.run_stage(works, repo_links=[
+            RepoLink(publication_id="W1", links=[CodeLink(
+                url=url, is_relevant=True, classification_status=ClassificationStatus.CLASSIFIED,
+                occurrences=[context], llm_confidence=0.99,
+            )]),
+            RepoLink(publication_id="W2", links=[CodeLink(
+                url=url, is_relevant=True, classification_status=ClassificationStatus.CLASSIFIED,
+                occurrences=[context, additional], llm_confidence=0.8,
+            )]),
+        ])
+        [links] = self.prepared.read_models("repo_links", RepoLink)
+        [merged] = links.links
+        self.assertEqual(merged.occurrences, [context, additional])
+        self.assertEqual(merged.classification_status, ClassificationStatus.CLASSIFIED)
+        self.assertEqual(merged.llm_confidence, 0.8)
 
     def test_conflicting_version_verdicts_are_retried_without_losing_last_claim(self):
         older = publication("W1", "One work", doi="10.1/x", day="2026-01-01")
@@ -670,12 +794,14 @@ class PublicationDedupTest(unittest.TestCase):
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=True,
                     occurrences=[LinkOccurrence(context="Our implementation")],
+                    llm_title_key="first-title",
                 )]),
                 RepoLink(publication_id="W2", links=[CodeLink(
                     url="https://github.com/org/repo",
                     classification_status=ClassificationStatus.CLASSIFIED,
                     is_relevant=False,
                     occurrences=[LinkOccurrence(context="We use this library")],
+                    llm_title_key="second-title",
                 )]),
             ],
         )
@@ -683,10 +809,11 @@ class PublicationDedupTest(unittest.TestCase):
         [publication_row] = self.prepared.read_models("publications", Publication)
         [links] = self.prepared.read_models("repo_links", RepoLink)
         [repository_row] = self.prepared.read_models("repositories", Repository)
-        self.assertNotIn("link_relevance", publication_row.processing)
+        self.assertEqual(publication_row.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertTrue(publication_row.has_code)
         self.assertEqual(json.loads(publication_row.code_url), ["https://github.com/org/repo"])
         self.assertEqual(links.links[0].classification_status, ClassificationStatus.PENDING)
+        self.assertIsNone(links.links[0].llm_title_key)
         self.assertEqual(len(links.links[0].occurrences), 2)
         self.assertEqual(repository_row.publication_ids, ["W2"])
 
@@ -1768,7 +1895,7 @@ class DisputedAnswerTest(unittest.TestCase):
 class SplitGroupEndToEndTest(unittest.TestCase):
     """A group refused by the rules, resolved by a person, applied by the rules.
 
-    Three records under one name, two addresses between them, and a bridge record carrying no address at
+    Three records under one name, two GitHub IDs between them, and a bridge record carrying no ID at
     all, which is how the group forms in the first place.
     """
 
@@ -1781,9 +1908,9 @@ class SplitGroupEndToEndTest(unittest.TestCase):
         self.raw = RawStore(self.db, "sample")
 
     def trio(self):
-        return [person("A1", "Andrey Bogdanov", ["W1"], email="ab@itmo.ru"),
+        return [person("A1", "Andrey Bogdanov", ["W1"], github="andrey-one"),
                 person("A2", "Andrey Bogdanov", ["W2"]),
-                person("A3", "Andrey Bogdanov", ["W3"], email="other@itmo.ru"),
+                person("A3", "Andrey Bogdanov", ["W3"], github="andrey-other"),
                 person("A9", "Petr Volkov", ["W1", "W2", "W3"])]
 
     def run_stage(self):

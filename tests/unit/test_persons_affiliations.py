@@ -145,11 +145,14 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         name = {"given-names": {"value": "Reuben"}, "family-name": {"value": "Dangana"}}
         if credit:
             name["credit-name"] = {"value": credit}
-        return {"person": {
-            "name": name,
-            "other-names": {"other-name": [{"content": value} for value in others]},
-            "emails": {"email": [{"email": value} for value in emails]},
-        }}
+        return {
+            "person": {
+                "name": name,
+                "other-names": {"other-name": [{"content": value} for value in others]},
+                "emails": {"email": [{"email": value} for value in emails]},
+            },
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def run_orcid(self, payload, person=None):
         person = person or Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1")
@@ -179,8 +182,11 @@ class OrcidIdentityTest(AffiliationBackfillTest):
 
     @staticmethod
     def orcid_urls(*urls):
-        return {"person": {"researcher-urls": {"researcher-url": [
-            {"url": {"value": url}} for url in urls]}}}
+        return {
+            "person": {"researcher-urls": {"researcher-url": [
+                {"url": {"value": url}} for url in urls]}},
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def test_a_github_link_the_author_stated_needs_no_matching(self):
         result = self.run_orcid(self.orcid_urls("https://github.com/adeptvin1/"))
