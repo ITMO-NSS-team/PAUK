@@ -399,7 +399,7 @@ class ResolutionModels:
                 result.request.pair_id: result.verdict for result in results
             }
         limit = self.config.person_resolution_max_pairs
-        if len(pending) > limit:
+        if not self._unavailable and len(pending) > limit:
             raise PersonResolutionLimitExceeded(self.group, pending=len(pending), cached=len(results), limit=limit)
         if self._unavailable:
             results.extend(self._invoke(request) for request in pending)

@@ -24,7 +24,8 @@ from pauk.pipeline.membership import (
     orcid_source_owner,
     refresh_orcid_membership,
 )
-from pauk.pipeline.person_identity import person_openalex_id
+from pauk.pipeline.person_identity import person_openalex_id, person_openalex_ids
+from pauk.pipeline.publication_identity import normalize_publication_doi
 from pauk.redaction import redact_text
 from pauk.sources import OpenAlexClient
 from pauk.sources.base import HttpRequestError
@@ -543,16 +544,24 @@ class PersonsStage(EnrichmentStage):
             changed.append(person)
         return changed
 
-    def _saved_crossref(self, dois: set[str]) -> dict[str, dict[str, str]]:
+    def _saved_crossref(self, dois: dict[str, set[str]]) -> dict[str, dict[str, str]]:
         replay = {}
         for keys in batched(sorted(dois), CROSSREF_REPLAY_BATCH_SIZE):
-            for record in self.raw.read("crossref", request={"doi": {"$in": list(keys)}}):
-                doi = record["request"]["doi"]
-                try:
-                    replay[doi] = self._crossref_orcids(record.get("payload"))
-                except ValueError:
-                    replay.pop(doi, None)
-                    logger.warning("persons: ignoring invalid saved Crossref response for %s", doi)
+            missing = set(keys)
+            for all_groups in (False, True):
+                if not missing:
+                    break
+                values = {value for doi in missing for value in dois[doi]}
+                request = {"doi": {"$in": sorted(values)}}
+                for record in self.raw.read("crossref", request=request, all_groups=all_groups):
+                    doi = normalize_publication_doi(record["request"]["doi"])
+                    # An invalid latest response requires a fresh lookup, even if another group has a copy.
+                    missing.discard(doi)
+                    try:
+                        replay[doi] = self._crossref_orcids(record.get("payload"))
+                    except ValueError:
+                        replay.pop(doi, None)
+                        logger.warning("persons: ignoring invalid saved Crossref response for %s", doi)
         return replay
 
     def _enrich_crossref(
@@ -564,33 +573,44 @@ class PersonsStage(EnrichmentStage):
                 if authored.publication_id in publications:
                     by_publication[authored.publication_id][person.id] = person
 
+        by_doi = defaultdict(dict)
+        variants = defaultdict(set)
+        for key, authors in by_publication.items():
+            value = publications[key].doi
+            if doi := normalize_publication_doi(value):
+                by_doi[doi].update(authors)
+                variants[doi].update((value, doi, f"https://doi.org/{doi}"))
+
         jobs = []
-        for publication_id, authors in by_publication.items():
-            if eligible_ids.isdisjoint(authors):
+        failed = set()
+        for publication_id, local in by_publication.items():
+            if eligible_ids.isdisjoint(local):
                 continue
             publication = publications[publication_id]
+            doi = normalize_publication_doi(publication.doi)
+            authors = by_doi[doi] if doi else local
             state = publication.processing.get(self.crossref_name)
-            key = self._crossref_key(publication.doi or "", authors, eligible_ids)
+            key = self._crossref_key(doi or "", authors, eligible_ids)
             if self._needs_source(state, key):
-                jobs.append((publication, authors, state, key))
+                jobs.append((publication, doi, authors, state, key))
+                if state and state.status == ProcessingStatus.FAILED:
+                    failed.add(doi)
         if not jobs:
             return 0
 
         replay = {}
         if not self.force:
-            dois = {pub.doi for pub, *_ in jobs if pub.doi}
-            failed = {pub.doi for pub, _, state, _ in jobs if state and state.status == ProcessingStatus.FAILED}
-            replay = self._saved_crossref(dois - failed)
+            replay = self._saved_crossref({doi: variants[doi] for _, doi, *_ in jobs if doi and doi not in failed})
         crossref = None
         try:
             progress = self.progress(
                 jobs, total=len(jobs), label="Publications: finding author ORCIDs via Crossref", unit="publication",
             )
-            for done, (publication, authors, state, key) in enumerate(progress):
+            for done, (publication, doi, authors, state, key) in enumerate(progress):
                 changed = []
                 error = None
-                if publication.doi:
-                    remote = replay.get(publication.doi)
+                if doi:
+                    remote = replay.get(doi)
                     if remote is None and crossref is None:
                         crossref = CrossrefClient(
                             self.config.request_timeout, self.config.crossref_mailto,
@@ -601,20 +621,21 @@ class PersonsStage(EnrichmentStage):
                         with self.request_window(crossref, label="Crossref: finding author ORCIDs",
                                                  done=done, total=len(jobs)):
                             try:
-                                payload = crossref.get_work(publication.doi)
+                                payload = crossref.get_work(doi)
                                 remote = self._crossref_orcids(payload)
                             except (ValueError, HttpRequestError) as exc:
                                 error = redact_text(exc)
                             else:
-                                self.raw.append("crossref", payload, {"doi": publication.doi})
-                                replay[publication.doi] = remote
+                                self.raw.append("crossref", payload, {"doi": doi})
+                                replay[doi] = remote
                     if remote is not None:
-                        changed = self._apply_crossref(remote, authors, eligible_ids)
+                        local_ids = eligible_ids.intersection(by_publication[publication.id])
+                        changed = self._apply_crossref(remote, authors, local_ids)
                 if changed:
                     self.prepared.upsert_models("persons", changed)
                 status = (
                     ProcessingStatus.FAILED if error is not None else
-                    ProcessingStatus.NOT_APPLICABLE if not publication.doi else
+                    ProcessingStatus.NOT_APPLICABLE if not doi else
                     ProcessingStatus.COMPLETED if changed else ProcessingStatus.COMPLETED_EMPTY
                 )
                 publication.processing[self.crossref_name] = ProcessingState(
@@ -634,11 +655,22 @@ class PersonsStage(EnrichmentStage):
         eligible_people = scoped
         if not (self.force and self.selection is not None):
             eligible_people = [person for person in scoped if not has_only_external_works(person)]
-        if skipped := len(scoped) - len(eligible_people):
-            logger.info("persons: skipped %d coauthor(s) with only external affiliations", skipped)
-        crossref_changed = self._enrich_crossref(people, {person.id for person in eligible_people}, publications)
+        eligible_ids = {person.id for person in eligible_people}
+        crossref_changed = self._enrich_crossref(people, eligible_ids, publications)
 
-        changed = self._enrich_source(self.openalex_name, eligible_people, publications)
+        # A conflicting OpenAlex ORCID can veto an otherwise automatic name-based merge.
+        external = {p.id for p in scoped if p.id not in eligible_ids and person_openalex_ids(p)}
+        check = set()
+        if external:
+            from pauk.pipeline.person_name_blocking import candidate_person_pairs
+
+            for pair in candidate_person_pairs(people, external):
+                check.update(p.id for p in pair if p.id in external)
+        if len(scoped) > len(eligible_people):
+            logger.info("persons: %d external coauthors, %d selected for OpenAlex identity checks",
+                        len(scoped) - len(eligible_people), len(check))
+        profiles = eligible_people + [p for p in scoped if p.id in check]
+        changed = self._enrich_source(self.openalex_name, profiles, publications)
         changed += self._enrich_source(self.orcid_name, eligible_people, publications)
         for person in self.progress(eligible_people, total=len(eligible_people), label="Authors: refreshing membership"):
             apply_membership(person)

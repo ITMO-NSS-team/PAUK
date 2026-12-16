@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.persons import PersonsStage
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, RawStore
+from pauk.storage import PreparedStore, RawStore, review
 from tests.bench.mocks import RecordingNeo4jClient
 from tests.unit.test_admin_nodes import FakePanelGraph
 
@@ -112,6 +113,106 @@ class MembershipIntegrationTest(unittest.TestCase):
                 oc.return_value.get_record.side_effect = error
             PersonsStage(self.prepared, self.raw, self.config, force=True).run()
         return next(self.prepared.read_models("persons", Person))
+
+    def _namesakes(self):
+        names = ["Anna Volkova", "Oleg Sidorov", "James Brown", "Maria Green", "Jorge Silva"]
+        for i, ror in enumerate(("012345678", ITMO_ROR_ID), 1):
+            work = self.work(f"W{i}", f"A{i}", institutions=[{"ror": ror}])
+            work["authorships"][0]["author"]["display_name"] = "Ivan Petrov"
+            work["authorships"].extend(
+                {"author": {"id": f"A{j}", "display_name": name}, "institutions": [{"ror": "012345678"}]}
+                for j, name in enumerate(names, 3)
+            )
+            _append_work(self.raw, work, {})
+        OpenAlexNormalizer(self.raw, self.prepared).run()
+        for work in self.prepared.read_models("publications", Publication):
+            work.fields = ["Physics", "Mathematics"]
+            self.prepared.upsert_models("publications", [work])
+
+    @patch("pauk.pipeline.stages.persons.OrcidClient")
+    @patch("pauk.pipeline.stages.persons.OpenAlexClient")
+    def test_external_namesake_gets_only_openalex_before_automatic_merge(self, openalex, orcid):
+        self._namesakes()
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        profiles = {"A1": {"id": "A1", "orcid": "0000-0002-1825-0097"},
+                    "A2": {"id": "A2", "orcid": "0000-0001-5109-3700"}}
+        openalex.return_value.get_authors.return_value = profiles
+        orcid.return_value.get_record.return_value = {"activities-summary": {"employments": {"affiliation-group": []}}}
+        stage = PersonsStage(self.prepared, self.raw, config)
+        stage.run()
+        stage.run()
+        openalex.return_value.get_authors.assert_called_once()
+        self.assertCountEqual(openalex.return_value.get_authors.call_args.args[0], profiles)
+        openalex.return_value.get_author.assert_not_called()
+        orcid.return_value.get_record.assert_called_once_with(profiles["A2"]["orcid"])
+        self.assertEqual(DedupStage(self.prepared, self.raw, config).run()["dedup_merged"], 0)
+        self.assertEqual(self.db.persons.count_documents({"name_raw": "Ivan Petrov"}), 2)
+
+    def test_external_namesake_without_an_openalex_id_needs_review(self):
+        self._namesakes()
+        external = next(p for p in self.prepared.read_models("persons", Person) if p.openalex_id == "A1")
+        external.openalex_id = None
+        external.identifiers = []
+        self.prepared.upsert_models("persons", [external])
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        self.assertEqual(DedupStage(self.prepared, self.raw, config).run()["dedup_merged"], 0)
+        held = review.questions(self.db, answered=False)
+        self.assertEqual([row["evidence"]["route"] for row in held], ["missing_openalex_profile"])
+
+    @patch("pauk.pipeline.stages.persons.OpenAlexClient")
+    def test_completed_identity_check_is_reused_in_an_overlapping_group(self, openalex):
+        self._namesakes()
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        openalex.return_value.get_authors.return_value = {key: {"id": key, "orcid": None} for key in ("A1", "A2")}
+        PersonsStage(self.prepared, self.raw, config).run()
+        other = PreparedStore(self.db, "second")
+        raw = RawStore(self.db, "second")
+        for collection, model in (("publications", Publication), ("persons", Person)):
+            other.write_models(collection, list(self.prepared.read_models(collection, model)))
+        PersonsStage(other, raw, config).run()
+        openalex.return_value.get_authors.assert_called_once()
+        openalex.return_value.get_author.assert_not_called()
+        self.assertEqual(DedupStage(other, raw, config).run()["dedup_merged"], 1)
+        self.assertEqual(review.questions(self.db, answered=False), [])
+
+    @patch("pauk.pipeline.stages.persons.OpenAlexClient")
+    def test_newer_openalex_check_in_another_group_vetoes_a_stale_merge(self, openalex):
+        self._namesakes()
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        openalex.return_value.get_authors.return_value = {key: {"id": key, "orcid": None} for key in ("A1", "A2")}
+        PersonsStage(self.prepared, self.raw, config).run()
+        other = RawStore(self.db, "second")
+        for key, orcid in (("A1", "0000-0002-1825-0097"), ("A2", "0000-0001-5109-3700")):
+            other.append("openalex_authors", {"id": key, "orcid": orcid}, {"author_id": key})
+        self.assertEqual(DedupStage(self.prepared, self.raw, config).run()["dedup_merged"], 0)
+        self.assertEqual(review.questions(self.db, answered=False), [])
+
+    @patch("pauk.pipeline.stages.persons.OpenAlexClient")
+    def test_failed_external_identity_check_holds_an_otherwise_automatic_merge(self, openalex):
+        self._namesakes()
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        openalex.return_value.get_authors.return_value = {"A2": {"id": "A2"}}
+        openalex.return_value.get_author.side_effect = TimeoutError("offline")
+        # An older success must not override a failed refresh.
+        self.raw.append("openalex_authors", {"id": "A1", "orcid": None}, {"author_id": "A1"})
+        stage = PersonsStage(self.prepared, self.raw, config)
+        stage.run()
+        openalex.return_value.get_author.assert_called_once_with("A1")
+        dedup = DedupStage(self.prepared, self.raw, config)
+        self.assertEqual(dedup.run()["dedup_merged"], 0)
+        self.assertEqual(self.db.persons.count_documents({"name_raw": "Ivan Petrov"}), 2)
+        held = review.questions(self.db, answered=False)
+        self.assertEqual([row["evidence"]["route"] for row in held], ["missing_openalex_profile"])
+        openalex.return_value.get_author.side_effect = None
+        openalex.return_value.get_author.return_value = {"id": "A1", "orcid": None}
+        stage.run()
+        self.assertEqual(dedup.run()["dedup_merged"], 1)
+        self.assertEqual(review.questions(self.db, answered=False), [])
 
     @patch("pauk.pipeline.stages.persons.OrcidClient")
     @patch("pauk.pipeline.stages.persons.OpenAlexClient")

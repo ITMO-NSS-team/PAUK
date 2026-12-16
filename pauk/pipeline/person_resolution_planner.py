@@ -50,6 +50,7 @@ def plan_person_merges_resolved(
     person_affiliations: Mapping[str, list[Mapping[str, Any]] | None] | None = None,
     staff_ids: dict[str, str] | None = None,
     decisions: dict[frozenset[str], str] | None = None,
+    unchecked_ids: set[str] | None = None,
     models=None,
     policy: ResolverPolicy = DEFAULT_POLICY,
     logreg_model: LogisticModel | None = None,
@@ -672,6 +673,7 @@ def plan_person_merges_resolved(
         trusted_orcid,
         staff_ids,
         decisions,
+        unchecked_ids,
     )
     # Keep the actual pair verdicts, including the edges of a transitive fold.
     # A decision about A/B must never be attributed to an unasked A/C pair.

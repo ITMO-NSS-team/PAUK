@@ -17,11 +17,11 @@ Requests use a sliding window of `PAUK_PERSONS_CONCURRENCY` workers (default
 `8`), each with its own session and a shared host limiter. The main thread
 applies and saves responses.
 
-Before Crossref, skip coauthors whose complete work history lists only
-non-ITMO institutions, even if they have an unchecked ORCID. Keep authors
-with ITMO evidence, missing institutions or incomplete history. A targeted
-`--force` run bypasses the filter. Skipping leaves authorships, profiles
-and processing states intact. Each run checks the current work history.
+Coauthors whose works list only non-ITMO institutions skip Crossref
+backfill and ORCID requests. Only potential duplicates among them get
+an OpenAlex profile check, batched with the other authors. Each run
+rechecks work history. Missing institutions, incomplete history or ITMO
+evidence keep an author eligible. A targeted `--force` bypasses the filter.
 
 OpenAlex batches up to 100 IDs and resolves merged IDs. Missing or ambiguous
 records and batches rejected with HTTP 400 get individual lookups. Duplicate
@@ -117,15 +117,17 @@ next run. ORCID authorization is checked before starting record requests.
 ## Crossref pass: per publication, not per author
 
 Crossref backfills ORCIDs per publication. It checks surname uniqueness
-among local coauthors (including those skipped) and in the Crossref response.
+across all local records with the same normalized DOI, including skipped
+coauthors, and in the Crossref response.
 It ignores repeated ORCIDs and those already assigned to a coauthor.
 Only eligible authors receive an ORCID. Publications processed without a DOI
 are marked `NOT_APPLICABLE`.
 
 The Crossref request key records the DOI and the authors considered for
 matching. If eligibility or names change, the stage can apply the saved
-response for the same DOI in this group. A forced run, a failed request or
-an invalid latest response requires a fresh lookup.
+response for the same DOI. It uses this group's latest response first,
+falling back to other groups only when none exists here. A forced run,
+a failed request or an invalid latest response requires a fresh lookup.
 
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for

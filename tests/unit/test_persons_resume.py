@@ -385,6 +385,55 @@ class PersonsResumeTest(unittest.TestCase):
         self.assertEqual(PersonsStage._crossref_orcids({"message": {"author": authors}}), {})
 
     @patch("pauk.pipeline.stages.persons.CrossrefClient")
+    def test_cached_crossref_checks_names_and_assigned_ids_across_duplicate_works(self, crossref):
+        doi = "10.1/test"
+        identifier = "0000-0002-1825-0097"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="First", doi=doi),
+            Publication(id="W2", title="Second", doi="https://doi.org/10.1/TEST/"),
+        ])
+        self.raw.append("crossref", {"message": {"author": [{"family": "Kim", "ORCID": identifier}]}},
+                        {"doi": f"https://doi.org/{doi}"})
+        stage = PersonsStage(self.prepared, self.raw, self.config, selection=PreparedSelection("persons", frozenset({"P"})))
+        other = self.external_author("E", name_raw="John Lee", orcid=identifier)
+        other.authored[0].publication_id = "W2"
+        self.prepared.write_models("persons", [
+            Person(id="P", is_itmo=True, name_raw="Alex Kim", authored=[{"publication_id": "W1"}]), other,
+        ])
+        stage.run()
+        self.assertIsNone(self.prepared.db.persons.find_one("P").get("orcid"))
+        other.name_raw, other.orcid = "John Kim", None
+        self.prepared.upsert_models("persons", [other])
+        self.assertGreater(stage.run()["crossref"], 0)
+        self.assertIsNone(self.prepared.db.persons.find_one("P").get("orcid"))
+        crossref.assert_not_called()
+
+    @patch("pauk.pipeline.stages.persons.OrcidClient")
+    @patch("pauk.pipeline.stages.persons.CrossrefClient")
+    def test_crossref_reuses_another_groups_response_after_name_change(self, crossref, orcid):
+        identifier = "0000-0002-1825-0097"
+        work = Publication(id="W1", title="Paper", doi="doi:10.1/TEST/")
+        author = Person(id="P", is_itmo=True, name_raw="Alex Smith", authored=[{"publication_id": work.id}])
+        self.prepared.write_models("publications", [work])
+        self.prepared.write_models("persons", [author])
+        crossref.return_value.get_work.return_value = {"message": {"author": [{"family": "Kim", "ORCID": identifier}]}}
+        orcid.return_value.get_record.return_value = {"activities-summary": {"employments": {"affiliation-group": []}}}
+        PersonsStage(self.prepared, self.raw, self.config).run()
+
+        db = self.prepared.db
+        other = PreparedStore(db, "other")
+        shared = next(self.prepared.read_models("publications", Publication))
+        shared.doi = "10.1/test"
+        other.write_models("publications", [shared])
+        author.name_raw = "Alex Kim"
+        other.write_models("persons", [author])
+        PersonsStage(other, RawStore(db, "other"), self.config).run()
+        crossref.return_value.get_work.assert_called_once_with("10.1/test")
+        self.assertEqual(db.persons.find_one("P").get("orcid"), identifier)
+        PersonsStage(other, RawStore(db, "other"), self.config, force=True).run()
+        self.assertEqual(crossref.return_value.get_work.call_count, 2)
+
+    @patch("pauk.pipeline.stages.persons.CrossrefClient")
     def test_failed_refresh_does_not_replay_stale_response_from_same_doi(self, crossref):
         doi = "10.1/test"
         self.prepared.write_models("publications", [

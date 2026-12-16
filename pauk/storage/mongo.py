@@ -75,8 +75,10 @@ def ensure_indexes(db: Database) -> None:
     db.revisions.create_index([("entity_type", 1), ("entity_id", 1), ("version", 1)])
     db.person_merge_sources.create_index([("person_id", 1), ("saved_at", -1)])
     db.raw.create_index([("source", 1), ("group", 1), ("fetched_at", 1)])
-    db.raw.create_index([("group", 1), ("request.doi", 1), ("fetched_at", 1)],
+    db.raw.create_index([("request.doi", 1), ("fetched_at", 1)],
                         partialFilterExpression={"source": "crossref"})
+    db.raw.create_index([("request.author_id", 1), ("fetched_at", 1)],
+                        partialFilterExpression={"source": "openalex_authors"})
     db.raw.create_index([("source", 1), ("fetched_at", 1)])
     db.raw.create_index([("source", 1), ("payload.id", 1), ("fetched_at", 1)])
     db.raw.create_index([("provider", 1), ("record_key", 1), ("fetched_at", 1)])

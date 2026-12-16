@@ -69,6 +69,18 @@ class PersonResolutionPipelineTest(unittest.TestCase):
             person("A2", "Nikolay Nikitin"),
         ]
 
+    def test_unchecked_author_cannot_bridge_two_automatic_merges(self):
+        people = {key: person(key, "Ivan Petrov") for key in ("A1", "A2", "A3")}
+        pairs = [("A1", "A2"), ("A2", "A3")]
+        groups, report = _finalize_person_merge_groups(pairs, {}, people, {}, unchecked_ids={"A2"})
+        self.assertEqual(groups, [])
+        self.assertEqual([row["status"] for row in report], ["held", "held"])
+        groups, _ = _finalize_person_merge_groups(
+            pairs, {}, people, {}, decisions={frozenset(pairs[0]): SAME}, unchecked_ids={"A2"},
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual({p.id for p in (groups[0][0], *groups[0][1])}, {"A1", "A2"})
+
     def test_two_positive_models_merge_the_pair(self):
         models = FakeModels(
             ModelVerdict(True, 0.9, "compatible names"),
@@ -618,6 +630,21 @@ class DedupStageWiringTest(unittest.TestCase):
                 person("A2", "Nikolay Nikitin"),
             ],
         )
+
+    def test_missing_key_routes_all_pairs_over_budget_to_review(self):
+        self.prepared.write_models("persons", [
+            person(key, name) for key, name in (("A1", "Ivan Petrov"), ("A2", "I. Petrov"), ("A3", "Ivan P. Petrov"))
+        ])
+        config = replace(self.config, openrouter_api_key="", person_resolution_provider="openrouter",
+                         person_resolution_max_pairs=1)
+        with (
+            patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5),
+            patch("pauk.sources.OpenRouterClient.chat_json") as chat,
+        ):
+            result = DedupStage(self.prepared, self.raw, config).run()
+        chat.assert_not_called()
+        self.assertEqual(result["dedup_merged"], 0)
+        self.assertEqual(len(review.questions(self.db, answered=False)), 3)
 
     @patch("pauk.pipeline.person_resolution.ResolutionModels")
     def test_pipeline_uses_the_resolver_and_merges_two_positive_verdicts(self, model_factory):

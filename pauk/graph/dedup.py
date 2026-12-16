@@ -21,7 +21,12 @@ from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.models import Authorship, ExternalIdentifier, Person
 from pauk.pipeline.normalize import _merge_person
-from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
+from pauk.pipeline.person_identity import (
+    missing_external_profile,
+    person_openalex_ids,
+    raw_author_orcids,
+    trusted_person_orcid,
+)
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.publication_identity import publication_details_with_versions
@@ -367,6 +372,7 @@ def dedup_graph_persons(
         )
         for row in person_rows
     ]
+    unchecked_ids = set()
     if mongo_db is not None:
         by_reference: dict[str, list[Person]] = defaultdict(list)
         for person in people:
@@ -374,8 +380,11 @@ def dedup_graph_persons(
                 by_reference[reference].append(person)
         prepared = PreparedStore(mongo_db, "__graph__")
         for source in prepared.get_models("persons", by_reference, Person, include_merged=True):
+            unchecked = missing_external_profile(source, raw_orcids)
             for reference in (source.id, *source.merged_ids):
                 for person in by_reference.get(reference, []):
+                    if unchecked:
+                        unchecked_ids.add(person.id)
                     person.identifiers.extend(
                         ExternalIdentifier(scheme="openalex", value=identifier)
                         for identifier in person_openalex_ids(source)
@@ -405,6 +414,7 @@ def dedup_graph_persons(
         people,
         trusted_orcid,
         fields_of=fields_of,
+        unchecked_ids=unchecked_ids,
         staff_ids=staff_identities(catalog, people, chosen),
         confirmed_versions=confirmed_versions,
         **options,
