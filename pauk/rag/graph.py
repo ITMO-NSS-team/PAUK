@@ -62,6 +62,13 @@ class Graph:
         query = PUBLICATIONS if label == "Publication" else REPOSITORIES
         return self.read(query, hash=profile.hash_property(model))
 
+    def vector_dimensions(self, label: str, profile: Profile, model: str) -> int | None:
+        """Length of a stored vector, to recreate an index without the model."""
+        prop = profile.vector_property(model)
+        rows = self.read(f"MATCH (n:{label}) WHERE n.`{prop}` IS NOT NULL "
+                         f"RETURN size(n.`{prop}`) AS dim LIMIT 1")
+        return int(rows[0]["dim"]) if rows else None
+
     def store(self, label: str, profile: Profile, model: str, rows: list[dict[str, Any]]) -> None:
         """Text, vector and hash per node. `setNodeVectorProperty` keeps the vector as float32."""
         self.write(f"""

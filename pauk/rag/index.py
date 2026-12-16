@@ -118,6 +118,7 @@ def build(config: Settings, profile: Profile, *, force: bool = False, embedder: 
         "model": spec.alias,
         "embedding_model": spec.name,
         "analyzer": ANALYZER,
+        "dimensions": embedder.dimensions,
         "built_at": datetime.now(UTC).isoformat(),
         "labels": stats,
     }

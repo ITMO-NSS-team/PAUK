@@ -23,7 +23,7 @@ from typing import Any
 from pauk.settings import Settings
 
 from .graph import Graph
-from .index import build, is_research, manifest_path, text_hash
+from .index import ANALYZER, build, is_research, manifest_path, text_hash
 from .models import Model
 from .models import get as get_model
 from .profiles import Profile
@@ -41,6 +41,8 @@ class Target:
     profile: Profile
     model: Model
     built_at: str | None = None
+    analyzer: str = ANALYZER
+    dimensions: int | None = None
 
     @property
     def key(self) -> str:
@@ -81,7 +83,8 @@ def _read_manifest(path: Path) -> Target | None:
             skip_non_research=bool(raw.get("skip_non_research", True)),
             description=raw.get("description") or "",
         )
-        return Target(profile, get_model(data["model"]), data.get("built_at"))
+        return Target(profile, get_model(data["model"]), data.get("built_at"),
+                      data.get("analyzer") or ANALYZER, data.get("dimensions"))
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         logger.warning("manifest %s is unreadable: %s", path, exc)
         return None
@@ -90,13 +93,16 @@ def _read_manifest(path: Path) -> Target | None:
 def status(config: Settings, targets: list[Target], graph: Graph | None = None) -> dict[str, Any]:
     """Per label: how many nodes are new, changed, cleared, and how many READMEs are missing.
 
+    Also checks that every required index exists and is ONLINE: a node can
+    keep its text, vector and hash while the index built over them is gone.
     No embedding model is touched, so this is cheap enough to run before every
     rebuild and in a deployment check.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
     try:
-        report = {target.key: _target_status(config, graph, target) for target in targets}
+        index_states = {row["name"]: row.get("state") for row in graph.rag_indexes()}
+        report = {target.key: _target_status(config, graph, target, index_states) for target in targets}
     finally:
         if own_graph:
             graph.close()
@@ -104,14 +110,21 @@ def status(config: Settings, targets: list[Target], graph: Graph | None = None) 
         "targets": report,
         "stale": sum(entry["stale"] for entry in report.values()),
         "missing_readme": sum(entry["missing_readme"] for entry in report.values()),
+        "missing_indexes": len({name for entry in report.values() for name in entry["missing_indexes"]}),
     }
 
 
-def _target_status(config: Settings, graph: Graph, target: Target) -> dict[str, Any]:
+def _target_status(config: Settings, graph: Graph, target: Target,
+                   index_states: dict[str, str | None]) -> dict[str, Any]:
     labels = {}
     for label in target.profile.labels():
         rows = graph.nodes(label, target.profile, target.model.alias)
         labels[label] = _label_status(config, target, label, rows)
+    missing_indexes = [
+        name for label in target.profile.labels()
+        for name in (target.profile.vector_index(label, target.model.alias), target.profile.text_index(label))
+        if index_states.get(name) != "ONLINE"
+    ]
     return {
         "profile": target.profile.name,
         "model": target.model.alias,
@@ -119,6 +132,7 @@ def _target_status(config: Settings, graph: Graph, target: Target) -> dict[str, 
         "labels": labels,
         "stale": sum(counts["stale"] for counts in labels.values()),
         "missing_readme": sum(counts["readme_missing"] for counts in labels.values()),
+        "missing_indexes": missing_indexes,
     }
 
 
@@ -184,6 +198,13 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
         for target in targets:
             entry = before["targets"][target.key]
             if entry["stale"] == 0 and not force:
+                if entry["missing_indexes"]:
+                    logger.info("%s: restoring %d missing indexes: %s",
+                                target.key, len(entry["missing_indexes"]), ", ".join(entry["missing_indexes"]))
+                    _restore_indexes(graph, target)
+                    results[target.key] = {"status": "indexes restored", "stale": 0,
+                                           "indexes": entry["missing_indexes"]}
+                    continue
                 if entry["missing_readme"]:
                     logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
                                    target.key, entry["missing_readme"])
@@ -207,6 +228,23 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
 
 def _count(report: dict[str, Any], key: str, field: str) -> int:
     return sum(counts[field] for counts in report["targets"][key]["labels"].values())
+
+
+def _restore_indexes(graph: Graph, target: Target) -> None:
+    """Recreate the target's indexes from stored properties; the vectors are already there."""
+    dimensions = target.dimensions
+    if dimensions is None:
+        for label in target.profile.labels():
+            dimensions = graph.vector_dimensions(label, target.profile, target.model.alias)
+            if dimensions is not None:
+                break
+    if dimensions is None:
+        from .embedder import Embedder
+
+        dimensions = Embedder(target.model).dimensions
+    for label in target.profile.labels():
+        graph.ensure_indexes(label, target.profile, target.model.alias, dimensions, target.analyzer)
+    graph.await_indexes()
 
 
 def _fetch_readmes(config: Settings, target: Target, graph: Graph) -> None:

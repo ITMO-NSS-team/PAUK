@@ -24,28 +24,61 @@ class _Config:
         self.rag_embedding_model = "qwen3"
 
 
+HEALTHY_INDEXES = [
+    {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE"},
+    {"name": "rag_text_p_publication", "state": "ONLINE"},
+    {"name": "rag_vec_p_qwen3_repository", "state": "ONLINE"},
+    {"name": "rag_text_p_repository", "state": "ONLINE"},
+]
+
+
 class _Graph:
-    def __init__(self, rows: dict[str, list[dict]]) -> None:
+    def __init__(self, rows: dict[str, list[dict]], *, indexes: list[dict] | None = None,
+                 dimensions: int = 1024) -> None:
         self.rows = rows
         self.closed = False
         self.reads = []
+        self.indexes = [dict(item) for item in (HEALTHY_INDEXES if indexes is None else indexes)]
+        self.dimensions = dimensions
+        self.ensured = []
+        self.awaited = 0
 
     def nodes(self, label: str, profile: Profile, model: str) -> list[dict]:
         return [dict(row) for row in self.rows.get(label, [])]
 
     def read(self, query: str) -> list[dict]:
         self.reads.append(query)
+        if "AS dim" in query:
+            return [{"dim": self.dimensions}]
         return [{"id": row["id"], "url": row.get("url")} for row in self.rows.get("Repository", [])]
+
+    def rag_indexes(self) -> list[dict]:
+        return [dict(item) for item in self.indexes]
+
+    def vector_dimensions(self, label: str, profile: Profile, model: str) -> int | None:
+        return self.dimensions
+
+    def ensure_indexes(self, label: str, profile: Profile, model: str, dimensions: int, analyzer: str) -> None:
+        self.ensured.append((label, profile.name, model, dimensions, analyzer))
+        for name in (profile.vector_index(label, model), profile.text_index(label)):
+            entry = next((item for item in self.indexes if item["name"] == name), None)
+            if entry is None:
+                self.indexes.append({"name": name, "state": "ONLINE"})
+            else:
+                entry["state"] = "ONLINE"
+
+    def await_indexes(self) -> None:
+        self.awaited += 1
 
     def close(self) -> None:
         self.closed = True
 
 
-def _manifest(config: _Config, profile: Profile, model: str = "qwen3") -> None:
+def _manifest(config: _Config, profile: Profile, model: str = "qwen3", **extra) -> None:
     path = config.data_dir / "rag" / "profiles" / f"{profile.name}@{model}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"profile": profile.to_dict(), "model": model, "built_at": "2026-12-08",
-                                "labels": {}}), encoding="utf-8")
+                                "labels": {}, **extra}), encoding="utf-8")
 
 
 class StatusTest(unittest.TestCase):
@@ -99,6 +132,24 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(counts["stale"], 1)
         self.assertEqual(report["stale"], 1)
 
+    def test_missing_or_unhealthy_index_is_reported(self):
+        row = dict(PUBLICATION)
+        row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
+        graph = _Graph({"Publication": [row]},
+                       indexes=[{"name": "rag_text_p_publication", "state": "POPULATING"}])
+        report = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
+        entry = report["targets"]["p@qwen3"]
+        self.assertEqual(entry["stale"], 0)
+        self.assertEqual(entry["missing_indexes"], ["rag_vec_p_qwen3_publication", "rag_text_p_publication"])
+        self.assertEqual(report["missing_indexes"], 2)
+
+    def test_online_indexes_are_reported_as_present(self):
+        row = dict(PUBLICATION)
+        row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
+        report = sync.status(self.config, [sync.built(self.config)[0]], graph=_Graph({"Publication": [row]}))
+        self.assertEqual(report["targets"]["p@qwen3"]["missing_indexes"], [])
+        self.assertEqual(report["missing_indexes"], 0)
+
     def test_no_manifest_means_nothing_built(self):
         empty = _Config(Path(self.tmp.name) / "empty")
         self.assertEqual(sync.built(empty), [])
@@ -139,6 +190,39 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(result["stale_before"], 1)
         self.assertEqual(result["stale_after"], 0)
         self.assertEqual(result["targets"]["p@qwen3"]["status"], "rebuilt")
+
+    def _fresh_publication(self):
+        row = dict(PUBLICATION)
+        row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
+        return row
+
+    def test_missing_index_is_restored_without_rebuilding(self):
+        graph = _Graph({"Publication": [self._fresh_publication()]}, indexes=[])
+        result = sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
+                           builder=lambda *a, **k: self.fail("vectors are current; only the index is missing"))
+        self.assertEqual(result["targets"]["p@qwen3"]["status"], "indexes restored")
+        self.assertEqual(graph.ensured, [("Publication", "p", "qwen3", 1024, "english")])
+        self.assertEqual(graph.awaited, 1)
+        after = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
+        self.assertEqual(after["targets"]["p@qwen3"]["missing_indexes"], [])
+        self.assertEqual(after["missing_indexes"], 0)
+
+    def test_unhealthy_index_is_restored(self):
+        graph = _Graph({"Publication": [self._fresh_publication()]},
+                       indexes=[{"name": "rag_vec_p_qwen3_publication", "state": "FAILED"},
+                                {"name": "rag_text_p_publication", "state": "ONLINE"}])
+        result = sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
+                           builder=lambda *a, **k: self.fail("only the vector index is capable of failing here"))
+        self.assertEqual(result["targets"]["p@qwen3"]["status"], "indexes restored")
+        after = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
+        self.assertEqual(after["targets"]["p@qwen3"]["missing_indexes"], [])
+
+    def test_restored_index_takes_dimensions_from_manifest(self):
+        _manifest(self.config, self.profile, dimensions=3)
+        graph = _Graph({"Publication": [self._fresh_publication()]}, indexes=[])
+        sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
+                  builder=lambda *a, **k: self.fail("nothing to rebuild"))
+        self.assertEqual(graph.ensured, [("Publication", "p", "qwen3", 3, "english")])
 
     def test_missing_readme_stops_instead_of_degrading_the_text(self):
         profile = Profile("p", ("title", "abstract"), ("name", "readme"))
