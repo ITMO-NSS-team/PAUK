@@ -166,29 +166,35 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
     profile that needs one stops instead of embedding a shortened text: a silent
     downgrade of the index is worse than a failed sync.
     """
-    before = status(config, targets, graph=graph)
-    results = {}
-    for target in targets:
-        entry = before["targets"][target.key]
-        if entry["stale"] == 0 and not force:
+    own_graph = graph is None
+    graph = graph or Graph(config)
+    try:
+        before = status(config, targets, graph=graph)
+        results = {}
+        for target in targets:
+            entry = before["targets"][target.key]
+            if entry["stale"] == 0 and not force:
+                if entry["missing_readme"]:
+                    logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
+                                   target.key, entry["missing_readme"])
+                results[target.key] = {"status": "up to date", "stale": 0}
+                continue
             if entry["missing_readme"]:
-                logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
-                               target.key, entry["missing_readme"])
-            results[target.key] = {"status": "up to date", "stale": 0}
-            continue
-        if entry["missing_readme"]:
-            if not fetch_readmes:
-                raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
-                                 f"cached README, and rebuilding would drop it from their text; "
-                                 f"run `pauk rag readmes` or pass --fetch-readmes")
-            _fetch_readmes(config, target, graph)
-        logger.info("%s: rebuilding %d changed, %d new, %d cleared",
-                    target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
-                    _count(before, target.key, "cleared"))
-        manifest = builder(config, target.profile, model=target.model.alias, force=force)
-        results[target.key] = {"status": "rebuilt", "stale": entry["stale"], "labels": manifest.get("labels")}
-    after = status(config, targets, graph=graph)
-    return {"targets": results, "stale_before": before["stale"], "stale_after": after["stale"]}
+                if not fetch_readmes:
+                    raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
+                                     f"cached README, and rebuilding would drop it from their text; "
+                                     f"run `pauk rag readmes` or pass --fetch-readmes")
+                _fetch_readmes(config, target, graph)
+            logger.info("%s: rebuilding %d changed, %d new, %d cleared",
+                        target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
+                        _count(before, target.key, "cleared"))
+            manifest = builder(config, target.profile, model=target.model.alias, force=force)
+            results[target.key] = {"status": "rebuilt", "stale": entry["stale"], "labels": manifest.get("labels")}
+        after = status(config, targets, graph=graph)
+        return {"targets": results, "stale_before": before["stale"], "stale_after": after["stale"]}
+    finally:
+        if own_graph:
+            graph.close()
 
 
 def _count(report: dict[str, Any], key: str, field: str) -> int:

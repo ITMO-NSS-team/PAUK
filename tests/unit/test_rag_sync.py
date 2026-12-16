@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from pauk.rag import sync
 from pauk.rag.index import text_hash
@@ -27,9 +28,14 @@ class _Graph:
     def __init__(self, rows: dict[str, list[dict]]) -> None:
         self.rows = rows
         self.closed = False
+        self.reads = []
 
     def nodes(self, label: str, profile: Profile, model: str) -> list[dict]:
         return [dict(row) for row in self.rows.get(label, [])]
+
+    def read(self, query: str) -> list[dict]:
+        self.reads.append(query)
+        return [{"id": row["id"], "url": row.get("url")} for row in self.rows.get("Repository", [])]
 
     def close(self) -> None:
         self.closed = True
@@ -140,6 +146,51 @@ class SyncTest(unittest.TestCase):
         result = sync.sync(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [repository]}),
                            builder=lambda *a, **k: self.fail("nothing is stale"))
         self.assertEqual(result["targets"]["p@qwen3"]["status"], "up to date")
+
+    def _repo(self, hash_value):
+        return {"id": "github_a_b", "name": "tool", "description": "", "has_readme": True,
+                "hash": hash_value, "url": "https://github.com/a/b"}
+
+    @staticmethod
+    def _write_readme_fetch(fetched):
+        text = ("Tool helps people search data quickly and reliably. "
+                "It is a small library for extracting clean text from repositories "
+                "and building search indexes over many documents.")
+
+        def fake_fetch(config, repositories, **kwargs):
+            fetched.extend(row["id"] for row in repositories)
+            path = config.data_dir / "rag" / "readmes"
+            path.mkdir(parents=True, exist_ok=True)
+            for row in repositories:
+                (path / f"{row['id']}.md").write_text(text, encoding="utf-8")
+            return {"fetched": len(repositories)}
+
+        return fake_fetch
+
+    def test_fetch_readmes_owns_the_graph_when_none_is_passed(self):
+        profile = Profile("p", ("title", "abstract"), ("name", "readme"))
+        _manifest(self.config, profile)
+        changed = dict(PUBLICATION, hash="stale-hash")
+        graph = _Graph({"Repository": [self._repo("old")], "Publication": [changed]})
+        fetched, built = [], []
+
+        def builder(config, profile, *, model, force=False):
+            built.append(model)
+            for row in graph.rows["Publication"]:
+                row["hash"] = text_hash(MODEL_NAME, profile.compose("Publication", row))
+            for row in graph.rows["Repository"]:
+                row["readme"] = sync.load_readme(config, row["id"]) or ""
+                row["hash"] = text_hash(MODEL_NAME, profile.compose("Repository", row))
+            return {"labels": {"Repository": {"written": 1}}}
+
+        with mock.patch.object(sync, "Graph", lambda config: graph), \
+                mock.patch("pauk.rag.readme.fetch", self._write_readme_fetch(fetched)):
+            result = sync.sync(self.config, [sync.built(self.config)[0]], builder=builder, fetch_readmes=True)
+        self.assertEqual(fetched, ["github_a_b"])
+        self.assertEqual(built, ["qwen3"])
+        self.assertEqual(result["stale_before"], 1)
+        self.assertEqual(result["stale_after"], 0)
+        self.assertTrue(graph.closed)
 
 
 class ProductionTest(unittest.TestCase):
