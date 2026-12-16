@@ -54,7 +54,11 @@ Besides `name`, `url`, `description` and `stars_num`, `Repository` carries
 `topics`, `language`, `forks_num`, `archived`, `is_fork`, `license` and
 `last_updated`. They come in the same `GET /repos/{owner}/{name}` response as
 the main fields, at no extra request
-([pipeline/repositories.md](pipeline/repositories.md)).
+([pipeline/repositories.md](pipeline/repositories.md)). One mapping,
+`github_repo_metadata` in the stage, feeds both the pipeline and
+`scripts/import_curated_repos.py`. `Repository.department_ids` is set only by
+the curated import and admin edits, never by a stage; `DEVELOPED_BY` edges come
+from that field.
 
 `AUTHORED` carries `position`, `affiliation`, `affiliation_source` and
 `is_corresponding`. It also carries institution RORs and source IDs when one
@@ -68,10 +72,10 @@ arrays `pdf_id`, `context_source` and `reference_label` (an empty string means
 no value), `is_relevant`, `classification_status`, `llm_confidence` and
 `llm_reason`. `pdf_id` distinguishes PDFs of merged versions: page numbers
 are local to that file. New occurrences store the source-record key here;
-legacy OpenAlex ids remain readable during the compatibility release. The
-array is always sent alongside the contexts,
-including empty strings for unknown sources, so republishing cannot leave old
-PDF ids attached to new evidence.
+legacy OpenAlex ids remain readable during the compatibility release. All five
+occurrence arrays are rewritten together on every publish: `SET r += props`
+keeps an omitted key at its old value, so a conditionally skipped array would
+survive from a previous extraction at a wrong length.
 
 Person merges and repeated publication preserve accumulated names, emails and
 affiliations. An aggregated `AUTHORED.is_corresponding` stays true if any source
@@ -94,7 +98,9 @@ current graph data and review decisions, and `GRAPH_OWNED_RELATIONSHIPS` in `ext
 prune` from reading its absence in the prepared rows as staleness; see
 [pipeline/version-candidates.md](pipeline/version-candidates.md).
 `Publication.venue_type` is the OpenAlex source type of the primary venue
-(`journal`, `conference`, `repository`, ...).
+(`journal`, `conference`, `repository`, ...). `cited_by_count` and
+`counts_by_year` are the OpenAlex citation metrics observed at ingest; their
+change alone is not a source-record change and does not reset enrichment.
 
 For links extracted with line-break alternatives, `MENTIONS_LINK` also
 stores `url_ambiguous`, `candidate_urls` (a flat list of strings) and
@@ -155,9 +161,10 @@ a general source-version ledger: retracting a particular institution on one
 work while other work still supports membership requires source-specific data;
 membership itself is decided from the person's evidence and coverage.
 
-The department hierarchy is recursive: each `Department` is `PART_OF` exactly
+The department hierarchy is recursive: each `Department` is `PART_OF` at most
 one parent, either another `Department` (`parent_id`) or a root
-`Organization` (`organization_id`). A chain such as department, faculty,
+`Organization` (`organization_id`); the model rejects a department that sets
+both. A chain such as department, faculty,
 megafaculty, organization is therefore a chain of edges of one type.
 
 ## `extract.py`: declarative registry

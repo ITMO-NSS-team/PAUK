@@ -43,7 +43,10 @@ For each `Person` that needs attention (`needs_attempt`):
    variants (`name_variants`), a valid ORCID (if not yet known) and the author's
    affiliations from their own record (`affiliations` plus
    `last_known_institutions`; the latter has no years and is a fallback for a
-   year with no explicit entry).
+   year with no explicit entry), fills the citation metrics `works_count`,
+   `cited_by_count`, `counts_by_year` and `summary_stats`' `h_index` and
+   `i10_index`, and `country` from the first `last_known_institutions[].country_code`.
+   Metrics and country only fill empty fields and never overwrite.
 2. With an ORCID, `GET /record`: affiliations from ORCID employments
    (`start`/`end` year; an open employment covers everything from its start to
    the current year), plus what the author wrote about themselves:
