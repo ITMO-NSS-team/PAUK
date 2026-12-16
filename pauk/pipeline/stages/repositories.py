@@ -39,6 +39,30 @@ def _payload_date(value: str | None) -> date | None:
         return None
 
 
+def github_repo_metadata(payload: dict) -> dict:
+    """Repository properties read from one GitHub REST payload.
+
+    `scripts/import_curated_repos.py` applies the same mapping, so a field
+    fetched during a curated import equals a field fetched by this stage.
+    """
+    spdx = (payload.get("license") or {}).get("spdx_id")
+    return {
+        "url": payload.get("html_url"),
+        "name": payload.get("name"),
+        "github_id": payload.get("id"),
+        "description": payload.get("description"),
+        "stars_num": payload.get("stargazers_count"),
+        "topics": payload.get("topics") or [],
+        "language": payload.get("language"),
+        "forks_num": payload.get("forks_count"),
+        "archived": payload.get("archived"),
+        "is_fork": payload.get("fork"),
+        "last_updated": _payload_date(payload.get("pushed_at") or payload.get("updated_at")),
+        "license": spdx if spdx and spdx != "NOASSERTION" else None,
+        "owner_login": (payload.get("owner") or {}).get("login"),
+    }
+
+
 @dataclass(frozen=True)
 class _CheckedCitation:
     repository_id: str | None
@@ -113,25 +137,18 @@ class RepositoriesStage(EnrichmentStage):
                 raise ValueError(f"GitHub repository identity changed for {source_url}")
             fetched = True
             self.raw.append("github", payload, {"repository": source_url})
-            repo.url = payload.get("html_url") or source_url
-            repo.name = payload.get("name") or name
+            meta = github_repo_metadata(payload)
+            repo.url = meta["url"] or source_url
+            repo.name = meta["name"] or name
             # Dedup uses the stable GitHub ID across renames and transfers.
-            repo.github_id = payload.get("id")
-            repo.description = payload.get("description")
-            repo.stars_num = payload.get("stargazers_count")
-            repo.topics = payload.get("topics") or []
-            repo.language = payload.get("language")
-            repo.forks_num = payload.get("forks_count")
-            repo.archived = payload.get("archived")
-            repo.is_fork = payload.get("fork")
-            # Use push time to exclude metadata edits from code activity.
-            repo.last_updated = _payload_date(payload.get("pushed_at"))
-            repo.license = (payload.get("license") or {}).get("spdx_id")
+            repo.github_id = meta["github_id"]
+            for field in ("description", "stars_num", "topics", "language", "forks_num",
+                          "archived", "is_fork", "last_updated", "license", "owner_login"):
+                setattr(repo, field, meta[field])
             if check_readme:
                 repo.has_readme = client.has_readme(owner, name)
-            owner_data = payload.get("owner") or {}
-            repo.owner_login = owner_data.get("login")
             repo.access_date = date.today()
+            owner_data = payload.get("owner") or {}
             if repo.owner_login:
                 profile_id = f"github_{repo.owner_login.lower()}"
                 known = profiles.get(profile_id)
