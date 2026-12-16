@@ -64,7 +64,8 @@ _EMBEDDED_WRAP = re.compile(r"-\n[ \t]*")
 _AMBIGUOUS_WRAP = re.compile(r"-\n[ \t]*|(?<=_)\n[ \t]*")
 URL_TRAILING_PUNCT = ".,;:!?)]}>\"'-"
 GITHUB_HOST = "github.com"
-_GLUED_TAIL = re.compile(r"\.(?:[A-Z][a-z]+[\w-]*|[A-Z]{2,}[\w-]*|\d+(?:\.\d+)*)$")
+_GLUED_TAIL = re.compile(r"\.(?P<word>[A-Z][a-z]+)$|(?<!\d)\.\d+(?:\.\d+)*\.*$")
+_FOLLOWING_WORD = re.compile(r"\s+\w")
 _REFERENCE_HEADING = re.compile(
     r"(?im)^[ \t]*(?:\d+(?:\.\d+)*\.?[ \t]+)?"
     r"(?:references|bibliography|литература|список (?:использованной )?литературы)"
@@ -131,14 +132,20 @@ def _canonical_github_url(url: str) -> str:
     return f"{parsed.scheme}://{netloc}/{owner}/{repo}"
 
 
-def _clean_match(raw: str) -> str:
-    """Clean a raw regex match into a canonical URL.
+def _text_url_end(match: re.Match[str]) -> int:
+    """Trim a glued sentence or footnote only in prose, never in a PDF hyperlink."""
+    end = match.end()
+    if match.string.startswith("/", end):
+        return end
+    tail = _GLUED_TAIL.search(match.group())
+    if tail is None or (tail["word"] and not _FOLLOWING_WORD.match(match.string, end)):
+        return end
+    return match.start() + tail.start()
 
-    Drops embedded line-wraps, trailing punctuation and a glued-on
-    sentence/footnote tail, and adds a scheme if the match was bare.
-    """
+
+def _clean_match(raw: str) -> str:
+    """Canonicalize the URL after its boundary has been established."""
     url = _EMBEDDED_WRAP.sub("", raw.strip()).rstrip(URL_TRAILING_PUNCT)
-    url = _GLUED_TAIL.sub("", url)
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
     return _canonical_github_url(url)
@@ -175,13 +182,14 @@ def _occurrences_in_text(text: str, page_number: int | None) -> dict[str, list[L
     source = "abstract" if page_number is None else "pdf_text"
     found: dict[str, list[LinkOccurrence]] = defaultdict(list)
     for match in GITHUB_URL.finditer(text):
-        raw = match.group()
+        end = _text_url_end(match)
+        raw = text[match.start():end]
         candidates = _url_candidates(raw)
         continuous = "\n" not in raw
         for url in candidates:
             found[url].append(LinkOccurrence(
-                context=_slice_context(text, match.start(), match.end()), page_number=page_number,
-                source=source, text_start=match.start(), text_end=match.end(),
+                context=_slice_context(text, match.start(), end), page_number=page_number,
+                source=source, text_start=match.start(), text_end=end,
                 raw_url=raw, raw_fragments=[raw],
                 candidate_urls=candidates, continuous=continuous,
             ))

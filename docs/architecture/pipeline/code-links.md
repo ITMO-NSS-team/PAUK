@@ -81,11 +81,17 @@ GITHUB_URL = re.compile(
   `ff`/`fi`/`fl` as a single Unicode character, which `\w` matches as an
   ordinary letter. Without normalization the same link with and without a
   ligature would become two different URLs.
-- **A tail glued on without a separator is trimmed** (`_GLUED_TAIL`): a PDF
-  sometimes renders the next sentence or a footnote number right against the
-  link with no space. `repo.We evaluate...` becomes `repo`, `repo.12 citations`
-  becomes `repo`. A bare digit without a dot (`repo1`) is left alone, since a
-  GitHub repository can legitimately end in a digit (`detectron2`).
+- **Dotted repository names**. In visible text, `_text_url_end` keeps
+  uppercase suffixes such as `FEDOT.MAS`, hyphenated suffixes such as
+  `FEDOT.MAS-Demo` and version numbers such as `designer-v1.4`. A slash
+  after the name fixes its boundary, as in `FEDOT.Algs/blob/master/…`.
+  PDF hyperlink targets already have an explicit boundary.
+- **Glued prose and footnotes**. A PDF may join the next sentence to a
+  URL. A capitalized word after a dot is trimmed only if another word
+  follows after whitespace. For example, `repo.We evaluate…` yields
+  `repo`, while a standalone `repo.Algs` stays intact. A dotted number
+  after a non-digit is treated as a footnote (`repo.12` becomes `repo`).
+  The source offsets and raw URL exclude any trimmed tail.
 
 ## Alternatives at line breaks
 
