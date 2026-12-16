@@ -78,6 +78,8 @@ graph even if the pydantic model has them (see
 * **`fields`** (`List[String]`): fields of knowledge.
 * **`journal`** (`String`): publication venue.
 * **`venue_type`** (`String`): OpenAlex source type of the venue (`journal`, `conference`, `repository`, ...).
+* **`cited_by_count`** (`Integer`): citing works, observed at ingest.
+* **`counts_by_year`** (`JSON`): per-year `[{year, works_count, cited_by_count}, ...]`.
 * **`doi`** (`String`): DOI.
 * **`publication_date`** (`Date`): publication date.
 * **`year`** (`Integer`): publication year.
@@ -108,8 +110,8 @@ graph even if the pydantic model has them (see
 * **`parent_id`** (`String`): uid of the parent `Department` (for a nested unit).
 * **`organization_id`** (`String`): uid of the `Organization` (for a top-level unit).
 
-Exactly one of `parent_id` / `organization_id` is set; it becomes the `PART_OF`
-edge up the hierarchy.
+At most one of `parent_id` / `organization_id` is set (the model rejects both);
+it becomes the single `PART_OF` edge up the hierarchy.
 
 ---
 
@@ -239,6 +241,7 @@ edge up the hierarchy.
 * **`context_source`** (`List[String]`): occurrence sources, parallel to contexts.
 * **`reference_label`** (`List[String]`): footnote or bibliography labels; empty
   strings represent missing labels.
+
 * **`classification_status`** (`String`): `pending`, `classified` or `failed`.
 * **`is_relevant`** (`Boolean`): relevance verdict.
 * **`llm_confidence`** (`Float`): LLM confidence.
@@ -248,12 +251,18 @@ edge up the hierarchy.
 * **`candidate_urls`** (`List[String]`): the alternative readings of the link.
 * **`availability`** (`String`): `available`, `not_found`, `failed` or `unchecked`.
 
+The five occurrence arrays (`context`, `page_number`, `pdf_id`, `context_source`,
+`reference_label`) always ship together from one publish, one element per
+occurrence, equal length; an absent value is `""` / `0`, never a skipped index.
+
 ---
 
 ### 7. `DEVELOPED_BY`
 
-> **Connects:** `Repository` -> `Department`. The repository is developed by the
-> unit (by the departments of its ITMO contributors). No properties.
+> **Connects:** `Repository` -> `Department`, from `Repository.department_ids`.
+> Only the curated import and admin edits set that list; no pipeline stage
+> derives it, and the GUI's department view is computed at render time and is
+> not persisted. No properties.
 
 ---
 
@@ -282,3 +291,5 @@ edge up the hierarchy.
 * **`status`** (`String`): `held` (waits for a person), `same` (confirmed); absent for a look-alike.
 * **`title_sim`** (`Float`): title similarity.
 * **`llm_verdict`** (`Boolean`), **`llm_reason`** (`String`): the LLM verdict for a MEDIUM_FUZZY pair.
+* **`confirmation_source`** (`String`): `review` for a human-confirmed pair, `auto` for a rule-confirmed one.
+* **`confirmation_policy`** (`String`): the auto-confirm policy version; set only for `auto`.
