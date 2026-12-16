@@ -26,6 +26,18 @@ graph even if the pydantic model has them (see
   can clear `true`; partial or older observations cannot.
 * **`openalex_id`** (`String`): OpenAlex identifier.
 * **`orcid`** (`String`): ORCID identifier.
+* **`schema_version`** (`Integer`): prepared-row schema; `2` marks rows governed
+  by the opaque-identity model.
+* **`identifiers`** (`JSON`): all normalized external identifiers
+  (`scheme`, `value`, `normalized_key`).
+* **`membership_status`** (`String`): latest ITMO-membership verdict:
+  `supported`, `unsupported` or `unknown`.
+* **`membership_policy`** (`String`): membership policy version behind the verdict.
+* **`membership_evidence`** (`JSON`): evidence items for a `supported` verdict.
+* **`membership_source_coverage`** (`JSON`): complete original-source snapshots;
+  only these can retire an earlier claim.
+* **`membership_owner_sources`** (`JSON`): inventory of expected original works
+  and ORCID records per original person.
 * **`name_raw`** (`String`): the name as OpenAlex gave it.
 * **`name_en`** (`String`): full name in English.
 * **`first_name_en`** (`String`): first name in English.
@@ -74,6 +86,13 @@ graph even if the pydantic model has them (see
 
 * **`id`** (`ID`, *Unique*): publication identifier (the bare OpenAlex work ID).
 * **`title`** (`String`): title.
+* **`schema_version`** (`Integer`): prepared-row schema; `2` marks rows governed
+  by the opaque-identity model.
+* **`identifiers`** (`JSON`): all normalized external identifiers.
+* **`source_records`** (`JSON`): every provider-owned bibliographic record.
+* **`sources`** (`List[String]`): source systems of those records.
+* **`source_keys`** (`List[String]`): keys of those records; indexed projection
+  of `source_records`.
 * **`type`** (`String`): work type.
 * **`fields`** (`List[String]`): fields of knowledge.
 * **`journal`** (`String`): publication venue.
@@ -89,6 +108,8 @@ graph even if the pydantic model has them (see
 * **`openalex_url`** (`String`): link to the publication in OpenAlex.
 * **`pdf_urls`** (`List[String]`): ordered unique PDF links.
 * **`abstract`** (`String`): abstract.
+* **`abstract_provenance`** (`String`): policy marker bound to a hash of the
+  exact abstract; publishing an abstract without it clears a previous marker.
 * **`full_text`** (`String`): full text (if extracted from a PDF).
 * **`versions`** (`JSON`): the records folded into this one (same DOI, or a title with no DOI on one side).
 * **`merged_ids`** (`List[String]`): ids folded in by dedup.
@@ -193,6 +214,10 @@ it becomes the single `PART_OF` edge up the hierarchy.
 * **`affiliation`** (`String`): the affiliation string in this work.
 * **`affiliation_source`** (`String`): where the affiliation came from.
 * **`is_corresponding`** (`Boolean`): corresponding author.
+* **`institution_rors`** (`List[String]`): institution RORs of this edge, present
+  only when one source supplies them.
+* **`institution_source_person_id`** (`String`), **`institution_source_id`**
+  (`String`): the source author and institution entry behind those RORs.
 
 ---
 
@@ -241,7 +266,6 @@ it becomes the single `PART_OF` edge up the hierarchy.
 * **`context_source`** (`List[String]`): occurrence sources, parallel to contexts.
 * **`reference_label`** (`List[String]`): footnote or bibliography labels; empty
   strings represent missing labels.
-
 * **`classification_status`** (`String`): `pending`, `classified` or `failed`.
 * **`is_relevant`** (`Boolean`): relevance verdict.
 * **`llm_confidence`** (`Float`): LLM confidence.

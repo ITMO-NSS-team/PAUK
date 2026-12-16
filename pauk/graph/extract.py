@@ -172,7 +172,7 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "parent_id",
             "organization_id",
         ),
-        # A unit is PART_OF exactly one parent: a sub-unit points at its parent
+        # A unit is PART_OF at most one parent: a sub-unit points at its parent
         # Department (recursive hierarchy), a top-level unit at its Organization.
         relationships=(
             RelSpec("parent_id", "PART_OF", "Department", None, scalar=True),
