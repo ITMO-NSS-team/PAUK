@@ -88,6 +88,17 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(counts["stale"], 0)
         self.assertEqual(report["missing_readme"], 1)
 
+    def test_new_repository_with_missing_readme_is_stale(self):
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+        repository = {"id": "github_a_b", "name": "tool", "description": "", "has_readme": True, "hash": None}
+        report = sync.status(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [repository]}))
+        counts = report["targets"]["p@qwen3"]["labels"]["Repository"]
+        self.assertEqual(counts["readme_missing"], 1)
+        self.assertEqual(counts["new"], 1)
+        self.assertEqual(counts["stale"], 1)
+        self.assertEqual(report["stale"], 1)
+
     def test_no_manifest_means_nothing_built(self):
         empty = _Config(Path(self.tmp.name) / "empty")
         self.assertEqual(sync.built(empty), [])
@@ -167,17 +178,21 @@ class SyncTest(unittest.TestCase):
 
         return fake_fetch
 
-    def test_fetch_readmes_owns_the_graph_when_none_is_passed(self):
-        profile = Profile("p", ("title", "abstract"), ("name", "readme"))
+    def test_new_repository_with_missing_readme_stops_sync(self):
+        profile = Profile("p", (), ("name", "readme"))
         _manifest(self.config, profile)
-        changed = dict(PUBLICATION, hash="stale-hash")
-        graph = _Graph({"Repository": [self._repo("old")], "Publication": [changed]})
+        with self.assertRaises(SystemExit):
+            sync.sync(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [self._repo(None)]}),
+                      builder=lambda *a, **k: self.fail("must not build without the README"))
+
+    def test_fetch_readmes_owns_the_graph_when_none_is_passed(self):
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+        graph = _Graph({"Repository": [self._repo(None)]})
         fetched, built = [], []
 
         def builder(config, profile, *, model, force=False):
             built.append(model)
-            for row in graph.rows["Publication"]:
-                row["hash"] = text_hash(MODEL_NAME, profile.compose("Publication", row))
             for row in graph.rows["Repository"]:
                 row["readme"] = sync.load_readme(config, row["id"]) or ""
                 row["hash"] = text_hash(MODEL_NAME, profile.compose("Repository", row))
@@ -191,6 +206,28 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(result["stale_before"], 1)
         self.assertEqual(result["stale_after"], 0)
         self.assertTrue(graph.closed)
+
+    def test_fetch_readmes_makes_a_fresh_profile_stale(self):
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+        repository = self._repo(None)
+        repository["hash"] = text_hash(MODEL_NAME, profile.compose("Repository", repository))
+        graph = _Graph({"Repository": [repository]})
+        fetched = []
+
+        def builder(config, profile, *, model, force=False):
+            for row in graph.rows["Repository"]:
+                row["readme"] = sync.load_readme(config, row["id"]) or ""
+                row["hash"] = text_hash(MODEL_NAME, profile.compose("Repository", row))
+            return {"labels": {"Repository": {"written": 1}}}
+
+        with mock.patch("pauk.rag.readme.fetch", self._write_readme_fetch(fetched)):
+            result = sync.sync(self.config, [sync.built(self.config)[0]], graph=graph, builder=builder,
+                               fetch_readmes=True)
+        self.assertEqual(fetched, ["github_a_b"])
+        self.assertEqual(result["targets"]["p@qwen3"]["status"], "rebuilt")
+        self.assertEqual(result["stale_before"], 1)
+        self.assertEqual(result["stale_after"], 0)
 
 
 class ProductionTest(unittest.TestCase):

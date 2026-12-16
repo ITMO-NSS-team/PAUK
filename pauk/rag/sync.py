@@ -131,9 +131,13 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
         if label == "Repository" and uses_readme:
             cached = load_readme(config, row["id"])
             if cached is None and row.get("has_readme"):
-                # Rebuilding now would drop the README from the text and quietly
-                # make the document worse: the cache is behind, not the graph.
+                # An already indexed node must not be rebuilt without its README:
+                # the cache is behind, not the graph. A node that was never
+                # indexed is new regardless — it waits for the README to be
+                # fetched, not to disappear from the index.
                 counts["readme_missing"] += 1
+                if row.get("hash") is None:
+                    counts["new"] += 1
                 continue
             row["readme"] = cached or ""
         if label == "Publication" and target.profile.skip_non_research and not is_research(row):
@@ -162,14 +166,20 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
          force: bool = False) -> dict[str, Any]:
     """Rebuild only what is behind; a fresh profile never loads the model.
 
-    With `fetch_readmes` missing READMEs are downloaded first. Without it a
-    profile that needs one stops instead of embedding a shortened text: a silent
-    downgrade of the index is worse than a failed sync.
+    With `fetch_readmes` missing READMEs are downloaded first, even when the
+    profile is otherwise fresh: the fetched text can itself make a node stale.
+    Without it a profile that needs a README stops instead of embedding a
+    shortened text: a silent downgrade of the index is worse than a failed sync.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
     try:
         before = status(config, targets, graph=graph)
+        if fetch_readmes:
+            for target in targets:
+                if before["targets"][target.key]["missing_readme"]:
+                    _fetch_readmes(config, target, graph)
+            before = status(config, targets, graph=graph)
         results = {}
         for target in targets:
             entry = before["targets"][target.key]
@@ -179,12 +189,10 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
                                    target.key, entry["missing_readme"])
                 results[target.key] = {"status": "up to date", "stale": 0}
                 continue
-            if entry["missing_readme"]:
-                if not fetch_readmes:
-                    raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
-                                     f"cached README, and rebuilding would drop it from their text; "
-                                     f"run `pauk rag readmes` or pass --fetch-readmes")
-                _fetch_readmes(config, target, graph)
+            if entry["missing_readme"] and not fetch_readmes:
+                raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
+                                 f"cached README, and rebuilding would drop it from their text; "
+                                 f"run `pauk rag readmes` or pass --fetch-readmes")
             logger.info("%s: rebuilding %d changed, %d new, %d cleared",
                         target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
                         _count(before, target.key, "cleared"))
