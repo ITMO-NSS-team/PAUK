@@ -39,8 +39,9 @@ async def _ask(questions: list[dict], store: Path, engines: list[str], top_k: in
     Settings.language = "russian"
     Settings.cache_path = str(args.cache)
 
+    llm_kwargs = {} if args.temperature is None else {"temperature": args.temperature}
     llm = LLMOpenAI(client=build_client(args.cache, args.base_url, args.api_key, args.session),
-                    model_name=args.model)
+                    model_name=args.model, **llm_kwargs)
     embedder = build_embedder(args.embedding_model)
     graph = KnowledgeGraph(llm=llm, embedder=embedder)
     local = LocalSearchEngine(llm=llm, knowledge_graph=graph, embedder=embedder)
@@ -85,6 +86,8 @@ def main() -> None:
     parser.add_argument("--api-key", default="")
     parser.add_argument("--session", default="")
     parser.add_argument("--embedding-model", default="Qwen/Qwen3-Embedding-0.6B")
+    parser.add_argument("--temperature", type=float, default=None,
+                        help="sampling temperature; None keeps the model default")
     args = parser.parse_args()
 
     require_ragu()

@@ -40,6 +40,7 @@ def _read_jsonl(path: Path) -> list[dict]:
 async def _load(source: Path, store: Path, embedding_model: str, max_tokens: int) -> None:
     from ragu import KnowledgeGraph
     from ragu.common.global_parameters import Settings
+    from ragu.graph.graph_builder_pipeline import BuilderArguments
     from ragu.graph.types import Entity, Relation
     from ragu.storage.graph_storage_adapters.networkx_adapter import NetworkXStorage
     from ragu.storage.vdb_storage_adapters.nano_vdb import NanoVectorDBStorage
@@ -56,7 +57,14 @@ async def _load(source: Path, store: Path, embedding_model: str, max_tokens: int
     NetworkXStorage.index_done_callback = _skip
     NanoVectorDBStorage.index_done_callback = _skip
 
-    graph = KnowledgeGraph(llm=None, embedder=build_embedder(embedding_model, max_tokens))
+    graph = KnowledgeGraph(
+        llm=None,
+        embedder=build_embedder(embedding_model, max_tokens),
+        # The graph arrives already extracted: summarization would rewrite our
+        # descriptions with the model's wording, and without a client it cannot
+        # even be constructed.
+        builder_settings=BuilderArguments(use_llm_summarization=False, make_community_summary=False),
+    )
     started = time.time()
 
     entities = [Entity(**item) for item in _read_jsonl(source / "entities.jsonl")]
