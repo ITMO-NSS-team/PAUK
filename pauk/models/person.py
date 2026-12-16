@@ -143,7 +143,7 @@ class Person(BaseModel):
     cited_by_count: int | None = None
     h_index: int | None = None
     i10_index: int | None = None
-    counts_by_year: dict | None = None
+    counts_by_year: list[dict] | None = None
     status: str | None = None
     created_at: datetime | None = None
     enriched_at: datetime | None = None
