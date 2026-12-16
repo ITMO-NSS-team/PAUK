@@ -22,7 +22,7 @@ from typing import Any
 
 from pauk.settings import Settings
 
-from .graph import Graph
+from .graph import Graph, index_usable
 from .index import ANALYZER, build, is_research, manifest_path, text_hash
 from .models import Model
 from .models import get as get_model
@@ -93,16 +93,18 @@ def _read_manifest(path: Path) -> Target | None:
 def status(config: Settings, targets: list[Target], graph: Graph | None = None) -> dict[str, Any]:
     """Per label: how many nodes are new, changed, cleared, and how many READMEs are missing.
 
-    Also checks that every required index exists and is ONLINE: a node can
-    keep its text, vector and hash while the index built over them is gone.
+    Also checks that every required index exists, is ONLINE and configured as
+    this build expects: a node can keep its text, vector and hash while the
+    index built over them is gone, and an ONLINE vector index of another
+    dimensionality silently answers nothing.
     No embedding model is touched, so this is cheap enough to run before every
     rebuild and in a deployment check.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
     try:
-        index_states = {row["name"]: row.get("state") for row in graph.rag_indexes()}
-        report = {target.key: _target_status(config, graph, target, index_states) for target in targets}
+        indexes = {row["name"]: row for row in graph.rag_indexes()}
+        report = {target.key: _target_status(config, graph, target, indexes) for target in targets}
     finally:
         if own_graph:
             graph.close()
@@ -115,16 +117,19 @@ def status(config: Settings, targets: list[Target], graph: Graph | None = None) 
 
 
 def _target_status(config: Settings, graph: Graph, target: Target,
-                   index_states: dict[str, str | None]) -> dict[str, Any]:
+                   indexes: dict[str, dict[str, Any]]) -> dict[str, Any]:
     labels = {}
     for label in target.profile.labels():
         rows = graph.nodes(label, target.profile, target.model.alias)
         labels[label] = _label_status(config, target, label, rows)
-    missing_indexes = [
-        name for label in target.profile.labels()
-        for name in (target.profile.vector_index(label, target.model.alias), target.profile.text_index(label))
-        if index_states.get(name) != "ONLINE"
-    ]
+    missing_indexes = []
+    for label in target.profile.labels():
+        dimensions = target.dimensions if target.dimensions is not None \
+            else graph.vector_dimensions(label, target.profile, target.model.alias)
+        for kind, name in (("vector", target.profile.vector_index(label, target.model.alias)),
+                           ("text", target.profile.text_index(label))):
+            if not index_usable(indexes.get(name), kind, dimensions, target.analyzer):
+                missing_indexes.append(name)
     return {
         "profile": target.profile.name,
         "model": target.model.alias,
@@ -231,7 +236,13 @@ def _count(report: dict[str, Any], key: str, field: str) -> int:
 
 
 def _restore_indexes(graph: Graph, target: Target) -> None:
-    """Recreate the target's indexes from stored properties; the vectors are already there."""
+    """Recreate the target's indexes from stored properties; the vectors are already there.
+
+    `ensure_indexes` drops a present index that cannot serve queries, so a
+    FAILED one is rebuilt too. Without a dimensionality to build for the
+    vector index cannot be recreated: fail loudly instead of loading the model
+    - a full `pauk rag index` is the honest way out.
+    """
     dimensions = target.dimensions
     if dimensions is None:
         for label in target.profile.labels():
@@ -239,9 +250,9 @@ def _restore_indexes(graph: Graph, target: Target) -> None:
             if dimensions is not None:
                 break
     if dimensions is None:
-        from .embedder import Embedder
-
-        dimensions = Embedder(target.model).dimensions
+        raise SystemExit(f"{target.key}: the manifest has no dimensions and no stored vector is left "
+                         f"to measure them from; rebuild with `pauk rag index --profile "
+                         f"{target.profile.name} --model {target.model.alias}`")
     for label in target.profile.labels():
         graph.ensure_indexes(label, target.profile, target.model.alias, dimensions, target.analyzer)
     graph.await_indexes()

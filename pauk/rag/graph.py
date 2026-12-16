@@ -36,6 +36,23 @@ def escape_lucene(text: str) -> str:
     return _LUCENE_SPECIAL.sub(r"\\\1", text)
 
 
+def index_usable(row: dict[str, Any] | None, kind: str, dimensions: int | None, analyzer: str) -> bool:
+    """Whether a `SHOW INDEXES` row can serve this build's queries.
+
+    An index can be ONLINE and still dead: a vector index over another
+    dimensionality stays ONLINE with the mismatched vectors silently left out,
+    so the state alone is not enough. `dimensions` is only checked when known.
+    """
+    if not row or row.get("state") != "ONLINE":
+        return False
+    config = (row.get("options") or {}).get("indexConfig") or {}
+    if kind == "vector":
+        return (row.get("type") == "VECTOR"
+                and str(config.get("vector.similarity_function", "")).lower() == "cosine"
+                and (dimensions is None or config.get("vector.dimensions") == dimensions))
+    return row.get("type") == "FULLTEXT" and config.get("fulltext.analyzer") == analyzer
+
+
 class Graph:
     def __init__(self, config: Settings) -> None:
         self._driver = GraphDatabase.driver(config.neo4j_uri, auth=(config.neo4j_user, config.neo4j_password))
@@ -90,19 +107,24 @@ class Graph:
         """, ids=ids)
 
     def ensure_indexes(self, label: str, profile: Profile, model: str, dimensions: int, analyzer: str) -> None:
-        # IF NOT EXISTS keeps an index built with another analyzer; drop it first.
-        for row in self.read("SHOW FULLTEXT INDEXES YIELD name, options WHERE name = $name RETURN options",
-                             name=profile.text_index(label)):
-            if row["options"]["indexConfig"].get("fulltext.analyzer") != analyzer:
-                self.schema(f"DROP INDEX `{profile.text_index(label)}`")
+        # IF NOT EXISTS would keep an index that is present but unusable:
+        # FAILED or stuck, a vector index of another dimensionality, a
+        # fulltext index with a wrong analyzer. Drop those first so the
+        # CREATE below rebuilds them from the stored properties.
+        names = (profile.vector_index(label, model), profile.text_index(label))
+        for row in self.read("SHOW INDEXES YIELD name, state, type, options WHERE name IN $names "
+                             "RETURN name, state, type, options", names=list(names)):
+            kind = "vector" if row["name"] == names[0] else "text"
+            if not index_usable(row, kind, dimensions, analyzer):
+                self.schema(f"DROP INDEX `{row['name']}` IF EXISTS")
         self.schema(f"""
-            CREATE VECTOR INDEX `{profile.vector_index(label, model)}` IF NOT EXISTS
+            CREATE VECTOR INDEX `{names[0]}` IF NOT EXISTS
             FOR (n:{label}) ON n.`{profile.vector_property(model)}`
             OPTIONS {{indexConfig: {{`vector.dimensions`: {int(dimensions)},
                                      `vector.similarity_function`: 'cosine'}}}}
         """)
         self.schema(f"""
-            CREATE FULLTEXT INDEX `{profile.text_index(label)}` IF NOT EXISTS
+            CREATE FULLTEXT INDEX `{names[1]}` IF NOT EXISTS
             FOR (n:{label}) ON EACH [n.`{profile.text_property}`]
             OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}
         """)
@@ -129,9 +151,9 @@ class Graph:
 
     def rag_indexes(self) -> list[dict[str, Any]]:
         return self.read("""
-            SHOW INDEXES YIELD name, type, labelsOrTypes, properties, state, populationPercent
+            SHOW INDEXES YIELD name, type, labelsOrTypes, properties, state, populationPercent, options
             WHERE name STARTS WITH 'rag_'
-            RETURN name, type, labelsOrTypes, properties, state, populationPercent ORDER BY name
+            RETURN name, type, labelsOrTypes, properties, state, populationPercent, options ORDER BY name
         """)
 
     def await_indexes(self, timeout_seconds: int = 300) -> None:

@@ -49,7 +49,7 @@ def add_parser(subparsers) -> None:
     p.add_argument("--profile", default=None, help="limit to one profile (default: everything built)")
     p.add_argument("--model", choices=list(MODELS), default=None, help="limit to one model")
     p.add_argument("--check", action="store_true",
-                   help="exit 1 when something is stale, an index is missing, or nothing is built, "
+                   help="exit 1 when something is stale, an index is missing or unusable, or nothing is built, "
                         "for a deployment check")
 
     p = sub.add_parser("sync", help="rebuild the built indexes after pauk publish, only where the hash changed")

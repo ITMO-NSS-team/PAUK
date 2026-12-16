@@ -25,10 +25,14 @@ class _Config:
 
 
 HEALTHY_INDEXES = [
-    {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE"},
-    {"name": "rag_text_p_publication", "state": "ONLINE"},
-    {"name": "rag_vec_p_qwen3_repository", "state": "ONLINE"},
-    {"name": "rag_text_p_repository", "state": "ONLINE"},
+    {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE", "type": "VECTOR",
+     "options": {"indexConfig": {"vector.dimensions": 1024, "vector.similarity_function": "COSINE"}}},
+    {"name": "rag_text_p_publication", "state": "ONLINE", "type": "FULLTEXT",
+     "options": {"indexConfig": {"fulltext.analyzer": "english"}}},
+    {"name": "rag_vec_p_qwen3_repository", "state": "ONLINE", "type": "VECTOR",
+     "options": {"indexConfig": {"vector.dimensions": 1024, "vector.similarity_function": "COSINE"}}},
+    {"name": "rag_text_p_repository", "state": "ONLINE", "type": "FULLTEXT",
+     "options": {"indexConfig": {"fulltext.analyzer": "english"}}},
 ]
 
 
@@ -59,13 +63,23 @@ class _Graph:
         return self.dimensions
 
     def ensure_indexes(self, label: str, profile: Profile, model: str, dimensions: int, analyzer: str) -> None:
+        # Drop and create, as the real Graph does: the fresh rows fully
+        # replace whatever was there, state and configuration both.
         self.ensured.append((label, profile.name, model, dimensions, analyzer))
-        for name in (profile.vector_index(label, model), profile.text_index(label)):
-            entry = next((item for item in self.indexes if item["name"] == name), None)
-            if entry is None:
-                self.indexes.append({"name": name, "state": "ONLINE"})
+        fresh = [
+            {"name": profile.vector_index(label, model), "state": "ONLINE", "type": "VECTOR",
+             "options": {"indexConfig": {"vector.dimensions": dimensions,
+                                         "vector.similarity_function": "COSINE"}}},
+            {"name": profile.text_index(label), "state": "ONLINE", "type": "FULLTEXT",
+             "options": {"indexConfig": {"fulltext.analyzer": analyzer}}},
+        ]
+        for row in fresh:
+            for i, item in enumerate(self.indexes):
+                if item["name"] == row["name"]:
+                    self.indexes[i] = row
+                    break
             else:
-                entry["state"] = "ONLINE"
+                self.indexes.append(row)
 
     def await_indexes(self) -> None:
         self.awaited += 1
@@ -143,6 +157,23 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(entry["missing_indexes"], ["rag_vec_p_qwen3_publication", "rag_text_p_publication"])
         self.assertEqual(report["missing_indexes"], 2)
 
+    def test_online_index_with_wrong_config_is_reported(self):
+        # Neo4j keeps a vector index ONLINE over another dimensionality; it
+        # silently finds nothing, so the state alone would call it healthy.
+        row = dict(PUBLICATION)
+        row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
+        graph = _Graph({"Publication": [row]}, indexes=[
+            {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE", "type": "VECTOR",
+             "options": {"indexConfig": {"vector.dimensions": 8, "vector.similarity_function": "COSINE"}}},
+            {"name": "rag_text_p_publication", "state": "ONLINE", "type": "FULLTEXT",
+             "options": {"indexConfig": {"fulltext.analyzer": "whitespace"}}},
+        ])
+        report = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
+        entry = report["targets"]["p@qwen3"]
+        self.assertEqual(entry["stale"], 0)
+        self.assertEqual(entry["missing_indexes"], ["rag_vec_p_qwen3_publication", "rag_text_p_publication"])
+        self.assertEqual(report["missing_indexes"], 2)
+
     def test_online_indexes_are_reported_as_present(self):
         row = dict(PUBLICATION)
         row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
@@ -210,10 +241,23 @@ class SyncTest(unittest.TestCase):
     def test_unhealthy_index_is_restored(self):
         graph = _Graph({"Publication": [self._fresh_publication()]},
                        indexes=[{"name": "rag_vec_p_qwen3_publication", "state": "FAILED"},
-                                {"name": "rag_text_p_publication", "state": "ONLINE"}])
+                                {"name": "rag_text_p_publication", "state": "ONLINE", "type": "FULLTEXT",
+                                 "options": {"indexConfig": {"fulltext.analyzer": "english"}}}])
         result = sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
                            builder=lambda *a, **k: self.fail("only the vector index is capable of failing here"))
         self.assertEqual(result["targets"]["p@qwen3"]["status"], "indexes restored")
+        after = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
+        self.assertEqual(after["targets"]["p@qwen3"]["missing_indexes"], [])
+
+    def test_wrong_config_index_is_restored(self):
+        graph = _Graph({"Publication": [self._fresh_publication()]}, indexes=[
+            {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE", "type": "VECTOR",
+             "options": {"indexConfig": {"vector.dimensions": 8, "vector.similarity_function": "COSINE"}}},
+        ])
+        result = sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
+                           builder=lambda *a, **k: self.fail("vectors are current; only the configuration is wrong"))
+        self.assertEqual(result["targets"]["p@qwen3"]["status"], "indexes restored")
+        self.assertEqual(graph.ensured, [("Publication", "p", "qwen3", 1024, "english")])
         after = sync.status(self.config, [sync.built(self.config)[0]], graph=graph)
         self.assertEqual(after["targets"]["p@qwen3"]["missing_indexes"], [])
 
@@ -223,6 +267,17 @@ class SyncTest(unittest.TestCase):
         sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
                   builder=lambda *a, **k: self.fail("nothing to rebuild"))
         self.assertEqual(graph.ensured, [("Publication", "p", "qwen3", 3, "english")])
+
+    def test_restore_fails_loudly_when_dimensions_are_unknown(self):
+        # Old manifest without dimensions, no stored vector to measure one
+        # from: the model must not be loaded to guess; a full rebuild is the
+        # honest way out.
+        graph = _Graph({"Publication": [self._fresh_publication()]}, indexes=[], dimensions=None)
+        with self.assertRaises(SystemExit) as raised:
+            sync.sync(self.config, [sync.built(self.config)[0]], graph=graph,
+                      builder=lambda *a, **k: self.fail("nothing to rebuild"))
+        self.assertIn("pauk rag index", str(raised.exception))
+        self.assertEqual(graph.ensured, [])
 
     def test_missing_readme_stops_instead_of_degrading_the_text(self):
         profile = Profile("p", ("title", "abstract"), ("name", "readme"))
