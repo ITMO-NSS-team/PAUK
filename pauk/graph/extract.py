@@ -327,6 +327,8 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "fields",
             "journal",
             "venue_type",
+            "cited_by_count",
+            "counts_by_year",
             "doi",
             "publication_date",
             "year",

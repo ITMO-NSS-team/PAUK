@@ -139,6 +139,8 @@ class PublicationSourceRecord(BaseModel):
     pdf_urls: list[str] = Field(default_factory=list)
     abstract: str | None = None
     abstract_provenance: str | None = None
+    cited_by_count: int | None = None
+    counts_by_year: list[dict] | None = None
     authors: list[SourceAuthor] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
