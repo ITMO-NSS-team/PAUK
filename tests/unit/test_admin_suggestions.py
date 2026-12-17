@@ -14,21 +14,27 @@ from pauk.admin import deps
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
+from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.overrides import COLLECTION as OVERRIDES
 from pauk.graph.overrides import (
     CREATE,
     DELETE,
     LINK,
     SET,
+    DecisionWriteUncertain,
     active_overrides,
     apply_overrides,
+    claimed_relationships,
+    deactivate_override,
     deactivate_relationship_override,
+    record_override,
     record_relationship_override,
 )
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import link_suggestions
+from tests.bench.mocks import RecordingNeo4jClient
 from tests.unit.test_admin_nodes import FakePanelGraph
 
 
@@ -94,6 +100,320 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertEqual(home.status_code, 200)
         self.assertIn('href="/suggestions"', home.text)
         self.assertIn("Предложения по связям", home.text)
+
+    def _approve_with_interrupted_status(self, csrf: str, relation: str, **reference: str) -> str:
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=relation, rationale="Check the source.", **reference,
+        )["suggestion_id"]
+        with patch.object(link_suggestions, "complete_approval", side_effect=AutoReconnect("down")):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(link_suggestions.get(self.db, sid)["needs_recovery"])
+        return sid
+
+    def test_missing_repository_id_never_substitutes_another_owner_of_the_same_url(self) -> None:
+        csrf = self.sign_in()
+        for relation in (link_suggestions.NOT_IMPLEMENTS, link_suggestions.IMPLEMENTS, link_suggestions.MENTIONS):
+            with self.subTest(relation=relation):
+                url = f"https://github.com/org/{relation}"
+                self.graph.add("Repository", "original", url=url, github_id=1)
+                sid = link_suggestions.submit(
+                    self.db, publication_id="W1", proposed_relation=relation, repository_id="original",
+                    repository_url=url, rationale="Submitted before address reuse.",
+                )["suggestion_id"]
+                self.graph.nodes.pop(("Repository", "original"))
+                other = f"new-{relation}"
+                self.graph.add("Repository", other, name=other, url=url, github_id=2)
+                edge = ("Repository", "IMPLEMENTS", "Publication", other, "W1")
+                linked = relation == link_suggestions.NOT_IMPLEMENTS
+                if linked:
+                    self.graph.relationships[edge] = {}
+                paper = self.graph.nodes["Publication", "W1"]
+                paper.update(has_code=linked, code_url=json.dumps([url]) if linked else None)
+                before = dict(paper)
+                response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+                self.assertEqual(edge in self.graph.relationships, linked)
+                self.assertEqual(paper, before)
+                self.assertNotIn(("Publication", "MENTIONS_LINK", "Repository", "W1", url), self.graph.relationships)
+                self.assertEqual(self.db[OVERRIDES].count_documents({"active": True}), 0)
+                self.assertIn("problem=", response.headers["location"])
+                self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.PENDING)
+
+    def test_recover_candidate_after_a_repository_appears_cannot_allow_rejection(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/appeared"
+        sid = self._approve_with_interrupted_status(csrf, link_suggestions.MENTIONS, repository_url=url, quote="cited")
+        second = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_url=url, rationale="The paper releases this code.",
+        )["suggestion_id"]
+        self.assertIn("done=approved", self.client.post(
+            f"/suggestions/{second}/approve", data={"csrf": csrf},
+        ).headers["location"])
+        recovered = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+        rejected = self.client.post(f"/suggestions/{sid}/reject", data={"csrf": csrf})
+        self.assertIn("done=recovered_approved", recovered.headers["location"])
+        self.assertIn("problem=", rejected.headers["location"])
+        row = link_suggestions.get(self.db, sid)
+        self.assertEqual(row["status"], link_suggestions.APPROVED)
+        self.assertEqual(row["applied_effect"]["action"], "mentions_candidate")
+        self.assertEqual(row["applied_effect"]["candidate_id"], url)
+        self.assertEqual(self.db[OVERRIDES].count_documents({"active": True, "applied_suggestion_ids": sid}), 2)
+
+    def _assert_still_applying(self, sid: str, csrf: str) -> None:
+        for action in ("recover", "reject"):
+            response = self.client.post(f"/suggestions/{sid}/{action}", data={"csrf": csrf})
+            self.assertIn("problem=", response.headers["location"])
+        row = link_suggestions.get(self.db, sid)
+        self.assertEqual(row["status"], link_suggestions.APPLYING)
+        self.assertTrue(row["needs_recovery"])
+
+    def test_missing_pin_is_visible_and_cannot_create_a_new_node(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/deleted"
+        for relation in (link_suggestions.IMPLEMENTS, link_suggestions.MENTIONS):
+            sid = link_suggestions.submit(
+                self.db, publication_id="W1", proposed_relation=relation, repository_id="gone",
+                repository_url=url, rationale="Repository used to exist.",
+            )["suggestion_id"]
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+            self.assertIn("problem=", response.headers["location"])
+        page = self.client.get("/suggestions").text
+        self.assertIn("репозиторий с указанным ID не найден", page)
+        self.assertIn("disabled>Одобрить", page)
+        self.assertNotIn(("Repository", "github_org_deleted"), self.graph.nodes)
+        self.assertNotIn(("LinkCandidate", url), self.graph.nodes)
+
+    def test_repository_pin_follows_merge_even_when_a_different_node_owns_the_url(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/old"
+        self.graph.add("Repository", "other", url=url)
+        self.graph.nodes["Repository", "r-existing"]["merged_ids"] = ["old"]
+        sid = self._approve_with_interrupted_status(
+            csrf, link_suggestions.IMPLEMENTS, repository_id="old", repository_url=url,
+        )
+        self.assertIn("done=recovered_approved", self.client.post(
+            f"/suggestions/{sid}/recover", data={"csrf": csrf},
+        ).headers["location"])
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "r-existing", "W1"), self.graph.relationships)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "other", "W1"), self.graph.relationships)
+        self.assertEqual(link_suggestions.get(self.db, sid)["applied_effect"]["repository_id"], "r-existing")
+
+    def test_candidate_recovery_under_ambiguous_url_after_publication_merge(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/aliased"
+        sid = self._approve_with_interrupted_status(csrf, link_suggestions.MENTIONS, repository_url=url, quote="cited")
+        self.db[link_suggestions.COLLECTION].update_one({"_id": sid}, {"$unset": {"apply_target": ""}})
+        self.graph.nodes.pop(("Publication", "W1"))
+        self.graph.nodes["Publication", "W2"]["merged_ids"].append("W1")
+        key = ("Publication", "MENTIONS_LINK", "LinkCandidate")
+        self.graph.relationships[*key, "W2", url] = self.graph.relationships.pop((*key, "W1", url))
+        self.graph.add("Repository", "first", url=url)
+        self.graph.add("Repository", "second", url="https://github.com/org/second", cited_urls=[url])
+        response = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_approved", response.headers["location"])
+        effect = link_suggestions.get(self.db, sid)["applied_effect"]
+        self.assertEqual(effect["publication_id"], "W2")
+        self.assertEqual(effect["action"], "mentions_candidate")
+
+    def test_candidate_orphan_and_unreachable_decisions_block_rejection(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/orphan"
+        sid = self._approve_with_interrupted_status(csrf, link_suggestions.MENTIONS, repository_url=url)
+        self.graph.add("Repository", "other", url=url)
+        self.graph.relationships.pop(("Publication", "MENTIONS_LINK", "LinkCandidate", "W1", url))
+        self._assert_still_applying(sid, csrf)
+        self.graph.nodes.pop(("Publication", "W1"))
+        self._assert_still_applying(sid, csrf)
+
+    def test_graph_only_quote_does_not_inherit_the_previous_mention_decision(self) -> None:
+        csrf = self.sign_in()
+        for label in ("Repository", "LinkCandidate"):
+            with self.subTest(label=label):
+                url = "https://github.com/org/" + ("existing" if label == "Repository" else "new")
+                first = link_suggestions.submit(
+                    self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+                    repository_url=url, rationale="Initial evidence.", quote="first",
+                )["suggestion_id"]
+                self.assertIn("done=approved", self.client.post(
+                    f"/suggestions/{first}/approve", data={"csrf": csrf},
+                ).headers["location"])
+                second = link_suggestions.submit(
+                    self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+                    repository_url=url, rationale="Additional evidence.", quote="second",
+                )["suggestion_id"]
+                with patch("pauk.admin.suggestion_routes.record_relationship_override",
+                           side_effect=DecisionWriteUncertain("lost acknowledgement")):
+                    response = self.client.post(f"/suggestions/{second}/approve", data={"csrf": csrf})
+                self.assertEqual(response.status_code, 503)
+                edge = self.graph.relationships["Publication", "MENTIONS_LINK", label, "W1", url]
+                self.assertEqual(edge["manual_evidence"], ["first", "second"])
+                self._assert_still_applying(second, csrf)
+                edge["manual_evidence"] = ["first"]
+                recovered = self.client.post(f"/suggestions/{second}/recover", data={"csrf": csrf})
+                self.assertIn("done=recovered_pending", recovered.headers["location"])
+
+    def test_graph_only_creation_blocks_rejection_until_the_node_is_gone(self) -> None:
+        csrf = self.sign_in()
+        for relation, label in ((link_suggestions.IMPLEMENTS, "Repository"), (link_suggestions.MENTIONS, "LinkCandidate")):
+            with self.subTest(label=label):
+                url = f"https://github.com/org/{relation}"
+                sid = link_suggestions.submit(
+                    self.db, publication_id="W1", proposed_relation=relation, repository_url=url,
+                    rationale="A new target.",
+                )["suggestion_id"]
+                with patch("pauk.admin.suggestion_routes.record_override",
+                           side_effect=DecisionWriteUncertain("lost acknowledgement")):
+                    response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(self.db[OVERRIDES].count_documents({}), 0)
+                self._assert_still_applying(sid, csrf)
+                self.graph.nodes.pop((label, url if label == "LinkCandidate" else "github_org_implements"))
+                recovered = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+                self.assertIn("done=recovered_pending", recovered.headers["location"])
+                self.assertNotIn("apply_target", link_suggestions.get(self.db, sid))
+
+    def test_node_creation_preserves_a_manual_deletion(self) -> None:
+        csrf = self.sign_in()
+        for relation, label in ((link_suggestions.IMPLEMENTS, "Repository"), (link_suggestions.MENTIONS, "LinkCandidate")):
+            with self.subTest(label=label):
+                url = f"https://github.com/org/{relation}"
+                node_id = url if label == "LinkCandidate" else "github_org_implements"
+                record_override(self.db, label, node_id, DELETE, {}, actor="user:roman", snapshot={"url": url})
+                before = self.db[OVERRIDES].find_one({"target_id": node_id})
+                self.assertIsNotNone(before)
+                sid = link_suggestions.submit(
+                    self.db, publication_id="W1", proposed_relation=relation, repository_url=url,
+                    rationale="A deleted target.",
+                )["suggestion_id"]
+                response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+                self.assertIn("problem=", response.headers["location"])
+                self.assertEqual(self.db[OVERRIDES].find_one({"target_id": node_id}), before)
+                self.assertNotIn((label, node_id), self.graph.nodes)
+
+    def test_generated_id_fits_the_mcp_reader_limit(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/owner/" + "x" * 245
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_url=url, rationale="Repository with a long name.",
+        )["suggestion_id"]
+        response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertIn("done=approved", response.headers["location"])
+        repo_id = link_suggestions.get(self.db, sid)["applied_effect"]["repository_id"]
+        self.assertLessEqual(len(repo_id), 256)
+        self.assertEqual(self.graph.nodes["Repository", repo_id]["url"], url)
+
+    def test_promotion_transfers_confirmed_quote_but_a_different_quote_cannot_confirm_it(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/promoted"
+        sid = self._approve_with_interrupted_status(csrf, link_suggestions.MENTIONS, repository_url=url, quote="cited")
+        self.graph.add("Repository", "promoted", url=url)
+        self.graph.nodes.pop(("LinkCandidate", url))
+        edge = self.graph.relationships.pop(("Publication", "MENTIONS_LINK", "LinkCandidate", "W1", url))
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1", url)
+        self.graph.relationships[key] = {"manual_evidence": ["unrelated"]}
+        self._assert_still_applying(sid, csrf)
+        self.graph.relationships[key] = edge
+        response = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_approved", response.headers["location"])
+        self.assertEqual(link_suggestions.get(self.db, sid)["applied_effect"]["candidate_id"], url)
+
+    def test_promoted_quote_without_link_decision_requires_reconciliation(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/shared"
+        self.graph.add("LinkCandidate", url, url=url)
+        record_override(self.db, "LinkCandidate", url, CREATE, {"url": url}, actor="user:roman")
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS, repository_url=url,
+            rationale="Paper cites the repository.", quote="new quote",
+        )["suggestion_id"]
+        with patch("pauk.admin.suggestion_routes.record_relationship_override",
+                   side_effect=DecisionWriteUncertain("lost acknowledgement")):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        self.graph.add("Repository", "promoted", url=url)
+        edge = self.graph.relationships.pop(("Publication", "MENTIONS_LINK", "LinkCandidate", "W1", url))
+        self.graph.relationships["Publication", "MENTIONS_LINK", "Repository", "W1", url] = edge
+        self._assert_still_applying(sid, csrf)
+
+    def test_unrelated_candidate_cannot_block_recovery_of_a_bound_repository(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/existing"
+        self.graph.add("LinkCandidate", url, url=url)
+        self.graph.relationships["Publication", "MENTIONS_LINK", "LinkCandidate", "W1", url] = {}
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+            repository_id="r-existing", repository_url=url, rationale="No graph writes.",
+        )["suggestion_id"]
+        claimed = link_suggestions.claim_for_apply(self.db, sid, "editor")
+        link_suggestions.record_apply_target(self.db, claimed, "Repository", "r-existing")
+        link_suggestions.mark_needs_recovery(self.db, sid, claimed["apply_token"])
+        response = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_pending", response.headers["location"])
+
+    def test_recovery_checks_the_written_target_even_if_its_alias_disappears(self) -> None:
+        csrf = self.sign_in()
+        repo = self.graph.nodes["Repository", "r-existing"]
+        repo["merged_ids"] = ["old"]
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.IMPLEMENTS,
+            repository_id="old", repository_url=repo["url"], rationale="Merged repository.",
+        )["suggestion_id"]
+        with patch("pauk.admin.suggestion_routes.record_relationship_override",
+                   side_effect=DecisionWriteUncertain("lost acknowledgement")):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        repo.pop("merged_ids")
+        self._assert_still_applying(sid, csrf)
+
+    def test_new_repository_requires_its_create_decision_and_can_move_after_publish(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/fresh"
+        repo_id = "github_org_fresh"
+        record_override(self.db, "Repository", repo_id, SET, {"url": "https://github.com/org/stale"}, actor="editor")
+        deactivate_override(self.db, "Repository", repo_id)
+        sid = self._approve_with_interrupted_status(csrf, link_suggestions.IMPLEMENTS, repository_url=url)
+        moved = "https://github.com/org/moved"
+        repo = self.graph.nodes["Repository", repo_id]
+        repo.update(url=moved, name="moved")
+        self.graph.add("Repository", "other", url=url)
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(repo["url"], moved)
+        self.assertEqual(repo["name"], "moved")
+        deactivate_override(self.db, "Repository", repo_id, only_op=CREATE)
+        self._assert_still_applying(sid, csrf)
+
+    def test_republish_keeps_approved_mention_on_the_original_repository_after_a_move(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/existing"
+        moved = "https://github.com/org/moved"
+        sid = self._approve_with_interrupted_status(
+            csrf, link_suggestions.MENTIONS, repository_id="r-existing", repository_url=url, quote="approved",
+        )
+        self.graph.nodes["Repository", "r-existing"]["url"] = moved
+        self.graph.add("Repository", "other", url=url)
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        edge = self.graph.relationships.pop((*key, url))
+        self.graph.relationships[*key, moved] = edge
+        self.assertIn("done=recovered_approved", self.client.post(
+            f"/suggestions/{sid}/recover", data={"csrf": csrf},
+        ).headers["location"])
+        client = RecordingNeo4jClient()
+        rows = {
+            "publications.jsonl": [{"id": "W1", "_processing": {"code_links": {"status": "completed_empty"}}}],
+            "repositories.jsonl": [{"id": "r-existing", "url": moved}, {"id": "other", "url": url}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+        }
+        client.edges[*key, moved] = edge
+        client.edges[*key, url] = {}
+        load_prepared_rows(client, rows, claimed_relationships=claimed_relationships(self.db))
+        self.assertEqual(client.edges, {(*key, moved): edge})
+        self.assertEqual(client.edges[*key, moved]["manual_evidence"], ["approved"])
+        record_relationship_override(self.db, *key, url, op=LINK, actor="editor")
+        client.edges[*key, url] = {}
+        load_prepared_rows(client, rows, claimed_relationships=claimed_relationships(self.db))
+        self.assertEqual(set(client.edges), {(*key, moved), (*key, url)})
 
     def test_approve_existing_and_brand_new_implements_and_double_approve(self) -> None:
         csrf = self.sign_in()

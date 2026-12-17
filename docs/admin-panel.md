@@ -560,16 +560,24 @@ evidence from CoScientist arrives in the `link_suggestions` Mongo collection
 (read by the panel from its configured MongoDB in shared test/ops setups)
 without modifying Neo4j. Editors review each submission against live graph state:
 
+A stored repository ID must still exist or point to a survivor through
+`merged_ids`. If it no longer resolves, approval is blocked even if the old
+URL now identifies another repository. Only suggestions submitted without a
+repository ID can resolve by URL or create a node. Creation also stops if
+the target ID already has an active manual decision.
+
 - **`implements`**: creates the `Repository` node if missing (`CREATE` claim in
   `graph_overrides`) and adds `(:Repository)-[:IMPLEMENTS]->(:Publication)` with a
-  protecting `LINK` claim so subsequent sync passes keep it.
+  protecting `LINK` claim so subsequent sync passes keep it. The initial name
+  and URL are not permanent manual edits. Later repository moves can update them.
 - **`not_implements`**: removes an existing `IMPLEMENTS` edge (saving its
   snapshot), records a `DELETE` tombstone in `graph_overrides` if the edge is
   already absent on an existing `Repository`, or marks the suggestion approved
   as a no-op when the `Repository` node does not exist in Neo4j.
 - **`mentions`**: adds `(:Publication)-[:MENTIONS_LINK]->(:Repository)` (or
   creates a `LinkCandidate` when no repository exists yet) with a protecting
-  `LINK` claim.
+  `LINK` claim. For a known repository, synchronization protects the recorded
+  repository ID even when the URL is reassigned.
 - **`full_text`**: adds the validated public PDF URL to
   `Publication.pdf_urls` in Neo4j and stores an additive
   `append_fields.pdf_urls` decision in `graph_overrides` (merged on publish and
@@ -577,7 +585,10 @@ without modifying Neo4j. Editors review each submission against live graph state
 
 Only pending suggestions can be rejected. For a stuck `applying` row, use
 **Проверить и восстановить**. The panel compares the graph with the active
-override and its originating suggestion IDs. A confirmed application finishes
+override and its originating suggestion IDs. Recovery checks the target saved
+before the graph write and looks for mentions on both the original candidate
+and the repository. A surviving node without its expected creation decision or
+an unconfirmed quote requires manual reconciliation. A confirmed application finishes
 as `approved`. When the check establishes that this suggestion made no change,
 it returns to `pending`. Partial writes and older decisions with ambiguous
 provenance stay in `applying` for manual reconciliation. Both viewers and editors can browse the queue

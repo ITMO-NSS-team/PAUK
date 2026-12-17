@@ -80,6 +80,13 @@ REPOSITORIES = (
     "MATCH (r:Repository)-[:IMPLEMENTS]->(p:Publication {id: $publication_id}) "
     f"RETURN DISTINCT {REPOSITORY_LINK} ORDER BY id SKIP $offset LIMIT $limit"
 )
+_REPOSITORY_ALIASES = (
+    "CASE WHEN r.merged_ids IS NOT NULL AND r.merged_ids IS :: LIST<STRING NOT NULL> "
+    "THEN [alias IN r.merged_ids[..64] WHERE size(alias) <= 256 "
+    "AND NOT EXISTS { MATCH (:Repository {id: alias}) } "
+    "AND NOT EXISTS { MATCH (other:Repository) WHERE other <> r AND alias IN coalesce(other.merged_ids, []) } "
+    "] ELSE [] END AS repository_aliases"
+)
 REPOSITORY = (
     "MATCH (r:Repository {id: $repository_id}) RETURN " + REPOSITORY_LINK + ", "
     "CASE WHEN $text AND r.description IS NOT NULL AND r.description IS :: STRING "
@@ -87,7 +94,7 @@ REPOSITORY = (
     "r.description IS NOT NULL AS description_present, "
     "CASE WHEN r.language IS NOT NULL AND r.language IS :: STRING THEN substring(r.language, 0, 1001) ELSE null END AS language, "
     "CASE WHEN r.license IS NOT NULL AND r.license IS :: STRING THEN substring(r.license, 0, 1001) ELSE null END AS license, "
-    "r.archived AS archived, toString(r.last_updated) AS last_updated LIMIT 2"
+    f"r.archived AS archived, toString(r.last_updated) AS last_updated, {_REPOSITORY_ALIASES} LIMIT 2"
 )
 SEARCH_REPOSITORIES_URL = (
     f"MATCH (r:Repository) WITH r, ({SAFE_REPO_URL}) AS safe_url "
@@ -104,7 +111,7 @@ SEARCH_REPOSITORIES_URL = (
     "left(s2, reduce(end_idx = 0, idx IN range(0, size(s2) - 1) | "
     "CASE WHEN substring(s2, idx, 1) <> '/' THEN idx + 1 ELSE end_idx END)) AS clean_path "
     "WHERE clean_path <> '' AND ('https://' + canonical_host + clean_path) = $query "
-    f"RETURN {REPOSITORY_LINK} ORDER BY id ASC SKIP $offset LIMIT $limit"
+    f"RETURN {REPOSITORY_LINK}, {_REPOSITORY_ALIASES} ORDER BY id ASC SKIP $offset LIMIT $limit"
 )
 SEARCH_REPOSITORIES_QUERY = (
     "MATCH (r:Repository) "

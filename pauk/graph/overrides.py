@@ -320,7 +320,7 @@ def record_override(db: Database, label: str, target_id: str, op: str,
         generation = existing.get("generation", 0)
         if expected_generation is not None and generation != expected_generation:
             raise DecisionWriteConflict(f"decision {document_id} was withdrawn or replaced")
-        fresh = op == SET and not existing.get("active")
+        fresh = op in (SET, CREATE) and not existing.get("active")
         base = {} if fresh else existing
         latest = version is None or version >= base.get("graph_version", "")
         merged_append = _merge_append_fields(
@@ -389,12 +389,14 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                                  actor: str = "unknown", note: str = "",
                                  snapshot: dict | None = None,
                                  applied_suggestion_id: str | None = None, *,
-                                 removed_urls: list[str] | None = None) -> dict:
+                                 removed_urls: list[str] | None = None,
+                                 mention_repository_id: str | None = None) -> dict:
     """Record a manual edge deletion or a claim protecting an added edge from prune.
 
     Args:
         snapshot: Properties saved before deletion so undo can restore the edge's data.
         removed_urls: Code URLs removed from a publication without a pre-existing edge.
+        mention_repository_id: Stable identity of an approved repository mention.
 
     Raises:
         UnknownEntity: Unknown relationship triple or operation.
@@ -422,6 +424,12 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
         }
         update = {"$set": fields, "$setOnInsert": {"created_at": _now()}}
+        if (src_label, rel_type, tgt_label) == ("Publication", "MENTIONS_LINK", "Repository"):
+            if op == LINK:
+                previous = existing.get("mention_repository_keys", []) if existing.get("active") else []
+                fields["mention_repository_keys"] = list(dict.fromkeys([*previous, mention_repository_id or tgt_id]))
+            else:
+                update["$unset"] = {"mention_repository_keys": ""}
         if (src_label, rel_type, tgt_label) == IMPLEMENTATION_RELATIONSHIP:
             repeated = existing.get("active") and existing.get("op") == DELETE
             if op == DELETE and existing.get("active") and existing.get("op") == LINK:
@@ -580,8 +588,9 @@ def deactivate_relationship_override(db: Database, src_label: str, rel_type: str
 def claimed_relationships(db: Database) -> set[tuple[str, str, str, str, str]]:
     """Relationships added by hand that automatic synchronization must preserve."""
     return {
-        (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"], row["target_id"])
+        (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"], target)
         for row in db[COLLECTION].find({"active": True, "kind": "rel", "op": LINK})
+        for target in row.get("mention_repository_keys") or [row["target_id"]]
     }
 
 

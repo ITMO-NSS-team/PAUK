@@ -1191,7 +1191,7 @@ class Neo4jClient:
         """Find the survivor for an id whose node no longer exists.
 
         Uses a targeted lookup instead of loading the full alias map.
-        Returns None if no survivor lists this id in merged_ids.
+        Repository IDs need a unique match because a former address can be reused.
         """
         query = cast(
             LiteralString,
@@ -1199,13 +1199,16 @@ class Neo4jClient:
             MATCH (n:{label})
             WHERE $node_id IN coalesce(n.merged_ids, [])
             RETURN n.id AS canonical_id
-            LIMIT 1
+            LIMIT {2 if label == "Repository" else 1}
             """,
         )
         with self.driver.session(default_access_mode="READ") as session:
-            return session.execute_read(
-                lambda tx: next((record["canonical_id"] for record in
-                                 tx.run(query, node_id=node_id)), None))
+            matches = session.execute_read(
+                lambda tx: [record["canonical_id"] for record in tx.run(query, node_id=node_id)]
+            )
+        if label == "Repository" and len(matches) > 1:
+            return None
+        return next(iter(matches), None)
 
     def merge_person_nodes_batch(self, merges: list[tuple[str, str]]) -> int:
         """Fold duplicate Person nodes into their canonical person."""

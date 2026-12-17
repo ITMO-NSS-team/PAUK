@@ -67,7 +67,6 @@ from pauk.graph.overrides import (
     pdf_source_urls,
     record_override,
     record_relationship_override,
-    relationship_override_id,
 )
 from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
@@ -114,7 +113,7 @@ def _new_repository_id(graph, normalized_url: str) -> tuple[str, str | None]:
     name = segments[-1] if segments else None
     if parsed.hostname == "github.com" and len(segments) == 2:
         candidate = f"github_{segments[0].lower()}_{segments[1].lower()}"
-        if graph.fetch_node_properties("Repository", candidate) is None:
+        if len(candidate) <= 256 and graph.fetch_node_properties("Repository", candidate) is None:
             return candidate, name
     return f"repo_{sha256(normalized_url.encode('utf-8')).hexdigest()[:16]}", name
 
@@ -137,7 +136,7 @@ def _resolve_repository(
     repository_id: str | None,
     repository_url: str | None,
 ) -> tuple[str | None, dict[str, Any] | None, bool]:
-    """Resolve canonical repository node by id/alias first, then unique normalized URL."""
+    """Resolve a stored ID through merges. Only unbound suggestions can follow a URL."""
     if repository_id:
         try:
             return repository_id, read_node(graph, "Repository", repository_id), False
@@ -148,6 +147,7 @@ def _resolve_repository(
                     return survivor, read_node(graph, "Repository", survivor), False
                 except NotFound:
                     pass
+            return None, None, False
     if repository_url:
         matches = find_repositories_by_url(graph, repository_url)
         if len(matches) == 1:
@@ -156,6 +156,17 @@ def _resolve_repository(
         if len(matches) > 1:
             return None, None, True
     return None, None, False
+
+
+def _repository_for_approval(graph, claimed: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    repo_id, repo_props, ambiguous = _resolve_repository(
+        graph, claimed.get("repository_id"), claimed.get("repository_url")
+    )
+    if ambiguous:
+        raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
+    if claimed.get("repository_id") and repo_id is None:
+        raise ValueError("Репозиторий с указанным ID не найден. Проверьте предложение вручную.")
+    return repo_id, repo_props
 
 
 def _edge_exists(
@@ -311,7 +322,7 @@ def queue(
         rows = link_suggestions.list_suggestions(db, status=tab, limit=PAGE, skip=(page - 1) * PAGE)
         dedup_keys = [k for row in rows if isinstance(k := row.get("dedup_key"), str) and k]
         priors = (
-            link_suggestions.prior_decisions(db, dedup_keys)
+            link_suggestions.prior_decisions(db, dedup_keys, pending=rows)
             if tab == link_suggestions.PENDING
             else {}
         )
@@ -418,6 +429,15 @@ def _create_node_checked(
             raise
 
 
+def _prepare_node_creation(graph, db: Db, claimed: dict[str, Any], label: str, node_id: str) -> None:
+    """Keep earlier manual decisions and folded identities intact on creation and rollback."""
+    if db[OVERRIDES].find_one({"_id": override_id(label, node_id), "active": True}, {"_id": 1}):
+        raise ValueError("Для этого узла есть ручное решение. Проверьте его перед созданием узла.")
+    if label == "Repository" and folded_into(graph, label, node_id):
+        raise ValueError("ID репозитория уже принадлежит объединённому узлу. Проверьте предложение вручную.")
+    link_suggestions.record_apply_target(db, claimed, label, node_id, creating=True)
+
+
 def _resolve_or_create_implementation_repository(
     graph,
     db,
@@ -426,17 +446,15 @@ def _resolve_or_create_implementation_repository(
     actor: str,
     note: str,
 ) -> tuple[str, bool]:
-    repo_id, _repo_props, ambiguous = _resolve_repository(
-        graph, claimed.get("repository_id"), claimed.get("repository_url")
-    )
-    if ambiguous:
-        raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
+    repo_id, _ = _repository_for_approval(graph, claimed)
     if repo_id is not None:
+        link_suggestions.record_apply_target(db, claimed, "Repository", repo_id)
         return repo_id, False
     normalized_url = normalize_repo_url_query(claimed.get("repository_url"))
     if normalized_url is None:
         raise ValueError("Не удалось создать репозиторий: некорректный адрес репозитория.")
     repo_id, repo_name = _new_repository_id(graph, normalized_url)
+    _prepare_node_creation(graph, db, claimed, "Repository", repo_id)
     props = {"url": normalized_url, **({"name": repo_name} if repo_name else {})}
     _create_node_checked(
         graph, "Repository", repo_id, props,
@@ -448,7 +466,7 @@ def _resolve_or_create_implementation_repository(
     _record(
         undo=lambda: delete_node(graph, "Repository", repo_id),
         write=lambda: record_override(
-            db, "Repository", repo_id, CREATE, props, actor=actor, note=note,
+            db, "Repository", repo_id, CREATE, actor=actor, note=note,
             applied_suggestion_id=str(claimed["_id"]),
         ),
     )
@@ -509,13 +527,10 @@ def _apply_not_implements(
     actor: str,
     note: str,
 ) -> dict[str, Any]:
-    repo_id, _repo_props, ambiguous = _resolve_repository(
-        graph, claimed.get("repository_id"), claimed.get("repository_url")
-    )
-    if ambiguous:
-        raise ValueError("По этому адресу найдено несколько репозиториев в графе; проверьте связь вручную.")
+    repo_id, _ = _repository_for_approval(graph, claimed)
     if repo_id is None:
         return {"action": "noop_repo_absent", "publication_id": pub_id}
+    link_suggestions.record_apply_target(db, claimed, "Repository", repo_id)
     try:
         change = edit_implementation(graph, repo_id, pub_id, linked=False)
     except ImplementationWriteUncertain as error:
@@ -552,17 +567,14 @@ def _apply_mentions(
     actor: str,
     note: str,
 ) -> dict[str, Any]:
-    repo_id, repo_props, ambiguous = _resolve_repository(
-        graph, claimed.get("repository_id"), claimed.get("repository_url")
-    )
-    if ambiguous:
-        raise ValueError("По этому адресу найдено несколько репозиториев в графе; свяжите вручную.")
+    repo_id, repo_props = _repository_for_approval(graph, claimed)
     quote_text = claimed.get("quote")
     manual_quote = quote_text if isinstance(quote_text, str) else ""
     if repo_id is not None and repo_props is not None:
         repo_url = repo_props.get("url")
         if not isinstance(repo_url, str) or not repo_url:
             raise ValueError("У найденного репозитория не заполнено поле url для связи MENTIONS_LINK.")
+        link_suggestions.record_apply_target(db, claimed, "Repository", repo_id)
         edge = _edge_exists(
             graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url
         )
@@ -599,7 +611,7 @@ def _apply_mentions(
             undo=_undo_repository_mention,
             write=lambda: record_relationship_override(
                 db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url,
-                op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
+                mention_repository_id=repo_id, op=LINK, actor=actor, note=note, applied_suggestion_id=str(claimed["_id"]),
             ),
         )
         return {
@@ -617,6 +629,7 @@ def _apply_mentions(
     created_candidate = False
     claimed_candidate = False
     if graph.fetch_node_properties("LinkCandidate", normalized_url) is None:
+        _prepare_node_creation(graph, db, claimed, "LinkCandidate", normalized_url)
         _create_node_checked(
             graph,
             "LinkCandidate",
@@ -637,9 +650,11 @@ def _apply_mentions(
         created_candidate = True
     else:
         existing_override = db[OVERRIDES].find_one(
-            {"_id": override_id("LinkCandidate", normalized_url), "active": True, "op": {"$ne": DELETE}},
-            {"op": 1},
+            {"_id": override_id("LinkCandidate", normalized_url), "active": True}, {"op": 1},
         )
+        if existing_override and existing_override["op"] == DELETE:
+            raise ValueError("Для этого кандидата есть ручное удаление. Проверьте его перед одобрением.")
+        link_suggestions.record_apply_target(db, claimed, "LinkCandidate", normalized_url)
         if existing_override is None:
             _record(
                 undo=lambda: None,
@@ -832,23 +847,125 @@ def _belongs_to_another_suggestion(override_doc: dict[str, Any] | None, suggesti
     return isinstance(ids, list) and bool(ids) and suggestion_id not in ids
 
 
-def _active_rel_override(
-    db,
-    src_label: str,
-    rel_type: str,
-    tgt_label: str,
-    src_id: str,
-    tgt_id: str,
-    *,
-    op: str,
-) -> dict[str, Any] | None:
-    return db[OVERRIDES].find_one(
-        {
-            "_id": relationship_override_id(src_label, rel_type, tgt_label, src_id, tgt_id),
-            "active": True,
-            "op": op,
-        }
+_Inspection = tuple[str, dict[str, Any] | str | None]
+_Node = tuple[str, dict[str, Any]]
+
+
+def _mention_links(
+    db: Db, publication: _Node, label: str, target: str, repository: _Node | None = None,
+) -> list[dict[str, Any]]:
+    pub_id, pub_props = publication
+    sources = [pub_id, *(pub_props.get("merged_ids") or ())]
+    query = {
+        "src_label": "Publication", "rel_type": "MENTIONS_LINK", "tgt_label": label,
+        "src_id": {"$in": sources}, "active": True, "op": LINK,
+    }
+    if repository is None:
+        return list(db[OVERRIDES].find({**query, "target_id": target}))
+    repo_id, props = repository
+    return list(db[OVERRIDES].find({**query, "$or": [
+        {"mention_repository_keys": {"$in": [target, repo_id, *(props.get("merged_ids") or ())]}},
+        {"target_id": target, "mention_repository_keys": {"$exists": False}},
+    ]}))
+
+
+def _mention_link_state(
+    edge: dict[str, Any] | None, links: list[dict[str, Any]], suggestion: dict[str, Any],
+) -> str:
+    """Check the live edge, including its quote, against the recorded decisions."""
+    sid = suggestion["_id"]
+    if edge is None:
+        return "partial" if links else "not_applied"
+    quote_text = suggestion.get("quote")
+    evidence = edge.get("manual_evidence") or []
+    if any(_has_suggestion_provenance(link, sid) for link in links):
+        return "applied" if evidence and (not quote_text or quote_text in evidence) else "partial"
+    # The graph write can append a quote before MongoDB records the new source.
+    foreign = links and all(_belongs_to_another_suggestion(link, sid) for link in links)
+    if foreign and (not quote_text or quote_text not in evidence):
+        return "not_applied"
+    return "partial"
+
+
+def _promoted_mention(graph, pub_id: str, url: str, suggestion: dict[str, Any]) -> dict[str, Any] | None:
+    """Look for evidence transferred to a unique repository by candidate promotion."""
+    repo_id, props, _ = _resolve_repository(graph, None, url)
+    if not repo_id or not props or not props.get("url"):
+        return None
+    edge = _edge_exists(graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, props["url"])
+    if edge and (suggestion.get("quote") or "") in (edge.get("manual_evidence") or []):
+        return edge
+    return None
+
+
+def _inspect_candidate(
+    graph, db: Db, suggestion: dict[str, Any], publication: _Node, url: str,
+) -> _Inspection:
+    decision = db[OVERRIDES].find_one(
+        {"_id": override_id("LinkCandidate", url), "active": True, "op": {"$ne": DELETE}}
     )
+    links = _mention_links(db, publication, "LinkCandidate", url)
+    edge = _edge_exists(graph, "Publication", "MENTIONS_LINK", "LinkCandidate", publication[0], url)
+    if edge is None:
+        edge = _promoted_mention(graph, publication[0], url, suggestion)
+        if edge and not suggestion.get("quote"):
+            return "partial", "Для перенесённой связи без цитаты нужно проверить источник вручную."
+    state = _mention_link_state(edge, links, suggestion)
+    if state == "applied" and decision:
+        return "applied", {
+            "action": "mentions_candidate",
+            "publication_id": publication[0],
+            "candidate_id": url,
+            "created_candidate": _has_suggestion_provenance(decision, suggestion["_id"]),
+            "created_edge": True,
+        }
+    if state == "not_applied" and not _has_suggestion_provenance(decision, suggestion["_id"]):
+        return "not_applied", None
+    return "partial", "Осталась незавершённая правка LinkCandidate. Проверьте карточку."
+
+
+def _inspect_mentions(
+    graph, db: Db, suggestion: dict[str, Any], publication: _Node,
+) -> _Inspection:
+    """An earlier candidate can still own the mention after a repository appears."""
+    url = normalize_repo_url_query(suggestion.get("repository_url"))
+    target = suggestion.get("apply_target") or {}
+    candidate: _Inspection = ("not_applied", None)
+    if url and target.get("label") != "Repository":
+        candidate = _inspect_candidate(graph, db, suggestion, publication, url)
+    if candidate[0] == "applied" or target.get("label") == "LinkCandidate":
+        return candidate
+    repo_id, props, ambiguous = _recovery_repository(graph, suggestion)
+    if ambiguous:
+        return "partial", "По этому адресу найдено несколько репозиториев в графе. Свяжите вручную."
+    if repo_id is None or props is None:
+        return candidate
+    repo_url = props.get("url")
+    if not isinstance(repo_url, str) or not repo_url:
+        return "partial", "У репозитория не заполнено поле url. Проверьте связь MENTIONS_LINK."
+    links = _mention_links(db, publication, "Repository", repo_url, (repo_id, props))
+    edge = _edge_exists(graph, "Publication", "MENTIONS_LINK", "Repository", publication[0], repo_url)
+    state = _mention_link_state(edge, links, suggestion)
+    if state == "applied":
+        return "applied", {
+            "action": "mentions_repository",
+            "publication_id": publication[0],
+            "repository_id": repo_id,
+            "created_edge": True,
+        }
+    if state == "partial":
+        return "partial", "Осталась незавершённая правка MENTIONS_LINK. Проверьте карточку."
+    return candidate
+
+
+def _recovery_repository(
+    graph, suggestion: dict[str, Any],
+) -> tuple[str | None, dict[str, Any] | None, bool]:
+    target = suggestion.get("apply_target") or {}
+    repo_id = suggestion.get("repository_id")
+    if target.get("label") == "Repository":
+        repo_id = target["id"]
+    return _resolve_repository(graph, repo_id, suggestion.get("repository_url"))
 
 
 def _implementation_override_for_recovery(
@@ -878,209 +995,146 @@ def _implementation_override_for_recovery(
     )
 
 
-def _inspect_applied_state(
-    graph,
-    db,
-    suggestion: dict[str, Any],
-) -> tuple[str, dict[str, Any] | str | None]:
-    """Check Neo4j + `graph_overrides` to decide whether a stuck `applying` row succeeded."""
-    sid = str(suggestion.get("_id") or "")
-    pub_raw = suggestion.get("publication_id")
-    if not isinstance(pub_raw, str) or not pub_raw:
+def _inspect_implementation(
+    graph, db: Db, sid: str, pub: _Node, repository: _Node,
+) -> _Inspection:
+    pub_id = pub[0]
+    repo_id, repo_props = repository
+    edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
+    rel_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=LINK, suggestion_id=sid)
+    node_overrides = db[OVERRIDES].find(
+        {
+            "_id": {"$in": [
+                override_id("Repository", candidate)
+                for candidate in (repo_id, *(repo_props.get("merged_ids") or ()))
+            ]},
+            "active": True, "op": CREATE,
+        }
+    )
+    created_by_this = any(_has_suggestion_provenance(row, sid) for row in node_overrides)
+    if edge is not None and _has_suggestion_provenance(rel_ov, sid):
+        change = edit_implementation(graph, repo_id, pub_id, linked=True, mutate_edge=False)
+        if change.after.edge is None:
+            return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
+        return (
+            "applied",
+            {
+                "action": "implements",
+                "publication_id": pub_id,
+                "repository_id": repo_id,
+                "created_repository": created_by_this,
+                "created_edge": True,
+            },
+        )
+    if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None and not created_by_this:
         return "not_applied", None
-    pub = _resolve_publication(graph, pub_raw)
+    if edge is None and rel_ov is None and not created_by_this:
+        return "not_applied", None
+    return (
+        "partial",
+        "В графе или ручных решениях осталась незавершённая правка IMPLEMENTS; проверьте карточку.",
+    )
+
+
+def _inspect_removal(
+    graph, db: Db, sid: str, pub: _Node, repository: _Node,
+) -> _Inspection:
+    pub_id = pub[0]
+    repo_id, repo_props = repository
+    edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
+    del_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=DELETE, suggestion_id=sid)
+    if edge is None and _has_suggestion_provenance(del_ov, sid):
+        change = edit_implementation(graph, repo_id, pub_id, linked=False, mutate_edge=False)
+        if change.after.edge is not None:
+            return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
+        return (
+            "applied",
+            {"action": "removed_implements", "publication_id": pub_id, "repository_id": repo_id},
+        )
+    if _belongs_to_another_suggestion(del_ov, sid) and edge is None:
+        return "not_applied", None
+    if edge is not None and del_ov is None:
+        return "not_applied", None
+    return (
+        "partial",
+        "Состояние снятия IMPLEMENTS между графом и ручными решениями расходится; проверьте карточку.",
+    )
+
+
+def _inspect_pdf(db: Db, suggestion: dict[str, Any], pub: _Node) -> _Inspection:
+    sid = suggestion["_id"]
+    pub_id, pub_props = pub
+    evidence_url = safe_evidence_url(suggestion.get("evidence_url"))
+    if evidence_url is None:
+        return "not_applied", None
+    existing = pub_props.get("pdf_urls")
+    pdf_list = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
+    overrides = active_pdf_decisions(db, {pub_id, *(pub_props.get("merged_ids") or ())})
+    matching = [row for row in overrides if evidence_url in row["append_fields"]["pdf_urls"]]
+    if evidence_url in pdf_list and any(_has_suggestion_provenance(row, sid) for row in matching):
+        return (
+            "applied",
+            {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url},
+        )
+    owned = any(_has_suggestion_provenance(row, sid) for row in overrides)
+    if (not owned and evidence_url in pdf_list and matching
+            and all(_belongs_to_another_suggestion(row, sid) for row in matching)):
+        return "not_applied", None
+    if not owned and evidence_url not in pdf_list and not matching:
+        return "not_applied", None
+    return (
+        "partial",
+        "Состояние pdf_urls в графе и ручных решениях расходится; проверьте карточку публикации.",
+    )
+
+
+def _inspect_graph_effect(graph, db: Db, suggestion: dict[str, Any]) -> _Inspection:
+    if not isinstance(suggestion.get("publication_id"), str) or not suggestion.get("proposed_relation"):
+        return "partial", "Не удалось определить публикацию или тип предложения."
+    pub = _resolve_publication(graph, suggestion["publication_id"])
     if pub is None:
         return "not_applied", None
-    pub_id, pub_props = pub
-    relation = suggestion.get("proposed_relation")
-
-    if relation == link_suggestions.IMPLEMENTS:
-        repo_id, repo_props, ambiguous = _resolve_repository(
-            graph, suggestion.get("repository_id"), suggestion.get("repository_url")
-        )
-        if ambiguous:
-            return "partial", "По этому адресу найдено несколько репозиториев в графе; свяжите вручную."
-        if repo_id is None or repo_props is None:
-            normalized_url = normalize_repo_url_query(suggestion.get("repository_url"))
-            if normalized_url:
-                cand_id, _ = _new_repository_id(graph, normalized_url)
-                orphan_ov = db[OVERRIDES].find_one(
-                    {"_id": override_id("Repository", cand_id), "active": True, "op": CREATE}
-                )
-                if _has_suggestion_provenance(orphan_ov, sid):
-                    return (
-                        "partial",
-                        "В ручных решениях осталось создание репозитория без узла в графе; проверьте и разберите вручную.",
-                    )
-            return "not_applied", None
-        edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-        rel_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=LINK, suggestion_id=sid)
-        node_overrides = db[OVERRIDES].find(
-            {
-                "_id": {"$in": [
-                    override_id("Repository", candidate)
-                    for candidate in (repo_id, *(repo_props.get("merged_ids") or ()))
-                ]},
-                "active": True, "op": CREATE,
-            }
-        )
-        created_by_this = any(_has_suggestion_provenance(row, sid) for row in node_overrides)
-        if edge is not None and _has_suggestion_provenance(rel_ov, sid):
-            change = edit_implementation(graph, repo_id, pub_id, linked=True, mutate_edge=False)
-            if change.after.edge is None:
-                return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
-            return (
-                "applied",
-                {
-                    "action": "implements",
-                    "publication_id": pub_id,
-                    "repository_id": repo_id,
-                    "created_repository": created_by_this,
-                    "created_edge": True,
-                },
-            )
-        if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None and not created_by_this:
-            return "not_applied", None
-        if edge is None and rel_ov is None and not created_by_this:
-            return "not_applied", None
-        return (
-            "partial",
-            "В графе или ручных решениях осталась незавершённая правка IMPLEMENTS; проверьте карточку.",
-        )
-
-    if relation == link_suggestions.NOT_IMPLEMENTS:
-        repo_id, repo_props, ambiguous = _resolve_repository(
-            graph, suggestion.get("repository_id"), suggestion.get("repository_url")
-        )
-        if ambiguous:
-            return "partial", "По этому адресу найдено несколько репозиториев в графе; проверьте связь вручную."
-        if repo_id is None or repo_props is None:
-            return "not_applied", None
-        edge = _edge_exists(graph, "Repository", "IMPLEMENTS", "Publication", repo_id, pub_id)
-        del_ov = _implementation_override_for_recovery(db, pub, (repo_id, repo_props), op=DELETE, suggestion_id=sid)
-        if edge is None and _has_suggestion_provenance(del_ov, sid):
-            change = edit_implementation(graph, repo_id, pub_id, linked=False, mutate_edge=False)
-            if change.after.edge is not None:
-                return "partial", "Связь IMPLEMENTS изменилась во время восстановления."
-            return (
-                "applied",
-                {"action": "removed_implements", "publication_id": pub_id, "repository_id": repo_id},
-            )
-        if _belongs_to_another_suggestion(del_ov, sid) and edge is None:
-            return "not_applied", None
-        if edge is not None and del_ov is None:
-            return "not_applied", None
-        return (
-            "partial",
-            "Состояние снятия IMPLEMENTS между графом и ручными решениями расходится; проверьте карточку.",
-        )
-
-    if relation == link_suggestions.MENTIONS:
-        repo_id, repo_props, ambiguous = _resolve_repository(
-            graph, suggestion.get("repository_id"), suggestion.get("repository_url")
-        )
-        if ambiguous:
-            return "partial", "По этому адресу найдено несколько репозиториев в графе; свяжите вручную."
-        if repo_id is not None and repo_props is not None:
-            repo_url = repo_props.get("url")
-            if not isinstance(repo_url, str) or not repo_url:
-                return "not_applied", None
-            edge = _edge_exists(graph, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url)
-            rel_ov = _active_rel_override(
-                db, "Publication", "MENTIONS_LINK", "Repository", pub_id, repo_url, op=LINK
-            )
-            if edge is not None and _has_suggestion_provenance(rel_ov, sid):
-                return (
-                    "applied",
-                    {
-                        "action": "mentions_repository",
-                        "publication_id": pub_id,
-                        "repository_id": repo_id,
-                        "created_edge": True,
-                    },
-                )
-            if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None:
-                return "not_applied", None
-            if edge is None and rel_ov is None:
-                return "not_applied", None
-            return (
-                "partial",
-                "В графе или ручных решениях осталась незавершённая правка MENTIONS_LINK; проверьте карточку.",
-            )
-        normalized_url = normalize_repo_url_query(suggestion.get("repository_url"))
-        if normalized_url is None:
-            return "not_applied", None
-        cand = graph.fetch_node_properties("LinkCandidate", normalized_url)
-        cand_ov = db[OVERRIDES].find_one(
-            {"_id": override_id("LinkCandidate", normalized_url), "active": True, "op": {"$ne": DELETE}}
-        )
-        edge = _edge_exists(
-            graph, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url
-        )
-        rel_ov = _active_rel_override(
-            db, "Publication", "MENTIONS_LINK", "LinkCandidate", pub_id, normalized_url, op=LINK
-        )
-        created_by_this = _has_suggestion_provenance(cand_ov, sid)
-        if (
-            cand is not None
-            and edge is not None
-            and _has_suggestion_provenance(rel_ov, sid)
-            and cand_ov is not None
-        ):
-            return (
-                "applied",
-                {
-                    "action": "mentions_candidate",
-                    "publication_id": pub_id,
-                    "candidate_id": normalized_url,
-                    "created_candidate": created_by_this,
-                    "created_edge": True,
-                },
-            )
-        if _belongs_to_another_suggestion(rel_ov, sid) and edge is not None and not created_by_this:
-            return "not_applied", None
-        if edge is None and rel_ov is None and not created_by_this:
-            return "not_applied", None
-        return (
-            "partial",
-            "В графе или ручных решениях осталась незавершённая правка LinkCandidate; проверьте карточку.",
-        )
-
+    relation = suggestion["proposed_relation"]
     if relation == link_suggestions.FULL_TEXT:
-        evidence_url = safe_evidence_url(suggestion.get("evidence_url"))
-        if evidence_url is None:
-            return "not_applied", None
-        existing = pub_props.get("pdf_urls")
-        pdf_list = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
-        overrides = active_pdf_decisions(db, {pub_id, *(pub_props.get("merged_ids") or ())})
-        matching = [row for row in overrides if evidence_url in row["append_fields"]["pdf_urls"]]
-        if evidence_url in pdf_list and any(_has_suggestion_provenance(row, sid) for row in matching):
-            return (
-                "applied",
-                {"action": "full_text_added", "publication_id": pub_id, "evidence_url": evidence_url},
-            )
-        owned = any(_has_suggestion_provenance(row, sid) for row in overrides)
-        if (not owned and evidence_url in pdf_list and matching
-                and all(_belongs_to_another_suggestion(row, sid) for row in matching)):
-            return "not_applied", None
-        if not owned and evidence_url not in pdf_list and not matching:
-            return "not_applied", None
-        return (
-            "partial",
-            "Состояние pdf_urls в графе и ручных решениях расходится; проверьте карточку публикации.",
-        )
+        return _inspect_pdf(db, suggestion, pub)
+    if relation == link_suggestions.MENTIONS:
+        return _inspect_mentions(graph, db, suggestion, pub)
+    repo_id, repo_props, ambiguous = _recovery_repository(graph, suggestion)
+    if ambiguous:
+        return "partial", "По этому адресу найдено несколько репозиториев в графе. Проверьте связь вручную."
+    if repo_id is None or repo_props is None:
+        return "not_applied", None
+    if relation == link_suggestions.IMPLEMENTS:
+        return _inspect_implementation(graph, db, suggestion["_id"], pub, (repo_id, repo_props))
+    if relation == link_suggestions.NOT_IMPLEMENTS:
+        return _inspect_removal(graph, db, suggestion["_id"], pub, (repo_id, repo_props))
+    return "partial", "Неизвестный тип предложения. Проверьте карточку."
 
-    return "not_applied", None
+
+def _inspect_applied_state(graph, db: Db, suggestion: dict[str, Any]) -> _Inspection:
+    """Never release a claim while a decision or a possible node creation survives."""
+    target = suggestion.get("apply_target") or {}
+    outcome = _inspect_graph_effect(graph, db, suggestion)
+    if outcome[0] == "applied" and target.get("creating"):
+        effect = outcome[1]
+        if not isinstance(effect, dict) or not (effect.get("created_repository") or effect.get("created_candidate")):
+            return "partial", "Не найдено ручное решение о создании узла. Проверьте карточку."
+    if outcome[0] != "not_applied":
+        return outcome
+    if db[OVERRIDES].find_one({"active": True, "applied_suggestion_ids": suggestion["_id"]}, {"_id": 1}):
+        return "partial", "Осталось активное ручное решение по этому предложению. Проверьте карточку."
+    if target.get("creating") and graph.fetch_node_properties(target["label"], target["id"]) is not None:
+        return "partial", "Узел создан без подтверждённого ручного решения. Проверьте карточку."
+    return outcome
 
 
 def _locked_suggestion(suggestion_id: str, db: Db) -> Iterator[dict[str, Any]]:
-    """Serialize implementation approval and recovery before claiming a suggestion."""
+    """Serialize repository resolution and graph writes throughout approval and recovery."""
     try:
         row = link_suggestions.get(db, suggestion_id)
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "такого предложения нет")
-        implementation = row.get("proposed_relation") in (link_suggestions.IMPLEMENTS, link_suggestions.NOT_IMPLEMENTS)
-        with held(db, GRAPH) if implementation else nullcontext():
+        with held(db, GRAPH) if row.get("proposed_relation") != link_suggestions.FULL_TEXT else nullcontext():
             yield row
     except Busy:
         raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите операцию позже.") from None
@@ -1142,7 +1196,7 @@ async def approve(
     except _UncertainGraphState as error:
         _safe_mark_needs_recovery(db, suggestion_id, token, reason=str(error))
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from None
-    except ValueError as error:
+    except (ValueError, link_suggestions.SuggestionError) as error:
         _safe_release_claim(db, suggestion_id, token)
         return _redirect(tab, problem=str(error))
     except VersionConflict:

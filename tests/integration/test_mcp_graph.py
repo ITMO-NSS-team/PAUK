@@ -397,6 +397,29 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(empty_mentions.items, [])
 
+    async def test_submissions_follow_only_unambiguous_repository_merges(self) -> None:
+        if mongomock is None:
+            raise unittest.SkipTest("mongomock is required for submission tests")
+        client = Neo4jClient(self.uri, self.username, SYNTHETIC_PASSWORD)
+        self.addCleanup(client.close)
+        self.assertEqual(client.fetch_canonical_id("Repository", "old-code"), "r-code")
+        self.assertIsNone(client.fetch_canonical_id("Repository", "ambiguous"))
+        url = "https://github.com/pauk-test/code"
+        for stored_id, expected in (("old-code", "already_queued"), ("ambiguous", "queued")):
+            for reference in ({"repository_id": "r-code"}, {"repository_url": url}):
+                with self.subTest(stored_id=stored_id, reference=reference):
+                    store = MongoSuggestionStore(mongomock.MongoClient()["pauk_aliases"])
+                    service = Service(Neo4jReader(self.driver, "neo4j"), b"synthetic", suggestion_store=store)
+                    await store.submit(
+                        publication_id="p-paper", proposed_relation="implements", repository_id=stored_id,
+                        repository_url=url, rationale="Official implementation.",
+                    )
+                    receipt = await service.submit_link_evidence(SubmitLinkEvidenceRequest(
+                        publication_id="p-paper", proposed_relation="implements", rationale="Official implementation.",
+                        **reference,
+                    ))
+                    self.assertEqual(receipt.status, expected)
+
     async def test_submit_and_admin_approve_end_to_end(self) -> None:
         if mongomock is None:
             raise unittest.SkipTest("mongomock is required for end-to-end submission approval test")

@@ -245,10 +245,23 @@ def _restore_published_citation_ids(
     published_ids = {aliases.get(key, key) for key in source_ids}
     published = defaultdict(set)
     if references:
+        live_ids = set(by_url.values())
+        repository_aliases = defaultdict(set)
+        for row in references:
+            for old in row.get("merged_ids") or ():
+                if old not in live_ids:
+                    repository_aliases[old].add(row["id"])
+        manual_mentions = {
+            (aliases.get(paper, paper), key)
+            for src, rel, tgt, paper, target in ignored_edges
+            if (src, rel, tgt) == ("Publication", "MENTIONS_LINK", "Repository")
+            for key in repository_aliases.get(target, (target,))
+        }
         for publication_id, url in client.fetch_relationship_pairs(
             "Publication", "MENTIONS_LINK", "Repository", "url", source_ids=published_ids,
         ):
-            if url in by_url and ("Publication", "MENTIONS_LINK", "Repository", publication_id, url) not in ignored_edges:
+            if (url in by_url and (publication_id, url) not in manual_mentions
+                    and (publication_id, by_url[url]) not in manual_mentions):
                 published[publication_id].add(by_url[url])
         repo_ids = {repo_id for links in pending.values() for link in links
                     for repo_id in graph_lookup.citation_matches(link["url"])}

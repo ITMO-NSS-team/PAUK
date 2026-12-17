@@ -46,6 +46,134 @@ class LinkSuggestionsStoreTest(unittest.TestCase):
         self.assertEqual(h1, h2)
         self.assertNotEqual(h1, h3)
 
+    def test_repository_identity_survives_url_reassignment_in_active_and_reviewed_rows(self) -> None:
+        link_suggestions.ensure_indexes(self.db)
+        url = "https://github.com/org/reused"
+
+        def submit(repo_id: str | None, address: str = url) -> dict:
+            return link_suggestions.submit(
+                self.db, publication_id="W1", proposed_relation=link_suggestions.IMPLEMENTS,
+                repository_id=repo_id, repository_url=address, rationale="Official implementation.",
+            )
+
+        original = submit("original")
+        moved = submit("original", "https://github.com/org/moved")
+        self.assertEqual(moved["suggestion_id"], original["suggestion_id"])
+        self.assertEqual(moved["status"], "already_queued")
+        replacement = submit("replacement")
+        self.assertEqual(replacement["status"], "queued")
+        self.assertNotEqual(replacement["suggestion_id"], original["suggestion_id"])
+        for result in (original, replacement):
+            link_suggestions.reject(self.db, result["suggestion_id"], actor="editor")
+        self.assertEqual(submit("original")["suggestion_id"], original["suggestion_id"])
+        self.assertEqual(submit("replacement")["suggestion_id"], replacement["suggestion_id"])
+        self.assertEqual(submit("new-owner")["status"], "queued")
+        self.assertEqual(submit(None)["status"], "queued")
+
+    def test_legacy_url_keys_match_only_the_stored_repository(self) -> None:
+        link_suggestions.ensure_indexes(self.db)
+        fields = {
+            "publication_id": "W1", "proposed_relation": link_suggestions.MENTIONS,
+            "repository_url": "https://github.com/org/reused", "rationale": "Cited by paper.",
+        }
+        original = link_suggestions.submit(self.db, repository_id="original", **fields)
+        self.db[link_suggestions.COLLECTION].update_one(
+            {"_id": original["suggestion_id"]}, {"$set": {"dedup_key": "old-key", "content_hash": "old-hash"}},
+        )
+        self.assertEqual(link_suggestions.submit(self.db, repository_id="original", **fields)["status"], "already_queued")
+        self.assertEqual(link_suggestions.submit(self.db, repository_id="replacement", **fields)["status"], "queued")
+        link_suggestions.reject(self.db, original["suggestion_id"], actor="editor")
+        replay = link_suggestions.submit(self.db, repository_id="original", **fields)
+        self.assertEqual(replay["status"], "already_reviewed")
+        self.assertEqual(replay["suggestion_id"], original["suggestion_id"])
+
+    def test_url_only_approval_identifies_the_repository_for_resubmissions(self) -> None:
+        fields = {
+            "publication_id": "W1", "proposed_relation": link_suggestions.IMPLEMENTS,
+            "repository_url": "https://github.com/org/new", "rationale": "Code release.",
+        }
+        sid = link_suggestions.submit(self.db, **fields)["suggestion_id"]
+        claimed = link_suggestions.claim_for_apply(self.db, sid, "editor")
+        link_suggestions.complete_approval(
+            self.db, sid, claimed["apply_token"], actor="editor", applied_effect={"repository_id": "created"},
+        )
+        self.assertEqual(link_suggestions.submit(self.db, repository_id="created", **fields)["status"], "already_reviewed")
+        self.assertEqual(link_suggestions.submit(self.db, repository_id="another", **fields)["status"], "queued")
+
+    def test_bound_and_merged_targets_match_during_and_after_approval(self) -> None:
+        for original in (None, "alias"):
+            with self.subTest(original=original):
+                fields = {
+                    "publication_id": f"W-{original}", "proposed_relation": link_suggestions.IMPLEMENTS,
+                    "repository_url": "https://github.com/org/reused", "rationale": "Code release.",
+                }
+                sid = link_suggestions.submit(self.db, repository_id=original, **fields)["suggestion_id"]
+                claimed = link_suggestions.claim_for_apply(self.db, sid, "editor")
+                link_suggestions.record_apply_target(self.db, claimed, "Repository", "survivor")
+                replay = link_suggestions.submit(self.db, repository_id="survivor", **fields)
+                self.assertEqual(replay["status"], "already_queued")
+                self.assertEqual(replay["suggestion_id"], sid)
+                link_suggestions.complete_approval(
+                    self.db, sid, claimed["apply_token"], actor="editor", applied_effect={"repository_id": "survivor"},
+                )
+                replay = link_suggestions.submit(self.db, repository_id="survivor", **fields)
+                self.assertEqual(replay["status"], "already_reviewed")
+                self.assertEqual(replay["suggestion_id"], sid)
+                self.assertEqual(link_suggestions.submit(self.db, repository_id="other", **fields)["status"], "queued")
+
+    def test_prior_decisions_match_old_keys_without_crossing_repository_identities(self) -> None:
+        for original in (None, "original"):
+            with self.subTest(original=original):
+                fields = {
+                    "publication_id": f"W-{original}", "proposed_relation": link_suggestions.MENTIONS,
+                    "repository_url": "https://github.com/org/reused",
+                }
+                first = link_suggestions.submit(self.db, repository_id=original, rationale="First citation.", **fields)
+                sid = first["suggestion_id"]
+                link_suggestions.reject(self.db, sid, actor="editor")
+                self.db[link_suggestions.COLLECTION].update_one({"_id": sid}, {"$set": {"dedup_key": "old-key"}})
+                pending = [
+                    link_suggestions.submit(self.db, repository_id=repo_id, rationale="Another citation.", **fields)["document"]
+                    for repo_id in (original, "replacement")
+                ]
+                keys = [row["dedup_key"] for row in pending]
+                priors = link_suggestions.prior_decisions(self.db, keys, pending=pending)
+                self.assertEqual(set(priors), {keys[0]})
+                self.assertEqual(priors[keys[0]]["_id"], sid)
+
+    def test_merge_after_submission_preserves_the_queue_and_prior_decisions(self) -> None:
+        fields = {
+            "publication_id": "W1", "proposed_relation": link_suggestions.IMPLEMENTS,
+            "repository_url": "https://github.com/org/moved", "rationale": "Code release.",
+        }
+        original = link_suggestions.submit(self.db, **fields, repository_id="before")
+        sid = original["suggestion_id"]
+        current = {**fields, "repository_id": "after", "repository_aliases": ("before",)}
+        self.assertEqual(link_suggestions.submit(self.db, **current)["suggestion_id"], sid)
+        link_suggestions.reject(self.db, sid, actor="editor")
+        self.assertEqual(link_suggestions.submit(self.db, **current)["status"], "already_reviewed")
+        current["rationale"] = "New evidence."
+        pending = link_suggestions.submit(self.db, **current)["document"]
+        key = pending["dedup_key"]
+        self.db[link_suggestions.COLLECTION].insert_one({"status": "rejected", "repository_id": "after"})
+        priors = link_suggestions.prior_decisions(self.db, [key], pending=[pending, {"repository_id": "missing"}])
+        self.assertEqual(priors[key]["_id"], sid)
+
+    def test_old_approval_for_another_repository_cannot_hide_a_new_submission(self) -> None:
+        fields = {
+            "publication_id": "W1", "proposed_relation": link_suggestions.IMPLEMENTS,
+            "repository_id": "original", "rationale": "Code release.",
+        }
+        sid = link_suggestions.submit(self.db, **fields, repository_url="https://github.com/org/old")["suggestion_id"]
+        claimed = link_suggestions.claim_for_apply(self.db, sid, "editor")
+        link_suggestions.complete_approval(
+            self.db, sid, claimed["apply_token"], actor="editor", applied_effect={"repository_id": "other"},
+        )
+        current = link_suggestions.submit(self.db, **fields, repository_url="https://github.com/org/new")
+        self.assertEqual(current["status"], "queued")
+        key = current["document"]["dedup_key"]
+        self.assertEqual(link_suggestions.prior_decisions(self.db, [key], pending=[current["document"]]), {})
+
     def test_submit_dedup_prior_decision_and_queue_caps(self) -> None:
         link_suggestions.ensure_indexes(self.db)
         first = link_suggestions.submit(

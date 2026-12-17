@@ -87,6 +87,8 @@
           <span class="kind kind-deleted">найдено несколько репозиториев — свяжите вручную</span>
         {% elif row.proposed_relation == "full_text" %}
           <span class="muted">добавит ссылку в Publication.pdf_urls</span>
+        {% elif row.repository_id and not row.repo_href %}
+          <span class="kind kind-deleted">репозиторий с указанным ID не найден</span>
         {% elif row.implements_exists %}
           <span class="kind kind-created">IMPLEMENTS уже есть</span>
         {% elif row.repo_href %}
@@ -157,7 +159,7 @@
             <input type="hidden" name="tab" value="{{ tab }}">
             <input type="text" name="note" placeholder="комментарий" aria-label="комментарий">
             <div class="row" style="margin:0">
-              <button type="submit">Одобрить</button>
+              <button type="submit"{% if row.repository_id and not row.repo_href %} disabled{% endif %}>Одобрить</button>
               <button type="submit" formaction="/suggestions/{{ row.id }}/reject" class="ghost">Отклонить</button>
             </div>
           </form>

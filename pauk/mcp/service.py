@@ -335,6 +335,7 @@ class Service:
             raise MCPError("INPUT")
         publication_id = _identifier(await queries.resolve(self.reader, "Publication", request.publication_id))
         evidence_url = safe_evidence_url(request.evidence_url) if request.evidence_url is not None else None
+        repository_aliases: tuple[str, ...] = ()
         if request.proposed_relation == "full_text":
             repository_id = None
             repository_url = None
@@ -347,6 +348,9 @@ class Service:
                 rows = await self.reader.query(queries.REPOSITORY, {"repository_id": repository_id, "text": False})
                 if len(rows) != 1:
                     raise MCPError("BACKEND")
+                repository_aliases = tuple(rows[0].get("repository_aliases") or ())
+                if repository_id != request.repository_id and request.repository_id not in repository_aliases:
+                    repository_aliases += (request.repository_id,)
                 stored_url = normalize_repo_url_query(rows[0].get("url"))
                 if repository_url is not None and repository_url != stored_url:
                     raise MCPError("INPUT")
@@ -357,11 +361,14 @@ class Service:
                     queries.SEARCH_REPOSITORIES_URL, {"query": repository_url, "offset": 0, "limit": 2}
                 )
                 repository_id = _identifier(matches[0].get("id")) if len(matches) == 1 else None
+                if repository_id:
+                    repository_aliases = tuple(matches[0].get("repository_aliases") or ())
         suggestion_id, status = await self.suggestion_store.submit(
             publication_id=publication_id,
             proposed_relation=request.proposed_relation,
             rationale=request.rationale,
             repository_id=repository_id,
+            repository_aliases=repository_aliases,
             repository_url=repository_url,
             quote=request.quote,
             evidence_url=evidence_url,

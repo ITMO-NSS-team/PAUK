@@ -75,10 +75,10 @@ def dedup_key(
             raise SuggestionError("evidence_url is required for full_text suggestions")
         target_key = evidence_url
     else:
-        if repository_url:
-            target_key = repository_url
-        elif repository_id:
+        if repository_id:
             target_key = f"id:{repository_id}"
+        elif repository_url:
+            target_key = f"url:{repository_url}"
         else:
             raise SuggestionError("repository_id or repository_url is required")
     payload = json.dumps([publication_id, proposed_relation, target_key], ensure_ascii=False)
@@ -138,18 +138,31 @@ def _available_slot(
     return next(slot for slot in range(len(rows) + 1) if slot not in occupied)
 
 
-def _bump_active(collection, key: str, moment: datetime) -> dict[str, Any] | None:
-    return collection.find_one_and_update(
-        {"dedup_key": key, "status": {"$in": [PENDING, APPLYING]}},
-        {"$inc": {"submission_count": 1}, "$set": {"last_submitted_at": moment, "active": True}},
-        return_document=ReturnDocument.AFTER,
-    )
+def _submission_target(doc: dict[str, Any]) -> dict[str, Any]:
+    """Match stored identities, including older rows hashed by URL even when pinned."""
+    if doc["proposed_relation"] == FULL_TEXT:
+        return {"dedup_key": doc["dedup_key"]}
+    target = {"publication_id": doc["publication_id"], "proposed_relation": doc["proposed_relation"]}
+    repo_id = doc.get("repository_id")
+    if not repo_id:
+        return {**target, "repository_id": None, "repository_url": doc["repository_url"]}
+    identity = {"$in": [repo_id, *(doc.get("repository_aliases") or ())]}
+    return {**target, "$or": [
+        {"repository_id": identity, "applied_effect.repository_id": None},
+        {"apply_target.label": "Repository", "apply_target.id": identity},
+        {"applied_effect.repository_id": identity},
+    ]}
 
 
 def _previous_submission(
-    collection: Collection, key: str, digest: str, moment: datetime,
+    collection: Collection, doc: dict[str, Any], moment: datetime,
 ) -> dict[str, Any] | None:
-    existing = _bump_active(collection, key, moment)
+    target = _submission_target(doc)
+    existing = collection.find_one_and_update(
+        {**target, "status": {"$in": [PENDING, APPLYING]}},
+        {"$inc": {"submission_count": 1}, "$set": {"last_submitted_at": moment, "active": True}},
+        return_document=ReturnDocument.AFTER,
+    )
     if existing is not None:
         return {
             "suggestion_id": existing["_id"],
@@ -158,7 +171,10 @@ def _previous_submission(
         }
 
     reviewed = collection.find_one(
-        {"content_hash": digest, "status": {"$in": [APPROVED, REJECTED]}},
+        {
+            **target, "status": {"$in": [APPROVED, REJECTED]}, "rationale": doc["rationale"],
+            "quote": doc["quote"], "evidence_url": doc["evidence_url"],
+        },
         sort=[("reviewed_at", -1)],
     )
     if reviewed is not None:
@@ -178,6 +194,7 @@ def submit(
     rationale: str,
     repository_id: str | None = None,
     repository_url: str | None = None,
+    repository_aliases: tuple[str, ...] = (),
     quote: str | None = None,
     evidence_url: str | None = None,
     submitted_by: str = "mcp",
@@ -206,7 +223,8 @@ def submit(
         "active": True,
         "publication_id": publication_id,
         "proposed_relation": proposed_relation,
-        "repository_id": repository_id,
+        "repository_id": repository_id or None,
+        "repository_aliases": list(repository_aliases),
         "repository_url": repository_url,
         "quote": quote,
         "rationale": rationale,
@@ -217,7 +235,7 @@ def submit(
         "submission_count": 1,
     }
     while True:
-        previous = _previous_submission(collection, key, digest, moment)
+        previous = _previous_submission(collection, doc, moment)
         if previous is not None:
             return previous
         try:
@@ -235,7 +253,7 @@ def submit(
                 raise
         except SuggestionQueueFull:
             # The last slot may have gone to the same claim since our initial lookup.
-            previous = _previous_submission(collection, key, digest, moment)
+            previous = _previous_submission(collection, doc, moment)
             if previous is not None:
                 return previous
             raise
@@ -278,17 +296,46 @@ def list_suggestions(
     return list(db[COLLECTION].find(query).sort(order).skip(skip).limit(limit))
 
 
-def prior_decisions(db: Database, dedup_keys: list[str]) -> dict[str, dict[str, Any]]:
-    """Latest human moderation decision for each dedup key, if already reviewed before."""
-    keys = [key for key in set(dedup_keys) if key]
+def _decision_keys(row: dict[str, Any]) -> set[str]:
+    """Include both submitted and applied identities for rows predating ID-based keys."""
+    keys = {row["dedup_key"]} if isinstance(row.get("dedup_key"), str) else set()
+    if row.get("publication_id") and row.get("proposed_relation") in (IMPLEMENTS, NOT_IMPLEMENTS, MENTIONS):
+        repo_id = row.get("repository_id")
+        applied_id = (row.get("applied_effect") or {}).get("repository_id")
+        if applied_id and repo_id and applied_id != repo_id:
+            keys.clear()
+        if repo_id is None and row.get("repository_url"):
+            keys.add(dedup_key(row["publication_id"], row["proposed_relation"], repository_url=row["repository_url"]))
+        if applied_id or repo_id:
+            keys.add(dedup_key(row["publication_id"], row["proposed_relation"], repository_id=applied_id or repo_id))
+    return keys
+
+
+def prior_decisions(
+    db: Database, dedup_keys: list[str], *, pending: list[dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Latest human moderation decision for each target in the pending queue."""
+    keys = {key for key in dedup_keys if key}
     if not keys:
         return {}
+    targets: list[dict[str, Any]] = [{"dedup_key": {"$in": list(keys)}}]
+    aliases = {key: key for key in keys}
+    for row in pending or ():
+        if not row.get("publication_id") or row.get("proposed_relation") not in (IMPLEMENTS, NOT_IMPLEMENTS, MENTIONS):
+            continue
+        if row.get("dedup_key") in keys and (row.get("repository_id") or row.get("repository_url")):
+            targets.append(_submission_target(row))
+            for repo_id in row.get("repository_aliases") or ():
+                previous = dedup_key(row["publication_id"], row["proposed_relation"], repository_id=repo_id)
+                aliases[previous] = row["dedup_key"]
     decisions: dict[str, dict[str, Any]] = {}
     cursor = db[COLLECTION].find(
-        {"dedup_key": {"$in": keys}, "status": {"$in": [APPROVED, REJECTED]}},
+        {"$or": targets, "status": {"$in": [APPROVED, REJECTED]}},
     ).sort([("reviewed_at", -1), ("_id", -1)])
     for row in cursor:
-        decisions.setdefault(row["dedup_key"], row)
+        for key in _decision_keys(row):
+            if key in aliases:
+                decisions.setdefault(aliases[key], row)
     return decisions
 
 
@@ -328,6 +375,23 @@ def claim_for_apply(db: Database, suggestion_id: str, actor: str) -> dict[str, A
         },
         return_document=ReturnDocument.AFTER,
     )
+
+
+def record_apply_target(
+    db: Database,
+    claimed: dict[str, Any],
+    label: str,
+    node_id: str,
+    *,
+    creating: bool = False,
+) -> None:
+    """Bind the current attempt to its graph target before the first graph write."""
+    result = db[COLLECTION].update_one(
+        {"_id": claimed["_id"], "status": APPLYING, "apply_token": claimed["apply_token"]},
+        {"$set": {"apply_target": {"label": label, "id": node_id, "creating": creating}}},
+    )
+    if not result.matched_count:
+        raise SuggestionError("Предложение обновилось параллельно. Обновите страницу.")
 
 
 def mark_needs_recovery(
@@ -388,6 +452,7 @@ def release_claim(db: Database, suggestion_id: str, apply_token: str) -> bool:
                 "applying_by": "",
                 "applying_at": "",
                 "apply_token": "",
+                "apply_target": "",
                 "needs_recovery": "",
                 "recovery_reason": "",
             },
@@ -421,6 +486,7 @@ def complete_approval(
                 "applying_by": "",
                 "applying_at": "",
                 "apply_token": "",
+                "apply_target": "",
                 "needs_recovery": "",
                 "recovery_reason": "",
             },

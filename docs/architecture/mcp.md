@@ -114,6 +114,13 @@ repository APIs. They do not imply a current snapshot/access-check timestamp.
     rows created before slot allocation count toward both limits. Restart all
     submission workers with the same limits when upgrading: a worker running
     the older code can still insert a row without reserving slots.
+  - Claims are grouped by publication, relation and resolved repository ID.
+    Unresolved targets use their normalized URL. A repository that takes over
+    another repository's URL has a separate queue entry. Existing submissions
+    are matched by stored identity even when their old hash was URL-based.
+    To bound reads, matching also checks the first 64 merged IDs, excluding
+    IDs still used by a live repository. An explicitly submitted alias is
+    included whenever it resolves uniquely, even outside that window.
   - Duplicate active claims return `status="already_queued"`, identical
     previously reviewed submissions return `status="already_reviewed"`, and queue
     saturation returns `QUEUE_FULL`.

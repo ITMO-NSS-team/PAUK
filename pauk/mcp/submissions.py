@@ -29,6 +29,7 @@ class SuggestionStore(Protocol):
         rationale: str,
         repository_id: str | None = None,
         repository_url: str | None = None,
+        repository_aliases: tuple[str, ...] = (),
         quote: str | None = None,
         evidence_url: str | None = None,
     ) -> tuple[str, SubmissionStatus]:
@@ -60,6 +61,7 @@ class MongoSuggestionStore:
         rationale: str,
         repository_id: str | None = None,
         repository_url: str | None = None,
+        repository_aliases: tuple[str, ...] = (),
         quote: str | None = None,
         evidence_url: str | None = None,
     ) -> dict:
@@ -79,6 +81,7 @@ class MongoSuggestionStore:
             rationale=rationale,
             repository_id=repository_id,
             repository_url=repository_url,
+            repository_aliases=repository_aliases,
             quote=quote,
             evidence_url=evidence_url,
             submitted_by="mcp",
@@ -94,6 +97,7 @@ class MongoSuggestionStore:
         rationale: str,
         repository_id: str | None = None,
         repository_url: str | None = None,
+        repository_aliases: tuple[str, ...] = (),
         quote: str | None = None,
         evidence_url: str | None = None,
     ) -> tuple[str, SubmissionStatus]:
@@ -106,6 +110,7 @@ class MongoSuggestionStore:
                 rationale=rationale,
                 repository_id=repository_id,
                 repository_url=repository_url,
+                repository_aliases=repository_aliases,
                 quote=quote,
                 evidence_url=evidence_url,
             )
