@@ -402,8 +402,9 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
             raise unittest.SkipTest("mongomock is required for submission tests")
         client = Neo4jClient(self.uri, self.username, SYNTHETIC_PASSWORD)
         self.addCleanup(client.close)
-        self.assertEqual(client.fetch_canonical_id("Repository", "old-code"), "r-code")
+        self.assertEqual(client.fetch_canonical_id("Repository", "old-code", require_unique=True), "r-code")
         self.assertIsNone(client.fetch_canonical_id("Repository", "ambiguous"))
+        self.assertIsNotNone(client.fetch_canonical_id("Repository", "ambiguous", require_unique=False))
         url = "https://github.com/pauk-test/code"
         for stored_id, expected in (("old-code", "already_queued"), ("ambiguous", "queued")):
             for reference in ({"repository_id": "r-code"}, {"repository_url": url}):

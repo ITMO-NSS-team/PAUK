@@ -1187,26 +1187,29 @@ class Neo4jClient:
                             "department": row["department"], "works": row["works"]}
                 for row in rows}
 
-    def fetch_canonical_id(self, label: str, node_id: str) -> str | None:
+    def fetch_canonical_id(self, label: str, node_id: str, *, require_unique: bool | None = None) -> str | None:
         """Find the survivor for an id whose node no longer exists.
 
         Uses a targeted lookup instead of loading the full alias map.
-        Repository IDs need a unique match because a former address can be reused.
+        Repository aliases must be unique by default. Callers checking only
+        whether an alias exists can explicitly accept any match.
         """
+        if require_unique is None:
+            require_unique = label == "Repository"
         query = cast(
             LiteralString,
             f"""
             MATCH (n:{label})
             WHERE $node_id IN coalesce(n.merged_ids, [])
             RETURN n.id AS canonical_id
-            LIMIT {2 if label == "Repository" else 1}
+            LIMIT {2 if require_unique else 1}
             """,
         )
         with self.driver.session(default_access_mode="READ") as session:
             matches = session.execute_read(
                 lambda tx: [record["canonical_id"] for record in tx.run(query, node_id=node_id)]
             )
-        if label == "Repository" and len(matches) > 1:
+        if require_unique and len(matches) > 1:
             return None
         return next(iter(matches), None)
 

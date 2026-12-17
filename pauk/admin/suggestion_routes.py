@@ -45,7 +45,6 @@ from pauk.graph.mutations import (
     delete_relationship,
     edit_implementation,
     find_repositories_by_url,
-    folded_into,
     read_node,
     read_relationship,
     rollback_implementation,
@@ -122,7 +121,7 @@ def _resolve_publication(graph, publication_id: str) -> tuple[str, dict[str, Any
     try:
         return publication_id, read_node(graph, "Publication", publication_id)
     except NotFound:
-        survivor = folded_into(graph, "Publication", publication_id)
+        survivor = graph.fetch_canonical_id("Publication", publication_id, require_unique=True)
         if survivor:
             try:
                 return survivor, read_node(graph, "Publication", survivor)
@@ -141,7 +140,7 @@ def _resolve_repository(
         try:
             return repository_id, read_node(graph, "Repository", repository_id), False
         except NotFound:
-            survivor = folded_into(graph, "Repository", repository_id)
+            survivor = graph.fetch_canonical_id("Repository", repository_id, require_unique=True)
             if survivor:
                 try:
                     return survivor, read_node(graph, "Repository", survivor), False
@@ -433,7 +432,7 @@ def _prepare_node_creation(graph, db: Db, claimed: dict[str, Any], label: str, n
     """Keep earlier manual decisions and folded identities intact on creation and rollback."""
     if db[OVERRIDES].find_one({"_id": override_id(label, node_id), "active": True}, {"_id": 1}):
         raise ValueError("Для этого узла есть ручное решение. Проверьте его перед созданием узла.")
-    if label == "Repository" and folded_into(graph, label, node_id):
+    if label == "Repository" and graph.fetch_canonical_id(label, node_id, require_unique=False):
         raise ValueError("ID репозитория уже принадлежит объединённому узлу. Проверьте предложение вручную.")
     link_suggestions.record_apply_target(db, claimed, label, node_id, creating=True)
 

@@ -380,9 +380,17 @@ class FakeGraph:
                 for (node_label, node_id), props in self.nodes.items() if node_label == label
                 for alias in props.get("merged_ids") or []}
 
-    def fetch_canonical_id(self, label, node_id):
+    def fetch_canonical_id(self, label: str, node_id: str, *, require_unique: bool | None = None) -> str | None:
         """One alias resolved, the way the real client resolves it."""
-        return self.fetch_merged_id_map(label).get(node_id)
+        if require_unique is None:
+            require_unique = label == "Repository"
+        matches = [
+            key for (kind, key), props in self.nodes.items()
+            if kind == label and node_id in (props.get("merged_ids") or ())
+        ]
+        if require_unique and len(matches) > 1:
+            return None
+        return next(iter(matches), None)
 
 
 class WhitelistTest(unittest.TestCase):

@@ -168,6 +168,23 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertEqual(row["status"], link_suggestions.APPLYING)
         self.assertTrue(row["needs_recovery"])
 
+    def test_ambiguous_publication_or_repository_alias_never_selects_an_arbitrary_node(self) -> None:
+        csrf = self.sign_in()
+        for key in ("first", "second"):
+            self.graph.add("Publication", key, merged_ids=["old-paper"])
+            self.graph.add("Repository", key, url=f"https://github.com/org/{key}", merged_ids=["old-repo"])
+        for paper, repo in (("old-paper", "r-existing"), ("W1", "old-repo")):
+            with self.subTest(paper=paper, repo=repo):
+                sid = link_suggestions.submit(
+                    self.db, publication_id=paper, proposed_relation=link_suggestions.IMPLEMENTS,
+                    repository_id=repo, rationale="Check a merged target.",
+                )["suggestion_id"]
+                response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+                self.assertIn("problem=", response.headers["location"])
+                self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.PENDING)
+        self.assertFalse(self.graph.relationships)
+        self.assertEqual(self.db[OVERRIDES].count_documents({}), 0)
+
     def test_missing_pin_is_visible_and_cannot_create_a_new_node(self) -> None:
         csrf = self.sign_in()
         url = "https://github.com/org/deleted"
