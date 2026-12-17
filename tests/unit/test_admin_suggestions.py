@@ -185,6 +185,26 @@ class AdminSuggestionsTest(unittest.TestCase):
         self.assertFalse(self.graph.relationships)
         self.assertEqual(self.db[OVERRIDES].count_documents({}), 0)
 
+    def test_ambiguous_alias_during_recovery_cannot_prove_absence_of_a_graph_write(self) -> None:
+        csrf = self.sign_in()
+        url = "https://example.org/article.pdf"
+        for relation, reference in (
+            (link_suggestions.FULL_TEXT, {"evidence_url": url}),
+            (link_suggestions.IMPLEMENTS, {"repository_id": "old-repo"}),
+        ):
+            with self.subTest(relation=relation):
+                paper = "old-paper" if relation == link_suggestions.FULL_TEXT else "W1"
+                sid = link_suggestions.submit(
+                    self.db, publication_id=paper, proposed_relation=relation, rationale="Interrupted approval.", **reference,
+                )["suggestion_id"]
+                claimed = link_suggestions.claim_for_apply(self.db, sid, "editor")
+                link_suggestions.mark_needs_recovery(self.db, sid, claimed["apply_token"])
+                for key in ("first", "second"):
+                    self.graph.add("Publication", key, merged_ids=["old-paper"], pdf_urls=[url])
+                    self.graph.add("Repository", key, url=f"https://github.com/org/{key}", merged_ids=["old-repo"])
+                self.graph.relationships["Repository", "IMPLEMENTS", "Publication", "first", "W1"] = {}
+                self._assert_still_applying(sid, csrf)
+
     def test_missing_pin_is_visible_and_cannot_create_a_new_node(self) -> None:
         csrf = self.sign_in()
         url = "https://github.com/org/deleted"

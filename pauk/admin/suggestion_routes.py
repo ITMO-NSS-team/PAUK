@@ -964,7 +964,10 @@ def _recovery_repository(
     repo_id = suggestion.get("repository_id")
     if target.get("label") == "Repository":
         repo_id = target["id"]
-    return _resolve_repository(graph, repo_id, suggestion.get("repository_url"))
+    result = _resolve_repository(graph, repo_id, suggestion.get("repository_url"))
+    if repo_id and result[0] is None and graph.fetch_canonical_id("Repository", repo_id, require_unique=False):
+        return None, None, True
+    return result
 
 
 def _implementation_override_for_recovery(
@@ -1092,6 +1095,8 @@ def _inspect_graph_effect(graph, db: Db, suggestion: dict[str, Any]) -> _Inspect
         return "partial", "Не удалось определить публикацию или тип предложения."
     pub = _resolve_publication(graph, suggestion["publication_id"])
     if pub is None:
+        if graph.fetch_canonical_id("Publication", suggestion["publication_id"], require_unique=False):
+            return "partial", "Нельзя однозначно определить публикацию после объединения. Проверьте карточку."
         return "not_applied", None
     relation = suggestion["proposed_relation"]
     if relation == link_suggestions.FULL_TEXT:
