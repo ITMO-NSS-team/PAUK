@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from contextlib import nullcontext
 from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Any
@@ -1133,12 +1132,13 @@ def _inspect_applied_state(graph, db: Db, suggestion: dict[str, Any]) -> _Inspec
 
 
 def _locked_suggestion(suggestion_id: str, db: Db) -> Iterator[dict[str, Any]]:
-    """Serialize repository resolution and graph writes throughout approval and recovery."""
+    """Serialize approval and recovery with graph publication and decision withdrawal."""
     try:
         row = link_suggestions.get(db, suggestion_id)
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "такого предложения нет")
-        with held(db, GRAPH) if row.get("proposed_relation") != link_suggestions.FULL_TEXT else nullcontext():
+        is_pdf = row.get("proposed_relation") == link_suggestions.FULL_TEXT
+        with held(db, GRAPH, best_effort_release=is_pdf):
             yield row
     except Busy:
         raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите операцию позже.") from None

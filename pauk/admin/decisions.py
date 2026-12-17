@@ -7,6 +7,8 @@ the manual edit. Graph values alone do not establish a source disagreement.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 
 from fastapi import HTTPException, status
 from neo4j.exceptions import DriverError, Neo4jError
@@ -82,6 +84,28 @@ def record_change(undo, write) -> None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "правка не сохранилась: Mongo не ответила, граф возвращён как был") from None
+
+
+@contextmanager
+def node_undo_lock(db: Database, label: str, node_id: str) -> Iterator[str | None]:
+    """Lock PDF withdrawals and pin the decision version used to choose the lock."""
+    if label != "Publication":
+        yield None
+        return
+    with ExitStack() as stack:
+        try:
+            row = db[COLLECTION].find_one(
+                {"_id": override_id(label, node_id)},
+                {"active": 1, "write_id": 1, "fields.pdf_urls": 1, "append_fields.pdf_urls": 1},
+            ) or {}
+            if row.get("active") and any("pdf_urls" in (row.get(key) or {}) for key in ("fields", "append_fields")):
+                stack.enter_context(held(db, GRAPH, best_effort_release=True))
+        except PyMongoError as error:
+            logger.warning("could not prepare publication undo: %s", error)
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "Не удалось связаться с MongoDB. Отмена не началась.",
+            ) from None
+        yield row.get("write_id") or ""
 
 
 def undo_version_deletion(graph, db: Database, src_id: str, tgt_id: str, document_id: str,

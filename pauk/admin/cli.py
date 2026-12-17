@@ -528,7 +528,12 @@ def _run_overrides(args, client, db) -> None:
             print(f"{row['_id']}  {what}  by {row['actor']}"
                   f"{'  — ' + row['note'] if row.get('note') else ''}")
     elif args.overrides_command == "undo":
-        if deactivate_override(db, args.label, args.id):
+        try:
+            with decisions.node_undo_lock(db, args.label, args.id) as version:
+                withdrawn = deactivate_override(db, args.label, args.id, expected_write_id=version)
+        except DecisionWriteConflict:
+            raise SystemExit("override changed during undo, check the current decision and retry") from None
+        if withdrawn:
             print(f"override for {args.label} {args.id} switched off; "
                   f"run `pauk admin overrides apply` or republish to restore the automatic value")
         else:

@@ -95,11 +95,15 @@ def taken(db: Database) -> set[str]:
 
 
 @contextmanager
-def held(db: Database, resource: str, owner: str | None = None) -> Iterator[str]:
+def held(db: Database, resource: str, owner: str | None = None, *,
+         best_effort_release: bool = False) -> Iterator[str]:
     """Hold the resource for the length of a block.
 
     The lease is renewed in the background: a command run from a terminal has
     no worker beat, and a dedup on a subscription CLI holds the graph for hours.
+
+    With best_effort_release, a Mongo error during release is logged and
+    the lease expires normally. The operation keeps its result or exception.
 
     Raises:
         Busy: Somebody else has it. The caller decides what that means: a
@@ -128,5 +132,11 @@ def held(db: Database, resource: str, owner: str | None = None) -> Iterator[str]
     finally:
         released.set()
         renewal.join(timeout=5)
-        release(db, resource, owner)
-        logger.info("released %s", resource)
+        try:
+            release(db, resource, owner)
+        except PyMongoError as error:
+            if not best_effort_release:
+                raise
+            logger.warning("could not release %s, lease may remain until expiry: %s", resource, error)
+        else:
+            logger.info("released %s", resource)

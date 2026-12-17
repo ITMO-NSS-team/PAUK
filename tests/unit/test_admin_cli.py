@@ -702,6 +702,42 @@ class TrimCommandTest(unittest.TestCase):
 
 
 class AdditiveOverridesCliTest(unittest.TestCase):
+    def test_pdf_undo_respects_graph_lock_without_blocking_ordinary_decisions(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+
+        db = mongomock.MongoClient()["pauk_cli_pdf_undo"]
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": ["https://example.org/p.pdf"]})
+        record_override(db, "Publication", "W2", SET, {"title": "Title"})
+        undo = parse("overrides", "undo", "Publication", "W1")
+        with locks.held(db, GRAPH):
+            with self.assertRaises(locks.Busy):
+                admin_cli._run_overrides(undo, None, db)
+            admin_cli._run_overrides(parse("overrides", "undo", "Publication", "W2"), None, db)
+        self.assertEqual([row["target_id"] for row in active_overrides(db)], ["W1"])
+        admin_cli._run_overrides(undo, None, db)
+        self.assertEqual(active_overrides(db), [])
+        with locks.held(db, GRAPH), self.assertRaisesRegex(SystemExit, "no override recorded"):
+            admin_cli._run_overrides(undo, None, db)
+
+    def test_undo_cannot_withdraw_a_pdf_added_after_the_lock_check(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient()["pauk_cli_pdf_changed"]
+        record_override(db, "Publication", "W1", SET, {"title": "Title"})
+        url = "https://example.org/new.pdf"
+
+        def add_pdf(*args: Any, **kwargs: Any) -> bool:
+            record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+            return deactivate_override(*args, **kwargs)
+
+        with (
+            patch.object(admin_cli, "deactivate_override", side_effect=add_pdf),
+            self.assertRaisesRegex(SystemExit, "override changed"),
+        ):
+            admin_cli._run_overrides(parse("overrides", "undo", "Publication", "W1"), None, db)
+        decision, = active_overrides(db)
+        self.assertEqual(decision["append_fields"]["pdf_urls"], [url])
+
     def test_overrides_list_formats_append_fields(self) -> None:
         from pauk.graph.overrides import SET, record_override
 

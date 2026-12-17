@@ -114,12 +114,16 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
     """Keep the existing graph-required boundary for ordinary manual decisions."""
     form = await request.form()
     triple = tuple(form.get(key) for key in ("src_label", "rel_type", "tgt_label"))
-    if form.get("kind") == "rel" and triple == IMPLEMENTATION_RELATIONSHIP:
-        try:
+    kind = form.get("kind") or "node"
+    try:
+        if kind == "rel" and triple == IMPLEMENTATION_RELATIONSHIP:
             with held(db, GRAPH):
                 return await _undo(request, user, db, graph)
-        except Busy:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите отмену позже.") from None
+        if kind == "node" and form.get("label") == "Publication" and "target_id" in form:
+            with decisions.node_undo_lock(db, "Publication", str(form["target_id"])) as version:
+                return await _undo(request, user, db, graph, expected_write_id=version)
+    except Busy:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите отмену позже.") from None
     return await _undo(request, user, db, graph)
 
 
@@ -173,12 +177,16 @@ def _restore_pdf_fields(graph: Graph, db: Db, node_id: str, document_id: str,
 
 
 def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
-                        document_id: str) -> tuple[str, dict, dict] | None:
+                        document_id: str, *, expected_write_id: str) -> tuple[str, dict, dict] | None:
     """Build the graph update while retaining the historical override key."""
     back = normalize_fields(label, decisions.source_of_truth(db, label, node_id), from_snapshot=True)
     appended = decisions.manual_appends(db, label, node_id)
     target_id = node_id
     if label == "Publication" and ("pdf_urls" in appended or "pdf_urls" in back):
+        # A concurrent approval can turn an unlocked title edit into a PDF decision.
+        current = db[COLLECTION].find_one({"_id": document_id, "active": True}, {"write_id": 1})
+        if current is None or (current.get("write_id") or "") != expected_write_id:
+            raise VersionConflict("The PDF decision changed during undo")
         target_id, back, appended = _restore_pdf_fields(graph, db, node_id, document_id, back, appended)
     if not back and not appended:
         return None
@@ -197,7 +205,7 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
     return (target_id, before, back) if back else None
 
 
-async def _undo(request, user, db, graph):
+async def _undo(request, user, db, graph, *, expected_write_id: str | None = None):
     """Version undo commits before projection; generic edits keep compensation."""
     form = await request.form()
     kind = str(form.get("kind") or "node")
@@ -230,6 +238,7 @@ async def _undo(request, user, db, graph):
                             "заведённые вручную записи и связи снимают на карточке записи")
     version = seen if retry else row.get("write_id") or ""
     if ("seen_write" not in form or (not retry and seen != version)
+            or (expected_write_id is not None and version != expected_write_id)
             or (not retry and form.get("op") and str(form["op"]) != op)):
         raise HTTPException(status.HTTP_409_CONFLICT, "Решение изменилось. Обновите страницу перед отменой.")
     if graph is None and not version_edge:
@@ -254,7 +263,9 @@ async def _undo(request, user, db, graph):
                 graph, db, src_id, tgt_id, document_id, withdraw, expected_write_id=version,
             )
         elif op == SET and kind == "node":
-            restoration = _restore_set_fields(graph, db, label, node_id, document_id)
+            restoration = _restore_set_fields(
+                graph, db, label, node_id, document_id, expected_write_id=version,
+            )
             if restoration is not None:
                 target_id, before, back = restoration
                 after = update_node(graph, label, target_id, back,
@@ -289,7 +300,8 @@ async def _undo(request, user, db, graph):
                     restored = "node"
         if not version_deletion:
             decisions.record_change(undo=compensate, write=withdraw)
-        if kind == "node":
+        # A withdrawn SET is inactive. Re-reading this key could replay a concurrent PDF approval.
+        if kind == "node" and (label != "Publication" or op != SET):
             apply_overrides(graph, db, document_id=document_id)
     except Busy:
         raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите отмену после завершения операции.") from None

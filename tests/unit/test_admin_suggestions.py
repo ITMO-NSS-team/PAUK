@@ -2,15 +2,16 @@
 
 import json
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 import mongomock
 from fastapi.testclient import TestClient
 from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
 from neo4j.time import DateTime
-from pymongo.errors import AutoReconnect
+from pymongo.errors import AutoReconnect, WriteConcernError
 
-from pauk.admin import deps
+from pauk.admin import decision_routes, deps
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
@@ -30,7 +31,7 @@ from pauk.graph.overrides import (
     record_override,
     record_relationship_override,
 )
-from pauk.jobs.locks import held
+from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import link_suggestions
@@ -575,6 +576,181 @@ class AdminSuggestionsTest(unittest.TestCase):
             {"kind": "rel", "op": DELETE, "src_id": "r-tomb", "target_id": "W1"}
         )
         self.assertEqual(kept_ov["snapshot"], {"manual_prop": "keep-me"})
+
+    def test_pdf_graph_release_failure_does_not_invalidate_a_committed_approval(self) -> None:
+        csrf = self.sign_in()
+        url = "https://example.org/review.pdf"
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=url, rationale="Reviewed full text.",
+        )["suggestion_id"]
+        with patch("pauk.jobs.locks.acquire", side_effect=AutoReconnect("down")):
+            self.assertEqual(self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf}).status_code, 503)
+        self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.PENDING)
+        self.assertEqual(active_overrides(self.db), [])
+        with patch("pauk.jobs.locks.release", side_effect=AutoReconnect("down")):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.APPROVED)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        self.assertEqual(len(active_overrides(self.db)), 1)
+
+    def test_pdf_graph_release_failure_preserves_recovery_instructions(self) -> None:
+        csrf = self.sign_in()
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url="https://example.org/review.pdf", rationale="Reviewed full text.",
+        )["suggestion_id"]
+        with (
+            patch.object(link_suggestions, "complete_approval", side_effect=AutoReconnect("down")),
+            patch("pauk.jobs.locks.release", side_effect=AutoReconnect("down")),
+        ):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 503)
+        outstanding = link_suggestions.get(self.db, sid)
+        self.assertTrue(outstanding["needs_recovery"])
+        self.assertEqual(response.json()["detail"], outstanding["recovery_reason"])
+
+    def test_pdf_graph_release_failure_preserves_undo_conflict(self) -> None:
+        csrf = self.sign_in()
+        decision = record_override(
+            self.db, "Publication", "W1", SET, append_fields={"pdf_urls": ["https://example.org/review.pdf"]},
+        )
+        form = {"csrf": csrf, "label": "Publication", "target_id": "W1", "seen_write": "stale"}
+        with patch("pauk.jobs.locks.release", side_effect=AutoReconnect("down")):
+            response = self.client.post("/overrides/undo", data=form)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(active_overrides(self.db), [decision])
+
+    def test_graph_busy_leaves_pdf_approval_recovery_and_undo_untouched(self) -> None:
+        csrf = self.sign_in()
+        url = "https://example.org/review.pdf"
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=url, rationale="Reviewed full text.",
+        )["suggestion_id"]
+        with held(self.db, GRAPH):
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(link_suggestions.get(self.db, sid)["status"], link_suggestions.PENDING)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [])
+        self.assertEqual(active_overrides(self.db), [])
+
+        with patch.object(link_suggestions, "complete_approval", side_effect=AutoReconnect("down")):
+            self.assertEqual(self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf}).status_code, 503)
+        outstanding = link_suggestions.get(self.db, sid)
+        decision, = active_overrides(self.db)
+        undo = {"csrf": csrf, "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        with held(self.db, GRAPH):
+            self.assertEqual(self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf}).status_code, 409)
+            self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 409)
+        self.assertEqual(link_suggestions.get(self.db, sid), outstanding)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        self.assertEqual(active_overrides(self.db), [decision])
+
+        response = self.client.post(f"/suggestions/{sid}/recover", data={"csrf": csrf})
+        self.assertIn("done=recovered_approved", response.headers["location"])
+        self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 303)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [])
+
+    def test_pdf_undo_holds_graph_during_compensation_and_releases_it_on_failure(self) -> None:
+        csrf = self.sign_in()
+        url = "https://example.org/review.pdf"
+        self.graph.nodes["Publication", "W1"]["pdf_urls"] = [url]
+        decision = record_override(
+            self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]}, auto_value={"pdf_urls": []},
+        )
+        form = {"csrf": csrf, "kind": "node", "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        update = self.graph.update_node_properties
+
+        def check_locked(*args: Any, **kwargs: Any) -> Any:
+            with self.assertRaises(Busy), held(self.db, GRAPH, owner="publisher"):
+                self.fail("Publisher acquired the graph during PDF undo")
+            return update(*args, **kwargs)
+
+        with (
+            patch.object(self.graph, "update_node_properties", side_effect=check_locked) as write,
+            patch("pauk.admin.decision_routes.deactivate_override", side_effect=AutoReconnect("down")),
+        ):
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 503)
+        self.assertEqual(write.call_count, 2)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 303)
+
+    def test_pdf_replacement_undo_uses_the_stored_decision_and_rejects_stale_forms(self) -> None:
+        csrf = self.sign_in()
+        url = "https://example.org/replacement.pdf"
+        self.graph.nodes["Publication", "W1"]["pdf_urls"] = [url]
+        decision = record_override(self.db, "Publication", "W1", SET, {"pdf_urls": [url]}, auto_value={"pdf_urls": []})
+        form = {"csrf": csrf, "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        with patch("pauk.jobs.locks.acquire", side_effect=WriteConcernError("not acknowledged", 64)):
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 503)
+        self.assertEqual(active_overrides(self.db), [decision])
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        with held(self.db, GRAPH):
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 409)
+        updated = record_override(self.db, "Publication", "W1", SET, {"title": "Paper One"})
+        self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 409)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        form["seen_write"] = updated["write_id"]
+        self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 303)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [])
+
+    def test_title_undo_does_not_remove_a_pdf_approved_after_version_check(self) -> None:
+        csrf = self.sign_in()
+        decision = record_override(
+            self.db, "Publication", "W1", SET, {"title": "Paper One"}, auto_value={"title": "Original"},
+        )
+        url = "https://example.org/concurrent.pdf"
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.FULL_TEXT,
+            evidence_url=url, rationale="Independent approval.",
+        )["suggestion_id"]
+        form = {"csrf": csrf, "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        restore = decision_routes._restore_set_fields
+
+        def approve_first(*args: Any, **kwargs: Any) -> Any:
+            response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+            self.assertIn("done=approved", response.headers["location"])
+            return restore(*args, **kwargs)
+
+        with (
+            patch.object(decision_routes, "_restore_set_fields", side_effect=approve_first),
+            patch.object(decision_routes, "deactivate_override") as withdraw,
+        ):
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 409)
+        withdraw.assert_not_called()
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["pdf_urls"], [url])
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["title"], "Paper One")
+
+    def test_title_undo_uses_latest_published_value_when_decision_version_is_unchanged(self) -> None:
+        csrf = self.sign_in()
+        decision = record_override(
+            self.db, "Publication", "W1", SET, {"title": "Paper One"}, auto_value={"title": "Original"},
+        )
+        form = {"csrf": csrf, "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        restore = decision_routes._restore_set_fields
+
+        def publish_first(*args: Any, **kwargs: Any) -> Any:
+            with held(self.db, GRAPH):
+                self.graph.nodes["Publication", "W1"]["title"] = "Latest"
+                apply_overrides(self.graph, self.db)
+            return restore(*args, **kwargs)
+
+        with patch.object(decision_routes, "_restore_set_fields", side_effect=publish_first):
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 303)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["title"], "Latest")
+
+    def test_non_pdf_publication_undo_stays_available_while_graph_is_busy(self) -> None:
+        csrf = self.sign_in()
+        decision = record_override(
+            self.db, "Publication", "W1", SET, {"title": "Paper One"}, auto_value={"title": "Original"},
+        )
+        form = {"csrf": csrf, "kind": "node", "label": "Publication", "target_id": "W1", "seen_write": decision["write_id"]}
+        with held(self.db, GRAPH), patch.object(decision_routes, "apply_overrides") as replay:
+            self.assertEqual(self.client.post("/overrides/undo", data=form).status_code, 303)
+        replay.assert_not_called()
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["title"], "Original")
 
     def test_busy_implementation_paths_do_not_claim_suggestions_or_change_the_graph(self) -> None:
         csrf = self.sign_in()
