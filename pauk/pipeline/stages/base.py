@@ -38,26 +38,15 @@ class _ReportingBar(tqdm):
     """Report intermediate counts on update and completion only on explicit report."""
 
     def __init__(self, *, total: int | None, label: str, unit: str,
-                 callback: OnProgress | None, interval: float) -> None:
+                 callback: Callable[[str, int, int, bool], None] | None) -> None:
         super().__init__(total=total, desc=label, unit=unit, dynamic_ncols=True, disable=None)
         self._label = label
         self._done = 0
         self._callback = callback
-        self._interval = interval
-        self._last_at: float | None = None
-        self._last_report: tuple[str, int, int] | None = None
 
     def report(self, *, force: bool = True) -> None:
-        if self._callback is None:
-            return
-        moment = monotonic()
-        if not force and self._last_at is not None and moment - self._last_at < self._interval:
-            return
-        state = self._label, self._done, self.total or 0
-        if state != self._last_report:
-            self._callback(*state)
-            self._last_report = state
-            self._last_at = moment
+        if self._callback is not None:
+            self._callback(self._label, self._done, self.total or 0, force)
 
     def set_description_str(self, desc: str | None = None, refresh: bool = True) -> None:
         self._label = desc or ""
@@ -89,13 +78,28 @@ class EnrichmentStage(ABC):
                  config: Settings | None = None,
                  selection: PreparedSelection | None = None,
                  force: bool = False,
-                 on_progress: OnProgress | None = None) -> None:
+                 on_progress: OnProgress | None = None, *,
+                 check_cancel: Callable[[], None] | None = None) -> None:
         self.prepared = prepared
         self.raw = raw
         self.config = config or settings
         self.selection = selection
         self.force = force
         self.on_progress = on_progress
+        self.check_cancel = check_cancel
+        self._last_progress: tuple[float, tuple[str, int, int]] | None = None
+
+    def _report_progress(self, label: str, done: int, total: int, force: bool = False) -> None:
+        if self.on_progress is None:
+            return
+        moment = monotonic()
+        state = label, done, total
+        if self._last_progress is not None:
+            last_at, last_state = self._last_progress
+            if (force and state == last_state) or (not force and moment - last_at < self.REPORT_SECONDS):
+                return
+        self.on_progress(*state)
+        self._last_progress = moment, state
 
     def selected(self, entity: str, identifier: str) -> bool:
         return self.selection is None or (
@@ -148,6 +152,7 @@ class EnrichmentStage(ABC):
     @contextmanager
     def request_window(
         self, client: HttpClient, *, label: str, done: int, total: int, show_elapsed: bool = False,
+        shared_progress: bool = False,
     ) -> Iterator[None]:
         """Use the existing reporter at HTTP admission and retry-wait seams.
 
@@ -158,17 +163,18 @@ class EnrichmentStage(ABC):
             yield
             return
         started = monotonic()
-        said: float | None = None
+        last_at: float | None = None
 
         def report() -> None:
-            nonlocal said
+            nonlocal last_at
             moment = monotonic()
-            if said is not None and moment - said < self.REPORT_SECONDS:
-                return
-            said = moment
+            description = f"{label} ({int(moment - started)}s)" if show_elapsed else label
             try:
-                description = f"{label} ({int(moment - started)}s)" if show_elapsed else label
-                self.on_progress(description, done, total)
+                if shared_progress:
+                    self._report_progress(description, done, total)
+                elif last_at is None or moment - last_at >= self.REPORT_SECONDS:
+                    last_at = moment
+                    self.on_progress(description, done, total)
             except Exception as exc:
                 raise _ProgressInterrupted(exc) from exc
 
@@ -186,7 +192,7 @@ class EnrichmentStage(ABC):
                      unit: str = "item", report_progress: bool = False) -> _ReportingBar:
         """Create a manual bar, optionally reporting progress without a terminal."""
         return _ReportingBar(total=total, label=label or self.progress_label or self.name, unit=unit,
-                             callback=self.on_progress if report_progress else None, interval=self.REPORT_SECONDS)
+                             callback=self._report_progress if report_progress else None)
 
     @abstractmethod
     def run(self) -> dict[str, int]:

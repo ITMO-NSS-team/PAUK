@@ -183,7 +183,14 @@ class RepositoriesStage(EnrichmentStage):
         pending = {profiles[key].login.lower(): profiles[key] for key in sorted(pending_orgs)}
         if not pending:
             return
-        for login, org in client.get_users(pending).items():
+        with self.request_window(client, label=f"Repositories: loading {len(pending)} GitHub organizations",
+                                 done=0, total=0, show_elapsed=True, shared_progress=True):
+            if self.check_cancel is not None:
+                self.check_cancel()
+            organizations = client.get_users(pending)
+        if self.check_cancel is not None:
+            self.check_cancel()
+        for login, org in organizations.items():
             profile = pending[login]
             if isinstance(org, HttpRequestError):
                 logger.warning("repositories: could not fetch GitHub organization %s: %s", login, org)
@@ -524,6 +531,7 @@ class RepositoriesStage(EnrichmentStage):
                 repositories.setdefault(repo.id, repo)
 
     def run(self) -> dict[str, int]:
+        self._last_progress = None
         rows = [row for row in self.prepared.read_models("repo_links", RepoLink) if self._row_in_scope(row)]
         repositories = {
             repository.id: repository for repository in self.prepared.read_models("repositories", Repository)
@@ -563,8 +571,14 @@ class RepositoriesStage(EnrichmentStage):
         pending = self._pending_repository_urls(rows, repositories, unlinked, lookup)
         citations = self._citations_to_check(rows, repositories, lookup)
         cited_urls = {url for _, url in citations}
-        with self.request_window(client, label="Repositories: loading GitHub metadata",
-                                 done=0, total=1, show_elapsed=True):
+        metadata_label = "Repositories: loading GitHub metadata"
+        candidate_label = "Repositories: processing candidates"
+        if self.check_cancel is not None:
+            # A recent report can remain visible until the organization request returns.
+            metadata_label += " and organization profiles as needed"
+            candidate_label += " and loading organization profiles as needed"
+        with self.request_window(client, label=metadata_label,
+                                 done=0, total=0, show_elapsed=True, shared_progress=True):
             client.prefetch_repositories(pair for url in (*pending.values(), *cited_urls)
                                          if (pair := github_owner_name(url)))
             checked_urls, fetched, moved = self._check_citations(
@@ -572,10 +586,10 @@ class RepositoriesStage(EnrichmentStage):
             )
         checked = {key: checked_urls[key[1]] for key in citations}
         total = len(moved) + sum(len(row.links) for row in rows) + len(unlinked)
-        with self.progress_bar(total=total, label="Repositories: processing candidates",
+        with self.progress_bar(total=total, label=candidate_label,
                                unit="candidate", report_progress=True) as progress:
             if total:
-                progress.report()
+                progress.report(force=self.check_cancel is None)
             for repo_id, payload in progress.track(moved.items()):
                 repo = repositories[repo_id]
                 previous_url = repo.url
@@ -638,11 +652,9 @@ class RepositoriesStage(EnrichmentStage):
                         )
                         repositories[repo_id] = repo
                         state = None
-                    # Even with --force, multiple citations share one fetch.
                     if repo_id in attempted_repo_ids:
                         continue
                     attempted_repo_ids.add(repo_id)
-                    # Record the stored URL too so the second pass can skip it.
                     attempted_repo_ids.add(github_repo_id(repo.url) or repo_id)
                     if failed:
                         self._record_failure(repo, state, citation.error)
@@ -754,7 +766,11 @@ class RepositoriesStage(EnrichmentStage):
                 url = normalize_repo_url(repo.url)
                 if owners.setdefault(url, repo.github_id) != repo.github_id:
                     raise PreparedWriteConflict(f"Different GitHub repositories still use {url}; retry enrichment")
-        if self.on_progress is not None:
+        if self.check_cancel is not None:
+            self.check_cancel()
+            self._report_progress("Repositories: saving results", 0, 0)
+        elif self.on_progress is not None:
+            # Legacy reporters can only check for cancellation by being called.
             self.on_progress("Repositories: saving results", 0, 1)
         self._save_repositories(canonical, original_repositories, local_ids, cited_ids)
         for row in to_update:
