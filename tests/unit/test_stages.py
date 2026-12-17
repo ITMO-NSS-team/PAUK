@@ -111,6 +111,75 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(link.classification_status, ClassificationStatus.PENDING)
         self.assertIsNone(link.is_relevant)
 
+    def test_code_links_recovers_completed_publication_with_no_saved_links(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        state = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1, result_count=1)
+        prepared.write_models("publications", [
+            Publication(id="W1", title="interrupted write", abstract="https://github.com/org/recover",
+                        processing={"code_links": state}),
+            Publication(id="W2", title="intact", abstract="https://github.com/org/other",
+                        processing={"code_links": state}),
+        ])
+        prepared.write_models("repo_links", [RepoLink(
+            publication_id="W2",
+            links=[CodeLink(url="https://github.com/org/other", host="github.com", is_relevant=True)],
+        )])
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        self.assertEqual(CodeLinksStage(prepared, raw, config).run()["publications"], 1)
+        links = {r.publication_id: r for r in prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(links["W1"].links[0].url, "https://github.com/org/recover")
+        self.assertTrue(links["W2"].links[0].is_relevant)
+
+    def test_code_links_writes_evidence_before_marking_the_publication(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        prepared.write_models("publications", [Publication(
+            id="W1", title="has code", abstract="https://github.com/org/repo",
+        )])
+        original_upsert = prepared.upsert_models
+
+        def interrupted(entity, rows):
+            if entity == "publications":
+                raise RuntimeError("interrupted publication write")
+            original_upsert(entity, rows)
+
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        with (
+            patch.object(prepared, "upsert_models", side_effect=interrupted),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            CodeLinksStage(prepared, raw, config).run()
+        self.assertEqual(next(prepared.read_models("repo_links", RepoLink)).links[0].url,
+                         "https://github.com/org/repo")
+        self.assertNotIn("code_links", next(prepared.read_models("publications", Publication)).processing)
+        self.assertEqual(CodeLinksStage(prepared, raw, config).run()["publications"], 1)
+        self.assertEqual(CodeLinksStage(prepared, raw, config).run()["publications"], 0)
+
+    def test_code_links_can_resume_an_interrupted_refresh_without_force(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        prepared.write_models("publications", [Publication(
+            id="W1", title="has code", abstract="https://github.com/org/repo",
+        )])
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        CodeLinksStage(prepared, raw, config).run()
+        original_upsert = prepared.upsert_models
+
+        def interrupted(entity, rows):
+            if entity == "repo_links":
+                raise RuntimeError("interrupted evidence write")
+            original_upsert(entity, rows)
+
+        with (
+            patch.object(prepared, "upsert_models", side_effect=interrupted),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            CodeLinksStage(prepared, raw, config, force=True).run()
+        publication = next(prepared.read_models("publications", Publication))
+        self.assertEqual(publication.processing["code_links"].status, ProcessingStatus.NOT_STARTED)
+        self.assertEqual(CodeLinksStage(prepared, raw, config).run()["publications"], 1)
+
     def test_code_links_strips_sentence_ending_period_from_url(self):
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")

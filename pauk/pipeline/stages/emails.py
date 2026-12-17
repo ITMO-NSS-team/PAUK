@@ -28,6 +28,7 @@ from pauk.models import Person, Publication
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.settings import settings
 from pauk.sources.base import HttpClient
+from pauk.storage.publication_text import PublicationTextStore
 
 from .base import EnrichmentStage
 
@@ -169,6 +170,7 @@ class EmailsStage(EnrichmentStage):
 
     def run(self) -> dict[str, int]:
         publications = list(self.prepared.read_models("publications", Publication))
+        text_store = PublicationTextStore(self.prepared.db)
         people = list(self.prepared.read_models("persons", Person))
         by_id = {person.id: person for person in people}
 
@@ -194,7 +196,7 @@ class EmailsStage(EnrichmentStage):
             if not self.needs_attempt(state):
                 continue
             authors = authors_of.get(publication.id, [])
-            addresses = emails_in_text(publication.full_text or "") if publication.full_text else set()
+            addresses = emails_in_text(text_store.read(publication))
             resolved = 0
             for email in addresses:
                 owner = owner_of(email, authors)
