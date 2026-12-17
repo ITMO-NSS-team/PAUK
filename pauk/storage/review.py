@@ -221,6 +221,11 @@ def names_of(row: dict, members: list[str]) -> list[str | None]:
     return [by_id.get(member) for member in members]
 
 
+def _account_subject(login: str, members: list[str]) -> tuple[str, frozenset[str]]:
+    """Fold only the login, keeping author IDs case-sensitive."""
+    return login.casefold(), frozenset(members) - {login}
+
+
 def record_held(db: Database, report: list[dict], source: str = STAGE,
                 *, aliases: dict[str, str] | None = None) -> int:
     """Store what a run refused to decide, as questions.
@@ -266,11 +271,19 @@ def record_held(db: Database, report: list[dict], source: str = STAGE,
                           "seen_at": moment, "source": source}})
     # One upsert per question, like PreparedStore.upsert_models: a few
     # hundred rows once per run, so a bulk write would buy nothing.
+    open_accounts = {}
+    if any(row.get("status") == "held" and "login" in row for row in report):
+        for question in db[COLLECTION].find(_query(kind=GITHUB, answered=False), {"members": 1, "evidence.login": 1}):
+            if login := (question.get("evidence") or {}).get("login"):
+                open_accounts.setdefault(_account_subject(login, question["members"]), login)
     written = 0
     for row in report:
         if row.get("status") != "held":
             continue
         kind = kind_of(row)
+        if kind == GITHUB:
+            subject = _account_subject(row["login"], members_of(row))
+            row = {**row, "login": open_accounts.setdefault(subject, row["login"])}
         members = members_of(row)
         evidence = {name: value for name, value in row.items()
                     if name not in ("status", "person_a", "person_b", "persons",
@@ -461,18 +474,25 @@ def retire_github(db: Database, outcomes: dict[str, dict | None], people: set[st
     """
     aliases = aliases or {}
     moment = _now()
-    asked = {question_id(GITHUB, members_of(row))
+    if not outcomes:
+        return 0
+    spellings = {login.casefold(): login for login in outcomes}
+    asked = {_account_subject(row["login"], members_of(row))
              for row in outcomes.values() if row and row["decision"] == "review"}
     retired = 0
     for question in db[COLLECTION].find({"kind": GITHUB, "verdict": {"$exists": False},
-                                         "auto_resolved_at": {"$exists": False},
-                                         "evidence.login": {"$in": list(outcomes)}}):
-        if question["_id"] in asked:
+                                         "auto_resolved_at": {"$exists": False}}):
+        original = (question.get("evidence") or {}).get("login")
+        login = spellings.get(original.casefold()) if original else None
+        if not login:
             continue
-        login = question["evidence"]["login"]
+        subject = _account_subject(original, question["members"])
+        if subject in asked:
+            asked.remove(subject)
+            continue
         covered = account_scopes.get(login, set()) if account_scopes is not None else people
         if any(aliases.get(member, member) not in covered
-               for member in question["members"] if member != login):
+               for member in question["members"] if member != original):
             continue
         result = db[COLLECTION].update_one(
             {"_id": question["_id"], "verdict": {"$exists": False}},

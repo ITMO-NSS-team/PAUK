@@ -246,7 +246,7 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
     for key, duplicate_value in duplicate.items():
         if key in {"id", "created_at", "updated_at"}:
             continue
-        if label == "Person" and key in MEMBERSHIP_FIELDS:
+        if label == "Person" and (key in MEMBERSHIP_FIELDS or key == "github_accounts"):
             continue
         canonical_value = canonical.get(key)
         if key in bool_fields:

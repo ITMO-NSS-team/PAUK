@@ -1451,6 +1451,18 @@ class FieldNormalizationTest(unittest.TestCase):
                 self.assertEqual(node["github"], "second")
                 self.assertEqual(node["github_accounts"], ["second", "old"])
 
+    def test_undo_after_merge_restores_hidden_logins_from_both_people(self):
+        for key, primary, other in (("A1", "first", "second"), ("A2", "third", "fourth")):
+            self.graph.add("Person", key, github=primary, github_accounts=[primary, other])
+            self.assertEqual(self.submit(f"/nodes/Person/{key}", github_accounts=f'["manual{key}"]').status_code, 303)
+        merge_nodes(self.graph, "Person", "A2", "A1")
+        apply_overrides(self.graph, self.db)
+        apply_overrides(self.graph, self.db)
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A1")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github_accounts"], ["first", "second", "third", "fourth"])
+
     def test_undo_after_a_partial_publish_keeps_accounts_from_another_group(self):
         primary = PreparedStore(self.db, "first")
         primary.write_models("persons", [

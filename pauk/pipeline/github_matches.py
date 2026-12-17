@@ -92,11 +92,16 @@ def apply_matches(person: Person, matches: list[GitHubMatchResult], *,
         email = email or next((match.email for match in ranked if match.email), None)
         if email:
             person.email = state.email = email
+    contributions: dict[str, Contribution] = {}
     for match in state.matches:
         for contribution in match.contributed_to:
-            if contribution not in person.contributed_to:
-                person.contributed_to.append(contribution.model_copy(deep=True))
-                state.contributed_to.append(contribution.model_copy(deep=True))
+            existing = contributions.get(contribution.repository_id)
+            if existing is None or contribution.role == "owner" or existing.role is None:
+                contributions[contribution.repository_id] = contribution
+    for contribution in contributions.values():
+        if contribution not in person.contributed_to:
+            person.contributed_to.append(contribution.model_copy(deep=True))
+            state.contributed_to.append(contribution.model_copy(deep=True))
     state.cleared_fields = [field for field in state.cleared_fields if getattr(person, field) is None]
     state.cleared_contributions = [contribution for contribution in withdrawn
                                    if not any(current.repository_id == contribution.repository_id

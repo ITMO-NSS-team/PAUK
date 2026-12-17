@@ -99,6 +99,19 @@ class GitHubMatchEffectsTest(unittest.TestCase):
                 self.assertEqual(base.github_match.cleared_fields, ["github"])
                 self.assertEqual(base.email, "source@lab.test")
 
+    def test_owner_wins_for_both_login_orders_and_withdrawal_restores_contributor(self):
+        for owner, contributor in (("aaa", "zzz"), ("zzz", "aaa")):
+            with self.subTest(owner=owner):
+                person = Person(id="A1", is_itmo=True)
+                secondary = Contribution(repository_id="R1", role="contributor")
+                apply_matches(person, [
+                    GitHubMatchResult(login=owner, contributed_to=[self.contribution]),
+                    GitHubMatchResult(login=contributor, contributed_to=[secondary]),
+                ])
+                self.assertEqual(person.contributed_to, [self.contribution])
+                withdraw_matches(person, {owner})
+                self.assertEqual(person.contributed_to, [secondary])
+
     def test_a_shared_contribution_stays_while_another_account_supports_it(self):
         second = GitHubMatchResult(login="second", contributed_to=[self.contribution])
         apply_matches(self.person, [self.match, second])

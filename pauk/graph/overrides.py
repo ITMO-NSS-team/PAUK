@@ -458,18 +458,22 @@ def _published_github_accounts(client, people: list[dict]) -> dict[str, tuple[se
 
 
 def _github_source(current: dict, override: dict, fields: dict,
-                   published: tuple[set[str], set[str]] | None, *, survivor_published: bool) -> dict:
+                   published: tuple[set[str], set[str]] | None, *, survivor_published: bool,
+                   merged_edits: list[dict]) -> dict:
     """Recover a folded node's source snapshot across partial publications."""
     earlier = {**(override.get("auto_value") or {}), **(override.get("source_value") or {})}
     known = distinct_github_logins(earlier.get("github"), *(earlier.get("github_accounts") or []))
     manual = distinct_github_logins(fields.get("github"), *(fields.get("github_accounts") or []))
+    for edit in merged_edits:
+        before = {**(edit.get("auto_value") or {}), **(edit.get("source_value") or {})}
+        changes = edit.get("fields") or {}
+        known = distinct_github_logins(*known, before.get("github"), *(before.get("github_accounts") or []))
+        manual = distinct_github_logins(*manual, changes.get("github"), *(changes.get("github_accounts") or []))
     confirmed, withdrawn = published if published is not None else (set(), set())
     manual_only = {login.casefold() for login in manual} - {login.casefold() for login in known}
     excluded = (manual_only | withdrawn) - confirmed
     observed = distinct_github_logins(current.get("github"), *(current.get("github_accounts") or []))
-    if published is None:
-        accounts = observed
-    elif survivor_published:
+    if survivor_published:
         accounts = distinct_github_logins(*observed, *known)
     else:
         accounts = distinct_github_logins(*known, *observed)
@@ -543,13 +547,19 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None,
                 except MutationError:
                     fields.update(normalize_fields(label, {name: value}, from_snapshot=True))
             source = current
+            merged_edits = []
             edits_accounts = label == "Person" and bool(fields.keys() & {"github", "github_accounts"})
             if edits_accounts:
                 if published_accounts is None:
                     published_accounts = _published_github_accounts(client, published_people) if published_people else {}
                 if current.get("merged_ids"):
+                    # Only import each alias snapshot once. Later withdrawals supersede it.
+                    seen = set(override.get("github_source_ids") or ())
+                    ids = [override_id("Person", alias) for alias in current["merged_ids"] if alias not in seen]
+                    if ids:
+                        merged_edits = list(db[COLLECTION].find({"_id": {"$in": ids}, "active": True, "op": SET}))
                     source = _github_source(current, override, fields, published_accounts.get(target_id),
-                                            survivor_published=target_id in published_ids)
+                                            survivor_published=target_id in published_ids, merged_edits=merged_edits)
             if (label == "Person" and "github" in fields and "github_accounts" not in fields
                     and (fields["github"] is None or isinstance(fields["github"], str))):
                 # Old edits only knew the primary. Keep new secondary accounts live.
@@ -559,7 +569,9 @@ def apply_overrides(client, db: Database, *, document_id: str | None = None,
             covered = {name: source.get(name) for name, value in fields.items()
                        if not field_values_equal(name, current.get(name), value)}
             source_updates = {f"source_value.{name}": value for name, value in covered.items()}
-            if edits_accounts and (target_id in (published_accounts or {})
+            if merged_edits:
+                source_updates["github_source_ids"] = sorted(seen | {edit["target_id"] for edit in merged_edits})
+            if edits_accounts and (current.get("merged_ids") or target_id in (published_accounts or {})
                                    or ("github_accounts" in fields and covered.keys() & {"github", "github_accounts"})):
                 previous_source = override.get("source_value") or {}
                 for name in ("github", "github_accounts"):

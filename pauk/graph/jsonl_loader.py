@@ -142,7 +142,7 @@ def _sync_github_withdrawals(client, rows, person_aliases, repository_aliases,
             generated = (row.get("github_match") or {}).get("contributed_to") or []
             for item in row.get("contributed_to") or []:
                 pair = contribution_pair(row["id"], item["repository_id"])
-                rank = item in generated, item.get("role") is None
+                rank = item in generated, item.get("role") != "owner", item.get("role") is None
                 if pair not in current or rank < current[pair][0]:
                     current[pair] = rank, {"role": item["role"]} if item.get("role") is not None else {}
         removed_pairs.update(cleared - current.keys() - protected)

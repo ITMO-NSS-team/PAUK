@@ -389,7 +389,7 @@ class GitHubMatchStage(EnrichmentStage):
                 if repository is None:
                     continue
                 publication_ids |= set(repository.publication_ids)
-                is_owner = is_owner or repository.owner_login == profile.login
+                is_owner = is_owner or (repository.owner_login or "").casefold() == profile.login.casefold()
             accounts[profile.login] = {
                 "login": profile.login,
                 "url": profile.html_url or f"https://github.com/{profile.login}",
@@ -571,7 +571,7 @@ class GitHubMatchStage(EnrichmentStage):
                 repository = repositories_by_url.get(url)
                 if repository is None:
                     continue
-                role = "owner" if repository.owner_login == row["login"] else "contributor"
+                role = "owner" if (repository.owner_login or "").casefold() == row["login"].casefold() else "contributor"
                 contributions.append(Contribution(repository_id=repository.id, role=role))
             account = accounts[row["login"]]
             profile_name = _norm_name(account["profile"]["name"])

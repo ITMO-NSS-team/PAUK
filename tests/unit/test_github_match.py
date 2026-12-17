@@ -554,6 +554,15 @@ class GitHubReviewTest(unittest.TestCase):
         return ([person("A1", "Stanislav Shtuka")],
                 [profile("XieN-N", name="Stanislav Shtuka")])
 
+    def test_login_case_change_does_not_leave_an_open_question(self):
+        self.run_stage(*self.unsure())
+        authors, _ = self.unsure()
+        self.run_stage(authors, [profile("xien-n", name="Stanislav Shtuka")])
+        question, = review.questions(self.db)
+        self.assertEqual(question["evidence"]["login"].casefold(), "xien-n")
+        self.run_stage(authors, [profile("XIEN-N", name="Stanislav Shtuka", company="ITMO")])
+        self.assertEqual(review.questions(self.db, answered=False), [])
+
     def test_an_account_nobody_can_place_becomes_a_question(self):
         result, people = self.run_stage(*self.unsure())
         self.assertEqual(result["github_review"], 1)
