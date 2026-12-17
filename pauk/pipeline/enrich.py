@@ -62,13 +62,17 @@ class Enricher:
                     counts = stage.run(for_preprint_discovery=True)
                 elif isinstance(stage, ArxivVersionsStage) and code_links is not None:
                     counts = stage.run(seed_native=False)
-                    if stage.updated_publications:
+                    retry_ids = set(stage.updated_publications) - code_links.cache_failures
+                    if retry_ids:
                         fallback = CodeLinksStage(
                             self.prepared, self.raw, self.config,
-                            PreparedSelection("publications", frozenset(stage.updated_publications)),
+                            PreparedSelection("publications", frozenset(retry_ids)),
                             on_progress=on_progress,
                         )
-                        fallback_result = fallback.run(previous_download_errors=code_links.download_errors)
+                        fallback_result = fallback.run(
+                            previous_download_errors=code_links.download_errors,
+                            crawler_available=code_links.crawler_available,
+                        )
                         result["publications"] = len(
                             code_links.processed_publications | fallback.processed_publications,
                         )

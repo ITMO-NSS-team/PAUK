@@ -949,10 +949,12 @@ class CodeLinksStage(EnrichmentStage):
         return [Publication.model_validate(row) for row in rows]
 
     def run(self, *, for_preprint_discovery: bool = False,
-            previous_download_errors: _PdfDownloadErrors | None = None) -> dict[str, int]:
+            previous_download_errors: _PdfDownloadErrors | None = None,
+            crawler_available: bool | None = None) -> dict[str, int]:
         self.for_preprint_discovery = for_preprint_discovery
         self.previous_download_errors = previous_download_errors or {}
         self.download_errors: _PdfDownloadErrors = {}
+        self.cache_failures: set[str] = set()
         if self.selection is not None and self.selection.entity == "publications":
             publications = self.prepared.get_models("publications", self.selection.ids, Publication, in_group=True)
         else:
@@ -980,7 +982,7 @@ class CodeLinksStage(EnrichmentStage):
         self.preprints = (
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
-        self.crawler_available: bool | None = None
+        self.crawler_available = crawler_available
         self.http = PdfDownloader(self.config, client_factory=HttpClient)
         self.processed_publications: set[str] = set()
 
@@ -1229,6 +1231,8 @@ class CodeLinksStage(EnrichmentStage):
 
         def finish_task(workflow: _PdfWorkflow, task: _PdfTask, *,
                         data: _PdfResponse = None, error: Exception | None = None) -> None:
+            if isinstance(error, _PdfCacheWriteError):
+                self.cache_failures.add(task.publication.id)
             if isinstance(task, _PdfRequest) and task.crawler_probe:
                 self.crawler_available = error is None
                 if error is not None:
@@ -1527,7 +1531,8 @@ class CodeLinksStage(EnrichmentStage):
             evidence.setdefault(url, []).extend(occurrences)
 
         checkpoint = pub
-        discovery_pending = (self.for_preprint_discovery and wants_arxiv_copy(pub)
+        discovery_pub = pub.model_copy(update={"full_text": None}) if fetched.superseded_ids else pub
+        discovery_pending = (self.for_preprint_discovery and wants_arxiv_copy(discovery_pub)
                              and not any(page.strip() for page in pages))
         replace = self.force and fetched.main_finalized and not pub.arxiv_sources
         superseded_arxiv = self._superseded_arxiv_ids(pub, fetched)
@@ -1863,11 +1868,10 @@ class CodeLinksStage(EnrichmentStage):
         version_ids = _pdf_record_ids(pub, primary_id)
         inputs = publication_pdf_inputs(pub, primary_only=True)
         legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, inputs)
-        if pub.arxiv_sources and self.pdf_store.sources_changed(pub.id, inputs[pub.id]):
-            # Older publication-keyed entries hashed supplemental URLs too.
-            old_key = pdf_inputs_key(pub.pdf_urls, pub.doi)
-            if not self.pdf_store.sources_changed(pub.id, old_key):
-                inputs = inputs | {pub.id: old_key}
+        if pub.arxiv_sources:
+            inputs[pub.id] = self.pdf_store.compatible_inputs_key(
+                pub.id, inputs[pub.id], pdf_inputs_key(pub.pdf_urls, pub.doi),
+            )
 
         result.primary.update(version_ids)
         seen_files = set()
