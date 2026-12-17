@@ -40,6 +40,11 @@ class CollectionListsAgreeTest(unittest.TestCase):
     def test_the_stand_fallback_matches_manifestless_legacy_snapshots(self):
         self.assertEqual(set(fallback_collections()), LEGACY_COLLECTIONS)
 
+    def test_new_snapshots_include_both_gridfs_collections(self):
+        self.assertLessEqual(
+            {"publication_text.files", "publication_text.chunks"}, set(snapshot_mongo.DEFAULT),
+        )
+
     def test_the_snapshot_covers_the_collections_the_pipeline_merges_into(self):
         # Publications, departments and organizations are read-only to the
         # harvest and were left out of the defaults for that reason; the stand

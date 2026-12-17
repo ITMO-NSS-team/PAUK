@@ -271,7 +271,11 @@ deciding whether to call the crawler.
 A cache write error retries the same bytes once. If that write
 also fails, the stage records the error and stops processing that PDF.
 If an old cached file cannot be read, direct links and the crawler are tried.
-Normalized page texts are joined into `Publication.full_text` with `"\n\n"`.
+Normalized page texts are joined with `"\n\n"`. Up to 1 MiB stays inline as
+`Publication.full_text`. Larger texts are stored in GridFS (up to 64 MiB of
+UTF-8 text), with a 64 KiB preview in the publication and a `full_text_ref`
+for the emails stage. Link extraction scans the complete page text before
+storage limits apply. The graph receives only the inline `full_text` field.
 
 After the highest-ranked source record, the stage reads already-cached files
 from the other `source_keys`, `merged_ids` and `versions[].openalex_id`.
@@ -279,7 +283,7 @@ If no cached PDF is usable, it tries the source records' URLs and DOIs in
 rank order. A corrupt cache or missing PDF with saved evidence can trigger a
 download, including when another group saved that evidence.
 
-Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
+Every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
 disappearance of a version's cached PDF preserves its old occurrences and
 keeps it retryable even when a supplemental arXiv PDF succeeded. A changed
@@ -299,6 +303,9 @@ either key. A current source record can also replace evidence from its
 missing legacy file. Separate files keep separate evidence.
 
 ## Statuses
+
+A completed publication without a `repo_links` row in any group is retried to
+repair partial writes from older runs. An empty evidence row counts as saved.
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`

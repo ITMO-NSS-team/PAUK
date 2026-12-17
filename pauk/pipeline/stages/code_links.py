@@ -37,6 +37,7 @@ from pauk.storage.pdf import (
     publication_pdf_inputs,
 )
 from pauk.storage.prepared import PreparedRowMissing, PreparedWriteRejected
+from pauk.storage.publication_text import PublicationTextStore
 from pauk.urls import normalize_repo_url
 
 from .arxiv_versions import ArxivPreprint, arxiv_doi_identity, arxiv_pdf_identity, arxiv_preprints
@@ -961,17 +962,17 @@ class CodeLinksStage(EnrichmentStage):
             row.publication_id: row for row in self.prepared.read_models("repo_links", RepoLink)
         }
         self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
-        candidates = [
-            publication
-            for publication in publications
-            if self.selected("publications", publication.id)
-            and (self.needs_attempt(publication.processing.get(self.name))
-                 or any(self.needs_attempt(source.state) for source in publication.arxiv_sources))
-        ]
+        selected = [pub for pub in publications if self.selected("publications", pub.id)]
         other_groups = self.prepared.get_models(
-            "repo_links", (pub.id for pub in candidates if pub.id not in links_by_publication), RepoLink,
+            "repo_links", (pub.id for pub in selected if pub.id not in links_by_publication), RepoLink,
         )
         previous_links = links_by_publication | {row.publication_id: row for row in other_groups}
+        candidates = [
+            pub for pub in selected
+            if pub.id not in previous_links
+            or self.needs_attempt(pub.processing.get(self.name))
+            or any(self.needs_attempt(source.state) for source in pub.arxiv_sources)
+        ]
         self.preprints = (
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
@@ -1566,11 +1567,11 @@ class CodeLinksStage(EnrichmentStage):
         def confirm(row: RepoLink) -> bool:
             def finish(current: Publication) -> None:
                 self._check_inputs(checkpoint, current)
-                if fetched.superseded_ids:
+                if fetched.superseded_ids or (
+                    superseded_arxiv and fetched.run_main and fetched.main_finalized and not pages and not fetched.error
+                ):
                     current.full_text = None
-                if (superseded_arxiv and fetched.run_main and fetched.main_finalized
-                        and not pages and not fetched.error):
-                    current.full_text = None
+                    current.full_text_ref = None
                 if fetched.main_finalized or not (current.full_text or "").strip():
                     self._update_full_text(current, pages, fetched.error, fetched.supplemental_text)
                 if fetched.run_main and fetched.main_finalized:
@@ -1618,8 +1619,8 @@ class CodeLinksStage(EnrichmentStage):
         old_ids = {occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id}
         return parsed_ids | ((old_ids - parsed_ids) - self._missing_pdf_ids(previous, parsed_ids))
 
-    @staticmethod
     def _update_full_text(
+        self,
         pub: Publication,
         primary_pages: list[str],
         primary_error: str | None,
@@ -1628,12 +1629,12 @@ class CodeLinksStage(EnrichmentStage):
         """Update full text from a clean primary read, or fill an empty gap from preprints."""
         primary_text = "\n\n".join(primary_pages)
         if primary_text.strip() and (not primary_error or not (pub.full_text or "").strip()):
-            pub.full_text = primary_text
+            PublicationTextStore(self.prepared.db).save(pub, primary_text)
             return
         if not (pub.full_text or "").strip():
             for pages in supplemental_pages:
                 if (text := "\n\n".join(pages)).strip():
-                    pub.full_text = text
+                    PublicationTextStore(self.prepared.db).save(pub, text)
                     break
 
     @staticmethod
@@ -1750,7 +1751,7 @@ class CodeLinksStage(EnrichmentStage):
     def _pdf_workflow(
         self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
     ) -> _PdfWorkflow:
-        run_main = self.needs_attempt(pub.processing.get(self.name))
+        run_main = previous is None or self.needs_attempt(pub.processing.get(self.name))
         result = _PdfResult(run_main=run_main)
         partial[pub.id] = pub, result
         if run_main:

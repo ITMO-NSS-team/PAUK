@@ -91,6 +91,7 @@ class Publication(BaseModel):
     abstract: str | None = None
     abstract_provenance: str | None = None
     full_text: str | None = None
+    full_text_ref: str | None = None
     department_ids: list[str] = Field(default_factory=list)
     mentions_links: list[MentionsLink] = Field(default_factory=list)
     # Every record folded into this publication (see PublicationVersion) and

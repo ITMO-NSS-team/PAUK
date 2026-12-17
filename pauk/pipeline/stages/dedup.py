@@ -1203,8 +1203,6 @@ def _merge_publication(
         if current is None or _arxiv_source_rank(source) > _arxiv_source_rank(current):
             arxiv_sources[source.url] = source
     base.arxiv_sources = list(arxiv_sources.values())
-    if base.full_text is None:
-        base.full_text = extra.full_text
     base.versions = _merge_versions(base.versions, extra.versions, [_version_of(extra, extra_authors)])
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
     base.department_ids = _union(base.department_ids, extra.department_ids)
@@ -1220,6 +1218,8 @@ def _merge_publication(
     for field in ("type", "doi", "journal", "publication_date", "year", "openalex_url"):
         if getattr(base, field) is None:
             setattr(base, field, getattr(extra, field))
+    if not (base.full_text or base.full_text_ref):
+        base.full_text, base.full_text_ref = extra.full_text, extra.full_text_ref
     for stage, state in extra.processing.items():
         base.processing.setdefault(stage, state)
     if base.schema_version >= 2:
