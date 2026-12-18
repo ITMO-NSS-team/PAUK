@@ -295,6 +295,7 @@ class OpenAlexNormalizer:
                     normalized_publication.has_code = existing_publication.has_code
                     normalized_publication.code_url = existing_publication.code_url
                     normalized_publication.full_text = existing_publication.full_text
+                    normalized_publication.full_text_ref = existing_publication.full_text_ref
                     normalized_publication.department_ids = existing_publication.department_ids
                     normalized_publication.mentions_links = existing_publication.mentions_links
                     normalized_publication.versions = existing_publication.versions
