@@ -100,6 +100,11 @@ class Publication(BaseModel):
     merged_ids: list[str] = Field(default_factory=list)
     processing: dict[str, ProcessingState] = Field(default_factory=dict, alias="_processing")
 
+    @property
+    def has_full_text(self) -> bool:
+        """A GridFS preview can be blank even when later pages contain text."""
+        return bool(self.full_text_ref or (self.full_text or "").strip())
+
     def invalidate_link_relevance(self) -> None:
         """Keep link assessment pending until the new evidence is judged."""
         previous = self.processing.get("link_relevance")

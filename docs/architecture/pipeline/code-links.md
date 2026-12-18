@@ -304,8 +304,11 @@ missing legacy file. Separate files keep separate evidence.
 
 ## Statuses
 
-A completed publication without a `repo_links` row in any group is retried to
-repair partial writes from older runs. An empty evidence row counts as saved.
+If a completed publication lacks a `repo_links` row in the current group, the
+stage reuses an existing row from another group, including its verdicts.
+If no group has a row, extraction runs again, including completed arXiv
+sources. This also invalidates the previous relevance assessment when the
+rebuilt row is empty. A saved empty row counts as evidence on later runs.
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`

@@ -296,6 +296,9 @@ Extracted text over 1 MiB is stored separately through
 `publication_text.files` and `publication_text.chunks`, keep the full retained
 text (up to 64 MiB) out of publication documents and their revisions. Keep
 both collections in snapshots alongside the publications that refer to them.
+When splitting publication versions, the repair copies staged GridFS data
+into the destination database before saving each publication. It reuses
+matching text by SHA-256 so a resumed repair keeps the same reference.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 

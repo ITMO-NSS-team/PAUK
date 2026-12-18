@@ -645,6 +645,7 @@ class _PdfResult:
     error: str | None = None
     parsed_ids: set[str] = field(default_factory=set)
     run_main: bool = True
+    missing_evidence: bool = False
     main_finalized: bool = False
     cache_write_failed: bool = False
     superseded_ids: set[str] = field(default_factory=set)
@@ -969,7 +970,7 @@ class CodeLinksStage(EnrichmentStage):
         previous_links = links_by_publication | {row.publication_id: row for row in other_groups}
         candidates = [
             pub for pub in selected
-            if pub.id not in previous_links
+            if pub.id not in links_by_publication
             or self.needs_attempt(pub.processing.get(self.name))
             or any(self.needs_attempt(source.state) for source in pub.arxiv_sources)
         ]
@@ -1555,9 +1556,9 @@ class CodeLinksStage(EnrichmentStage):
                 if fetched.run_main and state is not None and not self._can_retry(state):
                     current.processing[self.name] = ProcessingState(attempts=state.attempts)
                 for item in current.arxiv_sources:
-                    if item.url in fetched.arxiv_states and not self._can_retry(item.state):
+                    if (fetched.missing_evidence or item.url in fetched.arxiv_states) and not self._can_retry(item.state):
                         item.state = ProcessingState(attempts=item.state.attempts, request_key=item.state.request_key)
-                if reopen:
+                if reopen or (fetched.missing_evidence and "link_relevance" in current.processing):
                     current.invalidate_link_relevance()
 
             # Make the publication retryable before replacing evidence. A
@@ -1572,7 +1573,7 @@ class CodeLinksStage(EnrichmentStage):
                 ):
                     current.full_text = None
                     current.full_text_ref = None
-                if fetched.main_finalized or not (current.full_text or "").strip():
+                if fetched.main_finalized or not current.has_full_text:
                     self._update_full_text(current, pages, fetched.error, fetched.supplemental_text)
                 if fetched.run_main and fetched.main_finalized:
                     current.processing[self.name] = self._extraction_state(
@@ -1589,7 +1590,8 @@ class CodeLinksStage(EnrichmentStage):
             return True
 
         return self.prepared.modify_model(
-            "repo_links", pub.id, RepoLink, update_links, create=RepoLink(publication_id=pub.id), confirm=confirm,
+            "repo_links", pub.id, RepoLink, update_links,
+            create=RepoLink(publication_id=pub.id) if fetched.run_main else None, confirm=confirm,
         )
 
     @staticmethod
@@ -1628,10 +1630,10 @@ class CodeLinksStage(EnrichmentStage):
     ) -> None:
         """Update full text from a clean primary read, or fill an empty gap from preprints."""
         primary_text = "\n\n".join(primary_pages)
-        if primary_text.strip() and (not primary_error or not (pub.full_text or "").strip()):
+        if primary_text.strip() and (not primary_error or not pub.has_full_text):
             PublicationTextStore(self.prepared.db).save(pub, primary_text)
             return
-        if not (pub.full_text or "").strip():
+        if not pub.has_full_text:
             for pages in supplemental_pages:
                 if (text := "\n\n".join(pages)).strip():
                     PublicationTextStore(self.prepared.db).save(pub, text)
@@ -1752,7 +1754,7 @@ class CodeLinksStage(EnrichmentStage):
         self, pub: Publication, previous: RepoLink | None, partial: dict[str, tuple[Publication, _PdfResult]],
     ) -> _PdfWorkflow:
         run_main = previous is None or self.needs_attempt(pub.processing.get(self.name))
-        result = _PdfResult(run_main=run_main)
+        result = _PdfResult(run_main=run_main, missing_evidence=previous is None)
         partial[pub.id] = pub, result
         if run_main:
             yield from self._primary_pdf_workflow(pub, previous, result)
@@ -1764,7 +1766,7 @@ class CodeLinksStage(EnrichmentStage):
         result.main_finalized = not run_main or has_primary
         refresh_arxiv_text = run_main and not has_primary and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
-            reread = refresh_arxiv_text and source.state.status in {
+            reread = (result.missing_evidence or refresh_arxiv_text) and source.state.status in {
                 ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY,
             }
             if not reread and not self.needs_attempt(source.state):
@@ -1792,7 +1794,7 @@ class CodeLinksStage(EnrichmentStage):
         if run_main:
             statuses = {result.arxiv_states.get(source.url, source.state).status for source in pub.arxiv_sources}
             has_text = any("\n\n".join(pages).strip() for pages in result.supplemental_text)
-            has_text |= not refresh_arxiv_text and bool((pub.full_text or "").strip())
+            has_text |= not refresh_arxiv_text and pub.has_full_text
             arxiv_readable = ProcessingStatus.COMPLETED in statuses or (
                 ProcessingStatus.COMPLETED_EMPTY in statuses and has_text
             )

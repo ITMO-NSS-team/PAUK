@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from gridfs import GridFS
+from gridfs import GridFS, GridOut
 from pymongo.database import Database
 
 if TYPE_CHECKING:
@@ -36,14 +36,21 @@ class PublicationTextStore:
                            publication.id, len(data), MAX_TEXT_BYTES)
             data = data[:MAX_TEXT_BYTES].decode("utf-8", "ignore").encode("utf-8")
 
+        publication.full_text_ref = self._store(data, sha256(data).hexdigest())
+        publication.full_text = data[:PREVIEW_TEXT_BYTES].decode("utf-8", "ignore")
+
+    def copy_from(self, source: Database, ref: str) -> str:
+        """Stream a staged text to this database and return its local reference."""
+        with GridFS(source, collection=TEXT_BUCKET).get(ref) as staged:
+            return self._store(staged, staged.metadata["sha256"])
+
+    def _store(self, data: bytes | GridOut, digest: str) -> str:
         fs = GridFS(self.db, collection=TEXT_BUCKET)
-        digest = sha256(data).hexdigest()
         current = fs.find_one({"metadata.sha256": digest})
         # A fresh id lets a retry upload even if a previous write left partial chunks.
-        publication.full_text_ref = current._id if current is not None else fs.put(
+        return current._id if current is not None else fs.put(
             data, _id=uuid4().hex, metadata={"sha256": digest},
         )
-        publication.full_text = data[:PREVIEW_TEXT_BYTES].decode("utf-8", "ignore")
 
     def read(self, publication: Publication) -> str:
         if publication.full_text_ref is None:
