@@ -507,6 +507,18 @@ def _github_source(current: dict, override: dict, fields: dict,
     return {**current, "github": accounts[0] if accounts else None, "github_accounts": accounts}
 
 
+def github_after_alias_undo(db: Database, survivor: str, current: dict, edit: dict) -> dict:
+    """Remove only the folded account edit, preserving the survivor's active choice."""
+    active = db[COLLECTION].find_one({"_id": override_id("Person", survivor), "active": True, "op": SET})
+    fields = (active or {}).get("fields") or {}
+    source = _github_source(current, edit, edit["fields"], None, survivor_published=True, merged_edits=[])
+    if "github_accounts" in fields:
+        return {"github": fields.get("github"), "github_accounts": fields["github_accounts"]}
+    if "github" in fields:
+        return normalize_fields("Person", {"github": fields["github"]}, current=source)
+    return {key: source[key] for key in ("github", "github_accounts")}
+
+
 def apply_overrides(client, db: Database, *, document_id: str | None = None,
                     published_people: list[dict] | None = None) -> dict[str, int]:
     """Reapply decisions after publishing, dedup or `pauk admin overrides apply`.

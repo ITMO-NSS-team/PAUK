@@ -35,6 +35,7 @@ from pauk.graph.mutations import (
     person_facts,
     read_node,
 )
+from pauk.graph.overrides import apply_overrides, override_id
 from pauk.graph.unmerge import NothingToRebuild, rebuildable, split_person
 from pauk.graph.version_link import reconcile_version_pair
 from pauk.graph.version_repair import apply_pending_version_repair_locked
@@ -376,6 +377,7 @@ def _fold_held(graph, db, members: list[str], actor: str) -> str:
         # The answer stands; the next dedup folds the pair with the rest.
         logger.warning("could not fold %s into %s now: %s", duplicate, canonical, error)
         return "waiting"
+    apply_overrides(graph, db, document_id=override_id("Person", canonical))
     review.mark_applied(db, review.PAIR, members)
     logger.info("%s folded %s into %s from the review queue", actor, duplicate, canonical)
     return "merged"
