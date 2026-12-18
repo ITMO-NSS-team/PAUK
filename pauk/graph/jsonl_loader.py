@@ -20,6 +20,7 @@ from pauk.urls import RepositoryCitation, RepositoryLookup, normalize_repo_url, 
 from .audit import AuditedNeo4jClient
 from .client import Neo4jClient, chunked
 from .extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
+from .validation import validate_repository_name, validate_repository_url
 
 __all__ = ["extract_repo_links", "load_prepared_rows", "normalize_repo_url"]
 
@@ -53,6 +54,18 @@ def _stage_failed(row: dict, stage: str) -> bool:
 def _stage_succeeded(row: dict, stage: str) -> bool:
     state = (row.get("_processing") or {}).get(stage) or {}
     return state.get("status") in {"completed", "completed_empty"}
+
+
+def validate_prepared_repository_names(rows_by_file: dict[str, list[dict]]) -> None:
+    """Reject publishable repositories without identity before graph writes."""
+    for row in rows_by_file.get("repositories.jsonl") or []:
+        if _stage_failed(row, "repositories"):
+            continue
+        try:
+            validate_repository_name(row.get("name"))
+            validate_repository_url(row.get("url"))
+        except ValueError as exc:
+            raise ValueError(f"Repository {row.get('id')!r}: {exc}") from None
 
 
 def _relevance_scopes(
@@ -379,7 +392,12 @@ def load_prepared_rows(
 
     Returns:
         Publication IDs whose citation edges are awaiting assessment or disambiguation.
+
+    Raises:
+        ValueError: A repository to be published lacks a nonblank string name or URL.
+            Both fields are checked before any graph calls.
     """
+    validate_prepared_repository_names(rows_by_file)
     node_batches: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     person_nodes: list[tuple[str, dict]] = []
     rel_batches: dict[tuple[str, str, str, str], list[tuple[str, str, dict]]] = defaultdict(list)
