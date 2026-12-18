@@ -9,6 +9,7 @@ from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.storage.prepared import PreparedRowMissing, PreparedWriteConflict
+from pauk.storage.readme import store_readme
 from pauk.urls import (
     GITHUB_ID_PREFIX,
     RepositoryCitation,
@@ -128,7 +129,9 @@ class RepositoriesStage(EnrichmentStage):
             repo.last_updated = _payload_date(payload.get("pushed_at"))
             repo.license = (payload.get("license") or {}).get("spdx_id")
             if check_readme:
-                repo.has_readme = client.has_readme(owner, name)
+                repo.has_readme = client.has_readme(
+                    owner, name, on_result=lambda readme: store_readme(self.config.cache_dir / "readmes", repo.url, readme),
+                )
             owner_data = payload.get("owner") or {}
             repo.owner_login = owner_data.get("login")
             repo.access_date = date.today()

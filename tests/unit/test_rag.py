@@ -580,9 +580,9 @@ class MetricsTest(unittest.TestCase):
         result = evaluation.judge_pool(self.run, _Llm, "q1", workers=2)
         self.assertEqual((result["graded"], result["failed"], result["prompt_tokens"]), (2, 1, 30))
         self.assertEqual(evaluation.load_judgments(self.run, "q1")["q"], {"publications:a": 2, "publications:b": 0})
-        log = [json.loads(line) for line in (self.run / "judge_q1.log.jsonl").read_text().splitlines()]
+        log = [json.loads(line) for line in (self.run / "judge_q1.log.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(log), 3)  # every request, failed ones included; people are never asked
-        config = json.loads((self.run / "judge_q1.config.json").read_text())
+        config = json.loads((self.run / "judge_q1.config.json").read_text(encoding="utf-8"))
         self.assertEqual(config["prompt_id"], hashlib.sha1(evaluation.judge_system(3).encode()).hexdigest()[:8])
         rows = evaluation.tails(evaluation.load_pool(self.run), evaluation.load_judgments(self.run, "q1"))
         self.assertEqual([(r["last_relevant"], r["unjudged"]) for r in rows], [(1, 1)])

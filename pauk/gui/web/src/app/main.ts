@@ -26,6 +26,9 @@ import { mountUrlSync } from "../features/urlSync";
 import { mountNodeProximity } from "../map/proximity";
 import { mountReactiveGraph, populateGraph } from "../map/build";
 import { mountRegions } from "../map/regions";
+import { RepositoryEdgeProgram, SemanticEdgeProgram } from "../map/semanticEdgeProgram";
+import { mountEdgeExplanation } from "../features/edgeExplanation";
+import { DEFAULT_REPO_SIGNALS } from "../core/repoEdges";
 
 type LabelNode = PartialButFor<NodeDisplayData, "x" | "y" | "size" | "label" | "color">;
 
@@ -69,6 +72,7 @@ const store = new Store<AppState>({
   theme: "dark",
   selection: null,
   filters: {
+    repoSignals: { ...DEFAULT_REPO_SIGNALS },
     minCoauth: 1,
     minSharedAuthors: 1,
     yearMax: FILTER_CONFIG.year.max,
@@ -143,8 +147,13 @@ function renderApp(data: GraphData): void {
   const hovered: LabelNode[] = [];
   const forced: LabelNode[] = [];
   const renderer = new Sigma(graph, container, {
+    // Hidden browser panes can temporarily report zero size; ResizeObserver restores the canvas.
+    allowInvalidContainer: true,
     stagePadding: MAP_CONFIG.fitPadding,
     enableEdgeEvents: true,
+    renderEdgeLabels: true,
+    edgeLabelColor: { color: themeById(store.get().theme).ui.text },
+    edgeProgramClasses: { repo: RepositoryEdgeProgram, semantic: SemanticEdgeProgram },
     enableCameraRotation: false,
     defaultDrawNodeHover: (_context, nodeData) => {
       const ratio = renderer.getCamera().getState().ratio;
@@ -192,11 +201,13 @@ function renderApp(data: GraphData): void {
     if (state.theme === mapTheme) return;
     mapTheme = state.theme;
     container.style.background = themeById(state.theme).map.background;
+    renderer.setSetting("edgeLabelColor", { color: themeById(state.theme).ui.text });
     renderer.refresh();
   });
 
   const regions = mountRegions(renderer, store, data);
   mountSelection(renderer, store, regions.deptAtViewport);
+  mountEdgeExplanation(renderer, store);
   mountPanel(store, data, pubDetailsByKey, authorDetailsByKey, repoDetailsByKey, resources);
   mountDetailErrors(store, resources);
   mountMobilePanels(store);

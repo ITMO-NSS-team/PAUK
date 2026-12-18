@@ -7,6 +7,10 @@ export function localize(ru: string, en: string | undefined, lang: Lang): string
 }
 
 export type LocaleKey =
+  | `filter.repo.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
+  | "filter.repoHint"
+  | "edge.disabled"
+  | "edge.unknownReason"
   | "filter.displayOptions"
   | "filter.revealed"
   | "mobile.list"
@@ -35,6 +39,7 @@ export type LocaleKey =
   | "field.ownerType"
   | "field.license"
   | "field.hasReadme"
+  | "field.similarRepos"
   | "field.repoVia"
   | "field.grants"
   | "grant.kind"
@@ -45,7 +50,8 @@ export type LocaleKey =
   | "field.groupWhy"
   | `group.kind.${"org" | "field"}`
   | `group.why.${"org" | "field"}`
-  | `via.${"pub" | "person" | "coauthor" | "owner"}`
+  | `via.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
+  | "field.semanticScore"
   | "field.report"
   | "field.video"
   | "action.watchVideo"
@@ -151,6 +157,15 @@ export type LocaleKey =
 
 const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
   ru: {
+    "filter.repo.pub": "Общая публикация",
+    "filter.repo.person": "Общий участник ИТМО",
+    "filter.repo.coauthor": "Общий автор связанных работ",
+    "filter.repo.owner": "Общий владелец",
+    "filter.repo.semantic": "Сходство описаний",
+    "filter.repoHint":
+      "Ребро видно, пока включена хотя бы одна причина. Пунктир — только сходство. Точки не перемещаются.",
+    "edge.disabled": "фильтр выключен",
+    "edge.unknownReason": "Причина связи не указана",
     "filter.displayOptions": "Настройки отображения",
     "filter.revealed": "Фильтры изменены, чтобы показать выбранную запись.",
     "mobile.list": "Список и фильтры",
@@ -182,6 +197,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.ownerType": "Тип владельца",
     "field.license": "Лицензия",
     "field.hasReadme": "Есть README",
+    "field.similarRepos": "Возможно похожие по описанию (косинус)",
     "field.repoVia": "Связаны через",
     "field.grants": "Гранты",
     "grant.kind": "Грант",
@@ -200,6 +216,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.person": "общего участника ИТМО",
     "via.coauthor": "соавтора статей",
     "via.owner": "общего владельца",
+    "via.semantic": "сходство описаний",
+    "field.semanticScore": "Косинус сходства",
     "field.report": "Отчет",
     "field.video": "Видео",
     "action.watchVideo": "Смотреть видео",
@@ -307,6 +325,15 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "Данные графа загрузились, но при отрисовке произошла ошибка. Подробности — в консоли браузера (F12).",
   },
   en: {
+    "filter.repo.pub": "Shared publication",
+    "filter.repo.person": "Shared ITMO contributor",
+    "filter.repo.coauthor": "Shared author of related papers",
+    "filter.repo.owner": "Shared owner",
+    "filter.repo.semantic": "Similar descriptions",
+    "filter.repoHint":
+      "An edge stays visible while any reason is enabled. Dashed: similarity only. Points stay in place.",
+    "edge.disabled": "filter off",
+    "edge.unknownReason": "Connection reason unavailable",
     "filter.displayOptions": "Display settings",
     "filter.revealed": "Filters changed to show the selected record.",
     "mobile.list": "List and filters",
@@ -338,6 +365,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.ownerType": "Owner type",
     "field.license": "License",
     "field.hasReadme": "Has README",
+    "field.similarRepos": "Possibly similar by description (cosine)",
     "field.repoVia": "Linked by",
     "field.grants": "Grants",
     "grant.kind": "Grant",
@@ -355,6 +383,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.person": "a shared ITMO member",
     "via.coauthor": "a co-author of their papers",
     "via.owner": "a shared owner",
+    "via.semantic": "similar descriptions",
+    "field.semanticScore": "Cosine similarity",
     "field.report": "Report",
     "field.video": "Video",
     "action.watchVideo": "Watch video",
