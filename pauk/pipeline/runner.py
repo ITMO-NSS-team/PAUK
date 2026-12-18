@@ -8,7 +8,10 @@ from pauk.pipeline.enrich import Enricher, OnStage
 from pauk.pipeline.selectors import PeriodSelector, WorkSelector, WorksFileSelector
 from pauk.settings import Settings
 from pauk.sources import OpenAlexClient
+from pauk.sources.llm import check_providers
 from pauk.storage import PreparedStore, RawStore
+
+COLLECTION_LLM_STAGES = ("link_relevance", "author_names", "person_resolution")
 
 
 class PipelineRunner:
@@ -31,6 +34,12 @@ class PipelineRunner:
         Raises:
             Busy: Another run is already working on this group.
         """
+        check_providers(self.config, stages=COLLECTION_LLM_STAGES, require_keys=True)
+        return self._run_after_preflight(selector, on_stage, source)
+
+    def _run_after_preflight(self, selector: WorkSelector | PeriodSelector | WorksFileSelector,
+                             on_stage: OnStage | None = None, source: str = "openalex") -> dict[str, int]:
+        """Run under the group lock after the entry point has checked providers."""
         with held(self.db, f"group:{self.group}"):
             return self._run(selector, on_stage, source)
 

@@ -24,7 +24,7 @@ a local CLI. `PdfDownloader` manages a separate HTTP client per download thread.
   `HttpRequestError` with a redacted URL.
 - A wait of 10 seconds or more is logged as one warning before the sleep: how
   long, until when, the redacted request and the reason. Shorter waits stay
-  silent. `OpenRouterClient` has its own retry loop and logs its waits the
+  silent. `ChatCompletionsClient` has its own retry loop and logs its waits the
   same way.
 - The optional `cancel` event interrupts waits for retries or host limits.
 - `retries` is a parameter so a caller can tune how aggressive retrying is.
@@ -126,16 +126,33 @@ response survive failed retries.
 | `crossref.py` | `CrossrefClient` | `get_work(doi)`, used by `PersonsStage` to backfill ORCID by surname; optional contact email selects polite-pool limits |
 | `orcid.py` | `OrcidClient` | `get_record(orcid)`. Sessions with the same credentials share a `/read-public` token until expiry or HTTP 401. |
 | `semantic_scholar.py` | `SemanticScholarClient` | `papers_by_doi(dois)`: up to 500 DOIs per `POST /graph/v1/paper/batch`, one record or `None` per DOI in request order, retried up to eight times; `arxiv_id(record)` reads `externalIds.ArXiv`. Used by `ArxivVersionsStage` |
+| `llm.py` | `CloudRuClient` | Default JSON chat-completions client, sharing transport and retries with OpenRouter. Uses `CLOUDRU_API_KEY`, `PAUK_CLOUDRU_BASE_URL`, `PAUK_CLOUDRU_MODEL`; never falls back to another provider. Dedup cache identity includes the endpoint and model. |
 | `llm.py` | `OpenRouterClient` | `chat_json(...)`: OpenRouter chat completions in JSON-object mode. `last_usage` and `last_response` hold the usage and raw body of the latest call. `usage()`: dollars the key has spent so far, read by `pauk reports build` before and after a run |
-| `llm.py` | `SubscriptionCliClient` | `chat_json(...)` through `claude -p` or `codex exec`. `llm_client` selects the backend, and `check_providers` validates CLI availability before a run. Cancellation can stop only the CLI calls of the interrupted stage. A subscription limit, lost login or 20 consecutive failures stops the command. |
+| `llm.py` | `SubscriptionCliClient` | The same `chat_json(...)` through `claude -p` or `codex exec`. `llm_client(provider, ...)` selects `cloudru[:<model>]`, `openrouter`, `claude:<model>` or `codex:<model>`. `check_providers` validates selected stages, CLI availability and HTTP credentials/model access before a run. Cancellation can stop only the CLI calls of the interrupted stage. A subscription limit, lost login or 20 consecutive failures stops the command. |
 
 ## Logging
 
-`OpenRouterClient` logs individual requests at DEBUG. Repeated failures are
+`ChatCompletionsClient` logs individual requests at DEBUG. Repeated failures are
 throttled per kind: the first and every hundredth occurrence are warnings;
 the rest remain visible with `--verbose`. Use stage summaries and progress
 for INFO-level monitoring. File and container log formatting and redaction
 are configured by `pauk/logging.py`.
+
+HTTP 401/404 and access-related 403 raise `LlmConfigurationError` and stop the stage.
+OpenRouter content-blocked 403 is a per-record failure, including responses
+identified by structured moderation metadata. Twenty consecutive HTTP 400/422
+responses stop the stage as a likely request configuration error. Dedup, author naming and link assessment share
+this counter across their workers and processing blocks within one operation;
+once triggered, a late response cannot clear the stop. Independent runs do not
+share the counter.
+Cloud.ru models are checked through `/models` before an LLM run starts. Its LLM
+log keeps the response and record identifiers before the exception propagates,
+with credentials redacted. Other request failures retain the per-record retry
+and failure handling.
+Cloud.ru sends explicit output limits as `max_completion_tokens`, including
+reasoning; OpenRouter uses `max_tokens`. Responses with `finish_reason=length`
+are rejected before JSON parsing, with the raw response and usage retained
+for diagnostics. Calls without an explicit limit keep the provider default.
 
 ## PDF-Crawler-Service is not in this package
 

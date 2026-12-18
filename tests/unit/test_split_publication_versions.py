@@ -80,7 +80,10 @@ class ApplyTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.report_path = Path(folder.name) / "report.json"
-        self.config = Settings(data_dir=self.report_path.parent, pdf_crawler_url="")
+        self.config = Settings(
+            data_dir=self.report_path.parent, pdf_crawler_url="",
+            llm_provider="cloudru", link_relevance_provider="", cloudru_api_key="synthetic-test-key",
+        )
         static = self.report_path.parent / "static"
         static.mkdir()
         (static / "departments.jsonl").write_text("\n".join(json.dumps({

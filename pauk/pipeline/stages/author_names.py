@@ -23,7 +23,9 @@ name second name" string per language, matching gui/nodes.py's author_label()).
    patronymic invented from a bare initial; _guard_misclassified_second_name
    folds a second_name that does not look like a patronymic back into
    first_name (e.g. Spanish "Pedro Luis González"); _guard_broken_transliteration
-   fixes or drops a *_ru field that is not in Cyrillic. An incomplete reply gets
+   fixes or drops a *_ru field that is not in Cyrillic. A completeness check
+   also rejects shortening an unambiguous full part to initials in either
+   or both languages. An incomplete reply gets
    one corrective retry. A failed call or an invalid second reply falls back to
    reverse transliteration (to_cyrillic) for name_ru only, is marked FAILED and
    is retried on the next run without overwriting an earlier complete split.
@@ -54,7 +56,15 @@ from pathlib import Path
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
+    LlmClient,
+    kill_running_clis,
+    llm_client,
+    require_http_credentials,
+    resume_clis,
+)
 from pauk.storage import LlmLogStore
 
 from .base import EnrichmentStage
@@ -576,7 +586,12 @@ STRICT rules - follow exactly, do not deviate:
 2. If several candidates could plausibly be this person and you cannot tell which, set
    matched_candidate to null. Never guess between namesakes.
 3. Extraction only, never invention of MISSING information:
-   - If a name part is spelled out in full somewhere in the input, extract it in full.
+   - If a name part is spelled out in full somewhere in the input, extract it in full
+     in BOTH languages. A shorter spelling among the variants must not override it.
+     Transcribing a known full name into the other script is not inventing an expansion.
+     For example, Alexey Mihajlovich Kashevnik plus a variant "Кашевник А. М."
+     requires first_name_ru="Алексей" and second_name_ru="Михайлович", not "А"/"М".
+     Likewise a known "Андреевич" requires a full second_name_en, not "A".
    - If a name part appears ONLY as a bare initial (e.g. "I." in "I. Ivanov"), extract
      exactly that: a single letter, WITHOUT a period. Do not expand an initial into a full
      name you are not certain of - not even a "standard" or "common" expansion, and not from
@@ -869,6 +884,116 @@ def _validate_required_name_fields(parsed: dict) -> None:
         raise ValueError(f"invalid required name fields: {details}")
 
 
+_ROMANIZED_INITIALS = {"zh", "kh", "sh", "shch", "sch", "ch", "ts", "yu", "ya", "yo", "ye", "ju", "ja", "iu", "ia"}
+
+
+def _name_words(value: str, *, keep_compounds: bool = False) -> list[str]:
+    if not keep_compounds:
+        value = value.replace("-", " ")
+    return re.findall(r"['’]?[^\W\d_]+(?:[-'’][^\W\d_]+)*", value)
+
+
+def _full_word(word: str) -> bool:
+    return len(_fold(word)) > 2 and not _is_bare_initial(word) and word.casefold() not in _ROMANIZED_INITIALS
+
+
+def _initial_source(part: str, parsed: dict, spellings: list[str]) -> str | None:
+    """Find one full spelling for an initial without assuming name order."""
+    values = [parsed.get(f"{part}_{lang}") for lang in ("ru", "en")]
+    if not any(_is_bare_initial(value) for value in values):
+        return None
+    initials = {_fold(value) for value in values if value}
+    if not all(initials) or any(
+        not _is_bare_initial(value) and value.rstrip(".").casefold() not in _ROMANIZED_INITIALS
+        for value in values if value
+    ):
+        return None
+
+    sources = []
+    for spelling in spellings:
+        clean = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", spelling)
+        sources.append({_fold(word): word for word in _name_words(clean, keep_compounds=True)})
+    required = {}
+    for other in ("surname", "first_name", "second_name"):
+        if other == part:
+            continue
+        forms = [
+            {_fold(word) for word in _name_words(value, keep_compounds=True)}
+            for lang in ("ru", "en")
+            if (value := parsed.get(f"{other}_{lang}")) and not _is_bare_initial(value)
+        ]
+        if any(form and form <= source.keys() for form in forms for source in sources):
+            required[other] = forms
+    identity = "first_name" if part == "surname" else "surname"
+    if identity not in required:
+        return None
+
+    used = set().union(*(form for forms in required.values() for form in forms))
+    matches = {}
+    for source in sources:
+        if not all(any(form and form <= source.keys() for form in forms) for forms in required.values()):
+            continue
+        if part == "surname" and any(_is_bare_initial(word) for word in source.values()):
+            continue
+        for token, word in source.items():
+            if token in used or not all(token.startswith(initial) for initial in initials):
+                continue
+            if not _full_word(word):
+                continue
+            patronymic = bool(_PATRONYMIC_LIKE_RU.search(word) or _PATRONYMIC_LIKE_EN.search(word))
+            if part != "surname" and patronymic != (part == "second_name"):
+                continue
+            key = token.replace("'", "").replace("’", "")
+            if part == "second_name":
+                # Normalize the soft sign in variants such as Vitalievich and Vital'evich.
+                key = re.sub(r"i(evich|evna)$", r"\1", key)
+            matches[key] = word
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def _validate_unshortened_name_parts(person: Person, parsed: dict, candidates: list[dict]) -> None:
+    """Reject abbreviated counterparts of full, source-backed name parts.
+
+    A failed check uses the existing semantic retry instead of writing
+    a guessed transliteration into the person's record.
+    """
+    def abbreviated(value: str | None) -> bool:
+        return not value or any(_is_bare_initial(word) for word in _name_words(value))
+
+    def full_anchor(value: str | None) -> bool:
+        # A Russian initial may need several Latin letters. These ambiguous
+        # short forms prove neither fullness nor truncation: Yu can also be
+        # a complete given name, and Wu/Oo legitimately become one Cyrillic
+        # letter. Exclude them as anchors, not as output values.
+        tokens = _name_words(value or "")
+        return bool(tokens) and all(_full_word(word) for word in tokens)
+
+    spellings = [name for name in (person.name_raw, *person.name_variants) if name]
+    source_tokens = [_fold(word) for spelling in spellings for word in _name_words(spelling)]
+    selected_index = parsed.get("matched_candidate")
+    selected = candidates[selected_index] if selected_index is not None else {}
+    issues = []
+    for part, catalog_key in (("surname", "surname"), ("first_name", "name"), ("second_name", "patronymic")):
+        anchor = selected.get(catalog_key)
+        if not full_anchor(anchor):
+            anchor = next((
+                value for lang in ("ru", "en")
+                if (value := parsed.get(f"{part}_{lang}"))
+                and full_anchor(value)
+                and all(_plausibly_in_source(word, source_tokens) for word in _name_words(value))
+            ), None)
+        if not anchor:
+            anchor = _initial_source(part, parsed, spellings)
+        if not anchor:
+            continue
+        for lang in ("ru", "en"):
+            field = f"{part}_{lang}"
+            if abbreviated(parsed.get(field)):
+                issues.append(f"{field} must preserve the known full {part} {anchor!r}, not initials or null")
+    if issues:
+        raise ValueError("shortened known name parts: " + "; ".join(issues))
+
+
 def _validate_name_split_response(
     person: Person, parsed: dict, candidates: list[dict]
 ) -> tuple[dict, bool]:
@@ -878,6 +1003,7 @@ def _validate_name_split_response(
     normalized = _guard_misclassified_second_name(normalized)
     normalized = _guard_broken_transliteration(normalized)
     _validate_required_name_fields(normalized)
+    _validate_unshortened_name_parts(person, normalized, candidates)
     corrected = (normalized.get("second_name_ru"), normalized.get("second_name_en")) != before_second_names
     return normalized, corrected
 
@@ -905,7 +1031,11 @@ class AuthorNamesStage(EnrichmentStage):
         request_prompt = prompt
         last_error = None
         for response_attempt in range(1, _SEMANTIC_ATTEMPTS + 1):
-            raw_parsed = client.chat_json(request_prompt)
+            with llm_log.capture_failure(
+                client, group=self.prepared.group, prompt=request_prompt,
+                context={"person_id": person.id, "response_attempt": response_attempt},
+            ):
+                raw_parsed = client.chat_json(request_prompt)
             corrected = False
             validated = None
             if raw_parsed is None:
@@ -962,6 +1092,7 @@ class AuthorNamesStage(EnrichmentStage):
 
         llm_log = LlmLogStore(self.prepared.db, "llm_logs_author_names")
         local = threading.local()
+        bad_requests = BadRequestGuard()
 
         def client_for_thread() -> LlmClient:
             # One client per worker: chat_json() leaves the response, usage and
@@ -973,7 +1104,11 @@ class AuthorNamesStage(EnrichmentStage):
                     api_key=self.config.openrouter_api_key,
                     openrouter_model=self.config.llm_model,
                     proxy_url=self.config.openrouter_proxy_url,
+                    **self.config.cloudru_options,
                 )
+                if isinstance(local.client, ChatCompletionsClient):
+                    local.client.bad_request_guard = bad_requests
+            require_http_credentials(local.client)
             return local.client
 
         def ask(person: Person) -> tuple[Person, dict | None, bool, str | None]:
@@ -983,6 +1118,9 @@ class AuthorNamesStage(EnrichmentStage):
                 client_for_thread(), llm_log, person, person_candidates, prompt
             )
             return person, parsed, second_name_corrected, llm_error
+
+        if any(person.name_raw for person in candidates):
+            client_for_thread()
 
         changed = matched = dropped = failed = 0
         asked = []

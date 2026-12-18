@@ -14,6 +14,7 @@ import subprocess
 import threading
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .settings import ReportsSettings, reports_settings
 
@@ -58,30 +59,34 @@ class OsaRunner:
     def __init__(
         self, api_key: str, osa_dir: Path, proxy_url: str = "",
         settings: ReportsSettings = reports_settings, *, model: str,
+        base_url: str = "https://openrouter.ai/api/v1",
     ) -> None:
         """Prepares the environment every run shares.
 
         Args:
-            api_key: OpenRouter key, handed to OSA as `LLM_SERVICE_KEY`, the
-                name its `protollm` client reads for OpenRouter.
+            api_key: Provider key, handed to OSA as `LLM_SERVICE_KEY`.
             osa_dir: Working copies go to `<osa_dir>/tmp`, logs to `<osa_dir>/logs`.
-            model: OpenRouter model OSA runs with, `Settings.reports_model`.
+            model: Model identifier of the selected provider.
+            base_url: Selected provider endpoint; paired with its own API key.
             proxy_url: `OPENROUTER_PROXY_URL`, see `proxy_env`.
             settings: The OSA version and context window to run with.
         """
         self.osa_dir = osa_dir
         self.model = model
+        self.base_url = base_url
+        self.openrouter = urlsplit(base_url).hostname == "openrouter.ai"
         self.settings = settings
         self._running: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._stopped = threading.Event()
         # A wide console keeps OSA's log lines unwrapped, so the markers stay greppable.
         self.env = {
-            **os.environ, "LLM_SERVICE_KEY": api_key, "COLUMNS": "400",
+            **os.environ, "LLM_SERVICE_KEY": api_key, "OPENAI_KEY": api_key, "OPENAI_API_KEY": api_key,
+            "PYTHON_DOTENV_DISABLED": "1", "COLUMNS": "400",
             **git_config_env(settings.no_lfs_git_config), **proxy_env(proxy_url, settings.proxy_bypass),
         }
 
-    def command(self, url: str, osa_language: str) -> list[str]:
+    def command(self, url: str, osa_language: str, config_file: Path | None = None) -> list[str]:
         """The OSA command line for one repository.
 
         Report only: the basic mode also writes a README, docs and docstrings,
@@ -92,13 +97,16 @@ class OsaRunner:
             url: GitHub URL OSA clones.
             osa_language: OSA's `--artefacts-language`, the `language` of one of its locale files.
         """
-        return [
+        command = [
             "uvx", "--from", self.settings.osa_package, "osa-tool", "-r", url,
             "--mode", "advanced", "--report", "--web-mode",
             "--no-fork", "--no-pull-request", "--delete-dir",
-            "--api", "openai", "--model", self.model, "--context-window", str(self.settings.context_window),
+            "--api", "openai", "--base-url", self.base_url, "--model", self.model, "--context-window", str(self.settings.context_window),
             "--artefacts-language", osa_language,
         ]
+        if config_file is not None:
+            command.extend(["--config-file", str(config_file), "--use-single-model"])
+        return command
 
     def stop(self) -> None:
         """Stops every run in flight and refuses new ones; for an interrupted build."""
@@ -144,6 +152,12 @@ class OsaRunner:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        config_file = None
+        if not self.openrouter:
+            config_file = work.resolve() / "provider.toml"
+            config_file.write_text(
+                "[llm]\nfallback_models = []\nallowed_providers = []\n", encoding="utf-8"
+            )
         try:
             with log_path.open("w", encoding="utf-8") as log:
                 with self._lock:
@@ -151,7 +165,7 @@ class OsaRunner:
                         return False
                     # Own process group: a stop kills the whole tree, Ctrl+C reaches only pauk.
                     proc = subprocess.Popen(
-                        self.command(url, osa_language), cwd=work, env=self.env, stdout=log,
+                        self.command(url, osa_language, config_file), cwd=work, env=self.env, stdout=log,
                         stderr=subprocess.STDOUT, start_new_session=True,
                     )
                     self._running.add(proc)

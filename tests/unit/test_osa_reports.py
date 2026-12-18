@@ -66,7 +66,7 @@ class FakeOsaTestCase(unittest.TestCase):
         self.mode = "ok"
         patcher = patch.object(
             osa.OsaRunner, "command",
-            lambda runner, url, language: [sys.executable, str(script), self.mode, str(self.child_pid_file)],
+            lambda runner, url, language, config_file=None: [sys.executable, str(script), self.mode, str(self.child_pid_file)],
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -120,11 +120,11 @@ class ProxyEnvTest(unittest.TestCase):
     def test_the_runner_and_the_spend_check_get_the_proxy_from_settings(self):
         runner = osa.OsaRunner("k", Path("o"), "http://proxy:3128", model="m")
         self.assertEqual(runner.env["https_proxy"], "http://proxy:3128")
-        config = replace(Settings(), openrouter_proxy_url="http://proxy:3128")
+        config = replace(Settings(), reports_provider="openrouter", openrouter_proxy_url="http://proxy:3128")
         self.assertEqual(builder.ReportsBuilder(config).llm.session.proxies["https"], "http://proxy:3128")
 
     def test_the_spend_check_and_every_osa_run_use_the_reports_model_from_settings(self):
-        config = replace(Settings(), reports_model="vendor/reports-model")
+        config = replace(Settings(), reports_provider="openrouter", reports_model="vendor/reports-model")
         reports = builder.ReportsBuilder(config)
         self.assertEqual(reports.llm.model, "vendor/reports-model")
         with patch("pauk.reports.builder.OsaRunner") as runner:
@@ -311,7 +311,7 @@ class ThirdPartyReposTest(unittest.TestCase):
 class ReportsBuilderTest(FakeOsaTestCase):
     def setUp(self):
         super().setUp()
-        self.config = replace(Settings(), data_dir=self.root / "data", openrouter_api_key="key")
+        self.config = replace(Settings(), data_dir=self.root / "data", openrouter_api_key="key", reports_provider="openrouter")
         self.snapshot = self.root / "snapshot.json"
         write_snapshot(self.snapshot, {"repositories": [
             {"id": "github_a_one", "url": "https://github.com/a/one"},

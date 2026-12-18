@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +22,7 @@ from pauk.graph.version_link import edge_direction, plan_version_edges, run_vers
 from pauk.gui.graph_builder.builder import write_site_data
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 from pauk.settings import Settings
+from pauk.sources.llm import CloudRuClient
 from pauk.storage import review
 from tests.bench.mocks import RecordingNeo4jClient
 
@@ -337,6 +339,7 @@ class VersionLinkTest(unittest.TestCase):
         self.assertEqual(versions(self.graph), {})
 
     def test_the_llm_is_asked_before_the_graph_is_held(self):
+        self.config = replace(self.config, cloudru_api_key="test-key")
         pub(self.graph, "W1", "Robust output feedback MPC: an interval observer approach",
             doi="10.1/a", journal="Automatica", venue_type="journal", day="2020-12-01")
         pub(self.graph, "W2", "Robust output feedback MPC for LPV systems using interval observers",
@@ -349,8 +352,15 @@ class VersionLinkTest(unittest.TestCase):
             return llm.reply
 
         llm.chat_json = chat_json
-        with patch.object(version_link, "OpenRouterClient", return_value=llm):
+        with (
+            patch.object(version_link, "llm_client", return_value=llm),
+            patch.object(CloudRuClient, "get_json", return_value={
+                "data": [{"id": self.config.cloudru_model}],
+            }) as models,
+            patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
+        ):
             self.run_link(llm=True)
+        models.assert_called_once_with(f"{self.config.cloudru_base_url.rstrip('/')}/models")
         (row,) = versions(self.graph).values()
         self.assertEqual(row["bucket"], "MEDIUM_FUZZY_RELATED")
 
