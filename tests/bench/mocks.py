@@ -124,8 +124,11 @@ class MockCrossrefClient:
     def get_work(self, doi: str) -> dict:
         clean = doi.removeprefix("https://doi.org/").removeprefix("http://dx.doi.org/")
         if clean not in self.works:
-            raise _http_404(f"https://api.crossref.org/works/{clean}")
+            raise HttpRequestError("GET", f"https://api.crossref.org/works/{clean}", status_code=404)
         return self.works[clean]
+
+    def close(self) -> None:
+        pass
 
 
 class MockOrcidClient:

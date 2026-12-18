@@ -28,6 +28,13 @@ repositories) are shared: `graph/dedup.py` imports them from
 
 ## Persons
 
+Both passes send proposed automatic matches to review if an external author
+has no OpenAlex ID, no saved profile or a failed refresh. A successful lookup
+with no ORCID counts as checked. For completed OpenAlex requests, dedup
+uses the latest response for that author ID across groups.
+If a later run merges the pair, its unanswered question leaves the queue.
+Manual matches still go through the component conflict checks.
+
 The rule-based planner (`plan_person_merges`, the fallback when the resolver
 below is disabled) uses four sources of evidence for a match:
 
@@ -204,6 +211,12 @@ without changing the fitted feature normalization. Explicit conflicting ORCID
 or staff IDs take precedence over the multiple-person-name review guard.
 Cache keys include the model, prompt and evidence, but not the transient pair
 number. Retries are reserved for failed or invalid responses.
+
+`PAUK_PERSON_RESOLUTION_MAX_PAIRS` limits uncached pairs per dedup run
+(default 20,000), regardless of batch size. Above the limit, prepared and
+graph dedup stop before calling the model. The job error reports the count
+and limit. Earlier publication and repository merges in MongoDB persist.
+Cache-only runs and runs without an available provider bypass the limit.
 
 `PAUK_PERSON_RESOLUTION_PROVIDER` selects OpenRouter (default) or a
 subscription CLI (see `docs/full-run.md`); `PAUK_LLM_PROVIDER` does not switch it.

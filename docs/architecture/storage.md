@@ -59,16 +59,17 @@ is the job of the dedup stages (`enrich dedup`, `pauk dedup graph`).
 Append-only, collection `raw`. V2 documents add `provider`, `record_type`,
 `record_key` and `schema_version` to `{source, group, fetched_at, request,
 payload}`. `append(...)` is an `insert_one` with no
-upsert, so fetch history is never overwritten. `read(source)` is
-`find({"source": source, "group": self.group})` sorted by `fetched_at`.
+upsert, so fetch history is never overwritten. `read(source)` reads the
+group's history in `fetched_at` order. Its optional `request` filter matches
+fields of the saved request.
 
 `append()` returns the exact timestamp persisted in `fetched_at`. ORCID
 membership uses that timestamp for `observed_at`, so replaying the same
 stored response cannot falsely look older than its prepared facts.
 
-`ensure_indexes()` creates two compound indexes on `raw`: `{source, group,
-fetched_at}` for the normal read, and `{source, fetched_at}` for cross-group
-scans that also sort responses by time. Cross-group scans (for example
+`raw` has compound indexes for group and cross-group reads ordered by
+`fetched_at` and partial indexes for Crossref DOIs and OpenAlex author requests.
+Cross-group scans (for example
 `pauk/graph/dedup.py::collect_raw_orcids`, "which ORCID does author A1 have
 across all groups, latest fetch wins") are a plain `find({"source": ...})`
 without a group filter.
@@ -86,6 +87,8 @@ keyed by `publication_id`.
   dicts or validated pydantic models.
 - **`get_rows`/`get_models`**: the same by specific ids (`$in`), with no group
   filter.
+- **`publication_dois`/`authors_outside_group`**: Crossref reads DOI references
+  across groups and looks up missing coauthors by indexed publication ID.
 - **`write_rows`/`write_models`**: set the **complete** state of the group for
   an entity. Each given row is an `update_one(upsert=True)` with `$set` of all
   fields and `$addToSet: {groups: self.group}`. Then any row the group held
