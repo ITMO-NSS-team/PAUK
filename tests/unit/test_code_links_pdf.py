@@ -68,6 +68,43 @@ def _make_pdf_with_footnotes(body="Our source code is available", unicode_marker
 
 
 class ExtractPdfTest(unittest.TestCase):
+    def test_dotted_names_survive_text_extraction(self):
+        for name, tail in (
+            ("FEDOT.MAS", ""),
+            ("FEDOT.MAS", " is available here."),
+            ("FEDOT.MAS", "."),
+            ("FEDOT.MAS-Demo", ", see the demo"),
+            ("FEDOT.Algs", ""),
+            ("FEDOT.Algs", "/blob/master/estar/"),
+            ("tool.API", "/"),
+            ("tool-v1.4", ""),
+        ):
+            with self.subTest(name=name, tail=tail):
+                url = f"https://github.com/org/{name}"
+                for page in (None, 1):
+                    found = _occurrences_in_text(url + tail, page)
+                    self.assertEqual(list(found), [url])
+                    self.assertEqual(found[url][0].candidate_urls, [url])
+
+    def test_glued_prose_and_footnotes_stop_at_the_dotted_name(self):
+        raw = "github.com/org/engine.MAS"
+        for tail in (".We evaluate it next.", ".12 citations", ".12."):
+            with self.subTest(tail=tail):
+                text = f"See {raw}{tail}"
+                found = _occurrences_in_text(text, 1)
+                self.assertEqual(list(found), ["https://" + raw])
+                [occurrence] = found["https://" + raw]
+                self.assertEqual(occurrence.raw_url, raw)
+                self.assertEqual(text[occurrence.text_start:occurrence.text_end], raw)
+
+    def test_pdf_hyperlink_keeps_dotted_suffixes(self):
+        for name in ("designer-v1.4", "engine.12"):
+            with self.subTest(name=name):
+                url = f"https://github.com/org/{name}"
+                _, pages = _extract_pdf(_make_pdf_with_duplicate_link_labels(url))
+                self.assertEqual(list(pages[0]), [url])
+                self.assertEqual(pages[0][url][0].raw_url, url)
+
     def test_raised_footnote_adds_body_context_without_changing_offsets(self):
         for unicode_marker in (False, True):
             with self.subTest(unicode_marker=unicode_marker):
