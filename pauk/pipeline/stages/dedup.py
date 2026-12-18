@@ -61,12 +61,15 @@ import logging
 import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, date, datetime
+from functools import partial
 from itertools import combinations
 from typing import Any
 
 from pauk.aliases import flatten_merges
+from pauk.jobs.worker import Cancelled
 from pauk.models import (
     ClassificationStatus,
     CodeLink,
@@ -1266,22 +1269,36 @@ class DedupStage(EnrichmentStage):
     progress_label = "Deduplication"
 
     def run(self) -> dict[str, int]:
+        with self._progress_scope():
+            return self._run()
+
+    def _run(self) -> dict[str, int]:
         steps = (
             ("publications", self._dedup_publications),
             ("repositories", self._dedup_repositories),
             ("authors", self._dedup_persons),
         )
         with self.progress_bar(total=len(steps), unit="step") as progress:
-            for entity, step in steps:
-                progress.set_description_str(f"{self.progress_label}: {entity}")
-                result = step()
-                if entity == "publications":
-                    publication_merges = result
-                elif entity == "repositories":
-                    repository_merges = result
+            for done, (entity, step) in enumerate(steps):
+                label = f"{self.progress_label}: {entity}"
+                progress.set_description_str(label)
+                if self.check_cancel is None:
+                    self._report_progress(label, done, len(steps), force=True)
                 else:
-                    merged_persons, candidates, component_conflicts = result
+                    self._progress_checkpoint()
+                    self._report_progress(label, done, len(steps))
+                if entity == "publications":
+                    publication_merges = step()
+                elif entity == "repositories":
+                    repository_merges = step()
+                else:
+                    report_progress = partial(self._report_progress, done=done, total=len(steps))
+                    merged_persons, candidates, component_conflicts = step(report_progress=report_progress)
                 progress.update()
+            with suppress(Cancelled):
+                self._finish_progress()
+            with suppress(Cancelled):
+                self._report_progress(label, len(steps), len(steps), force=True)
         return {
             "dedup_publications_merged": len(publication_merges),
             "dedup_repositories_merged": len(repository_merges),
@@ -1630,7 +1647,9 @@ class DedupStage(EnrichmentStage):
         return id_map
 
 
-    def _dedup_persons(self) -> tuple[int, int, int]:
+    def _dedup_persons(self, *, report_progress: Callable[[str], None] | None = None) -> tuple[int, int, int]:
+        if report_progress is not None:
+            report_progress(f"{self.progress_label}: authors: loading context")
         people = list(self.prepared.read_models("persons", Person))
         fields_of: dict[str, set[str]] = {}
         publication_details: dict[str, dict[str, Any]] = {}
@@ -1647,6 +1666,8 @@ class DedupStage(EnrichmentStage):
                 ):
                     publications[publication.id] = publication
                     discovered.update((publication.id, *publication.merged_ids))
+                if report_progress is not None:
+                    report_progress(f"{self.progress_label}: authors: loading publications")
             pending = discovered - checked
         for publication in publications.values():
             if publication.fields:
@@ -1676,6 +1697,8 @@ class DedupStage(EnrichmentStage):
         trusted_orcids = self._trusted_orcids(people)
         staff_ids = self._staff_ids(people)
         answers = review.decisions(self.prepared.db, folded_ids(people))
+        if report_progress is not None:
+            report_progress(f"{self.progress_label}: authors: planning merges")
         if self.config.person_resolution_enabled:
             from pauk.graph.person_resolution import MODEL_FEATURES, ResolverPolicy
             from pauk.graph.person_resolution_model import load_logistic_model
@@ -1713,6 +1736,9 @@ class DedupStage(EnrichmentStage):
                 decisions=answers,
             )
 
+        if report_progress is not None:
+            report_progress(f"{self.progress_label}: authors: saving merges")
+        self._progress_checkpoint()
         preserve_person_sources(
             self.prepared.db,
             [person.id for canonical, duplicates in groups for person in (canonical, *duplicates)],

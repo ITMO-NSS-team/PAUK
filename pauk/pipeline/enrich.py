@@ -42,7 +42,8 @@ class Enricher:
 
     def run(self, stage_name: str | None = None,
             selection: PreparedSelection | None = None,
-            force: bool = False, on_stage: OnStage | None = None) -> dict[str, int]:
+            force: bool = False, on_stage: OnStage | None = None, *,
+            check_cancel: Callable[[], None] | None = None) -> dict[str, int]:
         if stage_name not in (None, "all") and stage_name not in self.stages:
             available = ", ".join(self.stages)
             raise ValueError(f"unknown enrichment stage {stage_name!r}; choose one of: {available}, all")
@@ -53,7 +54,7 @@ class Enricher:
                 if on_stage is not None:
                     on_stage(stage_class.name, done, len(classes))
                 stage = stage_class(self.prepared, self.raw, self.config, selection, force,
-                                    on_progress=_inside(on_stage, done, len(classes)))
+                                    on_progress=_inside(on_stage, done, len(classes)), check_cancel=check_cancel)
                 for key, value in stage.run().items():
                     result[key] = result.get(key, 0) + value
         return result
