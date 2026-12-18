@@ -236,6 +236,15 @@ def score_question(row: dict[str, Any], meta: dict[str, str], gold: dict[str, An
                            "answer_type": meta["answer_type"], "error_class": error,
                            "error": ERROR_NAMES.get(error, "")}
     broke = row["error_class"] in RUN_ERRORS
+    if row.get("missing_rag_input"):
+        out["missing_rag_input"] = True
+        out["error_detail"] = row["error"]
+        if error is None and kind != "rag":
+            out["query"] = None
+            for judge in JUDGES:
+                out[f"score_{judge}"] = out[f"strict_{judge}"] = None
+            return out
+        broke = True
 
     if kind == "no_answer":
         if broke or plan is None:

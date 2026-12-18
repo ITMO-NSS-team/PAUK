@@ -164,8 +164,8 @@ def normalize(rows: list[dict[str, Any]], answer_type: str) -> dict[str, Any]:
     return {"type": "list", "value": [next(iter(row.values())) for row in rows if row]}
 
 
-def judged_items(question_id: str, kind: str, min_grade: int = MIN_GRADE) -> list[str]:
-    """Ids of `kind` graded at least `min_grade` by any judge of the question's group."""
+def judged_items(question_id: str, kind: str, min_grade: int = MIN_GRADE) -> list[str] | None:
+    """Relevant IDs, or None if the question's judges have no grades for this kind."""
     items: set[str] = set()
     prefix = f"{kind}:"
     known = False
@@ -177,7 +177,7 @@ def judged_items(question_id: str, kind: str, min_grade: int = MIN_GRADE) -> lis
         items |= {key[len(prefix):] for key, grade in grades.items()
                   if key.startswith(prefix) and grade is not None and grade >= min_grade}
     if group(question_id) in JUDGMENTS and not known:
-        raise SystemExit(f"No judgments for {question_id} Cypher input {kind}")
+        return None
     return sorted(items)
 
 
@@ -252,7 +252,12 @@ def answer_all(questions: list[dict[str, str]], plans: dict[str, dict[str, Any]]
             if plan.type == "rag":
                 continue  # answered by the pool (stage 3)
             if plan.type == "mixed":
-                row["params"][plan.rag_param] = judged_items(meta["id"], plan.rag_param)
+                items = judged_items(meta["id"], plan.rag_param)
+                if items is None:
+                    row["missing_rag_input"] = True
+                    row["error"] = f"No judgments for {meta['id']} Cypher input rag_param={plan.rag_param}"
+                    continue
+                row["params"][plan.rag_param] = items
             start = time.perf_counter()
             rows, error_class, error = cypher.run(plan.cypher, row["params"])
             row["seconds"]["cypher"] = round(time.perf_counter() - start, 3)

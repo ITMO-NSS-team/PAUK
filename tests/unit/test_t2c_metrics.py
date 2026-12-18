@@ -145,6 +145,15 @@ class SummaryTest(unittest.TestCase):
 
 
 class CurrentPoolTest(unittest.TestCase):
+    def test_missing_cypher_input_is_unscored_even_for_no_answer(self):
+        row = {**_row("mixed"), "missing_rag_input": True, "error": "No judgments"}
+        meta = {"id": "q1t2", "type": "mixed", "answer_type": "list", "targets": "publications"}
+        gold = {"type": "no_answer", "answer": {"type": "list", "value": []}}
+        scored = m.score_question(row, meta, gold, {}, {})
+        self.assertIsNone(scored["error_class"])
+        self.assertIsNone(scored["score_luna"])
+        self.assertIsNone(scored["strict_luna"])
+
     def test_scoring_uses_only_the_current_route(self):
         qid = "q001t3"
         meta = {"id": qid, "type": "rag", "answer_type": "list", "targets": "publications"}
