@@ -15,6 +15,7 @@ from pauk.graph import load, prune
 from pauk.graph.dedup import dedup_graph_repositories
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
+from pauk.graph.overrides import LINK, record_relationship_override
 from pauk.ingest.aggregate import build_publication
 from pauk.jobs.locks import Busy, held
 from pauk.models import (
@@ -1240,6 +1241,39 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 self.assertEqual(link.repository_github_id, 1)
                 self.assertFalse(link.repository_history_pending)
                 stage.run()
+
+    def test_manual_mention_cannot_rebind_a_legacy_citation_to_the_new_url_owner(self) -> None:
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        self.prepared.upsert_models("publications", [Publication(
+            id="W1", title="W1", processing={"code_links": done, STAGE: done},
+        )])
+        self.prepared.upsert_models("repo_links", [RepoLink(publication_id="W1", links=[CodeLink(
+            url=URL + "old", repository_history_pending=True, classification_status=ClassificationStatus.CLASSIFIED,
+            is_relevant=True,
+        )])])
+        repositories = [
+            Repository(id="github_org_old", name="moved", url=URL + "moved", github_id=1,
+                       cited_urls=[URL + "old"], automatic_publication_ids=["W1"], keep_id_on_rename=True),
+            Repository(id="github-id:2", name="old", url=URL + "old", github_id=2),
+        ]
+        self.prepared.upsert_models("repositories", repositories)
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Publication", [("W1", {})])
+        graph.upsert_nodes_batch("Repository", [(repo.id, repo.model_dump(mode="json")) for repo in repositories])
+        graph.upsert_nodes_batch("Repository", [("github_org_old", {"merged_ids": ["github-id:2"]})])
+        graph.upsert_relationships_batch(
+            "Publication", "Repository", "MENTIONS_LINK", [("W1", URL + "old", {"manual_evidence": ["quote"]}), ("W1", URL + "moved", {})], "url",
+        )
+        record_relationship_override(
+            self.db, "Publication", "MENTIONS_LINK", "Repository", "W1", URL + "old",
+            op=LINK, mention_repository_id="github-id:2", applied_suggestion_id="manual",
+        )
+        with patch.object(load, "audited_client", return_value=graph), patch.object(load, "create_constraints"):
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, self.prepared.group)
+                self.assertEqual(self.row().links[0].repository_github_id, 1)
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("github_org_old", "W1")})
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", URL + "old"), ("W1", URL + "moved")})
 
     def test_ambiguous_legacy_mentions_keep_their_edges_without_guessing_an_identity(self):
         done = ProcessingState(status=ProcessingStatus.COMPLETED)

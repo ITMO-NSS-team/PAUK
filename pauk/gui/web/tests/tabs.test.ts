@@ -1,8 +1,9 @@
 import type Sigma from "sigma";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
-import { indexDetailsByKey } from "../src/core/data";
+import { indexDetailsByKey, loadGraphData } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
+import { buildSearchIndex, searchHits } from "../src/features/search/index";
 import { mountTabs } from "../src/features/tabs";
 import { authorsTab } from "../src/features/tabs/authors";
 import { pubsTab } from "../src/features/tabs/pubs";
@@ -71,6 +72,23 @@ function manyAuthorsData(count: number): GraphData {
 }
 
 describe("authorsTab", () => {
+  it("keeps an unlabeled author visible and selectable by ID after a language change", () => {
+    const data = manyAuthorsData(1);
+    const author = data.authors[0];
+    if (!author) throw new Error("the fixture must contain an author");
+    author.label = "";
+    author.label_en = " \t";
+    const store = new Store<AppState>(initialState());
+    const container = document.createElement("div");
+    const cleanup = authorsTab.mount(container, store, fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+    expect(listItems(container)[0]?.textContent).toContain("A0");
+    store.set({ lang: "en" });
+    expect(listItems(container)[0]?.textContent).toContain("A0");
+    listItems(container)[0]?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "A0" });
+    cleanup();
+  });
+
   it("renders authors by descending pubs_count and highlights the selected one", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());
@@ -183,6 +201,34 @@ describe("authorsTab", () => {
 });
 
 describe("reposTab", () => {
+  it("uses the same label in search and the list when loading a legacy cache", async () => {
+    const sample = await loadSampleGraphData();
+    const labels = [true, null, 7, "   ", undefined, "Valid name"];
+    const repos = labels.map((label, index) => ({ ...sample.repos[0], key: `legacy-${index}`, label }));
+    const response = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ ...sample, repos }),
+    );
+    try {
+      const data = await loadGraphData("/graph-data.json");
+      const index = buildSearchIndex(data, "ru", NO_PUB_DETAILS, NO_REPO_DETAILS);
+      const expected = [...repos.slice(0, -1).map((repo) => repo.key), "Valid name"];
+      expect(searchHits(index, "legacy-").map((hit) => hit.label)).toEqual(expected.slice(0, -1));
+      expect(searchHits(index, "valid name").map((hit) => hit.key)).toEqual(["legacy-5"]);
+
+      const container = document.createElement("div");
+      reposTab.mount(container, new Store<AppState>(initialState()), fakeRenderer(), data, NO_PUB_DETAILS, NO_REPO_DETAILS);
+      const displayed = listItems(container).map((el) => el.textContent);
+      const next = container.querySelectorAll<HTMLButtonElement>(".tab-pagination__button")[1];
+      expect(next?.disabled).toBe(false);
+      next?.click();
+      expect([...displayed, ...listItems(container).map((el) => el.textContent)]).toEqual(
+        expected.map((label) => `${label}★ ${sample.repos[0]?.stars}`),
+      );
+    } finally {
+      response.mockRestore();
+    }
+  });
+
   it("sorts repositories by stars in descending order", async () => {
     const data = await loadSampleGraphData();
     const store = new Store<AppState>(initialState());

@@ -78,7 +78,9 @@ Managed backups live in `PAUK_ESSDATA/dumps/<stand>/<id>/` and contain:
 
 - `mongo.archive.gz`: all MongoDB databases, users and roles;
 - `neo4j.dump` and `system.dump`;
-- `manifest.json`: creation time, label, checksums and verification results.
+- `manifest.json`: creation time, label, active MongoDB database name
+  (`mongo_db`), checksums and verification results. Older manifests without
+  `mongo_db` remain valid.
 
 The configured root Mongo URI is passed through the process environment;
 credentials do not appear in host command arguments. Never publish backup

@@ -17,13 +17,20 @@ import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from itertools import permutations, product
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
 
 import mongomock
+from pymongo import MongoClient
 
+from pauk.admin.cli import _run_overrides, _run_relationship
+from pauk.admin.decisions import undo_version_deletion
+from pauk.cache.export import GraphSnapshotExporter
 from pauk.graph.audit import AuditedNeo4jClient
 from pauk.graph.client import Neo4jClient
 from pauk.graph.jsonl_loader import load_prepared_rows
@@ -32,19 +39,38 @@ from pauk.graph.mutations import (
     NotFound,
     VersionConflict,
     delete_node,
+    edit_implementation,
     merge_nodes,
     restore_node,
     snapshot_fields,
     update_node,
 )
+from pauk.graph.overrides import (
+    DELETE,
+    LINK,
+    apply_overrides,
+    claimed_relationships,
+    deactivate_relationship_override,
+    record_relationship_override,
+    relationship_override_id,
+    tombstoned_relationships,
+)
+from pauk.graph.publication_repair import apply_graph_repair
 from pauk.graph.unmerge import split_person
+from pauk.graph.version_link import run_version_link
+from pauk.gui.graph_builder.builder import write_site_data
+from pauk.jobs.locks import Busy, held
+from pauk.jobs.models import GRAPH
+from pauk.jobs.worker import Worker
 from pauk.models import GitHubProfile, Person
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.github_match import GitHubMatchStage
 from pauk.settings import Settings
-from pauk.storage import PreparedStore, RawStore, review
+from pauk.storage import PreparedStore, RawStore, review, version_repair
+from pauk.urls import approved_pdf_id
 
 try:
+    from testcontainers.community.mongodb import MongoDbContainer
     from testcontainers.community.neo4j import Neo4jContainer
 
     _IMPORT_ERROR: Exception | None = None
@@ -152,6 +178,324 @@ class DeleteAgainstRealGraphTest(unittest.TestCase):
 
         self.assertEqual({name: restored[name] for name in expected}, expected)
 
+
+class MentionEvidenceMutationIntegrationTest(unittest.TestCase):
+    SURVIVOR_URL = "https://github.com/example/canonical"
+    WITHDRAWN = {"pdf_id": ["withdrawn"], "page_number": [1], "context": ["old context"]}
+    FIRST = {
+        "pdf_id": ["active-first"], "page_number": [7], "context": ["first context"],
+        "reference_label": ["[4]"],
+    }
+    SECOND = {
+        "pdf_id": ["active-first", "active-second"], "page_number": [7, 7],
+        "context": ["first context", "second context"],
+        "context_source": ["", "bibliography"], "reference_label": ["[4]", ""],
+    }
+
+    def setUp(self) -> None:
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("canonical", {"url": self.SURVIVOR_URL})])
+        _client.upsert_relationships_batch(
+            "Publication", "Repository", "MENTIONS_LINK", [("W1", "canonical", self.WITHDRAWN)],
+        )
+
+    def assert_surviving_evidence(self) -> None:
+        self.assertEqual(_client.revoke_mention_pdfs_batch([{
+            "publication_id": "W1", "pdf_ids": ["withdrawn"], "repository_keys": [], "candidate_ids": [],
+        }]), 1)
+        with _client.driver.session() as session:
+            rows = session.run("""
+                MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->(target)
+                RETURN target.id AS target, properties(r) AS evidence
+            """).data()
+        self.assertEqual([row["target"] for row in rows], ["canonical"])
+        props = rows[0]["evidence"]
+        self.assertCountEqual(list(zip(
+            props["pdf_id"], props["page_number"], props["context"],
+            props["context_source"], props["reference_label"], strict=True,
+        )), [
+            ("active-first", 7, "first context", "", "[4]"),
+            ("active-second", 7, "second context", "bibliography", ""),
+        ])
+
+    def test_incoming_repository_fold_combines_occurrences_from_multiple_aliases(self) -> None:
+        _client.upsert_nodes_batch("Repository", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        self.assertEqual(_client.merge_repository_nodes_batch([("first", "canonical"), ("second", "canonical")]), 2)
+
+        self.assert_surviving_evidence()
+
+    def test_candidate_promotion_combines_occurrences_from_multiple_targets(self) -> None:
+        _client.upsert_nodes_batch("LinkCandidate", [("first", {}), ("second", {})])
+        _client.upsert_relationships_batch("Publication", "LinkCandidate", "MENTIONS_LINK", [
+            ("W1", "first", self.FIRST), ("W1", "second", self.SECOND),
+        ])
+
+        _client.promote_link_candidates_batch([("first", self.SURVIVOR_URL), ("second", self.SURVIVOR_URL)])
+
+        self.assert_surviving_evidence()
+
+
+class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+
+    def test_batch_counts_both_citations_and_keeps_a_manual_mention_after_rename(self) -> None:
+        old, new = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("R1", {"url": new, "cited_urls": [old]})])
+        citations = [("W1", new, {"pdf_id": [key], "context": [text], "page_number": [1],
+                                    "is_relevant": relevant, "manual_evidence": [text]})
+                     for key, text, relevant in (("A", "first", True), ("B", "second", False))]
+        matched = _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", citations, "url")
+        self.assertEqual(matched, 2)
+        props = _client.fetch_mention_occurrences_batch("Repository", [("W1", new)])["W1", new]
+        self.assertCountEqual(zip(props["pdf_id"], props["source_relevance"], strict=True),
+                              [("A", "positive"), ("B", "rejected")])
+        rows = {
+            "publications.jsonl": [{"id": "W1", "_processing": {
+                stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+            }}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": [], "revoked_pdf_ids": ["A", "B"]}],
+        }
+        load_prepared_rows(_client, rows, repository_references=_client.fetch_repository_references(),
+                           claimed_relationships={("Publication", "MENTIONS_LINK", "Repository", "W1", old)})
+        with _client.driver.session() as session:
+            [record] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->(:Repository) RETURN properties(r) AS props"
+            ).data()
+        self.assertCountEqual(record["props"]["manual_evidence"], ["first", "second"])
+        self.assertEqual(record["props"]["pdf_id"], [])
+
+    def test_deleting_a_reused_url_preserves_the_original_mention_on_republish(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url, moved = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        for repo in ("first", "second"):
+            _client.upsert_nodes_batch("Repository", [(repo, {"url": url})])
+            _client.upsert_relationships_batch(
+                "Publication", "Repository", "MENTIONS_LINK", [("W1", repo, {"manual_evidence": [repo]})],
+            )
+            record_relationship_override(db, *triple, "W1", url, op=LINK, mention_repository_id=repo,
+                                         applied_suggestion_id=f"suggestion-{repo}")
+            if repo == "first":
+                _client.upsert_nodes_batch("Repository", [(repo, {"url": moved})])
+
+        args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                               src_id="W1", tgt_id=url, rel_command="delete", once=False, note="")
+        _run_relationship(args, _client, db, "editor")
+        rows = {
+            "publications.jsonl": [{"id": "W1", "_processing": {"code_links": {"status": "completed_empty"}}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+        }
+
+        def republish() -> list[dict]:
+            load_prepared_rows(_client, rows, tombstoned_relationships(db),
+                               repository_references=_client.fetch_repository_references(),
+                               claimed_relationships=claimed_relationships(db))
+            apply_overrides(_client, db)
+            apply_graph_repair(_client, db, SimpleNamespace(changes=db.changes), {"W1"}, {}, [], [], {})
+            with _client.driver.session() as session:
+                return session.run(
+                    "MATCH (:Publication {id:'W1'})-[r:MENTIONS_LINK]->(repo:Repository) "
+                    "RETURN repo.id AS id, r.manual_evidence AS quotes"
+                ).data()
+
+        for _ in range(2):
+            self.assertEqual(republish(), [{"id": "first", "quotes": ["first"]}])
+        args.overrides_command = "undo-rel"
+        _run_overrides(args, _client, db)
+        self.assertCountEqual(republish(), [{"id": key, "quotes": [key]} for key in ("first", "second")])
+
+    def test_undo_mention_deletion_distinguishes_empty_edge_from_absent_edge(self) -> None:
+        url = "https://github.com/org/empty"
+        _client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {})])
+        _client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [("W1", "repo", {})])
+        db = mongomock.MongoClient()["pauk_test"]
+        for paper in ("W1", "W2"):
+            args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                                   src_id=paper, tgt_id=url, rel_command="delete", once=False, note="",
+                                   overrides_command="undo-rel")
+            _run_relationship(args, _client, db, "editor")
+            _run_overrides(args, _client, db)
+        edges = _client.fetch_relationship_pairs("Publication", "MENTIONS_LINK", "Repository", "url")
+        self.assertEqual(set(edges), {("W1", url)})
+
+    def test_undo_two_folded_mentions_with_publish_between_withdrawals(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url = "https://github.com/org/survivor"
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("S", {"url": url, "merged_ids": ["A", "B"]})])
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        for repo in ("A", "B"):
+            original = f"https://github.com/org/{repo}"
+            record_relationship_override(db, *triple, "W1", original, op=LINK, mention_repository_id=repo)
+            record_relationship_override(db, *triple, "W1", original, op=DELETE, mention_repository_id=repo,
+                                         snapshot={"manual_evidence": [repo]})
+        for repo, expected in (("A", ["A"]), ("B", ["A", "B"])):
+            args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                                   src_id="W1", tgt_id=repo, overrides_command="undo-rel")
+            _run_overrides(args, _client, db)
+            apply_overrides(_client, db)
+            apply_graph_repair(_client, db, SimpleNamespace(changes=db.changes), {"W1"}, {}, [], [], {})
+            with _client.driver.session() as session:
+                edges = session.run(
+                    "MATCH (:Publication {id:'W1'})-[r:MENTIONS_LINK]->(:Repository {id:'S'}) "
+                    "RETURN r.manual_evidence AS quotes"
+                ).data()
+            self.assertEqual(edges, [{"quotes": expected}])
+
+    def test_implementation_approval_on_survivor_supersedes_an_older_alias_deletion(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url = "https://github.com/org/shared"
+        _client.upsert_nodes_batch("Publication", [("paper", {}), ("old", {})])
+        _client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", "repo", "old",
+                                     op=DELETE, applied_suggestion_id="previous")
+        merge_nodes(_client, "Publication", "old", "paper")
+        edit_implementation(_client, "repo", "paper", linked=True)
+        record_relationship_override(db, "Repository", "IMPLEMENTS", "Publication", "repo", "paper",
+                                     op=LINK, applied_suggestion_id="new")
+        stale = {
+            "publications.jsonl": [{"id": "paper", "merged_ids": ["old"], "has_code": False,
+                                    "_processing": {"link_relevance": {"status": "completed_empty"}}}],
+            "repositories.jsonl": [{"id": "repo", "name": "shared", "url": url, "publication_ids": ["old"]}],
+        }
+        load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),
+                           claimed_relationships=claimed_relationships(db))
+        apply_overrides(_client, db)
+        paper = _client.fetch_node_properties("Publication", "paper")
+        self.assertIs(paper["has_code"], True)
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        pairs = _client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication", source_ids={"repo"})
+        self.assertEqual(set(pairs), {("repo", "paper")})
+
+    def test_removing_implementation_after_manual_repository_merge_removes_the_old_url(self) -> None:
+        before, after = "https://github.com/org/before", "https://github.com/org/after"
+        _client.upsert_nodes_batch("Publication", [("paper", {"has_code": True, "code_url": json.dumps([before])})])
+        _client.upsert_nodes_batch("Repository", [("old", {"url": before}), ("new", {"url": after})])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("old", "paper", {})])
+        merge_nodes(_client, "Repository", "old", "new")
+        change = edit_implementation(_client, "new", "paper", linked=False)
+        self.assertIsNotNone(change.before.edge)
+        self.assertIsNone(change.after.edge)
+        self.assertFalse(change.after.publication["has_code"])
+        self.assertNotIn("code_url", change.after.publication)
+
+    def test_republish_reconciles_reviewed_implementations_on_the_survivor(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        added, removed = "https://github.com/org/added", "https://github.com/org/removed"
+        independent = "https://gitlab.com/org/independent"
+        _client.upsert_nodes_batch("Publication", [("paper", {"merged_ids": ["old"]})])
+        _client.upsert_nodes_batch("Repository", [
+            ("added", {"url": added, "merged_ids": ["old-repo"]}), ("removed", {"url": removed}),
+        ])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("added", "paper", {})])
+        for repository, operation in [("old-repo", LINK), ("removed", DELETE)]:
+            record_relationship_override(
+                db, "Repository", "IMPLEMENTS", "Publication", repository, "old",
+                op=operation, applied_suggestion_id=repository,
+            )
+        stale = {
+            "publications.jsonl": [{"id": "paper", "merged_ids": ["old"], "title": "Paper", "has_code": True,
+                                    "code_url": json.dumps([removed, independent]),
+                                    "_processing": {"link_relevance": {"status": "completed"},
+                                                    "code_links": {"status": "completed"}}}],
+            "repositories.jsonl": [{"id": "removed", "name": "removed", "url": removed, "publication_ids": ["paper"]}],
+        }
+        for _ in range(2):
+            load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),
+                               claimed_relationships=claimed_relationships(db))
+            self.assertIn(removed, json.loads(_client.fetch_node_properties("Publication", "paper")["code_url"]))
+            apply_overrides(_client, db)
+            paper = _client.fetch_node_properties("Publication", "paper")
+            self.assertIs(paper["has_code"], True)
+            self.assertCountEqual(json.loads(paper["code_url"]), [independent, added])
+            pairs = _client.fetch_relationship_pairs("Repository", "IMPLEMENTS", "Publication",
+                                                      source_ids={"added", "removed"})
+            self.assertEqual(set(pairs), {("added", "paper")})
+            self.assertEqual(apply_overrides(_client, db)["overrides_applied"], 0)
+
+    def test_revoked_positive_source_is_not_rescued_by_folded_rejected_source(self):
+        database = mongomock.MongoClient()["pauk_test"]
+        w1, w2 = PreparedStore(database, "W1"), PreparedStore(database, "W2")
+        repo_url = "https://github.com/example/shared"
+        withdrawn_pdf = approved_pdf_id("https://example.org/review.pdf")
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {"title": "Paper", "has_code": True, "code_url": '[]'}),
+            ("W2", {"title": "Paper version", "has_code": True, "code_url": '[]'}),
+        ])
+        _client.upsert_nodes_batch("Repository", [
+            ("shared", {"name": "shared", "url": repo_url}),
+        ])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [
+            ("W1", "shared", {
+                "pdf_id": ["W1"], "context": ["ordinary mention"], "page_number": [1],
+                "context_source": ["pdf_text"], "reference_label": [""],
+                "classification_status": "classified", "is_relevant": False,
+            }),
+            ("W2", "shared", {
+                "pdf_id": [withdrawn_pdf], "context": ["authors' code"], "page_number": [2],
+                "context_source": ["pdf_text"], "reference_label": [""],
+                "classification_status": "classified", "is_relevant": True,
+            }),
+        ])
+        _client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("shared", "W2", {}),
+        ])
+        w1.write_rows("publications", [{
+            "id": "W1", "title": "Paper", "has_code": False,
+            "_processing": {"code_links": {"status": "completed"},
+                            "link_relevance": {"status": "completed_empty"}},
+        }])
+        w1.write_rows("repo_links", [{"publication_id": "W1", "links": [{
+            "url": repo_url, "classification_status": "classified", "is_relevant": False,
+            "occurrences": [{"pdf_id": "W1", "context": "ordinary mention", "page_number": 1,
+                             "source": "pdf_text"}],
+        }]}])
+        _client.merge_publication_nodes_batch([("W2", "W1")])
+
+        with _client.driver.session() as session:
+            [mention] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->() RETURN properties(r) AS props"
+            ).data()
+        props = mention["props"]
+        self.assertCountEqual(zip(props["pdf_id"], props["source_relevance"], strict=True), [
+            ("W1", "rejected"), (withdrawn_pdf, "positive"),
+        ])
+
+        current_publication = {
+            "id": "W2", "title": "Paper version", "has_code": False,
+            "_processing": {"code_links": {"status": "completed_empty"},
+                            "link_relevance": {"status": "completed_empty"}},
+        }
+        current_links = {"publication_id": "W2", "links": [], "revoked_pdf_ids": [withdrawn_pdf]}
+        rows = {
+            "publications.jsonl": [current_publication],
+            "repositories.jsonl": [{"id": "shared", "name": "shared", "url": repo_url,
+                                     "publication_ids": ["W2"]}],
+            "repo_links.jsonl": [current_links],
+        }
+        load_prepared_rows(_client, rows, prepared=w2)
+
+        with _client.driver.session() as session:
+            self.assertEqual(session.run(
+                "MATCH (:Repository {id: 'shared'})-[r:IMPLEMENTS]->(:Publication {id: 'W1'}) "
+                "RETURN count(r) AS count"
+            ).single()["count"], 0)
+            [remaining] = session.run(
+                "MATCH (:Publication {id: 'W1'})-[r:MENTIONS_LINK]->() RETURN properties(r) AS props"
+            ).data()
+        self.assertEqual(remaining["props"]["pdf_id"], ["W1"])
+        self.assertEqual(remaining["props"]["source_relevance"], ["rejected"])
 
 class GitHubMatchPublicationIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -597,6 +941,183 @@ class MergePreservationAgainstRealGraphTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertNotIn("is_corresponding", rows[0])
         self.assertEqual(rows[0]["affiliation"], "Keep this")
+
+
+class VersionPolicyAgainstRealGraphTest(unittest.TestCase):
+    """An obsolete auto approval disappears from freshly exported map data."""
+
+    def setUp(self):
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n")
+        self.db = mongomock.MongoClient().pauk_versions_test
+        _client.upsert_nodes_batch("Person", [("A1", {"is_itmo": True, "name_en": "Test Author"})])
+        title = "Machine learning methods for medical image classification"
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {
+                "title": title, "doi": "10.1/retina", "publication_date": "2024-01-01", "year": 2024,
+                "abstract": "We study diabetic retinopathy in retinal photographs. A convolutional network "
+                            "learns vascular lesions and microaneurysms from independently annotated screening "
+                            "images. Patient level splits prevent leakage between cohorts. External validation "
+                            "measures sensitivity and specificity under camera changes, supporting reliable "
+                            "triage for ophthalmic screening in community clinics.",
+            }),
+            ("W2", {
+                "title": title, "doi": "10.1/brain", "publication_date": "2024-06-01", "year": 2024,
+                "abstract": "We study brain tumours in magnetic resonance volumes. A segmentation network "
+                            "estimates glioma boundaries and edema from independently delineated clinical "
+                            "scans. Subject level partitions prevent leakage between cohorts. External evaluation "
+                            "measures lesion overlap and boundary distance under scanner changes, supporting "
+                            "reliable surgical planning for neurooncology patients.",
+            }),
+        ])
+        _client.upsert_relationships_batch("Person", "Publication", "AUTHORED", [
+            ("A1", "W1", {"position": 1}), ("A1", "W2", {"position": 1}),
+        ])
+        _client.upsert_relationships_batch("Publication", "Publication", "IS_VERSION", [
+            ("W1", "W2", {"bucket": "MISSED_BY_NORM", "mergeable": True, "status": "same",
+                            "confirmation_source": "auto", "confirmation_policy": "rules-v1"}),
+        ])
+
+    def test_policy_downgrade_and_human_answers_reach_both_map_variants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Settings(
+                data_dir=Path(directory), neo4j_uri=_container.get_connection_url(),
+                neo4j_user=_container.username, neo4j_password=_PASSWORD,
+            )
+
+            def map_versions(name):
+                snapshot = GraphSnapshotExporter(config).export(Path(directory) / f"{name}.json")
+                output = Path(directory) / name
+                write_site_data(snapshot, output, seed=42)
+                found = []
+                for variant in ("private", "public"):
+                    summary = json.loads((output / variant / "graph-data.json").read_text())
+                    found.append(summary["version_edges"])
+                self.assertEqual(found[0], found[1])
+                return found[0]
+
+            self.assertEqual(len(map_versions("before")), 1)
+            with patch("pauk.graph.version_link.audited_client", return_value=_client), patch.object(_client, "close"):
+                result = run_version_link(config, self.db)
+                self.assertEqual(result["version_auto_confirmed"], 0)
+                self.assertEqual(result["version_manual_pending"], 1)
+                props = next(iter(_client.fetch_version_edges().values()))
+                self.assertEqual(props["status"], "held")
+                self.assertNotIn("confirmation_source", props)
+                self.assertNotIn("confirmation_policy", props)
+                self.assertIsNotNone(self.db[review.COLLECTION].find_one({"kind": review.PUB_VERSION}))
+                self.assertFalse(map_versions("held"))
+                repeated = run_version_link(config, self.db)
+                self.assertEqual(repeated["version_edges"], 0)
+                self.assertEqual(repeated["version_edges_removed"], 0)
+                review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.SAME)
+                self.assertEqual(run_version_link(config, self.db)["version_review_confirmed"], 1)
+                self.assertEqual(len(map_versions("human-same")), 1)
+                review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.DIFFERENT)
+                run_version_link(config, self.db)
+                self.assertFalse(_client.fetch_version_edges())
+                self.assertFalse(map_versions("human-different"))
+
+
+class DurableVersionsAgainstRealDatabasesTest(unittest.TestCase):
+    """Independent clients coordinate through disposable Mongo and Neo4j servers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mongo = MongoDbContainer(image="mongo:4.4")
+        try:
+            cls.mongo.start()
+        except Exception as error:
+            cls.mongo.stop()
+            raise unittest.SkipTest(f"could not start isolated Mongo: {error}") from error
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mongo.stop()
+
+    def setUp(self):
+        self.mongo_client = MongoClient(self.mongo.get_connection_url())
+        self.db = self.mongo_client[f"pauk_version_repair_{uuid4().hex}"]
+        with _client.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n")
+        _client.upsert_nodes_batch("Publication", [
+            ("W1", {"title": "Optical sensor measurements"}),
+            ("W2", {"title": "Unrelated chemical synthesis"}),
+        ])
+
+    def tearDown(self):
+        self.mongo_client.drop_database(self.db.name)
+        self.mongo_client.close()
+
+    def relationship_args(self, command, once=False):
+        return SimpleNamespace(src_label="Publication", rel_type="IS_VERSION", tgt_label="Publication",
+                               src_id="W2", tgt_id="W1", rel_command=command, assignments=[],
+                               once=once, note="integration manual link")
+
+    def test_independent_cli_client_cannot_write_while_undo_owns_graph(self):
+        def other_writer():
+            mongo = MongoClient(self.mongo.get_connection_url())
+            graph = Neo4jClient(_container.get_connection_url(), _container.username, _PASSWORD)
+            try:
+                with self.assertRaises(Busy):
+                    _run_relationship(self.relationship_args("add", once=True), graph,
+                                      mongo[self.db.name], "user:second-client")
+            finally:
+                graph.close()
+                mongo.close()
+
+        with held(self.db, GRAPH, owner="undo-client"), ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(other_writer).result(timeout=20)
+        self.assertFalse(_client.fetch_version_edges())
+        self.assertFalse(list(self.db.graph_overrides.find()))
+
+    def test_offline_undo_is_recovered_by_a_new_worker_client(self):
+        _run_relationship(self.relationship_args("add"), _client, self.db, "user:creator")
+        _run_relationship(self.relationship_args("delete"), _client, self.db, "user:creator")
+        document_id = relationship_override_id("Publication", "IS_VERSION", "Publication", "W2", "W1")
+        source = self.db.graph_overrides.find_one({"_id": document_id})
+        self.assertTrue(source["manual_exists"])
+        self.assertEqual(source["snapshot"], {})
+        expected = source["write_id"]
+
+        def withdraw():
+            return deactivate_relationship_override(
+                self.db, "Publication", "IS_VERSION", "Publication", "W2", "W1",
+                only_op="delete", expected_write_id=expected,
+            )
+
+        self.assertEqual(undo_version_deletion(None, self.db, "W2", "W1", document_id, withdraw,
+                                               expected_write_id=expected), "pending")
+        self.assertFalse(_client.fetch_version_edges())
+        self.assertIn(version_repair.FIELD, self.db.graph_overrides.find_one({"_id": document_id}))
+        with tempfile.TemporaryDirectory() as directory, MongoClient(self.mongo.get_connection_url()) as fresh:
+            config = Settings(data_dir=Path(directory), mongo_uri=self.mongo.get_connection_url(),
+                              mongo_db=self.db.name, neo4j_uri=_container.get_connection_url(),
+                              neo4j_user=_container.username, neo4j_password=_PASSWORD)
+            self.assertTrue(Worker(config, fresh[self.db.name], name="fresh-worker").run_once())
+        source = self.db.graph_overrides.find_one({"_id": document_id})
+        self.assertNotIn(version_repair.FIELD, source)
+        self.assertEqual((source["op"], source["active"]), ("link", True))
+        edges = _client.fetch_version_edges()
+        self.assertEqual(set(edges), {("W2", "W1")})
+        self.assertNotIn("status", edges["W2", "W1"])
+        self.assertNotIn("confirmation_source", edges["W2", "W1"])
+        self.assertEqual(undo_version_deletion(None, self.db, "W2", "W1", document_id, withdraw,
+                                               expected_write_id=expected), "1")
+
+    def test_same_millisecond_review_aba_cannot_be_retired_from_old_snapshot(self):
+        report = [{"status": "held", "entity": "publication", "record_a": "W1", "record_b": "W2",
+                   "bucket": "MISSED_BY_NORM", "mergeable": True}]
+        review.record_held(self.db, report, source=review.GRAPH)
+        snapshot = review.version_snapshot(self.db)
+        with patch.object(review, "_now", return_value=datetime(2026, 1, 1, tzinfo=UTC)):
+            review.record_verdict(self.db, review.PUB_VERSION, ["W1", "W2"], review.SAME)
+            review.withdraw(self.db, review.PUB_VERSION, ["W1", "W2"], actor="user:withdrawer")
+        self.assertEqual(review.retire_versions(self.db, [], snapshot=snapshot), 0)
+        source = self.db[review.COLLECTION].find_one({"members": ["W1", "W2"]})
+        self.assertNotIn("verdict", source)
+        self.assertIn(version_repair.FIELD, source)
+        self.assertNotIn(review.VERSION_RETIRED, source)
 
 
 class PersonResolutionContextAgainstRealGraphTest(unittest.TestCase):

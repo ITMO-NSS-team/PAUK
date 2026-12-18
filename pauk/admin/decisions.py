@@ -7,27 +7,38 @@ the manual edit. Graph values alone do not establish a source disagreement.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 
 from fastapi import HTTPException, status
+from neo4j.exceptions import DriverError, Neo4jError
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from pauk.admin import feed
-from pauk.graph.mutations import field_values_equal
+from pauk.graph.client import resolve_folded_id
+from pauk.graph.mutations import MutationError, field_values_equal, read_node
 from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
     DELETE,
     LINK,
+    MENTION_RELATIONSHIP,
     SET,
     DecisionRollbackFailed,
     DecisionWriteConflict,
     DecisionWriteUncertain,
+    active_decision_query,
     active_overrides,
+    claimed_relationships,
     override_id,
     persist_decision,
     relationship_override_id,
 )
+from pauk.graph.version_repair import apply_pending_version_repair_locked
+from pauk.jobs.locks import held
+from pauk.jobs.models import GRAPH
+from pauk.storage import version_repair
 
 PAGE = 50
 
@@ -78,6 +89,76 @@ def record_change(undo, write) -> None:
             "правка не сохранилась: Mongo не ответила, граф возвращён как был") from None
 
 
+@contextmanager
+def node_undo_lock(db: Database, label: str, node_id: str) -> Iterator[str | None]:
+    """Lock PDF withdrawals and pin the decision version used to choose the lock."""
+    if label != "Publication":
+        yield None
+        return
+    with ExitStack() as stack:
+        try:
+            row = db[COLLECTION].find_one(
+                {"_id": override_id(label, node_id)},
+                {"active": 1, "write_id": 1, "fields.pdf_urls": 1, "append_fields.pdf_urls": 1},
+            ) or {}
+            if row.get("active") and any("pdf_urls" in (row.get(key) or {}) for key in ("fields", "append_fields")):
+                stack.enter_context(held(db, GRAPH, best_effort_release=True))
+        except PyMongoError as error:
+            logger.warning("could not prepare publication undo: %s", error)
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "Не удалось связаться с MongoDB. Отмена не началась.",
+            ) from None
+        yield row.get("write_id") or ""
+
+
+def undo_version_deletion(graph, db: Database, src_id: str, tgt_id: str, document_id: str,
+                          withdraw, *, expected_write_id: str) -> str:
+    """Commit the withdrawal and its repair obligation before changing the graph.
+
+    Retrying the same form resumes its intent; it cannot withdraw a newer
+    decision. Version undo never rolls the pair back to an old edge snapshot.
+    """
+    with held(db, GRAPH):
+        source = db[COLLECTION].find_one({"_id": document_id}) or {}
+        retry = (source.get("version_undo_from") == expected_write_id
+                 and bool(source.get("version_undo_intent")))
+        if not retry:
+            if (source.get("write_id") or "") != expected_write_id:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Решение изменилось. Обновите страницу.")
+            if graph is not None:
+                try:
+                    for member in {src_id, tgt_id}:
+                        read_node(graph, "Publication", resolve_folded_id(graph, "Publication", member))
+                except (Neo4jError, DriverError):
+                    graph = None
+            try:
+                withdraw()
+            except DecisionWriteConflict:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Решение изменилось. Обновите страницу.") from None
+            except PyMongoError:
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "Mongo не подтвердила отмену решения. Граф не меняли; повторите ту же операцию.",
+                ) from None
+            source = db[COLLECTION].find_one({"_id": document_id}) or {}
+        intent = source.get(version_repair.FIELD)
+        if intent is None:
+            return "1"
+        if graph is None:
+            return "pending"
+        try:
+            done, result = apply_pending_version_repair_locked(
+                graph, db, COLLECTION, document_id, intent["token"],
+            )
+        except (MutationError, Neo4jError, DriverError, PyMongoError):
+            logger.warning("version undo %s saved; its repair is still pending", document_id)
+            return "pending"
+        if result.get("version_repairs_pending") or done == "version_obsolete":
+            return "pending"
+        return "1" if done in {"relink", "unlinked", "already_unlinked", "no_edge", "no_edge_deleted",
+                               "version_missing", "version_folded"} else "link"
+
+
 def _moment(value) -> str:
     """A time as text in isoformat, the shape the feed uses.
 
@@ -107,6 +188,23 @@ def _title(row: dict) -> str:
     return f"{row['label']} {row['target_id']}"
 
 
+def _in_force_query(db: Database) -> dict:
+    """Hide a grouped legacy link only after its last repository claim is withdrawn."""
+    query = active_decision_query(db)
+    grouped = list(db[COLLECTION].find(
+        {"active": True, "op": LINK, "mention_repository_keys": {"$exists": True}},
+        {"src_id": 1, "mention_repository_keys": 1},
+    ))
+    if grouped:
+        claims = claimed_relationships(db, mention_sources=[row["src_id"] for row in grouped])
+        query["_id"] = {"$nin": [
+            row["_id"] for row in grouped
+            if not any((*MENTION_RELATIONSHIP, row["src_id"], target) in claims
+                       for target in row["mention_repository_keys"])
+        ]}
+    return query
+
+
 def in_force(db: Database, limit: int = PAGE, skip: int = 0) -> list[dict]:
     """Decisions currently applied, newest first.
     Paged in the database so the panel does not load every decision ever kept.
@@ -115,16 +213,20 @@ def in_force(db: Database, limit: int = PAGE, skip: int = 0) -> list[dict]:
         Rows as stored, with `title` for display and `what` describing the
         operation in the panel's words.
     """
-    rows = list(db[COLLECTION].find({"active": True})
+    rows = list(db[COLLECTION].find(_in_force_query(db))
                 .sort("updated_at", -1).skip(skip).limit(limit))
     for row in rows:
         row["title"] = _title(row)
         row["what"] = WORDS.get((row.get("kind") == "rel", row.get("op")), "решение")
         # A claim is taken back by removing the thing, not by undoing.
         row["undoable"] = row.get("op") not in (CREATE, LINK)
-        row["pairs"] = sorted(
+        pairs = sorted(
             (name, (row.get("auto_value") or {}).get(name), value)
             for name, value in (row.get("fields") or {}).items())
+        for name, additions in sorted((row.get("append_fields") or {}).items()):
+            if additions:
+                pairs.append((f"{name} (+)", None, additions))
+        row["pairs"] = pairs
     return rows
 
 
@@ -221,7 +323,7 @@ def count_conflicts(db: Database) -> int:
 
 
 def count_in_force(db: Database) -> int:
-    return db[COLLECTION].count_documents({"active": True})
+    return db[COLLECTION].count_documents(_in_force_query(db))
 
 
 def decision_version(db: Database, label: str, node_id: str) -> str:
@@ -268,3 +370,21 @@ def source_of_truth(db: Database, label: str, node_id: str) -> dict:
     return {name: stated.get(name, before.get(name))
             for name in (row.get("fields") or {})
             if name in stated or name in before}
+
+
+def manual_appends(db: Database, label: str, node_id: str) -> dict[str, list]:
+    """Return active additive items that lack independent source provenance."""
+    row = db[COLLECTION].find_one({"_id": f"node:{label}:{node_id}"})
+    if not row or not row.get("active"):
+        return {}
+    stated, before = row.get("source_value") or {}, row.get("auto_value") or {}
+    manual = {}
+    for name, items in (row.get("append_fields") or {}).items():
+        if not isinstance(items, list) or not items:
+            continue
+        source = stated.get(name, before.get(name))
+        source_items = source if isinstance(source, list) else []
+        added = [item for item in items if item not in source_items]
+        if added:
+            manual[name] = added
+    return manual

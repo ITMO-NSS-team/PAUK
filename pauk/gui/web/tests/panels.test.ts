@@ -812,6 +812,71 @@ describe("mountPanel", () => {
     });
   });
 
+  it("shows directed versions and readable buckets on both publication cards", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      version_edges: [{ s: "P2", t: "P1", bucket: "PREPRINT_PUBLISHED" }],
+    };
+    const pubDetails = new Map<string, PubDetail>();
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P2" } }));
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("P1");
+    expect(row("Является версией")?.textContent).toContain("Препринт и опубликованная статья");
+    expect(row("Связанные версии")).toBeUndefined();
+    expect(panel.textContent).not.toContain("PREPRINT_PUBLISHED");
+
+    mergeDetailsInto(pubDetails, await loadSamplePubDetails());
+    store.notify();
+    expect(row("Является версией")?.textContent).toContain(pubDetails.get("P1")?.label);
+    row("Является версией")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P1" });
+    expect(store.get().tab).toBe(3);
+    expect(row("Является версией")).toBeUndefined();
+    expect(row("Связанные версии")?.textContent).toContain("Препринт и опубликованная статья");
+
+    store.set({ lang: "en" });
+    expect(row("Related versions")?.textContent).toContain("Preprint and published article");
+    row("Related versions")?.querySelector<HTMLButtonElement>("button.panel-entity-ref")?.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P2" });
+    expect(row("Version of")?.textContent).toContain("Preprint and published article");
+  });
+
+  it("groups multiple incoming and outgoing versions with their own categories", async () => {
+    const sample = await loadSampleGraphData();
+    const node = sample.pubs[0];
+    if (!node) throw new Error("the fixture has no publications");
+    const data = {
+      ...sample,
+      pubs: [...sample.pubs, { ...node, key: "P3" }],
+      version_edges: [
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+        { s: "P3", t: "P1", bucket: "DOI_SIBLING" },
+        { s: "P1", t: "P2", bucket: "RU_EN_TRANSLATION" },
+      ],
+    };
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("Является версией")?.textContent).toContain("Русская и английская версии");
+    expect(row("Связанные версии")?.textContent).toContain("Редакции публикации со связанными DOI");
+    expect(row("Является версией")?.querySelectorAll("button.panel-entity-ref")).toHaveLength(1);
+  });
+
+  it("keeps old version edges readable and does not treat the legacy versions ledger as graph links", async () => {
+    const sample = await loadSampleGraphData();
+    const pubDetails = indexDetailsByKey((await loadSamplePubDetails()).map((detail) => ({
+      ...detail, versions: [{ id: "legacy-only", title: "Legacy ledger entry" }],
+    })));
+    const store = new Store<AppState>(initialState({ tab: 3, selection: { kind: "node", key: "P1" } }));
+    const data = { ...sample, version_edges: [{ s: "P2", t: "P1" }] };
+    mountPanel(store, data, pubDetails, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    expect(panel.textContent).toContain("Тип версии не указан");
+    expect(panel.textContent).not.toContain("Legacy ledger entry");
+    store.set({ selection: { kind: "node", key: "P2" }, lang: "en" });
+    expect(panel.textContent).toContain("Version type not specified");
+  });
+
   describe("publication videos", () => {
     afterEach(() => {
       vi.unstubAllGlobals();
@@ -1338,6 +1403,61 @@ describe("mountPanel", () => {
     mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
 
     expect(panel.textContent).not.toContain("Общие публикации");
+  });
+
+  it("shows IS_VERSION in its true direction, without fake weight, in both languages", async () => {
+    const data = {
+      ...(await loadSampleGraphData()), pub_edges: [], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 0 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const row = (label: string) => [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === label)?.nextElementSibling;
+    expect(row("От")?.textContent).toBe("P2");
+    expect(row("К")?.textContent).toBe("P1");
+    expect(row("Версия публикации (IS_VERSION)")?.textContent).toContain("→");
+    expect(row("Вес")).toBeUndefined();
+    store.set({ lang: "en" });
+    expect(row("From")?.textContent).toBe("P2");
+    expect(row("To")?.textContent).toBe("P1");
+    expect(row("Publication version (IS_VERSION)")).toBeDefined();
+    expect(row("Weight")).toBeUndefined();
+    const source = row("From")?.querySelector("button") as HTMLButtonElement | null;
+    if (!source) throw new Error("version endpoints must be clickable");
+    source.click();
+    expect(store.get().selection).toEqual({ kind: "node", key: "P2" });
+    expect(store.get().tab).toBe(3);
+  });
+
+  it("shows version direction alongside shared-author weight and shared authors", async () => {
+    const data = {
+      ...(await loadSampleGraphData()),
+      pub_edges: [{ s: "P1", t: "P2", w: 3 }], version_edges: [{ s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 3 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const weight = [...panel.querySelectorAll("dt")].find((dt) => dt.textContent === "Вес");
+    expect(weight?.nextElementSibling?.textContent).toBe("3");
+    expect(panel.textContent).toContain("Версия публикации (IS_VERSION)");
+    expect(panel.textContent).toContain("Общие авторы");
+    expect(panel.textContent).toContain("Иванов И.И.");
+  });
+
+  it("preserves both directed version records in a single visual pair's card", async () => {
+    const data = {
+      ...(await loadSampleGraphData()), pub_edges: [],
+      version_edges: [{ s: "P1", t: "P2" }, { s: "P2", t: "P1" }],
+    };
+    const store = new Store<AppState>({
+      ...initialState(), tab: 3, selection: { kind: "edge", s: "P1", t: "P2", w: 0 },
+    });
+    mountPanel(store, data, NO_PUB_DETAILS, NO_AUTHOR_DETAILS, NO_REPO_DETAILS);
+    const rows = [...panel.querySelectorAll("dt")].filter((dt) => dt.textContent === "Версия публикации (IS_VERSION)");
+    expect(rows.map((dt) => [...(dt.nextElementSibling?.querySelectorAll("button") ?? [])].map((ref) => ref.textContent)))
+      .toEqual([["P1", "P2"], ["P2", "P1"]]);
   });
 
   it("shows a department card with summary numbers", async () => {
