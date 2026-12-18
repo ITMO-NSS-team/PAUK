@@ -984,8 +984,6 @@ def _merge_publication(base: Publication, extra: Publication,
                   "openalex_url", "abstract"):
         if getattr(base, field) is None:
             setattr(base, field, getattr(extra, field))
-    if not (base.full_text or base.full_text_ref):
-        base.full_text, base.full_text_ref = extra.full_text, extra.full_text_ref
     for stage, state in extra.processing.items():
         base.processing.setdefault(stage, state)
     return base

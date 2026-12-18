@@ -19,7 +19,6 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
 from pauk.sources.base import HttpClient
 from pauk.storage import PdfStore
-from pauk.storage.publication_text import PublicationTextStore
 from pauk.urls import normalize_repo_url
 
 from .base import EnrichmentStage
@@ -635,14 +634,12 @@ class CodeLinksStage(EnrichmentStage):
         }
         self._local = threading.local()
         self.pdf_store = PdfStore(self.prepared.db, self.config.pdf_dir)
-        text_store = PublicationTextStore(self.prepared.db)
         self.crawler_available = self._crawler_available()
         candidates = [
             publication
             for publication in publications
             if self.selected("publications", publication.id)
-            and (publication.id not in links_by_publication
-                 or self.needs_attempt(publication.processing.get(self.name)))
+            and self.needs_attempt(publication.processing.get(self.name))
         ]
         changed = 0
         for pub, fetched in self.progress(self._fetch_all(candidates), total=len(candidates)):
@@ -650,11 +647,6 @@ class CodeLinksStage(EnrichmentStage):
             archived = _archived_repository_url(pub)
             pdf_pages, pdf_page_occurrences, pdf_error, parsed_pdf_ids, failed_pdf_ids = fetched
             previous = links_by_publication.get(pub.id)
-            if state is not None and state.status in (ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY):
-                # Do not let a previous completion mask an interruption while replacing evidence.
-                pub.processing[self.name] = state.model_copy(update={"status": ProcessingStatus.NOT_STARTED})
-                pub.processing.pop("link_relevance", None)
-                self.prepared.upsert_models("publications", [pub])
             missing_pdf_ids = {
                 occ.pdf_id for link in previous.links for occ in link.occurrences
                 if occ.pdf_id and occ.pdf_id not in parsed_pdf_ids
@@ -662,10 +654,10 @@ class CodeLinksStage(EnrichmentStage):
             failed_pdf_ids.update(missing_pdf_ids)
             if missing_pdf_ids:
                 pdf_error = "; ".join(filter(None, (pdf_error, f"PDF evidence unavailable: {', '.join(sorted(missing_pdf_ids))}")))
-            if pdf_pages and (not pdf_error or not (pub.full_text or pub.full_text_ref)):
+            if pdf_pages and (not pdf_error or not pub.full_text):
                 # A transient failure on a later retry must not erase text a
                 # previous successful run already extracted.
-                text_store.save(pub, "\n\n".join(pdf_pages))
+                pub.full_text = "\n\n".join(pdf_pages)
             occurrences_by_url = _collect_occurrences(
                 _normalize_ligatures(pub.abstract or ""), pdf_page_occurrences
             )
@@ -695,7 +687,7 @@ class CodeLinksStage(EnrichmentStage):
                 result_count=len(urls),
                 error=pdf_error,
             )
-            link_row = RepoLink(
+            links_by_publication[pub.id] = RepoLink(
                 publication_id=pub.id,
                 links=[
                     CodeLink(
@@ -716,11 +708,9 @@ class CodeLinksStage(EnrichmentStage):
                     for url, occurrences in occurrences_by_url.items()
                 ],
             )
-            # A completed status is only useful for resume once its evidence is durable.
-            self.prepared.upsert_models("repo_links", [link_row])
-            self.prepared.upsert_models("publications", [pub])
-            links_by_publication[pub.id] = link_row
             changed += 1
+        self.prepared.write_models("publications", publications)
+        self.prepared.write_models("repo_links", links_by_publication.values())
         return {"publications": changed, "repo_links": len(links_by_publication)}
 
     def _crawler_available(self) -> bool:

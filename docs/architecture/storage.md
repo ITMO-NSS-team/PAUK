@@ -214,12 +214,6 @@ file that is not there.
 outlives it (important on Windows, where an open file cannot be deleted).
 `_extract_pdf()` takes `bytes`, not a path.
 
-Extracted text over 1 MiB is stored separately through
-`publication_text.py::PublicationTextStore`. The two Mongo GridFS collections,
-`publication_text.files` and `publication_text.chunks`, keep the full retained
-text (up to 64 MiB) out of publication documents and their revisions. Keep
-both collections in snapshots alongside the publications that refer to them.
-
 ## LLM logs: `llm_log.py::LlmLogStore`
 
 The full request and response of every LLM call goes into a separate

@@ -67,7 +67,6 @@ class Publication(BaseModel):
     pdf_urls: list[str] = Field(default_factory=list)
     abstract: str | None = None
     full_text: str | None = None
-    full_text_ref: str | None = None
     department_ids: list[str] = Field(default_factory=list)
     mentions_links: list[MentionsLink] = Field(default_factory=list)
     # Every record folded into this publication (see PublicationVersion) and

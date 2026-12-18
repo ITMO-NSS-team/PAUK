@@ -198,12 +198,8 @@ the `pdfs` collection). The write is atomic (temporary file plus `os.replace`)
 and happens only after the PDF parsed successfully, so HTML error pages never
 reach the cache. If an old cached file cannot be read, direct links and the
 crawler are tried, and a successful PDF replaces the corrupt file. A valid
-cache is not downloaded again. Normalized page texts are joined with
-`"\n\n"`. Up to 1 MiB stays inline as `Publication.full_text`. Larger
-texts are stored in GridFS (up to 64 MiB of UTF-8 text), with a 64 KiB
-preview in the publication and a `full_text_ref` for the emails stage.
-The retention limit does not truncate the page text used to find links.
-The graph still receives only the inline `full_text` field, not the reference.
+cache is not downloaded again. Normalized page texts are joined into
+`Publication.full_text` with `"\n\n"`.
 
 After the primary PDF, the stage reads already-cached files from `merged_ids`
 and `versions[].openalex_id`, once per id. Versions cause no extra network
@@ -220,10 +216,6 @@ than mixed with stale evidence. URL spellings differing only by HTTP/HTTPS,
 case or cosmetic suffixes are combined into one `CodeLink` with all occurrences.
 
 ## Statuses
-
-Each publication's link evidence, even an empty result, is saved before its
-status. A publication with a status but no evidence row is retried to repair
-partial writes from older runs.
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`

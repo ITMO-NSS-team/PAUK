@@ -39,7 +39,8 @@ manifest = json.load(open(sys.argv[1], encoding="utf-8"))
 print("\n".join(c["collection"] for c in manifest["collections"]))' \
         "$MONGO_SNAPSHOT/manifest.json")
 else
-    # Snapshots taken before the manifest existed did not contain GridFS text.
+    # Snapshots taken before the manifest existed. Same list as
+    # snapshot_mongo.DEFAULT, and the check below says so if it is wrong.
     COLLECTIONS=(publications persons departments organizations
                  repositories repo_links github_profiles)
 fi
