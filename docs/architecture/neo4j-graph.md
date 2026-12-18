@@ -15,8 +15,70 @@ description of all nodes and relationships:
 
 ## Nodes and relationships
 
+**Offline display-field audit.**
+
+`python -m pauk.graph.field_audit <snapshot.json>` checks saved graph tables
+for missing IDs, repository names/URLs, publication titles and usable node
+names. It emits JSON with row IDs and observed values, without database
+connections or writes. `Untitled` publication titles are reported as
+placeholders. Departments and organizations require a nonempty string
+`name_en`, even when `name_ru` is filled. Optional descriptions, emails and
+other missing translations are not treated as missing identities.
+`display_findings` separately identifies people with no usable GUI name
+fields: `name_raw` alone is not rendered.
+The frontend falls back to the available language when a translated label
+is absent; it uses the already prepared private or masked public labels.
+
+Use `--complete-properties` only for a dump containing all node properties.
+For a cache projection, an absent column is reported as `not_exported`,
+not as proof that the property is missing in Neo4j. Record the export date
+and compare flagged IDs against prepared/source records before repairing
+data; a historical snapshot cannot establish the current graph's state.
+
+Ordinary Repository creation requires nonblank string `name` and `url` fields;
+explicit edits to either field must keep that value valid.
+Prepared-group publication checks both fields of every publishable repository before
+schema or entity writes; failed repository rows remain excluded. Manual CSV
+imports skip individual rows with malformed JSON, unsupported property values,
+or invalid repository names/URLs,
+reporting the file, physical line, ID and reason. A repository update may omit
+either field only if the exact matched node already has a valid value; this check and
+the update share a write transaction. Explicit invalid names reject the whole
+row, including updates addressed through a repository's secondary label.
+Ambiguous label/ID matches are rejected. Consecutive nodes with identical
+labels are written in input order in a batch, including publications with
+only a title. Each row is checked against the actual node labels and the
+repository name and URL after applying that row. A rejected batch is rolled back
+and replayed row by row to report the offending lines.
+Relationship batches check both endpoints in the transaction that writes them.
+Within one CSV file, repeated AUTHORED rows for the same two nodes combine
+the corresponding-author flag and institutional evidence across batches and
+different endpoint labels. A later file can correct the flag.
+Malformed `AUTHORED` evidence is rejected per row before aggregation:
+`is_corresponding` must be boolean, `institution_rors` a list of strings,
+and source identifiers strings; each also accepts null.
+Correct rows and subsequent files continue; the final report counts loaded
+and skipped node/relationship rows, including edges with missing endpoints.
+Invalid UTF-8 or a CSV parsing error stops only the affected file. Complete
+records before the error are imported. The report lists the file, physical
+line and cause without counting unread records as skipped rows.
+Uniqueness conflicts reject only the affected node row; database failures
+abort the import rather than being hidden as bad input rows.
+Admin forms treat repository names as text, including numeric-looking strings.
+Unchanged invalid legacy fields remain untouched during unrelated edits.
+Repository merges use the duplicate's nonblank string name if the survivor's
+name is missing, blank or has a legacy non-string value. Historical snapshot and
+override restoration keep stored values unchanged. These checks do not
+repair existing nodes; restoration of historical decisions can reintroduce
+historical empty values and must be audited separately.
+
 `Publication.pdf_urls` holds the ordered unique PDF links as a Neo4j string
 array. In the `versions` ledger each version has its own `pdf_urls`.
+`Publication.abstract_provenance` binds the semantic normalization policy to
+its exact abstract text. Version auto-confirmation requires a current matching
+marker on both records; unverified legacy text stays held. Publishing an
+abstract without provenance clears a previous marker rather than inheriting
+an unrelated normalization claim.
 
 | Node | Unique key | Labels |
 |---|---|---|
@@ -78,8 +140,12 @@ one write batch are still combined by OR; graph folds also retain any true value
 
 `IS_VERSION` points from a version (a preprint, a translation, a conference
 paper, a cover, an erratum) to the work it relates to, and carries `bucket`,
-`mergeable`, `status` (`held`, `same` once a person confirmed it, absent for
-a look-alike bucket), `title_sim`, `llm_verdict` and `llm_reason`. No publish
+`mergeable`, `status` (`held`, `same` once accepted by policy or a person,
+absent for a look-alike bucket), `title_sim`, `llm_verdict` and `llm_reason`.
+Confirmed edges also carry `confirmation_source` (`auto` or `review`);
+automatic ones carry `confirmation_policy` (`rules-v3`: case-preserving matching substantive
+abstracts plus the bucket's title/author/date guards). Returning to held
+or an unconfirmed state removes both properties. No publish
 writes it: `pauk versions link` (`version_link.py`) reconciles it with
 current graph data and review decisions, and `GRAPH_OWNED_RELATIONSHIPS` in `extract.py` keeps `pauk admin
 prune` from reading its absence in the prepared rows as staleness; see
@@ -493,6 +559,15 @@ Editing a field of a hand-made record keeps it a claim (`op` is not
 overwritten with `set`); otherwise undoing the edit would drop the claim and
 the next reconciliation would delete the record.
 
+`IS_VERSION` has an explicit existence owner: `versions link` also enumerates
+active LINK-only pairs and can recreate their unconfirmed edges. Version
+relationship overrides preserve `manual_exists`/`manual_direction` through a
+DELETE, and undo restores the LINK claim even for a bare edge with no snapshot
+properties. This does not preserve old automatic confirmation: latest human
+answers and acceptance policy derive status independently. Legacy DELETE alone
+is not proof of manual origin. Other relationship claims keep the existing
+protect-only behavior.
+
 **Relationships.** Deleting an edge is recorded as an instruction (`kind:
 "rel"`, `op: "delete"`): a deleted edge would be recreated by `MERGE` from the
 same prepared row, so `load_prepared_rows` accepts a set
@@ -503,8 +578,11 @@ the loader looks it up by: `url` for a repository, `login` for a GitHub
 profile.
 
 The panel also saves the deleted relationship's properties in `snapshot`.
-Both compensation after a Mongo write failure and the later undo button pass
-them back to `create_relationship`. `created_at` and `updated_at` are excluded:
+For non-version relationships, compensation after a Mongo write failure and
+the later undo button pass them back to `create_relationship`. Version undo
+instead commits a durable repair obligation and derives current status; it
+never treats snapshot confirmation fields as authority. `created_at` and
+`updated_at` are excluded:
 the graph assigns new timestamps on recreation. Legacy decisions without a
 snapshot restore a bare edge until publishing supplies its properties again.
 

@@ -22,6 +22,7 @@ export function mountUrlSync(
     button: HTMLElement;
     captureBranches?(): BranchView;
     restoreBranches?(view: BranchView): void;
+    registerSync?(sync: () => void): void;
   },
 ): () => void {
   const views = new Map<string, {
@@ -79,10 +80,26 @@ export function mountUrlSync(
   function goBack(): void {
     if (backTab !== null) history.back();
   }
+  function syncInitial(): void {
+    applyingFromHistory = true;
+    try {
+      store.set(parseUrlState(location.search, data));
+    } finally {
+      applyingFromHistory = false;
+    }
+    prev = store.get();
+    history.replaceState({ entry, backTab }, "", `?${serializeUrlState(prev)}`);
+    updateButton();
+  }
+
   navigation?.button.addEventListener("click", goBack);
   window.addEventListener("popstate", onPopState);
-  history.replaceState({ entry, backTab }, "", `?${serializeUrlState(prev)}`);
-  updateButton();
+  if (navigation?.registerSync) {
+    navigation.registerSync(syncInitial);
+  } else {
+    history.replaceState({ entry, backTab }, "", `?${serializeUrlState(prev)}`);
+    updateButton();
+  }
 
   const unsubscribe = store.subscribe((state) => {
     const majorChange = state.screen !== prev.screen || state.tab !== prev.tab;
