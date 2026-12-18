@@ -679,24 +679,26 @@ def calibrate(rag: Rag, questions_path: Path, variant: str, quantile: float = 0.
 def abstention(pool: dict[str, Any]) -> list[dict[str, Any]]:
     """Empty answers per variant: on unanswerable questions (right) and on the others (wrong).
 
-    A question is answered empty when the best raw match of the label it
-    targets falls below the model's `min_score`, as `Rag.ask` does. AUC and
+    A question is answered empty when the best raw match of every searched
+    label falls below the model's `min_score`, as `Rag.ask` decides it. AUC and
     the threshold maximising right minus wrong are given for every variant
     with dense scores, so a model without `min_score` can be calibrated.
     """
     rows = []
     for name, spec in pool["variants"].items():
+        threshold = get_model(spec["model"]).min_score
         scored = []
         for entry in pool["questions"]:
-            label = "Repository" if targets(entry["meta"]) == ("repositories",) else "Publication"
-            top = entry["rankings"][name].get("top_dense", {}).get(label)
-            if top is not None:
-                scored.append((entry["meta"].get("type") == NO_ANSWER_TYPE, top))
+            # `ask` drops each label whose best dense score is below the model's
+            # `min_score` and answers empty only when every label is dropped,
+            # so a question's score is its best match over all labels.
+            tops = [top for top in entry["rankings"][name].get("top_dense", {}).values() if top is not None]
+            if tops:
+                scored.append((entry["meta"].get("type") == NO_ANSWER_TYPE, max(tops)))
         unanswerable = [top for no_answer, top in scored if no_answer]
         answerable = [top for no_answer, top in scored if not no_answer]
         if not unanswerable or not answerable:
             continue
-        threshold = get_model(spec["model"]).min_score
         row = {"variant": name, "unanswerable": len(unanswerable), "answerable": len(answerable),
                "auc": _auc(answerable, unanswerable), "min_score": threshold}
         if threshold is not None:

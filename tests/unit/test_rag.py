@@ -262,6 +262,18 @@ class _CountingLlm:
         return {"query": "RT-DETR object detection"}
 
 
+class _AnswerLlm:
+    model = "m"
+    last_error = None
+
+    def __init__(self):
+        self.payload = None
+
+    def chat_json(self, message, **kwargs):
+        self.payload = json.loads(message)
+        return {"answer": "Ответ [1]."}
+
+
 class _AskGraph(_ExpertsGraph):
     terms = None
 
@@ -349,6 +361,31 @@ class AskTest(unittest.TestCase):
         rag.ask("Кто занимается RT-DETR?", with_answer=False)  # on by default
         self.assertEqual(embedder.calls, [["RT-DETR object detection"]])
         self.assertEqual(llm.calls, 1)  # one extraction serves both sides
+
+    def test_the_answer_context_carries_each_experts_best_work(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = _Config(Path(tmp.name))
+        manifest = index.manifest_path(config, "full", "bge")
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"profile": PRESETS["full"].to_dict(), "embedding_model": "BAAI/bge-m3"}))
+
+        class _DeepGraph(_AskGraph):
+            def vector_search(self, label, index_name, vector, k):
+                if label == "Publication":
+                    return [("W1", 0.9), ("W2", 0.5)]
+                # R1 ranks 12th: it puts person `c` into the experts, but the
+                # answer window holds only the first 8 per label.
+                return [(f"R{n}", 0.48 + n * 0.01) for n in range(1, 13)]
+
+        rag = Rag(config, graph=_DeepGraph(), embedder=_Embedder(), llm=_AnswerLlm())
+        result = rag.ask("Кто занимается RT-DETR?", query_keywords="RT-DETR detector", abstain=False)
+        payload = rag.llm.payload  # what the answer prompt received
+        sources = {s["id"]: s["n"] for s in result["answer"]["sources"]}
+        self.assertIn("R1", sources)  # outside the window, added for its expert
+        person = next(p for p in payload["experts"] if p["name"] == "В")
+        self.assertEqual(person["sources"], [sources["R1"]])
+        self.assertTrue(all(e["sources"] for e in payload["experts"]))
 
 
 class MetricsTest(unittest.TestCase):

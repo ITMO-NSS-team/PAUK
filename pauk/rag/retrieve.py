@@ -42,6 +42,9 @@ DENSE_WEIGHT = 0.7
 # Reciprocal rank fusion constant (Cormack et al., 2009): ranks, not scores,
 # so no scaling is needed; the alternative fusion for `fusion="rrf"`.
 RRF_K = 60
+# Sources per label the answer reads; experts ranked deeper get their best
+# work appended (`Rag._evidence_hits`).
+ANSWER_SOURCES = 8
 
 PERSONS_OF_PUBLICATIONS = """
 UNWIND $ids AS id
@@ -286,6 +289,30 @@ class Rag:
                 break
         return people
 
+    def _evidence_hits(self, hits: dict[str, list[Hit]], people: list[dict[str, Any]],
+                       sources: int = ANSWER_SOURCES) -> list[Hit]:
+        """One confirming work per shown expert whose works the answer window omits.
+
+        `experts` ranks people over the full retrieval depth, while `answer`
+        reads only the first `sources` per label: without this a person can be
+        recommended with no work the model could cite.
+        """
+        cited = {hit.id for label in LABELS for hit in hits.get(label, [])[:sources]}
+        evidence: list[Hit] = []
+        for person in people:
+            works = set(person["publications"]) | set(person["repositories"])
+            if works & cited:
+                continue
+            best, best_rank = None, None
+            for label in LABELS:
+                for rank, hit in enumerate(hits.get(label, [])):
+                    if hit.id in works and (best_rank is None or rank < best_rank):
+                        best, best_rank = hit, rank
+            if best is not None:
+                evidence.append(best)
+                cited.add(best.id)
+        return evidence
+
     def weak_labels(self, hits: dict[str, list[Hit]], model: str) -> dict[str, float]:
         """Labels whose best raw dense score falls below the model's `min_score`, with that score."""
         threshold = get_model(model).min_score
@@ -324,20 +351,37 @@ class Rag:
     # --- generation ---------------------------------------------------------------
 
     def answer(self, question: str, hits: dict[str, list[Hit]], people: list[dict[str, Any]], *,
-               sources: int = 8) -> dict[str, Any]:
-        """The LLM's reply, citing only the numbered sources it was given."""
+               sources: int = ANSWER_SOURCES, evidence: list[Hit] = ()) -> dict[str, Any]:
+        """The LLM's reply, citing only the numbered sources it was given.
+
+        `evidence` are works appended after the top `sources`: one confirming
+        work per shown expert whose works the window omits, so no expert is
+        recommended without a source the model could cite.
+        """
+
+        def item(n: int, hit: Hit) -> dict[str, Any]:
+            return {"n": n, "kind": "публикация" if hit.label == "Publication" else "репозиторий",
+                    "title": hit.details.get("title"), "year": hit.details.get("year"),
+                    "url": hit.details.get("url"),
+                    "authors": (hit.details.get("authors") or hit.details.get("contributors") or [])[:8],
+                    "text": (hit.details.get("text") or "")[:1200]}
+
         numbered, context = [], []
         for label in LABELS:
             for hit in hits.get(label, [])[:sources]:
                 numbered.append(hit)
-                kind = "публикация" if label == "Publication" else "репозиторий"
-                context.append({"n": len(numbered), "kind": kind, "title": hit.details.get("title"),
-                                "year": hit.details.get("year"), "url": hit.details.get("url"),
-                                "authors": (hit.details.get("authors") or hit.details.get("contributors") or [])[:8],
-                                "text": (hit.details.get("text") or "")[:1200]})
+                context.append(item(len(numbered), hit))
+        for hit in evidence:
+            if hit.id in {h.id for h in numbered}:
+                continue
+            numbered.append(hit)
+            context.append(item(len(numbered), hit))
         experts = [{"name": p["label"], "departments": p["departments"],
                     "sources": [n for n, h in enumerate(numbered, 1) if h.id in p["publications"] + p["repositories"]]}
                    for p in people]
+        # A person whose works the window omits would be recommended with no
+        # citable source; the full expert list stays in the response JSON.
+        experts = [e for e in experts if e["sources"]]
         payload = {"question": question, "sources": context, "experts": experts}
         raw = self.llm.chat_json(json.dumps(payload, ensure_ascii=False), system_prompt=ANSWER_SYSTEM,
                                  max_tokens=ANSWER_MAX_TOKENS)
@@ -398,13 +442,17 @@ class Rag:
         people = self.experts(hits, top_n=top_n, only_itmo=only_itmo)
         timings["experts"] = round(time.perf_counter() - start - timings["retrieve"], 3)
         shown = {label: items[:top_n] for label, items in hits.items()}
+        evidence = self._evidence_hits(hits, people) if with_answer else []
         self.describe(shown, profile, model)
+        if evidence:
+            self.describe({label: [hit for hit in evidence if hit.label == label] for label in LABELS},
+                          profile, model)
         answer = None
         if not any(shown.values()):
             notes.append("По теме вопроса в графе ничего не найдено.")
         elif with_answer:
             mark = time.perf_counter()
-            answer = self.answer(question, shown, people)
+            answer = self.answer(question, shown, people, evidence=evidence)
             timings["answer"] = round(time.perf_counter() - mark, 3)
         return {
             "question": question,
