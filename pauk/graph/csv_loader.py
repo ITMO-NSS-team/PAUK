@@ -46,7 +46,6 @@ def _csv_rows(stream: Iterable[str], path: str, report: CsvImportReport) -> Iter
 
     def checked_lines() -> Iterator[str]:
         nonlocal line
-        # A buffered UTF-8 decoder can fail on a later row while reading the header.
         for text in stream:
             line += 1
             if re.search(r"[\udc80-\udcff]", text):
