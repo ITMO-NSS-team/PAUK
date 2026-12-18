@@ -9,10 +9,18 @@ from pathlib import Path
 from pauk.settings import Settings
 
 from .models import MODELS
+from .models import get as get_model
 from .profiles import FIELDS, PRESETS, resolve
 from .retrieve import MODES
 
-DEFAULT_VARIANTS = "full:hybrid:en,full:hybrid,full:dense,full:bm25"
+
+def default_variants(config: Settings) -> str:
+    """Variants for a new pool, on the configured embedding model: `parse_variant`
+    keeps reading bare `full:...` as bge-m3 so judged run names stay comparable."""
+    model = get_model(config.rag_embedding_model).alias
+    return ",".join(f"full@{model}:{mode}"
+                    for mode in ("hybrid:en+kw", "hybrid:en", "hybrid", "dense", "bm25"))
+
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +86,9 @@ def add_parser(subparsers) -> None:
                         "(BM25 still gets them)")
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--all-people", action="store_true", help="keep co-authors from outside ITMO")
-    p.add_argument("--no-answer", action="store_true", help="retrieval only, no LLM call")
+    p.add_argument("--no-answer", action="store_true",
+                   help="skip the answer LLM call; keyword extraction may still call the LLM - "
+                        "add --no-keywords for a fully local run")
 
     p = sub.add_parser("pool", help="run the variants on the questions and pool their top-k for judging")
     p.add_argument("--run", default="validation", help="run directory under data/rag/runs")
@@ -87,7 +97,7 @@ def add_parser(subparsers) -> None:
     # shrink it to a few variants and drop the others from the metrics.
     p.add_argument("--variants", default=None,
                    help="comma-separated profile[@model]:mode[:rrf+en]; default: the run's current variants, "
-                        f"or {DEFAULT_VARIANTS} for a new run")
+                        "or full@<PAUK_RAG_EMBEDDING_MODEL>:… for a new run")
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--seed-judgments", action="append", default=[],
                    help="judgments JSON of an earlier run to copy matching grades from")
@@ -255,7 +265,7 @@ def run(args, config: Settings) -> None:
         elif (run_dir / "pool.json").is_file():
             variants = list(json.loads((run_dir / "pool.json").read_text(encoding="utf-8"))["variants"])
         else:
-            variants = _csv(DEFAULT_VARIANTS)
+            variants = _csv(default_variants(config))
         rag = Rag(config)
         try:
             pool = build_pool(run_dir, rag, questions, variants, args.k)

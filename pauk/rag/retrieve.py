@@ -244,7 +244,9 @@ class Rag:
             else:
                 scores = fuse(dense, bm25, fusion)
             raw_dense, raw_bm25 = dict(dense), dict(bm25)
-            ranked = sorted(scores.items(), key=lambda item: -item[1])[:k]
+            # Equal scores keep a stable, hash-independent order: by id (`fuse`
+            # iterates a set, whose order is not).
+            ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:k]
             out[label] = [Hit(doc_id, label, score, raw_dense.get(doc_id), raw_bm25.get(doc_id))
                           for doc_id, score in ranked]
         return out
@@ -275,7 +277,8 @@ class Rag:
         details = {row["id"]: row for row in self.graph.read(PERSON_DETAILS, ids=list(score))}
         order = {label: {h.id: i for i, h in enumerate(items)} for label, items in hits.items()}
         people = []
-        for person_id, value in sorted(score.items(), key=lambda item: -item[1]):
+        # Equal scores keep a stable, hash-independent order: by id.
+        for person_id, value in sorted(score.items(), key=lambda item: (-item[1], item[0])):
             row = details.get(person_id)
             if row is None or (only_itmo and not row["is_itmo"]):
                 continue

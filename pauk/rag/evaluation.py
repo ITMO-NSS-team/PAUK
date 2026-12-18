@@ -590,7 +590,7 @@ def per_question(pool: dict[str, Any], judgments: dict[str, dict[str, int]],
             if kind not in targets(entry["meta"]):
                 continue
             grades = {key.split(":", 1)[1]: g for key, g in judgments.get(entry["question"], {}).items()
-                      if key.startswith(f"{kind}:")}
+                      if key.startswith(f"{kind}:") and key.split(":", 1)[1] in entry["items"].get(kind, {})}
             if not any(g >= 1 for g in grades.values()):
                 continue
             for variant, ranking in entry["rankings"].items():

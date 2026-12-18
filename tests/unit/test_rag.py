@@ -6,9 +6,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
+from pauk.rag import cli as rag_cli
 from pauk.rag import evaluation, index
 from pauk.rag.embedder import Embedder
 from pauk.rag.graph import escape_lucene
@@ -242,6 +245,18 @@ class ExpertsTest(unittest.TestCase):
         self.assertIn("ext", [p["id"] for p in rag.experts(hits, only_itmo=False)])
 
 
+    def test_equal_scores_are_ranked_by_id(self):
+        class _BothOnW1(_ExpertsGraph):
+            def read(self, query, **params):
+                rows = super().read(query, **params)
+                # `b` before `a`: without the id tie-break the order would follow the read.
+                return [{"item": "W1", "person": p} for p in ("b", "a")] if "AUTHORED" in query else rows
+
+        rag = Rag(_Config(Path(".")), graph=_BothOnW1(), embedder=_Embedder())
+        hits = {"Publication": [Hit("W1", "Publication", 0.9)], "Repository": []}
+        self.assertEqual([p["id"] for p in rag.experts(hits)], ["a", "b"])
+
+
 class _FailingLlm:
     model = "m"
     last_error = "no key"
@@ -291,6 +306,22 @@ class _AskGraph(_ExpertsGraph):
 
 
 class AskTest(unittest.TestCase):
+    def test_equal_scores_are_ranked_by_id(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = _Config(Path(tmp.name))
+        manifest = index.manifest_path(config, "full", "bge")
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"profile": PRESETS["full"].to_dict(), "embedding_model": "BAAI/bge-m3"}))
+
+        class _TieGraph(_AskGraph):
+            def vector_search(self, label, index_name, vector, k):
+                return [("b", 0.9), ("a", 0.9)] if label == "Publication" else []
+
+        rag = Rag(config, graph=_TieGraph(), embedder=_Embedder(), llm=_FailingLlm())
+        result = rag.retrieve("Кто занимается RT-DETR?", mode="dense")
+        self.assertEqual([hit.id for hit in result["Publication"]], ["a", "b"])
+
     def test_keywords_are_on_by_default_and_degrade_with_a_note(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -472,6 +503,17 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual((row["empty_right"], row["unanswerable"]), (1, 2))
         self.assertEqual((row["empty_wrong"], row["answerable"]), (1, 2))
 
+    def test_stale_grades_outside_the_pool_do_not_count(self):
+        self._pool()
+        # `gone` was judged in an earlier pool and is not in this one: it must
+        # not inflate the recall denominator or the ideal nDCG.
+        (self.run / "judgments.json").write_text(json.dumps(
+            {"q0": {"persons:x": 2, "persons:gone": 2},
+             "q1": {"persons:x": 2}, "q2": {"persons:x": 2}}), encoding="utf-8")
+        rows = {row["variant"]: row for row in evaluation.compute_metrics(self.run)}
+        self.assertEqual(rows["full:hybrid"]["R@10"], 1.0)
+        self.assertEqual(rows["full:hybrid"]["nDCG@10"], 1.0)
+
     def test_grades_are_checked_and_seeded_without_overwriting(self):
         self._pool()
         with self.assertRaises(KeyError):
@@ -588,6 +630,25 @@ class MetricsTest(unittest.TestCase):
         for bad in ("full:sparse", "full:bm25:ru"):
             with self.assertRaises(ValueError):
                 evaluation.parse_variant(bad)
+
+
+class CliTest(unittest.TestCase):
+    def test_default_variants_follow_the_configured_model(self):
+        self.assertEqual(rag_cli.default_variants(_Config(Path("."))),
+                         "full@bge:hybrid:en+kw,full@bge:hybrid:en,full@bge:hybrid,full@bge:dense,full@bge:bm25")
+
+    def test_index_stops_when_fetching_readmes_fails(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = SimpleNamespace(rag_command="index", profile="full", publication_fields=None,
+                               repository_fields=None, force=False, model=None, fetch_readmes=True)
+        with mock.patch("pauk.rag.graph.Graph") as graph, \
+                mock.patch("pauk.rag.readme.fetch", lambda config, repos, **kwargs: {"fetched": 0, "failed": 1}), \
+                mock.patch("pauk.rag.index.build", side_effect=AssertionError("must not build")):
+            graph.return_value.read.return_value = [{"id": "github_a_b", "url": "https://github.com/a/b"}]
+            with self.assertRaises(SystemExit) as raised:
+                rag_cli.run(args, _Config(Path(tmp.name)))
+        self.assertIn("pauk rag readmes", str(raised.exception))
 
 
 if __name__ == "__main__":
