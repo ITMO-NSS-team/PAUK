@@ -287,6 +287,15 @@ class MergePreservationAgainstRealGraphTest(unittest.TestCase):
         with _client.driver.session() as session:
             session.run("MATCH (n) DETACH DELETE n")
 
+    def test_merge_preserves_the_primary_spelling_of_the_same_account(self):
+        _client.upsert_person_nodes_batch([
+            ("A1", {"github": "Coder", "github_accounts": ["Coder"]}),
+            ("A2", {"github": "coder", "github_accounts": ["coder"]}),
+        ])
+        self.assertEqual(_client.merge_person_nodes_batch([("A2", "A1")]), 1)
+        node = _client.fetch_node_properties("Person", "A1")
+        self.assertEqual(node["github_accounts"], ["Coder"])
+
     def corresponding(self):
         with _client.driver.session() as session:
             record = session.run(

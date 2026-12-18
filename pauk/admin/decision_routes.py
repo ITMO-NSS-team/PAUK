@@ -26,6 +26,7 @@ from pauk.graph.mutations import (
     create_relationship,
     delete_node,
     delete_relationship,
+    folded_into,
     normalize_fields,
     read_node,
     read_relationship,
@@ -46,6 +47,7 @@ from pauk.graph.overrides import (
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
+    github_after_alias_undo,
     override_id,
     relationship_override_id,
 )
@@ -180,15 +182,22 @@ async def _undo(request, user, db, graph):
         elif op == SET and kind == "node":
             back = normalize_fields(label, decisions.source_of_truth(db, label, node_id), from_snapshot=True)
             if back:
+                target = node_id
                 try:
-                    before = read_node(graph, label, node_id)
+                    before = read_node(graph, label, target)
                 except NotFound:
                     before = None
+                    if label == "Person" and back.keys() & {"github", "github_accounts"}:
+                        target = folded_into(graph, label, node_id)
+                        if target is None:
+                            raise
+                        before = read_node(graph, label, target)
+                        back = github_after_alias_undo(db, target, before, row)
                 if before is not None:
-                    after = update_node(graph, label, node_id, back,
+                    after = update_node(graph, label, target, back,
                                         expected_updated_at=before.get("updated_at"), from_snapshot=True)
                     def compensate():
-                        update_node(graph, label, node_id, {name: before.get(name) for name in back},
+                        update_node(graph, label, target, {name: before.get(name) for name in back},
                                     expected_updated_at=after["updated_at"], from_snapshot=True)
                     restored = "field"
         elif op == DELETE and kind == "rel":

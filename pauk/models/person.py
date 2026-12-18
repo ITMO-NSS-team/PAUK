@@ -10,6 +10,15 @@ from .relations import Authorship, Contribution
 GitHubMatchField = Literal["github", "email"]
 
 
+def distinct_github_logins(*logins: object) -> list[str]:
+    """Keep the first spelling of each GitHub login in priority order."""
+    known: dict[str, str] = {}
+    for login in logins:
+        if isinstance(login, str) and (login := login.strip()):
+            known.setdefault(login.casefold(), login)
+    return list(known.values())
+
+
 class AmbiguousOpenAlexAuthorId(ValueError):
     """A person has several OpenAlex author IDs without a primary one."""
 
@@ -72,6 +81,8 @@ class GitHubMatchResult(BaseModel):
     """One account's contribution to a prepared person."""
 
     login: str
+    profile_name_matches: bool = False
+    repository_count: int = 0
     email: str | None = None
     contributed_to: list[Contribution] = Field(default_factory=list)
 
@@ -81,6 +92,7 @@ class GitHubMatchState(BaseModel):
 
     matches: list[GitHubMatchResult] = Field(default_factory=list)
     github: str | None = None
+    github_accounts: list[str] = Field(default_factory=list)
     email: str | None = None
     contributed_to: list[Contribution] = Field(default_factory=list)
     cleared_fields: list[GitHubMatchField] = Field(default_factory=list)
@@ -115,6 +127,7 @@ class Person(BaseModel):
     email: str | None = None
     emails: list[str] = Field(default_factory=list)
     github: str | None = None
+    github_accounts: list[str] = Field(default_factory=list)
     google_scholar: str | None = None
     thesis: str | None = None
     department_ids: list[str] = Field(default_factory=list)

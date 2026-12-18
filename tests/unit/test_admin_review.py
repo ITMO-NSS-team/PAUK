@@ -349,6 +349,34 @@ class FoldNowTest(unittest.TestCase):
             "csrf": self.csrf(), "kind": review.PAIR,
             "members": ",".join(members), "verdict": verdict})
 
+    def _edit_and_fold(self, *edited):
+        self.client.app.dependency_overrides[deps.graph_for] = lambda: self.graph
+        for key, accounts in (("A1", ["first", "second"]), ("A2", ["third", "fourth"])):
+            self.graph.add("Person", key, name_raw="Ivan Smirnov", github=accounts[0], github_accounts=accounts)
+            if key in edited:
+                form = RenderedForms(self.client.get(f"/nodes/Person/{key}").text).with_button("Сохранить")
+                form["fields"]["github_accounts"] = f'["manual{key}"]'
+                self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        self.assertIn("done=merged", self.answer().headers["location"])
+
+    def _undo_accounts(self, key):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=key)
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        return self.graph.nodes["Person", "A1"]["github_accounts"]
+
+    def test_immediate_undo_on_survivor_includes_merged_accounts(self):
+        self._edit_and_fold("A1")
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "third", "fourth"])
+
+    def test_immediate_undo_on_folded_person_restores_the_survivor(self):
+        self._edit_and_fold("A2")
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def test_undo_on_folded_person_keeps_active_survivor_edit(self):
+        self._edit_and_fold("A1", "A2")
+        self.assertEqual(self._undo_accounts("A2"), ["manualA1"])
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "third", "fourth"])
+
     def test_two_nodes_are_folded_at_once(self):
         self.graph.add("Person", "A1", name_raw="Ivan Smirnov")
         self.graph.add("Person", "A2", name_raw="Ivan Smirnov")

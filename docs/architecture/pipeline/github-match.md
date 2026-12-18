@@ -8,7 +8,7 @@ author.
 
 Reads the `github_profiles` collection (accounts collected by `repositories`,
 `repo_people` and `social_graph`), `persons` and `repositories`. Writes
-`Person.github`, `Person.email` and `Person.contributed_to`, plus a decision
+`Person.github`, `Person.github_accounts`, `Person.email` and `Person.contributed_to`, plus a decision
 journal `github_matches.jsonl` in `data/audit/<group>/`.
 
 ## What gets compared
@@ -164,7 +164,13 @@ later.
 
 ## What goes into `Person`
 
-The login, the address (if the author had none, the one the account's commits
+The ordered list includes matched and independently known logins (for example
+from ORCID). A login appears once regardless of case. An independently supplied
+primary login stays in `github`. Otherwise the match with an exact profile name
+comes first, then the match with more collected repositories, then the login
+in alphabetical order. The first login is the primary one.
+
+The address (if the author had none, the one the account's commits
 are signed with) and `contributed_to` with the role `owner` or `contributor`,
 which is the `CONTRIBUTED_TO` edge. The edge is created only to a repository
 present in the `repositories` collection; repositories walked by `social_graph`
@@ -173,7 +179,7 @@ are not stored there, so they cannot be referenced.
 ## Applying and withdrawing matches
 
 `Person.github_match` holds the applied results and the exact values they added
-over independent sources: `github`, `email` and `contributed_to`. Applying and
+over independent sources: `github`, `github_accounts`, `email` and `contributed_to`. Applying and
 retracting these additions lives in `pipeline/github_matches.py`; the stage and
 person merging reuse it. No extra Mongo collection or graph property is involved.
 
