@@ -42,6 +42,22 @@ class _Cypher:
 
 
 class RunTest(unittest.TestCase):
+    def test_mixed_judgments_are_required_before_planning_even_without_pools(self):
+        questions = [{"id": "q1t2", "type": "mixed", "targets": "publications"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "judgments_luna.json"
+            with (
+                patch.object(t2c_run, "JUDGMENTS", {"2": {"luna": path}}),
+                patch.object(t2c_run, "read_bank", return_value=questions),
+                patch.object(t2c_run, "make_plans") as planning,
+            ):
+                with self.assertRaisesRegex(SystemExit, "q1t2.*judgments_luna"):
+                    t2c_run.run("example", pools=False)
+                path.write_text('{"q1t2": {"publications:w1": 0}}', encoding="utf-8")
+                t2c_run.validate_judgments(questions, pools=False)
+                self.assertEqual(t2c_run.judged_items("q1t2", "publications"), [])
+                planning.assert_not_called()
+
     def test_rows_take_the_shape_of_the_answer(self):
         rows = [{"department": "d1", "count": 3}, {"department": "d2", "count": 1}]
         self.assertEqual(t2c_run.normalize([{"value": 34}], "scalar"), {"type": "scalar", "value": 34})

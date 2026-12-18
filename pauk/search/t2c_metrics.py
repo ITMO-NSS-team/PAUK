@@ -159,6 +159,8 @@ def rag_part(entry: dict[str, Any] | None, judgments: dict[str, int], kinds: lis
     for kind in kinds:
         prefix = f"{kind}:"
         grades = {key[len(prefix):]: g for key, g in judgments.items() if key.startswith(prefix) and g is not None}
+        if not grades:
+            return {"nDCG": None, "F1": None, "strict": None, "kinds": {}}
         ranked = ranking.get(kind) or []
         metrics = rag_eval.score_ranking(ranked, grades, CUTOFFS)
         precision, recall = metrics[f"P@{K}"], metrics[f"R@{K}"]
@@ -228,8 +230,8 @@ def score_question(row: dict[str, Any], meta: dict[str, str], gold: dict[str, An
     plan = row["plan"]
     error = error_class(row, meta, gold)
     targets = [t.strip() for t in meta.get("targets", "").split(",") if t.strip()]
-    pooled = next(((where, pools[where][qid]) for where in ("rag", "mixed") if qid in pools.get(where, {})),
-                  (None, None))
+    where = plan["type"] if plan else ""
+    entry = pools.get(where, {}).get(qid) if where in ("rag", "mixed") else None
     out: dict[str, Any] = {"id": qid, "type": kind, "group": group(qid), "plan_type": plan["type"] if plan else None,
                            "answer_type": meta["answer_type"], "error_class": error,
                            "error": ERROR_NAMES.get(error, "")}
@@ -239,7 +241,7 @@ def score_question(row: dict[str, Any], meta: dict[str, str], gold: dict[str, An
         if broke or plan is None:
             empty = False
         elif plan["type"] == "rag":
-            empty = abstains(pooled[1], targets or ["publications"])
+            empty = abstains(entry, targets or ["publications"])
         else:
             empty = is_empty(row["answer"])
         for judge in JUDGES:
@@ -259,10 +261,12 @@ def score_question(row: dict[str, Any], meta: dict[str, str], gold: dict[str, An
     for judge in JUDGES:
         # Mixed questions have Luna alone; their numbers stand in the other judge's columns too.
         source = judge if kind == "rag" else "luna"
-        where, entry = pooled
         grades = judgments.get(where, {}).get(source, {}).get(qid, {}) if where else {}
         part = rag_part(entry, grades, targets)
         out[f"nDCG@{K}_{judge}"], out[f"F1@{K}_{judge}"] = part["nDCG"], part["F1"]
+        if part["strict"] is None:
+            out[f"score_{judge}"] = out[f"strict_{judge}"] = None
+            continue
         for target, metrics in part["kinds"].items():
             for name in (f"P@{K}", f"R@{K}", f"nDCG@{K}", "R2", "zero_share", f"judged@{K}"):
                 out[f"{target}_{name}_{judge}"] = metrics.get(name)
@@ -282,7 +286,13 @@ def score_question(row: dict[str, Any], meta: dict[str, str], gold: dict[str, An
 def _load_pools(run_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, dict[str, int]]]]]:
     """Pool entries by id and judgments by judge for each pool, people graded from their works."""
     pools, judgments = {}, {}
+    manifest = run_dir / "run.json"
+    if not manifest.is_file():
+        return pools, judgments
+    built = json.loads(manifest.read_text(encoding="utf-8")).get("pools", {})
     for where, judges in POOL_JUDGES.items():
+        if where not in built:
+            continue
         pool_dir = run_dir / where
         if not (pool_dir / "pool.json").is_file():
             continue
@@ -322,8 +332,9 @@ def _spread(values: list[float]) -> dict[str, float | None]:
     return {"median": round(float(np.median(values)), 3), "p95": round(float(np.percentile(values, 95)), 3)}
 
 
-def _mean(rows: list[dict[str, Any]], column: str) -> float:
-    return round(float(np.mean([r[column] for r in rows])), 3)
+def _mean(values: list[float | None]) -> float | None:
+    known = [value for value in values if value is not None]
+    return round(float(np.mean(known)), 3) if known else None
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -340,16 +351,19 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         shares = {str(c): round(sum(r["error_class"] == c for r in mine) / len(mine), 3) for c in ERROR_NAMES}
         shares["none"] = round(sum(r["error_class"] is None for r in mine) / len(mine), 3)
+        judged = {j: sum(r[f"score_{j}"] is not None for r in mine) for j in JUDGES}
         if kind == "rag":
-            score = {j: _mean(mine, f"score_{j}") for j in JUDGES}
-            strict = {j: _mean(mine, f"strict_{j}") for j in JUDGES}
+            score = {j: _mean([r[f"score_{j}"] for r in mine]) for j in JUDGES}
+            strict = {j: _mean([r[f"strict_{j}"] for r in mine]) for j in JUDGES}
         else:
             # Any judge's column holds the same number here (see score_question).
-            score, strict = _mean(mine, f"score_{JUDGES[0]}"), _mean(mine, f"strict_{JUDGES[0]}")
+            score = _mean([r[f"score_{JUDGES[0]}"] for r in mine])
+            strict = _mean([r[f"strict_{JUDGES[0]}"] for r in mine])
         summary["types"][kind] = {
             "questions": len(mine),
             **({"judge": "luna"} if kind == "mixed" else {}),
             "score": score,
+            "scored_questions": judged if kind == "rag" else judged[JUDGES[0]],
             "strict_pass_rate": strict,
             "error_shares": shares,
             "tokens": _spread([r["tokens"] for r in mine if r["tokens"] is not None]),
@@ -357,8 +371,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         }
     present = summary["types"]
     summary["macro_score"] = {
-        j: round(float(np.mean([t["score"][j] if isinstance(t["score"], dict) else t["score"]
-                                for t in present.values()])), 3)
+        j: _mean([t["score"][j] if isinstance(t["score"], dict) else t["score"] for t in present.values()])
         for j in JUDGES}
     summary["errors"] = error_table(rows)
     summary["tokens"] = _spread([r["tokens"] for r in rows if r["tokens"] is not None])

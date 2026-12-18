@@ -189,6 +189,10 @@ receive the same set of IDs with relevance grades >= 1.
 Each question receives a score in [0, 1] and a binary
 strict pass indicator.
 
+The runner checks required judgments before planning. If a built pool lacks
+grades for a scored target, its score and strict result for that judge are
+unavailable and excluded from the averages.
+
 **Cypher metrics:**
 
 - EM — exact match.
@@ -359,7 +363,7 @@ Optional `t2c-run` arguments:
 | Argument | Description |
 |---|---|
 | `--ids q001t3,q002t3` | Run selected questions only |
-| `--no-pool` | Skip retrieval pool construction |
+| `--no-pool` | Skip retrieval pool construction and exclude previous pools from scoring |
 | `--replan` | Regenerate previously saved plans |
 | `--timeout 30` | Cypher transaction timeout in seconds (default: 30) |
 
