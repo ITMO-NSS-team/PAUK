@@ -1,14 +1,21 @@
 import json
 import logging
-from typing import LiteralString, cast
+from collections.abc import Iterator
+from itertools import zip_longest
+from typing import TYPE_CHECKING, LiteralString, cast
 
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, ManagedTransaction, Result
 from neo4j.exceptions import ConstraintError
 
 from pauk.aliases import flatten_merges
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
 
+from .implementation_code import implementation_code_properties
+from .mention_assessments import ASSESSMENTS, merge_assessments, withdraw_assessments
 from .validation import CsvNodeError, usable_repository_name, validate_repository_name, validate_repository_url
+
+if TYPE_CHECKING:
+    from .implementation_edits import ImplementationChange
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +222,140 @@ def _union_values(current: list, extra: list) -> list:
         if value not in merged:
             merged.append(value)
     return merged
+
+
+_MENTION_DEFAULTS = {
+    "pdf_id": "", "page_number": 0, "context": "", "context_source": "", "reference_label": "",
+    "source_relevance": "unknown",
+}
+_MENTION_PROJECTION = ", ".join("." + key for key in _MENTION_DEFAULTS)
+_MENTION_EVIDENCE = f"{_MENTION_PROJECTION}, .{ASSESSMENTS}, .is_relevant, .url_ambiguous"
+_MOVE_MENTIONS_END = f"""
+    WITH new, old_edges, [old IN old_edges | old{{{_MENTION_EVIDENCE}, .manual_evidence}}] +
+         [keep{{{_MENTION_EVIDENCE}, .manual_evidence}}] AS sources
+    FOREACH (old IN old_edges | DELETE old)
+    WITH new, [s IN sources WHERE any(k IN keys(s) WHERE s[k] IS NOT NULL)] AS sources
+    WHERE size(sources) > 1
+    RETURN elementId(new) AS edge_id, sources
+"""
+
+
+def _mention_occurrences(source: dict, fields: list[str]) -> Iterator[tuple]:
+    """Keep array positions and preserve a scalar legacy quote as unattributed text."""
+    columns = [value if isinstance(value := source.get(key), list) else [] for key in fields]
+    defaults = [_MENTION_DEFAULTS[key] for key in fields]
+    for row in zip_longest(*columns):
+        yield tuple(cell if type(cell) is type(default) else default
+                    for cell, default in zip(row, defaults, strict=True))
+    # A scalar caption or page cannot identify one of several array positions.
+    # A scalar quote still supports a mention independently of any known PDF.
+    if not any(columns) or isinstance(source.get("context"), str):
+        scalars = [source.get(key) for key in fields]
+        if any(cell is not None and not isinstance(cell, list) for cell in scalars):
+            yield tuple(cell if key != "pdf_id" and type(cell) is type(default) else default
+                        for key, cell, default in zip(fields, scalars, defaults, strict=True))
+
+
+def _merge_mention_occurrences(
+    sources: list[dict], *, replace: bool = False, prefer_moved_assessments: bool = False,
+) -> dict[str, list]:
+    """Merge aligned occurrences, or keep only the latest source's rows with inherited verdicts.
+
+    An unknown value carries no update. A completed uncertain verdict replaces an old verdict.
+    """
+    sources = [_seed_mention_verdict(source) for source in sources]
+    props: dict[str, list] = {}
+    if any(isinstance(source.get(ASSESSMENTS), list) for source in sources):
+        props[ASSESSMENTS] = merge_assessments(list(reversed(sources)) if prefer_moved_assessments else sources)
+    fields = [key for key in _MENTION_DEFAULTS if any(s.get(key) is not None for s in sources)]
+    if sum(any(s.get(key) is not None for key in fields) for s in sources) < 2:
+        return props
+    verdict_index = fields.index("source_relevance") if "source_relevance" in fields else None
+    occurrences: dict[tuple, tuple] = {}
+    source_keys: dict[tuple, None] = {}
+    for source in sources:
+        source_keys = {}
+        for occurrence in _mention_occurrences(source, fields):
+            key = occurrence if verdict_index is None else occurrence[:verdict_index] + occurrence[verdict_index + 1:]
+            source_keys[key] = None
+            previous = occurrences.get(key)
+            if previous is None or verdict_index is None or occurrence[verdict_index] != "unknown":
+                occurrences[key] = occurrence
+    keys = source_keys if replace else occurrences
+    props.update({field: [occurrences[key][i] for key in keys] for i, field in enumerate(fields)})
+    return props
+
+
+def _mention_priority(source: dict) -> tuple:
+    """Rank simultaneous assessments of one endpoint, keeping their metadata together."""
+    confidence = source.get("llm_confidence")
+    return (
+        "is_relevant" in source, source.get("is_relevant") is True, source.get("is_relevant") is None,
+        confidence if isinstance(confidence, (int, float)) else 0,
+        source.get("llm_reason") or "", source.get("classification_status") or "", source.get("availability") or "",
+    )
+
+
+def merge_mention_properties(sources: list[dict]) -> dict:
+    """Combine citations for one endpoint without mixing their verdict metadata."""
+    if len(sources) == 1:
+        return sources[0]
+    # The last classified row also supplies the tag for an identical occurrence.
+    sources = sorted(sources, key=_mention_priority)
+    props = {key: value for source in sources for key, value in source.items()}
+    props.update(_merge_mention_occurrences(sources))
+    if "manual_evidence" in props:
+        props["manual_evidence"] = list(dict.fromkeys(
+            quote for source in sources for quote in source.get("manual_evidence") or [] if isinstance(quote, str)
+        ))
+    if "candidate_urls" in props:
+        props["candidate_urls"] = sorted({url for source in sources for url in source.get("candidate_urls") or []})
+    if "url_ambiguous" in props:
+        props["url_ambiguous"] = all(
+            source.get("url_ambiguous") is True for source in sources if "url_ambiguous" in source or "context" in source
+        )
+    winner = sources[-1]
+    if "is_relevant" in winner:
+        for field in ("classification_status", "llm_confidence", "llm_reason"):
+            if field in props:
+                props[field] = winner.get(field)
+    return props
+
+
+def _seed_mention_verdict(source: dict) -> dict:
+    """Assign a legacy edge verdict only to a single, fully aligned PDF occurrence."""
+    if source.get("source_relevance") is not None or type(source.get("is_relevant")) is not bool:
+        return source
+    pdf_ids, contexts, pages = (source.get(key) for key in ("pdf_id", "context", "page_number"))
+    if (source.get("url_ambiguous") is True
+            or not all(isinstance(values, list) for values in (pdf_ids, contexts, pages))
+            or len(pdf_ids) != 1 or len(contexts) != 1 or len(pages) != 1):
+        return source
+    tag = "positive" if source["is_relevant"] else "rejected"
+    return {**source, "source_relevance": [tag]}
+
+
+def _finish_edge_move(tx: ManagedTransaction, result: Result) -> None:
+    """Write merged arrays for colliding mentions while the move still holds its write locks."""
+    patches = []
+    for row in result:
+        sources = row["sources"]
+        properties = _merge_mention_occurrences(sources, prefer_moved_assessments=True)
+        manual_evidence = _union_values(
+            [],
+            [item for source in sources for item in (source.get("manual_evidence") or [])
+             if isinstance(item, str)],
+        )
+        if manual_evidence:
+            properties["manual_evidence"] = manual_evidence
+        if properties:
+            patches.append({"edge_id": row["edge_id"], "properties": properties})
+    if patches:
+        tx.run("""
+            UNWIND $patches AS patch
+            MATCH ()-[r:MENTIONS_LINK]->() WHERE elementId(r) = patch.edge_id
+            SET r += patch.properties
+        """, patches=patches).consume()
 
 
 _AUTHORSHIP_EVIDENCE_FIELDS = (
@@ -537,6 +678,26 @@ class Neo4jClient:
         with self.driver.session() as session:
             return session.execute_write(update)
 
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> "ImplementationChange":
+        """Apply an implementation decision to the publication and its edge."""
+        from .implementation_edits import write_implementation
+
+        return write_implementation(
+            self.driver, repository_id, publication_id, linked=linked,
+            mutate_edge=mutate_edge, edge_props=edge_props,
+        )
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: "ImplementationChange",
+    ) -> "ImplementationChange":
+        """Restore the properties and edge from before a failed decision."""
+        from .implementation_edits import restore_implementation
+
+        return restore_implementation(self.driver, repository_id, publication_id, change)
+
     def upsert_person_nodes_batch(self, nodes: list[tuple[str, dict]]):
         """Upsert Person nodes, preserving lists contributed by graph folds.
 
@@ -616,16 +777,20 @@ class Neo4jClient:
         ]
         move_query = cast(
             LiteralString,
-            """
+            f"""
             UNWIND $batch AS row
-            MATCH (candidate:LinkCandidate {id: row.candidate_id})
-            MATCH (repository:Repository {url: row.repository_url})
+            MATCH (candidate:LinkCandidate {{id: row.candidate_id}})
+            MATCH (repository:Repository {{url: row.repository_url}})
             MATCH (publication:Publication)-[old:MENTIONS_LINK]->(candidate)
             WHERE row.publication_id IS NULL OR publication.id = row.publication_id
+            WITH publication, repository, old ORDER BY candidate.id, elementId(old)
+            WITH publication, repository, collect(old) AS old_edges
             MERGE (publication)-[new:MENTIONS_LINK]->(repository)
-            ON CREATE SET new += properties(old), new.created_at = coalesce(old.created_at, datetime()), new.updated_at = datetime()
-            ON MATCH SET new += properties(old), new.updated_at = datetime()
-            DELETE old
+            ON CREATE SET new.created_at = coalesce(old_edges[0].created_at, datetime())
+            WITH new, old_edges, properties(new) AS keep
+            FOREACH (old IN old_edges | SET new += properties(old))
+            SET new.updated_at = datetime()
+            {_MOVE_MENTIONS_END}
             """,
         )
         cleanup_query = cast(
@@ -639,7 +804,7 @@ class Neo4jClient:
         )
 
         def promote(tx):
-            tx.run(move_query, batch=batch).consume()
+            _finish_edge_move(tx, tx.run(move_query, batch=batch))
             tx.run(cleanup_query, batch=batch).consume()
 
         with self.driver.session() as session:
@@ -719,7 +884,7 @@ class Neo4jClient:
                 SET new += keep
                 {corresponding_merge if rel_type == "AUTHORED" else ""}
                 SET new.updated_at = datetime()
-                FOREACH (old IN old_edges | DELETE old)
+                {_MOVE_MENTIONS_END if rel_type == "MENTIONS_LINK" else "FOREACH (old IN old_edges | DELETE old)"}
                 """,
             )
             for rel_type, other_label in outgoing
@@ -741,7 +906,7 @@ class Neo4jClient:
                 SET new += keep
                 {corresponding_merge if rel_type == "AUTHORED" else ""}
                 SET new.updated_at = datetime()
-                FOREACH (old IN old_edges | DELETE old)
+                {_MOVE_MENTIONS_END if rel_type == "MENTIONS_LINK" else "FOREACH (old IN old_edges | DELETE old)"}
                 """,
             )
             for other_label, rel_type in incoming
@@ -804,7 +969,7 @@ class Neo4jClient:
             fill_rows = [{"canonical_id": canonical_id, "fill": fill}
                          for canonical_id, fill in fills.items()]
             for query in move_queries:
-                tx.run(query, batch=batch).consume()
+                _finish_edge_move(tx, tx.run(query, batch=batch))
             if fill_rows:
                 tx.run(fill_query, rows=fill_rows).consume()
             return tx.run(delete_query, batch=batch).single()["removed"]
@@ -1007,6 +1172,20 @@ class Neo4jClient:
             return session.execute_read(
                 lambda tx: [dict(record) for record in tx.run(query)])
 
+    def fetch_repositories_by_url_path(self, path_fragment: str) -> list[dict]:
+        """Return Repository properties whose URL or cited URLs match a lowercased path fragment."""
+        query = """
+            MATCH (r:Repository)
+            WHERE (r.url IS NOT NULL AND r.url IS :: STRING AND toLower(r.url) CONTAINS $fragment)
+               OR ANY(u IN coalesce(r.cited_urls, []) WHERE u IS :: STRING AND toLower(u) CONTAINS $fragment)
+            RETURN properties(r) AS props
+            ORDER BY r.id ASC
+        """
+        with self.driver.session(default_access_mode="READ") as session:
+            return session.execute_read(
+                lambda tx: [dict(record["props"]) for record in tx.run(query, fragment=path_fragment)]
+            )
+
     def fetch_repository_references(self) -> list[dict]:
         """Fetch the identifiers used to resolve citations to published repositories."""
         query = """
@@ -1106,25 +1285,31 @@ class Neo4jClient:
                             "department": row["department"], "works": row["works"]}
                 for row in rows}
 
-    def fetch_canonical_id(self, label: str, node_id: str) -> str | None:
+    def fetch_canonical_id(self, label: str, node_id: str, *, require_unique: bool | None = None) -> str | None:
         """Find the survivor for an id whose node no longer exists.
 
         Uses a targeted lookup instead of loading the full alias map.
-        Returns None if no survivor lists this id in merged_ids.
+        Repository aliases must be unique by default. Callers checking only
+        whether an alias exists can explicitly accept any match.
         """
+        if require_unique is None:
+            require_unique = label == "Repository"
         query = cast(
             LiteralString,
             f"""
             MATCH (n:{label})
             WHERE $node_id IN coalesce(n.merged_ids, [])
             RETURN n.id AS canonical_id
-            LIMIT 1
+            LIMIT {2 if require_unique else 1}
             """,
         )
         with self.driver.session(default_access_mode="READ") as session:
-            return session.execute_read(
-                lambda tx: next((record["canonical_id"] for record in
-                                 tx.run(query, node_id=node_id)), None))
+            matches = session.execute_read(
+                lambda tx: [record["canonical_id"] for record in tx.run(query, node_id=node_id)]
+            )
+        if require_unique and len(matches) > 1:
+            return None
+        return next(iter(matches), None)
 
     def merge_person_nodes_batch(self, merges: list[tuple[str, str]]) -> int:
         """Fold duplicate Person nodes into their canonical person."""
@@ -1196,19 +1381,24 @@ class Neo4jClient:
             return 0
 
         batch = []
-        authored_rows: dict[tuple[str, str], dict] = {}
+        combined_rows: dict[tuple[str, str], dict] = {}
         for src_id, tgt_id, rel_properties in relationships:
             rel_props_clean = {k: v for k, v in rel_properties.items() if k not in ("created_at", "updated_at")}
             key = (src_id, tgt_id)
-            if rel_type == "AUTHORED" and key in authored_rows:
-                row = authored_rows[key]
+            if rel_type == "MENTIONS_LINK" and key in combined_rows:
+                row = combined_rows[key]
+                row["rel_properties"] = merge_mention_properties([row["rel_properties"], rel_props_clean])
+                row["input_count"] += 1
+                continue
+            if rel_type == "AUTHORED" and key in combined_rows:
+                row = combined_rows[key]
                 row["rel_properties"] = _merge_authorship_properties(row["rel_properties"], rel_props_clean)
                 row["input_count"] += 1
                 continue
             row = {"src_id": src_id, "tgt_id": tgt_id, "rel_properties": rel_props_clean, "input_count": 1}
             batch.append(row)
-            if rel_type == "AUTHORED":
-                authored_rows[key] = row
+            if rel_type in {"AUTHORED", "MENTIONS_LINK"}:
+                combined_rows[key] = row
 
         corresponding_snapshot = ""
         corresponding_merge = ""
@@ -1557,6 +1747,156 @@ class Neo4jClient:
         )
         with self.driver.session() as session:
             return session.execute_write(lambda tx: tx.run(query, batch=batch).single()["removed"])
+
+    def fetch_mention_occurrences_batch(
+        self, label: str, pairs: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], dict]:
+        """Read the aligned occurrence arrays for the same endpoints a mention upsert will match."""
+        target_key = {"Repository": "url", "LinkCandidate": "id"}[label]
+        query = cast(LiteralString, f"""
+            UNWIND $pairs AS pair
+            MATCH (:Publication {{id: pair[0]}})-[r:MENTIONS_LINK]->(:{label} {{{target_key}: pair[1]}})
+            RETURN pair, r{{{_MENTION_EVIDENCE}}} AS occurrences
+        """)
+        with self.driver.session() as session:
+            return session.execute_read(lambda tx: {
+                tuple(row["pair"]): row["occurrences"] for row in tx.run(query, pairs=pairs)
+            })
+
+    def fetch_positive_mention_sources_batch(self, publication_ids: list[str]) -> list[dict]:
+        """Read both kinds of citation evidence before a withdrawal mutates them."""
+        if not publication_ids:
+            return []
+        query = """
+            MATCH (publication:Publication)-[mention:MENTIONS_LINK]->(target)
+            WHERE publication.id IN $publication_ids AND (target:Repository OR target:LinkCandidate)
+            RETURN publication.id AS publication_id,
+                   CASE WHEN target:Repository THEN target.id END AS repository_id,
+                   CASE WHEN target:Repository THEN target.url ELSE coalesce(target.url, target.id) END AS repository_url,
+                   coalesce(mention.is_relevant, false) AS is_relevant,
+                   coalesce(mention.url_ambiguous, false) AS url_ambiguous,
+                   CASE WHEN mention.pdf_id IS :: LIST<STRING NOT NULL> THEN mention.pdf_id ELSE [] END AS pdf_ids,
+                   CASE WHEN mention.context IS :: LIST<STRING NOT NULL> THEN mention.context ELSE [] END AS contexts,
+                   CASE WHEN mention.page_number IS :: LIST<INTEGER NOT NULL> THEN mention.page_number ELSE [] END AS pages,
+                   CASE WHEN mention.context_source IS :: LIST<STRING NOT NULL> THEN mention.context_source
+                        WHEN mention.context_source IS :: STRING NOT NULL THEN [mention.context_source] ELSE [] END AS sources,
+                   CASE WHEN mention.source_relevance IS :: LIST<STRING NOT NULL>
+                        THEN mention.source_relevance ELSE [] END AS source_relevance,
+                   mention.source_assessments AS source_assessments
+        """
+        with self.driver.session() as session:
+            return session.execute_read(lambda tx: [
+                dict(row) for row in tx.run(query, publication_ids=publication_ids)
+            ])
+
+    @staticmethod
+    def _withdraw_mention_assessments(tx: ManagedTransaction, publications: list[dict]) -> None:
+        """Invalidate the judgments for affected mentions inside the withdrawal transaction."""
+        selected = cast(LiteralString, f"""
+            UNWIND $batch AS row
+            MATCH (:Publication {{id: row.publication_id}})-[r:MENTIONS_LINK]->(target)
+            WITH r, row, target, (target:Repository AND target.id IN coalesce(row.withdrawn_repository_ids, [])) AS lost,
+                 CASE WHEN r.pdf_id IS :: LIST<STRING NOT NULL> THEN coalesce(r.pdf_id, []) ELSE [] END AS pdfs
+            WHERE lost OR any(pdf IN pdfs WHERE pdf IN row.pdf_ids)
+            RETURN elementId(r) AS edge_id, r{{{_MENTION_EVIDENCE}}} AS properties,
+                   row.pdf_ids AS revoked, coalesce(lost, false) AS lost,
+                   CASE WHEN target:Repository THEN target.id END AS repository_id,
+                   row.prepared_assessments AS current
+        """)
+        patches = []
+        for record in tx.run(selected, batch=publications):
+            current = (record["current"] or {}).get(record["repository_id"])
+            props = withdraw_assessments(record["properties"], set(record["revoked"]), record["lost"], current)
+            if props:
+                patches.append({"edge_id": record["edge_id"], "properties": props})
+        if patches:
+            tx.run("""
+                UNWIND $patches AS patch
+                MATCH ()-[r:MENTIONS_LINK]->() WHERE elementId(r) = patch.edge_id
+                SET r += patch.properties
+            """, patches=patches).consume()
+
+    @staticmethod
+    def _pdf_withdrawal_code_changes(tx: ManagedTransaction, publications: list[dict]) -> list[dict]:
+        """Add confirmed URLs with a surviving implementation or an unresolved candidate mention."""
+        changes = {row["publication_id"]: row for row in publications
+                   if row.get("publication_props") or row.get("withdrawn_repository_ids")}
+        pending = [row for row in publications if row.get("confirmed_code_urls")]
+        if not pending:
+            return list(changes.values())
+        records = tx.run("""
+            UNWIND $batch AS row
+            MATCH (publication:Publication {id: row.publication_id})
+            UNWIND row.confirmed_code_urls AS citation
+            WITH publication, citation
+            WHERE (citation.repository_id IS NOT NULL AND EXISTS {
+                MATCH (:Repository {id: citation.repository_id})-[:IMPLEMENTS]->(publication)
+            }) OR (citation.repository_id IS NULL AND EXISTS {
+                MATCH (publication)-[:MENTIONS_LINK]->(:LinkCandidate {id: citation.url})
+            })
+            RETURN publication.id AS id, publication.code_url AS code_url,
+                   collect(DISTINCT citation.url) AS urls
+        """, batch=pending)
+        for record in records:
+            publication_id = record["id"]
+            row = changes.get(publication_id, {"publication_id": publication_id})
+            previous = (row.get("publication_props") or {}).get("code_url", record["code_url"])
+            props = implementation_code_properties(previous, added_urls=sorted(record["urls"]))
+            changes[publication_id] = {**row, "publication_props": props}
+        return list(changes.values())
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Withdraw PDF occurrences and their automatic code claims in one transaction."""
+        if not publications:
+            return 0
+        query = """
+            UNWIND $batch AS row
+            MATCH (:Publication {id: row.publication_id})-[r:MENTIONS_LINK]->(target)
+            WITH r, target, row, CASE WHEN r.pdf_id IS :: LIST<STRING NOT NULL> THEN r.pdf_id ELSE [] END AS pdfs
+            WHERE any(pdf IN pdfs WHERE pdf IN row.pdf_ids)
+              AND r.context IS :: LIST<STRING NOT NULL> AND r.page_number IS :: LIST<INTEGER NOT NULL>
+              AND r.context_source IS :: LIST<STRING NOT NULL> AND r.reference_label IS :: LIST<STRING NOT NULL>
+            WITH r, target, row, pdfs, reduce(n = size(pdfs),
+                 width IN [size(r.context), size(r.page_number), size(r.context_source), size(r.reference_label),
+                           CASE WHEN r.source_relevance IS :: LIST<STRING NOT NULL> THEN size(r.source_relevance) ELSE 0 END] |
+                 CASE WHEN width > n THEN width ELSE n END) AS width
+            WITH r, [i IN range(0, width - 1) WHERE NOT coalesce(pdfs[i] IN row.pdf_ids, false)] AS keep,
+                 ((target:Repository AND (target.id IN row.repository_keys OR target.url IN row.repository_keys))
+                  OR (target:LinkCandidate AND target.id IN row.candidate_ids)) AS claimed,
+                 CASE WHEN r.source_relevance IS :: LIST<STRING NOT NULL> THEN r.source_relevance END AS verdicts
+            FOREACH (_ IN CASE WHEN size(keep) > 0 OR claimed THEN [1] ELSE [] END |
+                SET r.pdf_id = [i IN keep | coalesce(r.pdf_id[i], '')],
+                    r.context = CASE WHEN r.context IS NOT NULL THEN [i IN keep | coalesce(r.context[i], '')] END,
+                    r.page_number = CASE WHEN r.page_number IS NOT NULL THEN [i IN keep | coalesce(r.page_number[i], 0)] END,
+                    r.context_source = CASE WHEN r.context_source IS NOT NULL THEN [i IN keep | coalesce(r.context_source[i], '')] END,
+                    r.reference_label = CASE WHEN r.reference_label IS NOT NULL THEN [i IN keep | coalesce(r.reference_label[i], '')] END,
+                    r.source_relevance = CASE WHEN verdicts IS NOT NULL
+                                               THEN [i IN keep | coalesce(verdicts[i], 'unknown')] END)
+            FOREACH (_ IN CASE WHEN size(keep) = 0 AND NOT coalesce(claimed, false) THEN [1] ELSE [] END | DELETE r)
+            RETURN count(*) AS changed
+        """
+        def revoke(tx: ManagedTransaction) -> int:
+            withdrawals = [row for row in publications if row["pdf_ids"]]
+            if withdrawals:
+                self._withdraw_mention_assessments(tx, withdrawals)
+            if author_code_changes := self._pdf_withdrawal_code_changes(tx, publications):
+                tx.run(
+                    """
+                    UNWIND $batch AS row
+                    MATCH (p:Publication {id: row.publication_id})
+                    FOREACH (_ IN CASE WHEN row.publication_props IS NOT NULL THEN [1] ELSE [] END |
+                        SET p += row.publication_props, p.updated_at = datetime())
+                    WITH p, row
+                    MATCH (r:Repository)-[claim:IMPLEMENTS]->(p)
+                    WHERE r.id IN coalesce(row.withdrawn_repository_ids, [])
+                    DELETE claim
+                    """,
+                    batch=author_code_changes,
+                ).consume()
+            return tx.run(query, batch=withdrawals).single()["changed"] if withdrawals else 0
+
+        with self.driver.session() as session:
+            return session.execute_write(revoke)
 
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]

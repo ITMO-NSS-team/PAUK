@@ -6,7 +6,16 @@ from pauk.graph.client import chunked, resolve_folded_id
 from pauk.graph.extract import NODE_REGISTRY, extract_node, extract_relationships, person_spec
 from pauk.graph.jsonl_loader import _repository_write_levels, extract_repo_links, resolve_repo_link_targets
 from pauk.graph.mutations import RELATIONSHIPS, as_stored
-from pauk.graph.overrides import DELETE, LINK, override_id, tombstoned_ids
+from pauk.graph.overrides import (
+    DELETE,
+    LINK,
+    active_decision_query,
+    inherited_mention_is_claimed,
+    mention_endpoint_id,
+    override_id,
+    promoted_mention_repository,
+    tombstoned_ids,
+)
 from pauk.graph.version_link import REL_TYPE, reconcile_version_pair
 from pauk.models import Repository
 from pauk.storage import review
@@ -57,13 +66,19 @@ def known_version_pairs(client, db, work_ids, original_pairs):
 
 
 def _manual_relationships(db, ids):
-    return db.graph_overrides.find({
-        "kind": "rel", "active": True,
+    rows = db.graph_overrides.find({
+        "kind": "rel", **active_decision_query(db),
         "$or": [
             {"src_label": "Publication", "src_id": {"$in": sorted(ids)}},
             {"tgt_label": "Publication", "target_id": {"$in": sorted(ids)}},
         ],
     })
+    for row in rows:
+        if row.get("mention_repository_keys") and row["op"] == LINK:
+            for key in row["mention_repository_keys"]:
+                yield row if key == row["target_id"] else {**row, "mention_repository_id": key}
+        else:
+            yield row
 
 
 def _repository_repairs(client, db, rows):
@@ -294,15 +309,33 @@ def apply_graph_repair(client, db, scratch, targets, aliases, original_pairs, ve
             src = resolve_folded_id(client, sl, src)
         elif sl == "Repository":
             src = repositories.get(src) or resolve_folded_id(client, sl, src)
-        if tl == "Repository":
+        if repo_id := row.get("mention_repository_id"):
+            repo = mention_endpoint_id(client, "Repository", repositories.get(repo_id, repo_id))
+            props = references.get(repo) or client.fetch_node_properties("Repository", repo)
+            if not props or not props.get("url"):
+                continue
+            if row["op"] == DELETE and inherited_mention_is_claimed(client, db, row, aliases.get(src, src), repo):
+                continue
+            tgt = props["url"]
+        elif tl == "Repository":
             matches = lookup.matches(tgt)
             if len(matches) == 1:
                 tgt = references[next(iter(matches))]["url"]
+            elif not matches and row["op"] == LINK:
+                owner = promoted_mention_repository(client, tgt)
+                if owner and owner.get("url"):
+                    tgt = owner["url"]
         key = (sl, rel, tl, aliases.get(src, src) if sl == "Publication" else src,
                aliases.get(tgt, tgt) if tl == "Publication" else tgt)
         if row["op"] == DELETE:
             deleted.add(key)
         if row["op"] == LINK:
+            if tl == "LinkCandidate" and key not in current:
+                promoted = promoted_mention_repository(client, tgt)
+                if promoted and promoted.get("url"):
+                    promoted_key = (sl, rel, "Repository", key[3], promoted["url"])
+                    if promoted_key in current:
+                        desired.setdefault(promoted_key, current[promoted_key])
             old_key = (sl, rel, tl, prior_aliases.get(src, src) if sl == "Publication" else src,
                        prior_aliases.get(tgt, tgt) if tl == "Publication" else tgt)
             if key in current or old_key in current:

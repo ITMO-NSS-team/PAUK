@@ -298,6 +298,32 @@ to the same file. Reading that file once replaces earlier link evidence under
 either key. A current source record can also replace evidence from its
 missing legacy file. Separate files keep separate evidence.
 
+Editor-approved additional PDF URLs are extracted independently of the primary PDF
+and merged versions. Their cache and occurrence IDs use `approved-<SHA256 of URL>`.
+If a parsed native cache already records that exact URL, its occurrences are reused.
+The stage records the active IDs in its processing request key. Adding or removing
+an approval triggers extraction on the next run, including for completed publications.
+Withdrawal removes evidence and text unique to that file and invalidates the
+publication's previous relevance verdict. The prepared `RepoLink.revoked_pdf_ids`
+retains the withdrawn IDs across retries until the source becomes active again.
+On retry, older rows recover those IDs from approved full-text decisions and
+retained PDF overrides, including decisions for a merged publication ID.
+When Neo4j is configured, the stage also checks the published alias map for
+folds recorded only in the graph. If that lookup fails, it keeps previously
+seen PDF inputs whose reviews are still active and uses the prepared aliases
+for other decisions. Publishing reapplies approved URLs to the survivor.
+The decisions keep their original IDs for history and undo, which takes
+effect on the current survivor.
+Publishing applies those withdrawals even if another PDF timed out. A mention
+survives when another source supports it or an editor claimed the relationship.
+For older primary caches without
+provenance, a cache potentially downloaded after a recorded PDF decision is
+excluded until it can be rebuilt from a current source.
+
+The approved-URL downloader connects directly to a validated public DNS address
+and repeats validation for every redirect. HTTPS retains the original host for TLS
+verification. The download accepts at most five redirects and 100 MiB.
+
 ## Statuses
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
@@ -358,7 +384,11 @@ preserve the prepared/Neo4j contract, and the GUI generator decodes it into a
 plain list while still accepting the legacy single-string form. Third-party
 and undetermined links are not in the list. If at least one model request
 failed, publication-level `has_code` and `code_url` keep the last fully
-classified state until a successful retry.
+classified state until a successful retry. An explicit PDF withdrawal
+also invalidates any graph verdict that depended on that PDF, even if
+reassessment fails. A surviving occurrence of the same URL can still
+be shown as a mention. It needs an independent positive assessment or
+a manual confirmation to count as the authors' code.
 
 `link_relevance` processes up to `PAUK_LINK_RELEVANCE_CONCURRENCY`
 publications at a time (default 8). Each worker has its own client and checks
