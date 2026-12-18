@@ -18,6 +18,7 @@ from pauk.pipeline.stages.code_links import (
     _pdf_page_occurrences,
     _preserve_pdf_occurrences,
 )
+from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PdfStore, PreparedStore, RawStore
 
@@ -990,6 +991,53 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         self.assertEqual(row.revoked_pdf_ids, [approved_pdf_id(urls["W2"])])
         self.assertEqual(self.db.repo_links.find_one({"_id": "W9"})["groups"], ["sample"])
 
+    def test_withdrawn_gridfs_pdf_after_dedup_and_missing_evidence(self):
+        from mongomock.gridfs import enable_gridfs_integration
+
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+        from pauk.pipeline.stages.dedup import DedupStage
+        from pauk.storage.publication_text import PublicationTextStore
+        from pauk.urls import approved_pdf_id
+
+        enable_gridfs_integration()
+        url = "https://publisher.org/supplement.pdf"
+        repo = "https://github.com/org/supplement"
+        self.prepared.write_models("publications", [
+            Publication(id=key, title="Paper", doi="10.1/X", journal="Journal") for key in ("W1", "W2")
+        ])
+        record_override(self.db, "Publication", "W2", SET, append_fields={"pdf_urls": [url]})
+        with (
+            patch("pauk.storage.publication_text.INLINE_TEXT_BYTES", 16),
+            patch("pauk.storage.publication_text.PREVIEW_TEXT_BYTES", 8),
+            patch("pauk.pipeline.stages.code_links.download_public_pdf",
+                  return_value=_make_pdf_bytes("Supplement " + repo)) as download,
+        ):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
+            [merged] = self.prepared.read_models("publications", Publication)
+            self.assertIsNotNone(merged.full_text_ref)
+            self.assertNotIn(repo, merged.full_text)
+            self.assertIn(repo, PublicationTextStore(self.db).read(merged))
+            self.assertIn(approved_pdf_id(url), merged.processing["code_links"].request_key.split(","))
+
+            self.db.repo_links.delete_one({"_id": merged.id})
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+            [restored] = self.prepared.read_models("repo_links", RepoLink)
+            self.assertEqual([link.url for link in restored.links], [repo])
+            download.assert_called_once()
+
+            self.db.repo_links.delete_one({"_id": merged.id})
+            deactivate_override(self.db, "Publication", "W2")
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+            download.assert_called_once()
+        [pub] = self.prepared.read_models("publications", Publication)
+        self.assertIsNone(pub.full_text)
+        self.assertIsNone(pub.full_text_ref)
+        [row] = self.prepared.read_models("repo_links", RepoLink)
+        self.assertEqual(row.links, [])
+        self.assertIn(approved_pdf_id(url), row.revoked_pdf_ids)
+
     def test_withdrawal_after_dedup_removes_inherited_text_without_code_links(self) -> None:
         self.assertIsNone(self._withdraw_inherited_pdf([]).full_text)
 
@@ -1627,6 +1675,74 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                     ["https://github.com/org/abstract"] + (["https://github.com/org/native"] if attempt == 3 else []),
                 )
         self.assertEqual([call.args[0] for call in download.call_args_list], ["https://arxiv.org/pdf/2401.12345"] * 3)
+
+    def test_completed_work_claims_other_groups_evidence_without_downloading_again(self):
+        done = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1)
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Shared paper", pdf_urls=["https://example.org/paper.pdf"],
+            processing={"code_links": done, "link_relevance": done},
+        )])
+        link = CodeLink(url="https://github.com/org/shared", is_relevant=True,
+                        classification_status=ClassificationStatus.CLASSIFIED)
+        other = PreparedStore(self.db, "other")
+        other.write_models("repo_links", [RepoLink(publication_id="W1", links=[link])])
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+            self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+            http.assert_not_called()
+        self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links, [link])
+        self.assertEqual(next(other.read_models("repo_links", RepoLink)).links, [link])
+        self.assertEqual(next(self.prepared.read_models("publications", Publication)).processing["link_relevance"], done)
+
+    def test_rebuilt_empty_evidence_clears_legacy_positive_assessment(self):
+        done = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1, result_count=1)
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Paper", has_code=True, code_url='["https://github.com/org/stale"]',
+            processing={"code_links": done, "link_relevance": done},
+        )])
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+        LinkRelevanceStage(self.prepared, self.raw, self.config).run()
+        pub = next(self.prepared.read_models("publications", Publication))
+        self.assertFalse(pub.has_code)
+        self.assertIsNone(pub.code_url)
+        self.assertEqual(pub.processing["link_relevance"].status, ProcessingStatus.COMPLETED_EMPTY)
+        self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+
+    def test_first_completion_write_can_fail_after_evidence_is_saved(self):
+        url = "https://github.com/org/repo"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", abstract=url)])
+        update = self.db.publications.update_one
+
+        def interrupt_completion(query, fields, **options):
+            state = fields.get("$set", {}).get("_processing", {}).get("code_links", {})
+            if state.get("status") == ProcessingStatus.COMPLETED:
+                raise RuntimeError("interrupted")
+            return update(query, fields, **options)
+
+        with (
+            patch.object(self.db.publications, "update_one", side_effect=interrupt_completion),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            CodeLinksStage(self.prepared, self.raw, self.config).run()
+        self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links[0].url, url)
+        self.assertNotIn("code_links", next(self.prepared.read_models("publications", Publication)).processing)
+        self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+        self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
+
+    def test_failed_forced_evidence_write_leaves_publication_retryable(self):
+        pub = Publication(id="W1", title="Paper", abstract="https://github.com/org/repo")
+        self.prepared.write_models("publications", [pub])
+        CodeLinksStage(self.prepared, self.raw, self.config).run()
+        with (
+            patch.object(self.db.repo_links, "update_one", side_effect=RuntimeError("interrupted")),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            CodeLinksStage(self.prepared, self.raw, self.config, force=True).run()
+        saved = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(saved.processing["code_links"].status, ProcessingStatus.NOT_STARTED)
+        self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 1)
+        self.assertEqual(CodeLinksStage(self.prepared, self.raw, self.config).run()["publications"], 0)
 
     def test_retry_reads_independent_links_by_id_without_replacing_other_groups(self):
         manual = CodeLink(url="https://github.com/org/manual", is_relevant=True, llm_reason="manual")

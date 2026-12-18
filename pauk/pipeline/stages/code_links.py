@@ -26,7 +26,7 @@ from pymongo.errors import PyMongoError
 
 from pauk.aliases import MergeAliasConflict
 from pauk.graph.client import Neo4jClient
-from pauk.graph.overrides import COLLECTION, appended_field_values
+from pauk.graph.overrides import COLLECTION, appended_field_values, tombstoned_ids
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
@@ -44,6 +44,7 @@ from pauk.storage.pdf import (
     publication_pdf_inputs,
 )
 from pauk.storage.prepared import PreparedRowMissing, PreparedWriteRejected
+from pauk.storage.publication_text import PublicationTextStore
 from pauk.urls import approved_pdf_id as _approved_pdf_id
 from pauk.urls import normalize_repo_url, safe_evidence_url
 
@@ -653,6 +654,7 @@ class _PdfResult:
     error: str | None = None
     parsed_ids: set[str] = field(default_factory=set)
     run_main: bool = True
+    missing_evidence: bool = False
     main_finalized: bool = False
     cache_write_failed: bool = False
     reviewed_revocations: set[str] = field(default_factory=set)
@@ -1110,7 +1112,7 @@ class CodeLinksStage(EnrichmentStage):
     progress_label = "Publications: finding code links in abstracts and PDFs"
 
     def _candidates(
-        self, publications: list[Publication], links_by_publication: dict[str, RepoLink],
+        self, publications: list[Publication], previous_links: dict[str, RepoLink], group_ids: Collection[str],
     ) -> list[Publication]:
         mongo_db = getattr(self.prepared, "db", None)
         approved_pdfs = (
@@ -1118,6 +1120,7 @@ class CodeLinksStage(EnrichmentStage):
             if mongo_db is not None
             else {}
         )
+        deleted = tombstoned_ids(mongo_db, "Publication") if mongo_db is not None else set()
         history, source_ids = _pdf_decision_history(mongo_db)
         published = _published_aliases(self.config) if publications and (approved_pdfs or history) else {}
         active = _offline_pdf_sources(approved_pdfs) if published is None else None
@@ -1128,7 +1131,7 @@ class CodeLinksStage(EnrichmentStage):
                 continue
             state = publication.processing.get(self.name)
             aliases = _publication_pdf_aliases(publication, published)
-            previous = links_by_publication.get(publication.id)
+            previous = previous_links.get(publication.id)
             extra, owners = _approved_pdf_inputs(aliases, approved_pdfs, state, previous, active)
             legacy = self._unattributed_ids(publication, previous, aliases, history)
             request_key = ",".join(sorted([*extra, *owners, *("excluded-" + key for key in legacy)])) or None
@@ -1137,10 +1140,30 @@ class CodeLinksStage(EnrichmentStage):
             past = {source_id for alias in aliases for source_id in source_ids.get(alias, ())}
             inputs = _PublicationPdfs(publication, extra, request_key, legacy, past)
             self.reviewed_inputs[publication.id] = inputs
-            if (self.needs_attempt(state) or inputs.reviews_changed(state, previous)
-                    or any(self.needs_attempt(source.state) for source in publication.arxiv_sources)):
+            if (
+                self.needs_attempt(state)
+                or inputs.reviews_changed(state, previous)
+                or any(self.needs_attempt(source.state) for source in publication.arxiv_sources)
+                or (
+                    publication.id not in group_ids and publication.id not in deleted
+                    and (previous is None or self._should_claim_links(publication, previous))
+                )
+            ):
                 candidates.append(publication)
         return candidates
+
+    @staticmethod
+    def _should_claim_links(publication: Publication, previous: RepoLink) -> bool:
+        """Leave pending abstract-only mentions scoped to the group that extracted them."""
+        assessment = publication.processing.get("link_relevance")
+        if not previous.links or (assessment and assessment.status != ProcessingStatus.NOT_STARTED):
+            return True
+        return any(
+            link.classification_status != ClassificationStatus.PENDING
+            or not link.occurrences
+            or any(occ.source != "abstract" for occ in link.occurrences)
+            for link in previous.links
+        )
 
     def _unattributed_ids(
         self, publication: Publication, previous: RepoLink | None, aliases: list[str], history: dict[str, datetime | None],
@@ -1150,7 +1173,7 @@ class CodeLinksStage(EnrichmentStage):
         state = publication.processing.get(self.name)
         old_ids = set((state.request_key or "").split(",")) if state else set()
         legacy_results = (state is None or not state.request_key) and (
-            publication.full_text or publication.has_code or publication.code_url or
+            publication.full_text_ref or publication.full_text or publication.has_code or publication.code_url or
             (previous and any(occ.page_number is not None for link in previous.links for occ in link.occurrences))
         )
         legacy: set[str] = set()
@@ -1191,7 +1214,7 @@ class CodeLinksStage(EnrichmentStage):
         )
         other_groups = self.prepared.get_models("repo_links", missing, RepoLink)
         previous_links = links_by_publication | {row.publication_id: row for row in other_groups}
-        candidates = self._candidates(publications, previous_links)
+        candidates = self._candidates(publications, previous_links, links_by_publication.keys())
         self.preprints = (
             arxiv_preprints(self._all_arxiv_publications()) if any(pub.arxiv_sources for pub in candidates) else {}
         )
@@ -1800,9 +1823,13 @@ class CodeLinksStage(EnrichmentStage):
                 if fetched.run_main and state is not None and not self._can_retry(state):
                     current.processing[self.name] = ProcessingState(attempts=state.attempts)
                 for item in current.arxiv_sources:
-                    if item.url in fetched.arxiv_states and not self._can_retry(item.state):
+                    if (fetched.missing_evidence or item.url in fetched.arxiv_states) and not self._can_retry(item.state):
                         item.state = ProcessingState(attempts=item.state.attempts, request_key=item.state.request_key)
-                if reopen or (fetched.reviewed_revocations and (current.has_code or current.code_url)):
+                if (
+                    reopen
+                    or (fetched.missing_evidence and "link_relevance" in current.processing)
+                    or (fetched.reviewed_revocations and (current.has_code or current.code_url))
+                ):
                     current.invalidate_link_relevance()
 
             # Make the publication retryable before replacing evidence. A
@@ -1815,12 +1842,12 @@ class CodeLinksStage(EnrichmentStage):
                 if fetched.reviewed_revocations:
                     current.has_code = False
                     current.code_url = None
-                if fetched.superseded_ids:
+                if fetched.superseded_ids or (
+                    superseded_arxiv and fetched.run_main and fetched.main_finalized and not pages and not fetched.error
+                ):
                     current.full_text = None
-                if (superseded_arxiv and fetched.run_main and fetched.main_finalized
-                        and not pages and not fetched.error):
-                    current.full_text = None
-                if fetched.main_finalized or not (current.full_text or "").strip():
+                    current.full_text_ref = None
+                if fetched.main_finalized or not current.has_full_text:
                     self._update_full_text(current, pages, fetched.error, fetched.supplemental_text)
                 if fetched.run_main and fetched.main_finalized:
                     current.processing[self.name] = self._extraction_state(
@@ -1838,7 +1865,8 @@ class CodeLinksStage(EnrichmentStage):
             return True
 
         return self.prepared.modify_model(
-            "repo_links", pub.id, RepoLink, update_links, create=RepoLink(publication_id=pub.id), confirm=confirm,
+            "repo_links", pub.id, RepoLink, update_links,
+            create=RepoLink(publication_id=pub.id) if fetched.run_main else None, confirm=confirm,
         )
 
     @staticmethod
@@ -1868,8 +1896,8 @@ class CodeLinksStage(EnrichmentStage):
         old_ids = {occ.pdf_id for link in previous.links for occ in link.occurrences if occ.pdf_id}
         return parsed_ids | ((old_ids - parsed_ids) - self._missing_pdf_ids(previous, parsed_ids))
 
-    @staticmethod
     def _update_full_text(
+        self,
         pub: Publication,
         primary_pages: list[str],
         primary_error: str | None,
@@ -1877,13 +1905,13 @@ class CodeLinksStage(EnrichmentStage):
     ) -> None:
         """Update full text from a clean primary read, or fill an empty gap from preprints."""
         primary_text = "\n\n".join(primary_pages)
-        if primary_text.strip() and (not primary_error or not (pub.full_text or "").strip()):
-            pub.full_text = primary_text
+        if primary_text.strip() and (not primary_error or not pub.has_full_text):
+            PublicationTextStore(self.prepared.db).save(pub, primary_text)
             return
-        if not (pub.full_text or "").strip():
+        if not pub.has_full_text:
             for pages in supplemental_pages:
                 if (text := "\n\n".join(pages)).strip():
-                    pub.full_text = text
+                    PublicationTextStore(self.prepared.db).save(pub, text)
                     break
 
     @staticmethod
@@ -2002,8 +2030,8 @@ class CodeLinksStage(EnrichmentStage):
     ) -> _PdfWorkflow:
         inputs = self.reviewed_inputs[pub.id]
         state = pub.processing.get(self.name)
-        run_main = self.needs_attempt(state) or inputs.reviews_changed(state, previous)
-        result = _PdfResult(run_main=run_main)
+        run_main = previous is None or self.needs_attempt(state) or inputs.reviews_changed(state, previous)
+        result = _PdfResult(run_main=run_main, missing_evidence=previous is None)
         partial[pub.id] = pub, result
         if run_main:
             previous_ids = set((state.request_key or "").split(",")) if state else set()
@@ -2025,7 +2053,7 @@ class CodeLinksStage(EnrichmentStage):
         result.main_finalized = not run_main or has_primary
         refresh_arxiv_text = run_main and not has_primary and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
-            reread = refresh_arxiv_text and source.state.status in {
+            reread = (result.missing_evidence or refresh_arxiv_text) and source.state.status in {
                 ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY,
             }
             if not reread and not self.needs_attempt(source.state):
@@ -2053,7 +2081,7 @@ class CodeLinksStage(EnrichmentStage):
         if run_main:
             statuses = {result.arxiv_states.get(source.url, source.state).status for source in pub.arxiv_sources}
             has_text = any("\n\n".join(pages).strip() for pages in result.supplemental_text)
-            has_text |= not refresh_arxiv_text and bool((pub.full_text or "").strip())
+            has_text |= not refresh_arxiv_text and pub.has_full_text
             arxiv_readable = ProcessingStatus.COMPLETED in statuses or (
                 ProcessingStatus.COMPLETED_EMPTY in statuses and has_text
             )

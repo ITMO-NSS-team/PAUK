@@ -1179,8 +1179,8 @@ def _arxiv_source_rank(source: ArxivSource) -> tuple[int, int, float]:
 
 def _merge_publication_pdfs(base: Publication, extra: Publication) -> None:
     """Keep PDF approvals for inherited links even when the survivor keeps its own text."""
-    if base.full_text is None:
-        base.full_text = extra.full_text
+    if not (base.full_text or base.full_text_ref):
+        base.full_text, base.full_text_ref = extra.full_text, extra.full_text_ref
     current = base.processing.get("code_links")
     donor = extra.processing.get("code_links")
     if current is None or donor is None or not donor.request_key:

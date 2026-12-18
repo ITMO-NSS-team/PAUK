@@ -198,6 +198,7 @@ class GraphFieldCoverageTest(unittest.TestCase):
         "organization_id": "published as a PART_OF relationship",
     }
     PUBLICATION_EXCLUDED = {
+        "full_text_ref": "MongoDB GridFS identifier, only the inline full_text is published",
         "id": "used as the node id, not a prop",
         "department_ids": "published as a PRODUCED_BY relationship",
         "mentions_links": "published as MENTIONS_LINK relationships",

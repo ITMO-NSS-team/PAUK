@@ -271,7 +271,11 @@ deciding whether to call the crawler.
 A cache write error retries the same bytes once. If that write
 also fails, the stage records the error and stops processing that PDF.
 If an old cached file cannot be read, direct links and the crawler are tried.
-Normalized page texts are joined into `Publication.full_text` with `"\n\n"`.
+Normalized page texts are joined with `"\n\n"`. Up to 1 MiB stays inline as
+`Publication.full_text`. Larger texts are stored in GridFS (up to 64 MiB of
+UTF-8 text), with a 64 KiB preview in the publication and a `full_text_ref`
+for the emails stage. Link extraction scans the complete page text before
+storage limits apply. The graph receives only the inline `full_text` field.
 
 After the highest-ranked source record, the stage reads already-cached files
 from the other `source_keys`, `merged_ids` and `versions[].openalex_id`.
@@ -279,7 +283,7 @@ If no cached PDF is usable, it tries the source records' URLs and DOIs in
 rank order. A corrupt cache or missing PDF with saved evidence can trigger a
 download, including when another group saved that evidence.
 
-Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
+Every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
 disappearance of a version's cached PDF preserves its old occurrences and
 keeps it retryable even when a supplemental arXiv PDF succeeded. A changed
@@ -304,8 +308,10 @@ If a parsed native cache already records that exact URL, its occurrences are reu
 The stage records the active IDs in its processing request key. Adding or removing
 an approval triggers extraction on the next run, including for completed publications.
 Withdrawal removes evidence and text unique to that file and invalidates the
-publication's previous relevance verdict. The prepared `RepoLink.revoked_pdf_ids`
-retains the withdrawn IDs across retries until the source becomes active again.
+publication's previous relevance verdict. The inline preview and its GridFS
+reference are cleared together before rebuilding text from remaining PDFs.
+The prepared `RepoLink.revoked_pdf_ids` retains withdrawn IDs across retries
+until the source becomes active again.
 On retry, older rows recover those IDs from approved full-text decisions and
 retained PDF overrides, including decisions for a merged publication ID.
 When Neo4j is configured, the stage also checks the published alias map for
@@ -325,6 +331,17 @@ and repeats validation for every redirect. HTTPS retains the original host for T
 verification. The download accepts at most five redirects and 100 MiB.
 
 ## Statuses
+
+If a completed publication lacks a `repo_links` row in the current group, the
+stage reuses an existing row from another group, including its verdicts.
+Pending mentions from the abstract alone stay in their original group until
+assessment starts. A manual deletion suppresses recovery of missing rows.
+Changes in PDF approvals still trigger a review of inherited evidence.
+
+If no group has a row, extraction runs again, including completed arXiv
+sources and active approved PDFs. This invalidates the previous relevance
+assessment even when the rebuilt row is empty. A saved empty row counts
+as evidence on later runs.
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`
