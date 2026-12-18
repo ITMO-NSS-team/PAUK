@@ -16,7 +16,7 @@ from pauk.storage import version_repair
 from .audit import actor_context, audited_client
 from .client import resolve_folded_id
 from .mutations import MutationError, NotFound
-from .overrides import COLLECTION, VERSION_RELATIONSHIP, relationship_override_id
+from .overrides import COLLECTION, MENTION_RELATIONSHIP, VERSION_RELATIONSHIP, relationship_override_id
 from .version_link import reconcile_version_pair
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,11 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def version_mutation_lock(db, triple):
-    """Serialize manual version writers with publish/reconciliation, including --once."""
+    """Serialize version writes and repository mention edits with graph publication."""
+    if tuple(triple) == MENTION_RELATIONSHIP and db is not None:
+        with held(db, GRAPH, best_effort_release=True):
+            yield
+        return
     if tuple(triple) != VERSION_RELATIONSHIP:
         yield
         return

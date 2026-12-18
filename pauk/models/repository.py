@@ -230,6 +230,7 @@ class Repository(BaseModel):
 class RepoLink(BaseModel):
     publication_id: str
     links: list[CodeLink] = Field(default_factory=list)
+    revoked_pdf_ids: list[str] = Field(default_factory=list)
 
     @field_validator("links", mode="before")
     @classmethod
