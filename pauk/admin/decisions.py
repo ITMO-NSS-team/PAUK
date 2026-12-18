@@ -23,11 +23,14 @@ from pauk.graph.overrides import (
     CREATE,
     DELETE,
     LINK,
+    MENTION_RELATIONSHIP,
     SET,
     DecisionRollbackFailed,
     DecisionWriteConflict,
     DecisionWriteUncertain,
+    active_decision_query,
     active_overrides,
+    claimed_relationships,
     override_id,
     persist_decision,
     relationship_override_id,
@@ -185,6 +188,23 @@ def _title(row: dict) -> str:
     return f"{row['label']} {row['target_id']}"
 
 
+def _in_force_query(db: Database) -> dict:
+    """Hide a grouped legacy link only after its last repository claim is withdrawn."""
+    query = active_decision_query(db)
+    grouped = list(db[COLLECTION].find(
+        {"active": True, "op": LINK, "mention_repository_keys": {"$exists": True}},
+        {"src_id": 1, "mention_repository_keys": 1},
+    ))
+    if grouped:
+        claims = claimed_relationships(db, mention_sources=[row["src_id"] for row in grouped])
+        query["_id"] = {"$nin": [
+            row["_id"] for row in grouped
+            if not any((*MENTION_RELATIONSHIP, row["src_id"], target) in claims
+                       for target in row["mention_repository_keys"])
+        ]}
+    return query
+
+
 def in_force(db: Database, limit: int = PAGE, skip: int = 0) -> list[dict]:
     """Decisions currently applied, newest first.
     Paged in the database so the panel does not load every decision ever kept.
@@ -193,7 +213,7 @@ def in_force(db: Database, limit: int = PAGE, skip: int = 0) -> list[dict]:
         Rows as stored, with `title` for display and `what` describing the
         operation in the panel's words.
     """
-    rows = list(db[COLLECTION].find({"active": True})
+    rows = list(db[COLLECTION].find(_in_force_query(db))
                 .sort("updated_at", -1).skip(skip).limit(limit))
     for row in rows:
         row["title"] = _title(row)
@@ -303,7 +323,7 @@ def count_conflicts(db: Database) -> int:
 
 
 def count_in_force(db: Database) -> int:
-    return db[COLLECTION].count_documents({"active": True})
+    return db[COLLECTION].count_documents(_in_force_query(db))
 
 
 def decision_version(db: Database, label: str, node_id: str) -> str:

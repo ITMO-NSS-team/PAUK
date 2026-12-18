@@ -31,7 +31,7 @@ from .load import (
     _published_implements_claims,
 )
 from .mutations import RELATIONSHIPS
-from .overrides import DELETE, LINK, tombstoned_ids, tombstoned_relationships
+from .overrides import DELETE, claimed_relationships, tombstoned_ids, tombstoned_relationships
 
 logger = logging.getLogger(__name__)
 
@@ -197,16 +197,9 @@ def _rows_by_label(rows_by_file: dict[str, list[dict]]) -> dict[str, set[str]]:
 def _claimed(mongo_db: Database) -> tuple[dict[str, set[str]], set[tuple[str, str, str, str, str]]]:
     """What a person added by hand and said they wanted kept."""
     nodes: dict[str, set[str]] = defaultdict(set)
-    edges: set[tuple[str, str, str, str, str]] = set()
-    for row in mongo_db["graph_overrides"].find({"active": True}):
-        if row.get("kind") == "rel":
-            if row.get("op") == LINK:
-                edges.add((row["src_label"], row["rel_type"], row["tgt_label"],
-                           row["src_id"], row["target_id"]))
-        elif row.get("op") != DELETE:
-            # Any decision about a record is a reason to keep it, not only "create".
-            nodes[row["label"]].add(row["target_id"])
-    return nodes, edges
+    for row in mongo_db["graph_overrides"].find({"active": True, "kind": {"$ne": "rel"}, "op": {"$ne": DELETE}}):
+        nodes[row["label"]].add(row["target_id"])
+    return nodes, claimed_relationships(mongo_db)
 
 
 def _through_folds(edges: set[tuple[str, str]], source_map: dict[str, str],
@@ -256,6 +249,7 @@ def plan(client, mongo_db: Database) -> Plan:
     aliases = {label: client.fetch_merged_id_map(label)
                for label in ("Person", "Publication", "Repository")}
 
+    repository_urls = {row["id"]: row["url"] for row in references}
     result = Plan(folding=len(would.folding))
     protected_nodes: dict[str, set[str]] = defaultdict(set)
     publication_aliases = would.aliases["Publication"]
@@ -270,6 +264,10 @@ def plan(client, mongo_db: Database) -> Plan:
                                       aliases.get(tgt_label, {}) if match_prop == "id" else {})
         claimed_pairs = {(src_id, tgt_id) for src, rel, tgt, src_id, tgt_id in claimed_edges
                          if (src, rel, tgt) == triple}
+        if triple == ("Publication", "MENTIONS_LINK", "Repository"):
+            claimed_pairs = {(pub, repository_urls.get(target, target))
+                             for pub, key in claimed_pairs
+                             for target in {key, would.aliases["Repository"].get(key, key)}}
         by_hand = stale & _through_folds(claimed_pairs, aliases.get(src_label, {}),
                                         aliases.get(tgt_label, {}) if match_prop == "id" else {})
         result.kept_by_hand += len(by_hand)
@@ -281,7 +279,8 @@ def plan(client, mongo_db: Database) -> Plan:
                 if (src_id, target) in stale and not pending:
                     continue
                 tgt_id = repository_ids_by_url.get(target) if match_prop == "url" else target
-                if ((*triple, src_id, target) in dropped_edges or src_id in dropped_nodes[src_label]
+                if ((*triple, src_id, target) in dropped_edges or (*triple, src_id, tgt_id) in dropped_edges
+                        or src_id in dropped_nodes[src_label]
                         or tgt_id in dropped_nodes[tgt_label]):
                     continue
                 stale.discard((src_id, target))

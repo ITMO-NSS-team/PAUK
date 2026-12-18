@@ -43,18 +43,22 @@ from pauk.graph.overrides import (
     DELETE,
     IMPLEMENTATION_RELATIONSHIP,
     LINK,
+    MENTION_RELATIONSHIP,
     VERSION_RELATIONSHIP,
     DecisionWriteConflict,
+    active_decision_query,
     active_overrides,
     apply_overrides,
     deactivate_override,
     deactivate_relationship_override,
+    mention_repository_id,
     override_generation,
     persist_decision,
     record_override,
     record_relationship_override,
     relationship_override_id,
     restore_implementation_deletion,
+    restore_mention_deletion,
     save_implementation_edit,
 )
 from pauk.graph.version_repair import try_apply_version_override_locked, version_mutation_lock
@@ -510,6 +514,43 @@ def _undo_implementation(client: object, db: Database, repo: str, paper: str) ->
     print("implementation deletion withdrawn")
 
 
+def _undo_mention(client: object, db: Database, paper: str, target: str) -> None:
+    """Withdraw a repository mention deletion, restoring a manually added edge first."""
+    repo = mention_repository_id(client, MENTION_RELATIONSHIP, target)
+    keys = [repo, target] if repo else [target]
+    selector = active_decision_query(db)
+    for key in keys:
+        row = db.graph_overrides.find_one({
+            "_id": relationship_override_id(*MENTION_RELATIONSHIP, paper, key), "op": DELETE, **selector,
+        })
+        if row:
+            break
+    if not row and not repo:
+        matches = list(db.graph_overrides.find({
+            **selector, "src_id": paper, "target_id": target, "op": DELETE, "mention_repository_id": {"$exists": True},
+        }).limit(2))
+        if len(matches) == 1:
+            row = matches[0]
+            key = row["mention_repository_id"]
+    if not row:
+        raise SystemExit("no override recorded for that relationship")
+    try:
+        undo = restore_mention_deletion(client, db, row) if row.get("mention_repository_id") else None
+    except NotFound:
+        if row.get("restore_link") or (row.get("snapshot") or {}).get("manual_evidence"):
+            raise
+        undo = None
+
+    def withdraw() -> None:
+        if not deactivate_relationship_override(
+            db, *MENTION_RELATIONSHIP, paper, key, only_op=DELETE, expected_write_id=row.get("write_id") or "",
+        ):
+            raise DecisionWriteConflict("the relationship decision changed")
+
+    decisions.record_change(undo=undo or (lambda: None), write=withdraw)
+    print("mention deletion withdrawn")
+
+
 def _run_overrides(args, client, db) -> None:
     if db is None:
         raise SystemExit("overrides live in MongoDB; none is configured")
@@ -559,9 +600,11 @@ def _run_overrides(args, client, db) -> None:
             print("version decision saved; reconciliation pending" if outcome == "pending"
                   else "version deletion withdrawn and reconciled")
             return
-        # Only the removal: both kinds share one document id.
-        if deactivate_relationship_override(db, args.src_label, args.rel_type, args.tgt_label,
-                                            args.src_id, args.tgt_id, only_op=DELETE):
+        if triple == MENTION_RELATIONSHIP:
+            with held(db, GRAPH, best_effort_release=True):
+                _undo_mention(client, db, args.src_id, args.tgt_id)
+            return
+        if deactivate_relationship_override(db, *triple, args.src_id, args.tgt_id, only_op=DELETE):
             print(f"({args.src_label} {args.src_id})-[:{args.rel_type}]->"
                   f"({args.tgt_label} {args.tgt_id}) will be rebuilt by the next publish")
         else:
@@ -593,7 +636,12 @@ def _run_relationship_locked(args, client, db, actor: str) -> None:
         )
         return
     before = None
+    repo_id = None
     if db is not None and not args.once:
+        triple = (args.src_label, args.rel_type, args.tgt_label)
+        repo_id = mention_repository_id(client, triple, args.tgt_id)
+        if triple == MENTION_RELATIONSHIP and not repo_id and "://" not in args.tgt_id:
+            raise SystemExit("MENTIONS_LINK requires the current repository URL")
         with suppress(NotFound):
             before = read_relationship(client, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id)
 
@@ -620,7 +668,8 @@ def _run_relationship_locked(args, client, db, actor: str) -> None:
             persist_decision(undo=undo,
                              write=lambda: record_relationship_override(
                                  db, args.src_label, args.rel_type, args.tgt_label,
-                                 args.src_id, args.tgt_id, op=LINK, actor=actor, note=args.note or ""))
+                                 args.src_id, args.tgt_id, op=LINK, actor=actor, note=args.note or "",
+                                 mention_repository_id=repo_id))
         logger.info("linked (%s %s)-[:%s]->(%s %s)%s", args.src_label, args.src_id,
                     args.rel_type, args.tgt_label, args.tgt_id,
                     "" if db is not None and not args.once else " (not recorded as a decision)")
@@ -633,7 +682,7 @@ def _run_relationship_locked(args, client, db, actor: str) -> None:
         persist_decision(undo=undo,
                          write=lambda: record_relationship_override(
                              db, args.src_label, args.rel_type, args.tgt_label, args.src_id, args.tgt_id,
-                             actor=actor, note=args.note or "", snapshot=before))
+                             actor=actor, note=args.note or "", snapshot=before, mention_repository_id=repo_id))
     logger.info("removed %d relationship(s)%s", removed,
                 "" if db is not None and not args.once else " (not recorded as an override)")
 

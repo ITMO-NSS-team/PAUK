@@ -28,7 +28,7 @@ from uuid import uuid4
 import mongomock
 from pymongo import MongoClient
 
-from pauk.admin.cli import _run_relationship
+from pauk.admin.cli import _run_overrides, _run_relationship
 from pauk.admin.decisions import undo_version_deletion
 from pauk.cache.export import GraphSnapshotExporter
 from pauk.graph.audit import AuditedNeo4jClient
@@ -55,6 +55,7 @@ from pauk.graph.overrides import (
     relationship_override_id,
     tombstoned_relationships,
 )
+from pauk.graph.publication_repair import apply_graph_repair
 from pauk.graph.unmerge import split_person
 from pauk.graph.version_link import run_version_link
 from pauk.gui.graph_builder.builder import write_site_data
@@ -271,6 +272,86 @@ class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
             ).data()
         self.assertCountEqual(record["props"]["manual_evidence"], ["first", "second"])
         self.assertEqual(record["props"]["pdf_id"], [])
+
+    def test_deleting_a_reused_url_preserves_the_original_mention_on_republish(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url, moved = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        for repo in ("first", "second"):
+            _client.upsert_nodes_batch("Repository", [(repo, {"url": url})])
+            _client.upsert_relationships_batch(
+                "Publication", "Repository", "MENTIONS_LINK", [("W1", repo, {"manual_evidence": [repo]})],
+            )
+            record_relationship_override(db, *triple, "W1", url, op=LINK, mention_repository_id=repo,
+                                         applied_suggestion_id=f"suggestion-{repo}")
+            if repo == "first":
+                _client.upsert_nodes_batch("Repository", [(repo, {"url": moved})])
+
+        args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                               src_id="W1", tgt_id=url, rel_command="delete", once=False, note="")
+        _run_relationship(args, _client, db, "editor")
+        rows = {
+            "publications.jsonl": [{"id": "W1", "_processing": {"code_links": {"status": "completed_empty"}}}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+        }
+
+        def republish() -> list[dict]:
+            load_prepared_rows(_client, rows, tombstoned_relationships(db),
+                               repository_references=_client.fetch_repository_references(),
+                               claimed_relationships=claimed_relationships(db))
+            apply_overrides(_client, db)
+            apply_graph_repair(_client, db, SimpleNamespace(changes=db.changes), {"W1"}, {}, [], [], {})
+            with _client.driver.session() as session:
+                return session.run(
+                    "MATCH (:Publication {id:'W1'})-[r:MENTIONS_LINK]->(repo:Repository) "
+                    "RETURN repo.id AS id, r.manual_evidence AS quotes"
+                ).data()
+
+        for _ in range(2):
+            self.assertEqual(republish(), [{"id": "first", "quotes": ["first"]}])
+        args.overrides_command = "undo-rel"
+        _run_overrides(args, _client, db)
+        self.assertCountEqual(republish(), [{"id": key, "quotes": [key]} for key in ("first", "second")])
+
+    def test_undo_mention_deletion_distinguishes_empty_edge_from_absent_edge(self) -> None:
+        url = "https://github.com/org/empty"
+        _client.upsert_nodes_batch("Publication", [("W1", {}), ("W2", {})])
+        _client.upsert_nodes_batch("Repository", [("repo", {"url": url})])
+        _client.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [("W1", "repo", {})])
+        db = mongomock.MongoClient()["pauk_test"]
+        for paper in ("W1", "W2"):
+            args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                                   src_id=paper, tgt_id=url, rel_command="delete", once=False, note="",
+                                   overrides_command="undo-rel")
+            _run_relationship(args, _client, db, "editor")
+            _run_overrides(args, _client, db)
+        edges = _client.fetch_relationship_pairs("Publication", "MENTIONS_LINK", "Repository", "url")
+        self.assertEqual(set(edges), {("W1", url)})
+
+    def test_undo_two_folded_mentions_with_publish_between_withdrawals(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        url = "https://github.com/org/survivor"
+        _client.upsert_nodes_batch("Publication", [("W1", {})])
+        _client.upsert_nodes_batch("Repository", [("S", {"url": url, "merged_ids": ["A", "B"]})])
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        for repo in ("A", "B"):
+            original = f"https://github.com/org/{repo}"
+            record_relationship_override(db, *triple, "W1", original, op=LINK, mention_repository_id=repo)
+            record_relationship_override(db, *triple, "W1", original, op=DELETE, mention_repository_id=repo,
+                                         snapshot={"manual_evidence": [repo]})
+        for repo, expected in (("A", ["A"]), ("B", ["A", "B"])):
+            args = SimpleNamespace(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                                   src_id="W1", tgt_id=repo, overrides_command="undo-rel")
+            _run_overrides(args, _client, db)
+            apply_overrides(_client, db)
+            apply_graph_repair(_client, db, SimpleNamespace(changes=db.changes), {"W1"}, {}, [], [], {})
+            with _client.driver.session() as session:
+                edges = session.run(
+                    "MATCH (:Publication {id:'W1'})-[r:MENTIONS_LINK]->(:Repository {id:'S'}) "
+                    "RETURN r.manual_evidence AS quotes"
+                ).data()
+            self.assertEqual(edges, [{"quotes": expected}])
 
     def test_implementation_approval_on_survivor_supersedes_an_older_alias_deletion(self) -> None:
         db = mongomock.MongoClient()["pauk_test"]

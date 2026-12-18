@@ -702,6 +702,50 @@ class TrimCommandTest(unittest.TestCase):
 
 
 class AdditiveOverridesCliTest(unittest.TestCase):
+    def test_undo_url_deletion_after_an_approved_repository_moves_to_that_url(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        db = mongomock.MongoClient()["pauk_cli_mention_move"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        url = "https://github.com/org/deleted"
+        record_relationship_override(db, *triple, "W1", "https://github.com/org/old", op="link", mention_repository_id="R1")
+        record_relationship_override(db, *triple, "W1", url)
+        graph.add("Repository", "R1", url=url)
+        admin_cli._run_overrides(parse("overrides", "undo-rel", *triple, "W1", url), graph, db)
+        self.assertEqual(tombstoned_relationships(db), set())
+        self.assertEqual(claimed_relationships(db), {(*triple, "W1", "R1")})
+
+    def test_delete_mention_by_id_cannot_overwrite_a_claim_without_removing_the_edge(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        graph.add("Publication", "W1")
+        url = "https://github.com/org/repo"
+        graph.add("Repository", "R1", url=url)
+        db = mongomock.MongoClient()["pauk_cli_mention_key"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        graph.relationships[*triple, "W1", url] = {"manual_evidence": ["approved"]}
+        claim = record_relationship_override(db, *triple, "W1", url, op="link", mention_repository_id="R1")
+        with self.assertRaisesRegex(SystemExit, "URL"):
+            admin_cli._run_relationship(parse("rel", "delete", *triple, "W1", "R1"), graph, db, "editor")
+        self.assertEqual(active_overrides(db), [claim])
+        self.assertEqual(graph.relationships[*triple, "W1", url]["manual_evidence"], ["approved"])
+
+    def test_undo_automatic_mention_after_the_repository_disappears(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        graph.add("Publication", "W1")
+        db = mongomock.MongoClient()["pauk_cli_mention_undo"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        url = "https://github.com/org/deleted"
+        for target in ("R1", url):
+            record_relationship_override(db, *triple, "W1", url, mention_repository_id="R1", snapshot={"context": ["auto"]})
+            admin_cli._run_overrides(parse("overrides", "undo-rel", *triple, "W1", target), graph, db)
+            self.assertEqual(tombstoned_relationships(db), set())
+            self.assertEqual(graph.relationships, {})
+
     def test_pdf_undo_respects_graph_lock_without_blocking_ordinary_decisions(self) -> None:
         from pauk.graph.overrides import SET, record_override
 

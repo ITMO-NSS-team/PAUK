@@ -41,9 +41,11 @@ from pauk.graph.overrides import (
     DELETE,
     IMPLEMENTATION_RELATIONSHIP,
     LINK,
+    MENTION_RELATIONSHIP,
     SET,
     VERSION_RELATIONSHIP,
     DecisionWriteConflict,
+    active_decision_query,
     active_pdf_decisions,
     apply_overrides,
     deactivate_override,
@@ -51,6 +53,7 @@ from pauk.graph.overrides import (
     override_id,
     relationship_override_id,
     restore_implementation_deletion,
+    restore_mention_deletion,
     restored_publication_fields,
     tombstoned_ids,
 )
@@ -116,7 +119,7 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
     triple = tuple(form.get(key) for key in ("src_label", "rel_type", "tgt_label"))
     kind = form.get("kind") or "node"
     try:
-        if kind == "rel" and triple == IMPLEMENTATION_RELATIONSHIP:
+        if kind == "rel" and triple in (IMPLEMENTATION_RELATIONSHIP, MENTION_RELATIONSHIP):
             with held(db, GRAPH):
                 return await _undo(request, user, db, graph)
         if kind == "node" and form.get("label") == "Publication" and "target_id" in form:
@@ -225,7 +228,8 @@ async def _undo(request, user, db, graph, *, expected_write_id: str | None = Non
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "не хватает данных о решении") from None
     except MutationError as error:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from None
-    row = db[COLLECTION].find_one({"_id": document_id})
+    selector = active_decision_query(db) if kind == "rel" and triple == MENTION_RELATIONSHIP else {}
+    row = db[COLLECTION].find_one({"_id": document_id, **selector})
     version_edge = kind == "rel" and triple == VERSION_RELATIONSHIP
     seen = str(form.get("seen_write", ""))
     retry = bool(row and version_edge and "seen_write" in form
@@ -279,6 +283,11 @@ async def _undo(request, user, db, graph, *, expected_write_id: str | None = Non
             if undo_change is not None:
                 compensate = undo_change
                 restored = "field" if row.get("edge_was_absent") else "link"
+        elif op == DELETE and kind == "rel" and row.get("mention_repository_id"):
+            undo_change = restore_mention_deletion(graph, db, row)
+            if undo_change is not None:
+                compensate = undo_change
+                restored = "link"
         elif op == DELETE and kind == "rel":
             try:
                 read_relationship(graph, *triple, src_id, tgt_id)

@@ -67,6 +67,7 @@ from pauk.graph.overrides import (
     LINK,
     VERSION_RELATIONSHIP,
     deactivate_override,
+    mention_repository_id,
     override_generation,
     record_override,
     record_relationship_override,
@@ -463,7 +464,7 @@ def _link_locked(label, node_id, user, db, graph, form, choice):
     if match_prop is None:
         return _link_failed(label, node_id,
                             f"Граф не знает связи ({src_label})-[:{rel_type}]->({tgt_label}).")
-    existing_version_link = False
+    existing_link = False
     try:
         if outgoing:
             src_id, tgt_id, other_label, wanted = node_id, other, tgt_label, match_prop
@@ -481,10 +482,11 @@ def _link_locked(label, node_id, user, db, graph, form, choice):
                 graph, db, src_id, tgt_id, linked=True, actor=user.actor, persist=decisions.record_change,
             )
             return RedirectResponse(_node_url(label, node_id, "linked=1"), status_code=status.HTTP_303_SEE_OTHER)
-        if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP:
+        repo_id = mention_repository_id(graph, choice[:3], tgt_id)
+        if (src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP or repo_id:
             with suppress(NotFound):
                 read_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
-                existing_version_link = True
+                existing_link = True
         create_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
     except NotFound:
         # Usually an id pasted where the link matches on a url or a login.
@@ -497,11 +499,11 @@ def _link_locked(label, node_id, user, db, graph, form, choice):
     except MutationError as error:
         return _link_failed(label, node_id, str(error))
     # Claimed so a prune tells it from an edge the pipeline stopped making.
-    decisions.record_change(undo=lambda: None if existing_version_link else delete_relationship(
+    decisions.record_change(undo=lambda: None if existing_link else delete_relationship(
                 graph, src_label, rel_type, tgt_label, src_id, tgt_id),
             write=lambda: record_relationship_override(
                 db, src_label, rel_type, tgt_label, src_id, tgt_id,
-                op=LINK, actor=user.actor))
+                op=LINK, actor=user.actor, mention_repository_id=repo_id))
     logger.info("%s linked (%s %s)-[:%s]->(%s %s)",
                 user.actor, src_label, src_id, rel_type, tgt_label, tgt_id)
     pending = ((src_label, rel_type, tgt_label) == VERSION_RELATIONSHIP
@@ -560,6 +562,7 @@ def _unlink_locked(label, node_id, user, db, graph, form, choice):
                 note=str(form.get("note", "")).strip(), persist=decisions.record_change, require_existing=True,
             )
             return RedirectResponse(_node_url(label, node_id, "unlinked=1"), status_code=status.HTTP_303_SEE_OTHER)
+        repo_id = mention_repository_id(graph, choice[:3], tgt_id)
         snapshot = read_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
         removed = delete_relationship(graph, src_label, rel_type, tgt_label, src_id, tgt_id)
         if not removed:
@@ -569,7 +572,8 @@ def _unlink_locked(label, node_id, user, db, graph, form, choice):
                                              src_id, tgt_id, snapshot),
             write=lambda: record_relationship_override(
                 db, src_label, rel_type, tgt_label, src_id, tgt_id,
-                actor=user.actor, note=str(form.get("note", "")).strip(), snapshot=snapshot))
+                actor=user.actor, note=str(form.get("note", "")).strip(), snapshot=snapshot,
+                mention_repository_id=repo_id))
     except NotFound as error:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from None
     except MutationError as error:

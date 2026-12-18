@@ -11,7 +11,7 @@ from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
 from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect, WriteConcernError
 
-from pauk.admin import decision_routes, deps
+from pauk.admin import decision_routes, decisions, deps
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
@@ -30,6 +30,7 @@ from pauk.graph.overrides import (
     deactivate_relationship_override,
     record_override,
     record_relationship_override,
+    tombstoned_relationships,
 )
 from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
@@ -448,10 +449,192 @@ class AdminSuggestionsTest(unittest.TestCase):
         load_prepared_rows(client, rows, claimed_relationships=claimed_relationships(self.db))
         self.assertEqual(client.edges, {(*key, moved): edge})
         self.assertEqual(client.edges[*key, moved]["manual_evidence"], ["approved"])
-        record_relationship_override(self.db, *key, url, op=LINK, actor="editor")
-        client.edges[*key, url] = {}
+        second = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+            repository_id="other", repository_url=url, quote="second", rationale="Another repository.",
+        )["suggestion_id"]
+        response = self.client.post(f"/suggestions/{second}/approve", data={"csrf": csrf})
+        self.assertIn("done=approved", response.headers["location"])
+        client.edges[*key, url] = self.graph.relationships[*key, url]
         load_prepared_rows(client, rows, claimed_relationships=claimed_relationships(self.db))
         self.assertEqual(set(client.edges), {(*key, moved), (*key, url)})
+
+        response = self.client.post("/nodes/Publication/rel/delete/W1", data={
+            "csrf": csrf, "triple": "Publication|MENTIONS_LINK|Repository", "other_id": url,
+        })
+        self.assertEqual(response.status_code, 303)
+        client.edges.pop((*key, url))
+        load_prepared_rows(client, rows, claimed_relationships=claimed_relationships(self.db))
+        self.assertEqual(set(client.edges), {(*key, moved)})
+        self.assertEqual(client.edges[*key, moved]["manual_evidence"], ["approved"])
+
+    def test_approved_mention_supersedes_a_legacy_deletion_by_url(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/existing"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        legacy = record_relationship_override(self.db, *key, url, snapshot={"manual_evidence": ["old"]})
+        repeated = record_relationship_override(self.db, *key, url, mention_repository_id="r-existing")
+        self.assertEqual(repeated["snapshot"], {"manual_evidence": ["old"]})
+        self.assertEqual(repeated["_id"], legacy["_id"])
+        sid = link_suggestions.submit(
+            self.db, publication_id="W1", proposed_relation=link_suggestions.MENTIONS,
+            repository_id="r-existing", quote="reviewed", rationale="Confirmed.",
+        )["suggestion_id"]
+        response = self.client.post(f"/suggestions/{sid}/approve", data={"csrf": csrf})
+        self.assertIn("done=approved", response.headers["location"])
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(tombstoned_relationships(self.db), set())
+        self.assertEqual(self.graph.relationships[*key, url]["manual_evidence"], ["reviewed"])
+        moved = "https://github.com/org/moved"
+        self.graph.nodes["Repository", "r-existing"]["url"] = moved
+        self.graph.add("Repository", "new", url=url)
+        self.graph.relationships[*key, moved] = self.graph.relationships.pop((*key, url))
+        self.graph.relationships[*key, url] = {"context": ["new owner"]}
+        record_relationship_override(self.db, *key, moved, op=LINK, mention_repository_id="r-existing")
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, url]["context"], ["new owner"])
+        self.assertNotIn(legacy["write_id"], self.client.get("/overrides").text)
+        undo = {"csrf": csrf, "kind": "rel", "src_label": key[0], "rel_type": key[1], "tgt_label": key[2],
+                "src_id": key[3], "target_id": url, "seen_write": legacy["write_id"]}
+        self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 404)
+        record_relationship_override(self.db, *key, url)
+        self.assertEqual(tombstoned_relationships(self.db), {(*key, url)})
+
+    def test_undo_merged_mention_keeps_both_quotes_and_compensates_a_failed_write(self) -> None:
+        csrf = self.sign_in()
+        url = "https://github.com/org/existing"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        record_relationship_override(self.db, *key, url, op=LINK, mention_repository_id="old")
+        deleted = record_relationship_override(
+            self.db, *key, url, op=DELETE, mention_repository_id="old", snapshot={"manual_evidence": ["old"]},
+        )
+        self.graph.nodes["Repository", "r-existing"]["merged_ids"] = ["old"]
+        self.graph.relationships[*key, url] = {"manual_evidence": ["new"], "context": ["auto"]}
+        record_relationship_override(self.db, *key, url, op=LINK, mention_repository_id="r-existing")
+        undo = {"csrf": csrf, "kind": "rel", "src_label": key[0], "rel_type": key[1], "tgt_label": key[2],
+                "src_id": key[3], "target_id": "old", "seen_write": deleted["write_id"]}
+        with patch.object(decision_routes, "deactivate_relationship_override", side_effect=AutoReconnect("down")):
+            self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 503)
+        self.assertEqual(self.graph.relationships[*key, url], {"manual_evidence": ["new"], "context": ["auto"]})
+        self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 303)
+        self.assertEqual(self.graph.relationships[*key, url], {"manual_evidence": ["new", "old"], "context": ["auto"]})
+
+    def test_legacy_url_claim_is_bound_to_the_deleted_repository_before_a_move(self) -> None:
+        csrf = self.sign_in()
+        url, moved = "https://github.com/org/existing", "https://github.com/org/moved"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        old = record_relationship_override(self.db, *key, url, op=LINK)
+        self.db[OVERRIDES].update_one({"_id": old["_id"]}, {"$set": {"mention_repository_keys": [url, "other"]}})
+        self.graph.relationships[*key, url] = {"manual_evidence": ["approved"]}
+        response = self.client.post("/nodes/Publication/rel/delete/W1", data={
+            "csrf": csrf, "triple": "Publication|MENTIONS_LINK|Repository", "other_id": url,
+        })
+        self.assertEqual(response.status_code, 303)
+        self.graph.nodes["Repository", "r-existing"].update(url=moved, cited_urls=[url])
+        self.graph.add("Repository", "replacement", url=url)
+        decision = record_relationship_override(self.db, *key, moved, mention_repository_id="r-existing")
+        self.assertEqual(claimed_relationships(self.db), {(*key, "other")})
+        undo = {"csrf": csrf, "kind": "rel", "src_label": key[0], "rel_type": key[1], "tgt_label": key[2],
+                "src_id": key[3], "target_id": "r-existing", "seen_write": decision["write_id"]}
+        self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 303)
+        self.assertEqual(self.graph.relationships[*key, moved]["manual_evidence"], ["approved"])
+        self.assertEqual(claimed_relationships(self.db), {(*key, "other"), (*key, "r-existing")})
+
+    def test_live_repository_id_wins_over_a_stale_merge_alias_on_delete_and_undo(self) -> None:
+        csrf = self.sign_in()
+        url, other = "https://github.com/org/existing", "https://github.com/org/other"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        self.graph.nodes["Repository", "r-existing"]["github_id"] = 1
+        self.graph.add("Repository", "R2", url=other, github_id=2, merged_ids=["r-existing"])
+        self.graph.relationships[*key, url] = {"manual_evidence": ["first"]}
+        self.graph.relationships[*key, other] = {"manual_evidence": ["second"]}
+        response = self.client.post("/nodes/Publication/rel/delete/W1", data={
+            "csrf": csrf, "triple": "Publication|MENTIONS_LINK|Repository", "other_id": url,
+        })
+        self.assertEqual(response.status_code, 303)
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, other]["manual_evidence"], ["second"])
+        deleted, = active_overrides(self.db)
+        undo = {"csrf": csrf, "kind": "rel", "src_label": key[0], "rel_type": key[1], "tgt_label": key[2],
+                "src_id": key[3], "target_id": "r-existing", "seen_write": deleted["write_id"]}
+        self.assertEqual(self.client.post("/overrides/undo", data=undo).status_code, 303)
+        self.assertEqual(self.graph.relationships[*key, url]["manual_evidence"], ["first"])
+        self.assertEqual(self.graph.relationships[*key, other]["manual_evidence"], ["second"])
+
+    def test_folded_claim_stops_at_the_first_live_repository(self) -> None:
+        key = ("Publication", "MENTIONS_LINK", "Repository")
+        url = "https://github.com/org/existing"
+        self.graph.nodes["Publication", "W1"]["merged_ids"] = ["W0"]
+        self.graph.nodes["Repository", "r-existing"].update(github_id=1, merged_ids=["old"])
+        self.graph.add("Repository", "R2", url="https://github.com/org/other", github_id=2, merged_ids=["r-existing"])
+        record_relationship_override(self.db, *key, "W1", url, op=LINK, mention_repository_id="old")
+        record_relationship_override(self.db, *key, "W0", url, mention_repository_id="r-existing")
+        self.graph.relationships[*key, "W1", url] = {"manual_evidence": ["approved"]}
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, "W1", url]["manual_evidence"], ["approved"])
+
+    def test_promoted_candidate_survives_an_inherited_repository_deletion(self) -> None:
+        url = "https://github.com/org/existing"
+        key = ("Publication", "MENTIONS_LINK", "Repository")
+        record_relationship_override(self.db, "Publication", "MENTIONS_LINK", "LinkCandidate", "W1", url, op=LINK)
+        record_relationship_override(self.db, *key, "W0", url, mention_repository_id="r-existing")
+        self.graph.nodes["Publication", "W1"]["merged_ids"] = ["W0"]
+        self.graph.relationships[*key, "W1", url] = {"manual_evidence": ["approved"]}
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, "W1", url]["manual_evidence"], ["approved"])
+
+    def test_legacy_survivor_claim_takes_precedence_over_a_folded_deletion(self) -> None:
+        url = "https://github.com/org/existing"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        old = record_relationship_override(self.db, *key, url, op=LINK)
+        self.db[OVERRIDES].update_one({"_id": old["_id"]}, {"$set": {"mention_repository_keys": ["r-existing"]}})
+        record_relationship_override(self.db, *key, "https://github.com/org/old", mention_repository_id="alias")
+        self.graph.nodes["Repository", "r-existing"]["merged_ids"] = ["alias"]
+        self.graph.relationships[*key, url] = {"manual_evidence": ["approved"]}
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, url]["manual_evidence"], ["approved"])
+        record_relationship_override(self.db, *key, url, mention_repository_id="r-existing")
+        self.assertEqual(decisions.count_in_force(self.db), 2)
+        self.assertEqual([row["op"] for row in decisions.in_force(self.db)], [DELETE, DELETE])
+
+    def test_legacy_cited_url_keeps_its_claim_after_an_unrelated_deletion_is_folded(self) -> None:
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        old, url = "https://github.com/org/before", "https://github.com/org/existing"
+        legacy = record_relationship_override(self.db, *key, old, op=LINK)
+        self.db[OVERRIDES].update_one({"_id": legacy["_id"]}, {"$set": {"mention_repository_keys": [old]}})
+        record_relationship_override(self.db, *key, "https://github.com/org/other", mention_repository_id="alias")
+        self.graph.nodes["Repository", "r-existing"].update(merged_ids=["alias"], cited_urls=[old])
+        self.graph.relationships[*key, url] = {"manual_evidence": ["approved"]}
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.relationships[*key, url]["manual_evidence"], ["approved"])
+
+    def test_grouped_legacy_mention_survives_deleting_one_repository_and_undo_after_merge(self) -> None:
+        csrf = self.sign_in()
+        url, moved = "https://github.com/org/existing", "https://github.com/org/new"
+        key = ("Publication", "MENTIONS_LINK", "Repository", "W1")
+        legacy = record_relationship_override(self.db, *key, url, op=LINK)
+        self.db[OVERRIDES].update_one({"_id": legacy["_id"]}, {"$set": {"mention_repository_keys": ["A", "r-existing"]}})
+        self.graph.add("Repository", "A", url=moved, cited_urls=[url])
+        self.graph.relationships[*key, moved] = {"manual_evidence": ["quote A"]}
+        self.graph.relationships[*key, url] = {"manual_evidence": ["quote B"]}
+        form = {"csrf": csrf, "triple": "Publication|MENTIONS_LINK|Repository", "other_id": "W1"}
+        self.assertEqual(self.client.post("/nodes/Repository/rel/delete/r-existing", data=form).status_code, 303)
+        self.assertEqual(claimed_relationships(self.db), {(*key, "A")})
+        self.assertEqual(decisions.count_in_force(self.db), 2)
+        self.graph.nodes.pop(("Repository", "r-existing"))
+        self.graph.add("Repository", "survivor", url=url, merged_ids=["r-existing"])
+        self.graph.relationships[*key, url] = {}
+        apply_overrides(self.graph, self.db)
+        self.assertNotIn((*key, url), self.graph.relationships)
+        decision = self.db[OVERRIDES].find_one({"op": DELETE})
+        response = self.client.post("/overrides/undo", data={
+            "csrf": csrf, "kind": "rel", "src_label": key[0], "rel_type": key[1], "tgt_label": key[2],
+            "src_id": key[3], "target_id": "r-existing", "seen_write": decision["write_id"],
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.graph.relationships[*key, url]["manual_evidence"], ["quote B"])
+        self.assertEqual(self.graph.relationships[*key, moved]["manual_evidence"], ["quote A"])
+        self.assertEqual(claimed_relationships(self.db), {(*key, "A"), (*key, "r-existing")})
 
     def test_approve_existing_and_brand_new_implements_and_double_approve(self) -> None:
         csrf = self.sign_in()

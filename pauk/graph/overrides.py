@@ -32,6 +32,7 @@ from .mutations import (
     MutationError,
     NotFound,
     UnknownEntity,
+    create_relationship,
     delete_node,
     delete_relationship,
     edit_implementation,
@@ -60,6 +61,7 @@ LINK = "link"
 OPERATIONS = (SET, DELETE, CREATE)
 VERSION_RELATIONSHIP = ("Publication", "IS_VERSION", "Publication")
 IMPLEMENTATION_RELATIONSHIP = ("Repository", "IMPLEMENTS", "Publication")
+MENTION_RELATIONSHIP = ("Publication", "MENTIONS_LINK", "Repository")
 
 
 class DecisionWriteUncertain(PyMongoError):
@@ -384,6 +386,96 @@ def record_override(db: Database, label: str, target_id: str, op: str,
     return cast(dict, stored)
 
 
+def mention_repository_id(client: Any, triple: tuple[str, str, str], url: str) -> str | None:
+    """Identify the exact current target of a URL-matched graph edit."""
+    if triple != MENTION_RELATIONSHIP or not url:
+        return None
+    matches = [row for row in client.fetch_repositories_by_url_path(url.lower()) if row.get("url") == url]
+    if len(matches) > 1:
+        raise MutationError("More than one repository has this URL")
+    return matches[0]["id"] if matches else None
+
+
+def mention_endpoint_id(client: Any, label: str, node_id: str) -> str:
+    """Follow a fold unless the old ID is live with a distinct or unverified identity."""
+    survivor = client.fetch_canonical_id(label, node_id, require_unique=True)
+    if not survivor:
+        return node_id
+    current = client.fetch_node_properties(label, node_id)
+    if current is None:
+        return survivor
+    if label == "Repository" and current.get("github_id") is not None:
+        target = client.fetch_node_properties(label, survivor)
+        if target and target.get("github_id") == current["github_id"]:
+            return survivor
+    return node_id
+
+
+def _mention_endpoints(client: Any, decision: dict) -> tuple[str, str, str]:
+    """Resolve a saved repository ID without following a reused address."""
+    paper = mention_endpoint_id(client, "Publication", decision["src_id"])
+    repo = mention_endpoint_id(client, "Repository", decision["mention_repository_id"])
+    row = read_node(client, "Repository", repo)
+    if not row.get("url"):
+        raise NotFound(f"Repository {repo} has no URL")
+    return paper, repo, row["url"]
+
+
+def promoted_mention_repository(client: Any, url: str) -> dict | None:
+    """Follow a candidate claim only when a single repository owns its citation."""
+    matches = find_repositories_by_url(client, url)
+    return matches[0] if len(matches) == 1 else None
+
+
+def inherited_mention_is_claimed(client: Any, db: Database, decision: dict, paper: str, repo: str) -> bool:
+    """An inherited deletion cannot remove a separate claim on the surviving pair."""
+    if (decision["src_id"], decision["mention_repository_id"]) == (paper, repo):
+        return False
+    papers = [paper, *(key for key in read_node(client, "Publication", paper).get("merged_ids") or ()
+                       if mention_endpoint_id(client, "Publication", key) == paper)]
+    survivor = read_node(client, "Repository", repo)
+    repos = {repo, survivor.get("url"), *(key for key in survivor.get("merged_ids") or ()
+                                        if mention_endpoint_id(client, "Repository", key) == repo)}
+    for *_, key in claimed_relationships(db, mention_sources=papers):
+        if key in repos or (key in (survivor.get("cited_urls") or ())
+                            and (promoted_mention_repository(client, key) or {}).get("id") == repo):
+            return True
+    candidates = db[COLLECTION].find({
+        "src_label": "Publication", "rel_type": "MENTIONS_LINK", "tgt_label": "LinkCandidate",
+        "src_id": {"$in": papers}, "active": True, "op": LINK,
+    })
+    return any((promoted_mention_repository(client, row["target_id"]) or {}).get("id") == repo for row in candidates)
+
+
+def restore_mention_deletion(client: Any, db: Database, decision: dict) -> Callable[[], None] | None:
+    """Restore the saved evidence on the current endpoints before withdrawing the decision."""
+    if decision.get("edge_was_absent"):
+        return None
+    paper, repo, url = _mention_endpoints(client, decision)
+    current_id = relationship_override_id(*MENTION_RELATIONSHIP, paper, repo)
+    if current_id != decision["_id"] and db[COLLECTION].find_one({"_id": current_id, "active": True, "op": DELETE}):
+        raise MutationError("Сначала отмените удаление связи у объединённого репозитория.")
+    snapshot = decision.get("snapshot") or {}
+    try:
+        edge = read_relationship(client, *MENTION_RELATIONSHIP, paper, url)
+    except NotFound:
+        create_relationship(client, *MENTION_RELATIONSHIP, paper, url, snapshot)
+        return lambda: delete_relationship(client, *MENTION_RELATIONSHIP, paper, url)
+    previous = edge.get("manual_evidence")
+    quotes = list(dict.fromkeys([*(previous or []), *(snapshot.get("manual_evidence") or [])]))
+    if not quotes or quotes == previous:
+        return None
+
+    def replace_evidence(values: list[str] | None) -> None:
+        if not client.set_relationship_properties_batch(
+            "Publication", "Repository", "MENTIONS_LINK", [(paper, url, {"manual_evidence": values})], "url",
+        ):
+            raise NotFound("The repository mention no longer exists")
+
+    replace_evidence(quotes)
+    return lambda: replace_evidence(previous)
+
+
 def record_relationship_override(db: Database, src_label: str, rel_type: str, tgt_label: str,
                                  src_id: str, tgt_id: str, op: str = DELETE,
                                  actor: str = "unknown", note: str = "",
@@ -404,8 +496,32 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
     if op not in (DELETE, LINK):
         raise UnknownEntity(
             f"relationship overrides support {DELETE!r} and {LINK!r}, got {op!r}")
-    validate_relationship(src_label, rel_type, tgt_label)
-    document_id = relationship_override_id(src_label, rel_type, tgt_label, src_id, tgt_id)
+    triple = (src_label, rel_type, tgt_label)
+    validate_relationship(*triple)
+    if triple != MENTION_RELATIONSHIP:
+        mention_repository_id = None
+    document_id = relationship_override_id(*triple, src_id, mention_repository_id or tgt_id)
+    legacy = None
+    if mention_repository_id:
+        legacy = db[COLLECTION].find_one({
+            "_id": relationship_override_id(*triple, src_id, tgt_id), "active": True,
+            "mention_repository_id": {"$exists": False},
+        })
+        if legacy and legacy["op"] == LINK:
+            keys = legacy.get("mention_repository_keys") or [tgt_id]
+            if tgt_id in keys and (op == LINK or snapshot is not None):
+                # Bind only the URL key witnessed on a live edge. Other owners keep their claims.
+                bound = list(dict.fromkeys(mention_repository_id if key == tgt_id else key for key in keys))
+                db[COLLECTION].update_one(
+                    {"_id": legacy["_id"], "write_id": legacy.get("write_id"), "active": True, "op": LINK},
+                    {"$set": {"mention_repository_keys": bound}},
+                )
+            legacy = None
+        if legacy and op == DELETE and snapshot is None:
+            token = legacy.get("write_id") or legacy["_id"]
+            if not db[COLLECTION].find_one({"superseded_mention_deletions": token}, {"_id": 1}):
+                # No live edge identifies the owner of the previous deletion's snapshot.
+                return legacy
 
     def build(existing: dict) -> dict:
         preserved_snapshot = (
@@ -424,13 +540,12 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
             "actor": actor, "note": note or existing.get("note", ""), "active": True,
         }
         update = {"$set": fields, "$setOnInsert": {"created_at": _now()}}
-        if (src_label, rel_type, tgt_label) == ("Publication", "MENTIONS_LINK", "Repository"):
-            if op == LINK:
-                previous = existing.get("mention_repository_keys", []) if existing.get("active") else []
-                fields["mention_repository_keys"] = list(dict.fromkeys([*previous, mention_repository_id or tgt_id]))
-            else:
-                update["$unset"] = {"mention_repository_keys": ""}
-        if (src_label, rel_type, tgt_label) == IMPLEMENTATION_RELATIONSHIP:
+        if mention_repository_id:
+            fields["mention_repository_id"] = mention_repository_id
+            if legacy:
+                # A later edit may change either the repository's URL or the URL-only deletion.
+                update["$addToSet"] = {"superseded_mention_deletions": legacy.get("write_id") or legacy["_id"]}
+        if triple in (IMPLEMENTATION_RELATIONSHIP, MENTION_RELATIONSHIP):
             repeated = existing.get("active") and existing.get("op") == DELETE
             if op == DELETE and existing.get("active") and existing.get("op") == LINK:
                 fields["restore_link"] = {
@@ -441,8 +556,9 @@ def record_relationship_override(db: Database, src_label: str, rel_type: str, tg
                 update.setdefault("$unset", {})["restore_link"] = ""
             if op == DELETE and snapshot is None and (not repeated or existing.get("edge_was_absent")):
                 fields["edge_was_absent"] = True
-                previous = existing.get("removed_code_urls", []) if repeated else []
-                fields["removed_code_urls"] = list(dict.fromkeys([*previous, *(removed_urls or [])]))
+                if triple == IMPLEMENTATION_RELATIONSHIP:
+                    previous = existing.get("removed_code_urls", []) if repeated else []
+                    fields["removed_code_urls"] = list(dict.fromkeys([*previous, *(removed_urls or [])]))
             elif op == LINK or snapshot is not None:
                 update.setdefault("$unset", {})["removed_code_urls"] = ""
                 if op == DELETE:
@@ -568,7 +684,7 @@ def deactivate_relationship_override(db: Database, src_label: str, rel_type: str
         if not existing.get("active") or (only_op is not None and existing.get("op") != only_op):
             return None
         fields: dict = {"active": False}
-        if _is_implementation(existing) and existing["op"] == DELETE and existing.get("restore_link"):
+        if existing["op"] == DELETE and existing.get("restore_link"):
             prior = existing["restore_link"]
             fields.update(op=LINK, active=True, snapshot={}, actor=prior["actor"], note=prior["note"],
                           applied_suggestion_ids=prior["applied_suggestion_ids"])
@@ -585,13 +701,37 @@ def deactivate_relationship_override(db: Database, src_label: str, rel_type: str
     return _write_decision(db, document_id, build) is not None
 
 
-def claimed_relationships(db: Database) -> set[tuple[str, str, str, str, str]]:
-    """Relationships added by hand that automatic synchronization must preserve."""
-    return {
-        (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"], target)
-        for row in db[COLLECTION].find({"active": True, "kind": "rel", "op": LINK})
-        for target in row.get("mention_repository_keys") or [row["target_id"]]
-    }
+def claimed_relationships(
+    db: Database, *, mention_sources: list[str] | None = None,
+) -> set[tuple[str, str, str, str, str]]:
+    """Relationships to preserve, optionally scoped to repository mentions of one publication family."""
+    claims = set()
+    deleted = set()
+    query: dict = {"active": True, "kind": "rel"}
+    if mention_sources is not None:
+        query.update(src_label="Publication", rel_type="MENTIONS_LINK", tgt_label="Repository",
+                     src_id={"$in": mention_sources})
+    for row in db[COLLECTION].find(query):
+        source = (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"])
+        repo_id = row.get("mention_repository_id")
+        if row["op"] == LINK:
+            # Older decisions grouped several repository IDs under one URL.
+            for target in row.get("mention_repository_keys") or [repo_id or row["target_id"]]:
+                claims.add((*source, target))
+        elif repo_id:
+            deleted.update({(*source, repo_id), (*source, row["target_id"])})
+    return claims - deleted
+
+
+def active_decision_query(db: Database) -> dict:
+    """Exclude superseded URL-only deletions, including legacy records without write IDs."""
+    tokens = db[COLLECTION].distinct("superseded_mention_deletions")
+    if not tokens:
+        return {"active": True}
+    return {"active": True, "$nor": [
+        {"write_id": {"$in": tokens}},
+        {"_id": {"$in": tokens}, "write_id": {"$exists": False}},
+    ]}
 
 
 def tombstoned_relationships(db: Database) -> set[tuple[str, str, str, str, str]]:
@@ -600,8 +740,9 @@ def tombstoned_relationships(db: Database) -> set[tuple[str, str, str, str, str]
     Filtering before upserts avoids repeated creation/deletion audit entries.
     """
     return {
-        (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"], row["target_id"])
-        for row in db[COLLECTION].find({"active": True, "kind": "rel", "op": DELETE})
+        (row["src_label"], row["rel_type"], row["tgt_label"], row["src_id"],
+         row.get("mention_repository_id") or row["target_id"])
+        for row in db[COLLECTION].find({**active_decision_query(db), "kind": "rel", "op": DELETE})
     }
 
 
@@ -652,7 +793,7 @@ def deactivate_override(db: Database, label: str, target_id: str,
 
 
 def active_overrides(db: Database, *, document_id: str | None = None) -> list[dict]:
-    query: dict = {"active": True}
+    query = active_decision_query(db)
     if document_id is not None:
         query["_id"] = document_id
     return list(db[COLLECTION].find(query))
@@ -877,8 +1018,13 @@ def apply_overrides(
             continue
         if override.get("kind") == "rel":
             # The loader skips these; an edge made by anything else goes here.
-            src_id, tgt_id = override["src_id"], override["target_id"]
             try:
+                src_id, tgt_id = override["src_id"], override["target_id"]
+                if override.get("mention_repository_id"):
+                    src_id, target, tgt_id = _mention_endpoints(client, override)
+                    if inherited_mention_is_claimed(client, db, override, src_id, target):
+                        unchanged += 1
+                        continue
                 removed = delete_relationship(
                     client, override["src_label"], override["rel_type"], override["tgt_label"],
                     src_id, tgt_id)

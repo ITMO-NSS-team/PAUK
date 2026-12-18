@@ -1953,12 +1953,12 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
         self.assertNotIn(("Repository", "OWNED_BY", "GitHubProfile", "R1", "octocat"),
                          self.graph.relationships)
 
-    def test_the_decision_names_the_edge_the_way_the_loader_does(self):
+    def test_the_decision_blocks_the_repository_id_while_the_form_uses_its_url(self):
         action, fields = self.form_on("Repository", "R1", "Publication|MENTIONS_LINK|Repository")
         self.client.post(action, data={**fields, "csrf": self.csrf})
         self.assertEqual(
             tombstoned_relationships(self.db),
-            {("Publication", "MENTIONS_LINK", "Repository", "W1", self.URL)})
+            {("Publication", "MENTIONS_LINK", "Repository", "W1", "R1")})
 
     def test_an_empty_match_field_is_refused_rather_than_silently_missing(self):
         # Posted straight at the route rather than read off the page: the

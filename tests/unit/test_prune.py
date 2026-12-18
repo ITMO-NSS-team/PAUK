@@ -69,6 +69,22 @@ class PruneTest(unittest.TestCase):
 
 
 class NothingToDoTest(PruneTest):
+    def test_manual_mention_survives_a_pending_refold_of_the_same_github_repository(self) -> None:
+        original = repository("R1", "https://github.com/org/original")
+        moved = repository("R2", "https://github.com/org/moved")
+        original.github_id = moved.github_id = 1
+        self.write(publications=[Publication(id="W1", title="Work")], repositories=[original, moved])
+        self.publish()
+        work = Publication(id="W1", title="Work", processing={
+            stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+        })
+        self.write(publications=[work], repo_links=[RepoLink(publication_id="W1")])
+        self.graph.nodes["Repository", "R2"].update(merged_ids=["R1"], cited_urls=[original.url])
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        record_relationship_override(self.db, *triple, "W1", original.url, op="link", mention_repository_id="R1")
+        self.graph.relationships[*triple, "W1", moved.url] = {"manual_evidence": ["approved"]}
+        self.assertEqual(self.plan().edges, {})
+
     def test_manual_mention_follows_a_repository_rename_in_sync_and_prune(self) -> None:
         old, new = "https://github.com/lab/tool", "https://github.com/lab/moved"
         moved = repository("R1", new)

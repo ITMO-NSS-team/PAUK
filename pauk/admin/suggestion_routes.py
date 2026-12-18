@@ -862,8 +862,10 @@ def _mention_links(
         return list(db[OVERRIDES].find({**query, "target_id": target}))
     repo_id, props = repository
     return list(db[OVERRIDES].find({**query, "$or": [
+        {"mention_repository_id": {"$in": [repo_id, *(props.get("merged_ids") or ())]}},
         {"mention_repository_keys": {"$in": [target, repo_id, *(props.get("merged_ids") or ())]}},
-        {"target_id": target, "mention_repository_keys": {"$exists": False}},
+        {"target_id": target, "mention_repository_keys": {"$exists": False},
+         "mention_repository_id": {"$exists": False}},
     ]}))
 
 

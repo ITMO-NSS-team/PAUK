@@ -30,7 +30,7 @@ from .mention_assessments import (
     read_assessments,
     replace_assessments,
 )
-from .overrides import appended_field_values, tombstoned_ids
+from .overrides import MENTION_RELATIONSHIP, appended_field_values, tombstoned_ids
 
 __all__ = ["extract_repo_links", "load_prepared_rows", "normalize_repo_url"]
 
@@ -1178,6 +1178,19 @@ def load_prepared_rows(
     _keep_graph_merges(client, "Person", person_nodes, known_merges["Person"])
     publication_aliases = dict(merge_plans["Publication"])
     repository_aliases = dict(merge_plans["Repository"])
+    dropped_mentions = {
+        (publication_aliases.get(pub, pub), repository_aliases.get(target, target))
+        for src, rel, tgt, pub, target in dropped_relationships or ()
+        if (src, rel, tgt) == MENTION_RELATIONSHIP
+    }
+    claims = claimed_relationships or set()
+    mention_claims = claims | _resolved_mention_claims(claims, lookup, references)
+    for src, rel, tgt, pub, target in mention_claims:
+        if (src, rel, tgt) == MENTION_RELATIONSHIP:
+            repo = repository_ids_by_url.get(target, target)
+            pair = publication_aliases.get(pub, pub), repository_aliases.get(repo, repo)
+            if (*MENTION_RELATIONSHIP, *pair) not in (dropped_relationships or ()):
+                dropped_mentions.discard(pair)
     dropped_implements = {
         (repository_aliases.get(src_id, src_id), publication_aliases.get(tgt_id, tgt_id))
         for src_label, rel_type, tgt_label, src_id, tgt_id in dropped_relationships or ()
@@ -1403,6 +1416,14 @@ def load_prepared_rows(
             if implements_by_id:
                 kept = [(repo, pub, props) for repo, pub, props in rels
                         if (repository_aliases.get(repo, repo), publication_aliases.get(pub, pub)) not in dropped_implements]
+            elif (src_label, rel_type, tgt_label) == MENTION_RELATIONSHIP:
+                kept = []
+                for pub, url, props in rels:
+                    paper = publication_aliases.get(pub, pub)
+                    repo = repository_ids_by_url.get(url, url)
+                    if (paper, url) in dropped_mentions or (paper, repository_aliases.get(repo, repo)) in dropped_mentions:
+                        continue
+                    kept.append((pub, url, props))
             else:
                 kept = [(src_id, tgt_id, props) for src_id, tgt_id, props in rels
                         if (src_label, rel_type, tgt_label, src_id, tgt_id) not in dropped_relationships]
@@ -1469,8 +1490,7 @@ def load_prepared_rows(
         if src_label == "Publication" and rel_type == "MENTIONS_LINK":
             for src_id, tgt_id, _ in rels:
                 keep_mention(desired_mentions, src_id, tgt_label, tgt_id)
-    claims = claimed_relationships or set()
-    for src_label, rel_type, tgt_label, src_id, tgt_id in claims | _resolved_mention_claims(claims, lookup, references):
+    for src_label, rel_type, tgt_label, src_id, tgt_id in mention_claims:
         if src_label == "Publication" and rel_type == "MENTIONS_LINK":
             keep_mention(desired_mentions, src_id, tgt_label, tgt_id)
             keep_mention(claimed_mentions, src_id, tgt_label, tgt_id)
