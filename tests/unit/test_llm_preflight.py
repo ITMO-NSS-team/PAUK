@@ -11,7 +11,9 @@ import mongomock
 import requests
 
 from pauk import cli
+from pauk.graph import version_link
 from pauk.graph.person_resolution import PairEvidence
+from pauk.jobs import worker
 from pauk.models import CodeLink, LinkOccurrence, Person, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.repository import relevance_title_key
@@ -120,6 +122,40 @@ class CredentialPreflightTest(unittest.TestCase):
 
 
 class FullCollectionPreflightTest(unittest.TestCase):
+    def test_cli_checks_cloud_models_once_per_run_before_opening_mongo(self):
+        settings = configured(cloudru_api_key="cloud-test")
+        parser = cli._build_parser()
+        args = parser.parse_args(["run", "--work", "W1"])
+        with (
+            patch.object(cli, "settings", settings),
+            patch.object(cli, "get_mongo_client", return_value=mongomock.MongoClient()) as mongo,
+            patch.object(PipelineRunner, "_run", return_value={"raw_works": 1}) as collect,
+            patch.object(CloudRuClient, "get_json", side_effect=[
+                {"data": [{"id": settings.cloudru_model}]}, {"data": []},
+            ]) as models,
+            patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
+        ):
+            cli._dispatch(args, parser)
+            models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                cli._dispatch(args, parser)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(models.call_count, 2)
+        mongo.assert_called_once()
+        collect.assert_called_once()
+
+    def test_worker_checks_cloud_models_once_through_runner(self):
+        settings = configured(cloudru_api_key="cloud-test")
+        payload = SimpleNamespace(work_id="W1", group="new-run", source="openalex")
+        with (
+            patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}) as models,
+            patch.object(PipelineRunner, "_run", return_value={"raw_works": 1}),
+            patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
+        ):
+            result = worker._collect(settings, mongomock.MongoClient().db, payload, lambda: False, MagicMock())
+        self.assertEqual(result, {"raw_works": 1})
+        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
+
     def test_missing_key_stops_before_lock_collection_or_database_mutation(self):
         db = mongomock.MongoClient().pauk_test
         db.persons.insert_one({"_id": "P1", "name": "Existing person", "processing": {"author_names": "completed"}})
@@ -154,6 +190,29 @@ class FullCollectionPreflightTest(unittest.TestCase):
 
 
 class VersionCommandPreflightTest(unittest.TestCase):
+    def test_version_link_checks_models_once_from_cli_or_api_and_stays_offline_without_llm(self):
+        settings = configured(cloudru_api_key="cloud-test")
+        parser = cli._build_parser()
+        for via_cli in (True, False):
+            for llm in (True, False):
+                with (
+                    self.subTest(via_cli=via_cli, llm=llm),
+                    patch.object(cli, "settings", settings),
+                    patch.object(cli, "get_mongo_client", return_value=mongomock.MongoClient()),
+                    patch.object(version_link, "audited_client"),
+                    patch.object(version_link, "find_version_candidates") as find,
+                    patch.object(version_link, "_link_locked", return_value={}),
+                    patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}) as models,
+                    patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
+                ):
+                    if via_cli:
+                        args = ["versions", "link"] + (["--llm"] if llm else [])
+                        cli._dispatch(parser.parse_args(args), parser)
+                    else:
+                        version_link.run_version_link(settings, mongomock.MongoClient().db, llm=llm)
+                    self.assertEqual(models.call_count, int(llm))
+                    self.assertEqual(find.call_count, int(llm))
+
     def test_preflight_validates_only_stages_the_command_will_use(self):
         cases = (
             (["run", "--work", "W1"], ("link_relevance", "author_names", "person_resolution")),

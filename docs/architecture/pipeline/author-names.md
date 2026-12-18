@@ -28,8 +28,11 @@ itself declare a required field unreliable.
 A full name part supported by the input in one language must not become an
 initial or disappear in the other language. The same applies to full parts
 of the selected staff record; unselected namesakes are not evidence for
-expanding an initial. Such shortening rejects the response and uses the same
-semantic retry. No full part is guessed from word order or an initial alone.
+expanding an initial. If both languages give initials, the validator looks
+for a unique full spelling in the source alongside the same surname (or the
+same given name for a shortened surname). It excludes words already used
+by other fields and distinguishes patronymics from given names. A clear
+omission triggers a retry. The validator never fills in the name itself.
 
 An incomplete semantic response gets one retry with the exact reason for the
 rejection. If the retry is also incomplete, the row is marked `failed` and the

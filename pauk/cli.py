@@ -15,7 +15,7 @@ from pauk.jobs.locks import Busy
 from pauk.logging import configure_logging
 from pauk.pipeline.collect import Collector
 from pauk.pipeline.enrich import Enricher
-from pauk.pipeline.runner import PipelineRunner
+from pauk.pipeline.runner import COLLECTION_LLM_STAGES, PipelineRunner
 from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
@@ -232,7 +232,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args) -> None:
     with _mongo_db() as db:
         group = _group(args)
-        _log_result("run", group, PipelineRunner(settings, group, db).run(
+        _log_result("run", group, PipelineRunner(settings, group, db)._run_after_preflight(
             _selector(args), source=args.source,
         ))
 
@@ -354,10 +354,10 @@ def _cmd_versions(args) -> None:
             raise SystemExit("some publication families could not be rebuilt; see the split report")
         return
     if args.versions_command == "link":
-        from pauk.graph.version_link import run_version_link
+        from pauk.graph.version_link import _link_after_preflight
 
         with _mongo_db() as db:
-            _log_result("versions link", None, run_version_link(settings, db, args.llm, args.force))
+            _log_result("versions link", None, _link_after_preflight(settings, db, args.llm, args.force))
         return
     # Read-only against Neo4j: no Mongo connection, no lock. The journal path
     # is logged by run_version_report itself.
@@ -434,7 +434,7 @@ def _uses_llm(args) -> bool:
 
 
 def _requested_llm_stages(args) -> tuple[str, ...]:
-    stages = ("link_relevance", "author_names", "person_resolution")
+    stages = COLLECTION_LLM_STAGES
     if args.command == "run":
         return stages
     if args.command == "dedup":

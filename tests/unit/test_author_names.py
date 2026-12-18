@@ -549,6 +549,29 @@ class AuthorNamesStageTest(unittest.TestCase):
         self.assertIn("first_name_ru must preserve", logs[1]["prompt"])
         self.assertIsNone(logs[1]["error"])
 
+    def test_initials_in_both_languages_trigger_one_retry_without_a_catalog_match(self):
+        initials = {
+            "matched_candidate": None,
+            "surname_ru": "Кашевник", "first_name_ru": "А", "second_name_ru": "М",
+            "surname_en": "Kashevnik", "first_name_en": "A", "second_name_en": "M",
+        }
+        full = {
+            **initials, "first_name_ru": "Алексей", "second_name_ru": "Михайлович",
+            "first_name_en": "Alexey", "second_name_en": "Mihajlovich",
+        }
+        result, rows = self.run_stage(
+            [person("A1", "Alexey Mihajlovich Kashevnik", variants=["Кашевник А. М."])],
+            [], replies=[initials, full],
+        )
+        self.assertEqual(result["names_failed"], 0)
+        self.assertEqual(rows["A1"].name_ru, "Кашевник Алексей Михайлович")
+        self.assertEqual(rows["A1"].name_en, "Kashevnik Alexey Mihajlovich")
+        logs = list(self.db.llm_logs_author_names.find().sort("context.response_attempt", 1))
+        self.assertEqual(len(logs), 2)
+        self.assertIn("first_name_ru must preserve", logs[0]["error"])
+        self.assertIn("second_name_en must preserve", logs[1]["prompt"])
+        self.assertIsNone(logs[1]["error"])
+
     def test_repeated_shortening_does_not_replace_an_existing_full_split(self):
         existing = person("A1", "Alexey Mihajlovich Kashevnik")
         existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Кашевник", "Алексей", "Михайлович"
@@ -559,7 +582,8 @@ class AuthorNamesStageTest(unittest.TestCase):
             "surname_ru": "Кашевник", "first_name_ru": "А", "second_name_ru": "М",
             "surname_en": "Kashevnik", "first_name_en": "Alexey", "second_name_en": "Mihajlovich",
         }
-        result, rows = self.run_stage([existing], [], replies=[abbreviated, abbreviated], force=True)
+        both = {**abbreviated, "first_name_en": "A", "second_name_en": "M"}
+        result, rows = self.run_stage([existing], [], replies=[abbreviated, both], force=True)
         self.assertEqual(result["names_failed"], 1)
         self.assertEqual(rows["A1"].name_ru, existing.name_ru)
         self.assertEqual(rows["A1"].first_name_ru, "Алексей")
@@ -572,6 +596,58 @@ class NamePartCompletenessTest(unittest.TestCase):
         from pauk.pipeline.stages.author_names import _validate_name_split_response
 
         return _validate_name_split_response(person("A1", raw, variants=variants), parsed, list(candidates))[0]
+
+    def test_only_a_variant_spells_out_the_shortened_name(self):
+        for variant in ("Иванов, Иван", "Ivan Ivanov", "Ivanov Ivan"):
+            with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "first_name_en must preserve"):
+                self.validate("I. Ivanov", {
+                    "surname_ru": "Иванов", "first_name_ru": "И",
+                    "surname_en": "Ivanov", "first_name_en": "I.",
+                }, variants=[variant])
+
+    def test_same_initial_does_not_hide_a_full_given_name_or_patronymic(self):
+        with self.assertRaisesRegex(ValueError, "first_name_ru must preserve.*second_name_en must preserve"):
+            self.validate("Ivan Ivanovich Petrov", {
+                "surname_ru": "Петров", "first_name_ru": "И", "second_name_ru": "И",
+                "surname_en": "Petrov", "first_name_en": "I", "second_name_en": "I",
+            })
+
+    def test_author_roles_and_parts_of_compound_surnames_do_not_supply_a_name(self):
+        for variant in ("A. Ivanov [Aut, Cre]", "A. Ivanov (Author)", "A. Ivanov-Andreev"):
+            with self.subTest(variant=variant):
+                result = self.validate("A. Ivanov", {
+                    "surname_ru": "Иванов", "first_name_ru": "А",
+                    "surname_en": "Ivanov", "first_name_en": "A",
+                }, variants=[variant])
+                self.assertEqual(result["first_name_en"], "A")
+
+    def test_a_namesake_with_a_different_given_name_cannot_supply_a_patronymic(self):
+        result = self.validate("Dmitry A. Ivanov", {
+            "surname_ru": "Иванов", "first_name_ru": "Дмитрий", "second_name_ru": "А",
+            "surname_en": "Ivanov", "first_name_en": "Dmitry", "second_name_en": "A",
+        }, variants=["Igor Aleksandrovich Ivanov"])
+        self.assertEqual(result["second_name_en"], "A")
+
+    def test_equivalent_patronymics_do_not_count_as_conflicting_names(self):
+        with self.assertRaisesRegex(ValueError, "second_name_ru must preserve"):
+            self.validate("Igor Vitalievich Kotenko", {
+                "surname_ru": "Котенко", "first_name_ru": "Игорь", "second_name_ru": "В",
+                "surname_en": "Kotenko", "first_name_en": "Igor", "second_name_en": "V",
+            }, variants=["Igor Vital’evich Kotenko", "Котенко Игорь Витальевич"])
+
+    def test_other_name_parts_and_unrelated_spellings_are_not_expansions(self):
+        for raw, first_ru, first_en, second_ru, second_en in (
+            ("Alexey A. Ivanov", "Алексей", "Alexey", "А", "A"),
+            ("A. Alexeyevich Ivanov", "А", "A", "Алексеевич", "Alexeyevich"),
+            ("A. Ivanov", "А", "A", None, None),
+        ):
+            with self.subTest(raw=raw):
+                result = self.validate(raw, {
+                    "surname_ru": "Иванов", "first_name_ru": first_ru, "second_name_ru": second_ru,
+                    "surname_en": "Ivanov", "first_name_en": first_en, "second_name_en": second_en,
+                }, variants=["Alexander Smith"])
+                self.assertEqual(result["first_name_ru"], first_ru)
+                self.assertEqual(result["second_name_en"], second_en)
 
     def test_full_russian_patronymic_must_not_be_an_english_initial(self):
         for value in ("A", "A.", None):

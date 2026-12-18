@@ -117,6 +117,13 @@ def run_version_link(config: Settings, mongo_db: Database, llm: bool = False,
     Raises:
         Busy: Something else is already writing the graph.
     """
+    if llm:
+        check_providers(config, stages=("versions",), require_keys=True)
+    return _link_after_preflight(config, mongo_db, llm, force)
+
+
+def _link_after_preflight(config: Settings, mongo_db: Database, llm: bool, force: bool) -> dict[str, int]:
+    """The CLI checks providers before opening MongoDB and creating indexes."""
     asked = failed = 0
     if llm:
         asked, failed = _ask_llm(config, mongo_db, force)
@@ -133,7 +140,6 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
     Returns:
         (calls made, calls that gave no verdict).
     """
-    check_providers(config, stages=("versions",), require_keys=True)
     client = audited_client(config, mongo_db)
     try:
         judge = VersionJudge(
