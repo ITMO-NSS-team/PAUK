@@ -77,6 +77,11 @@ class Publication(BaseModel):
     # "repository", ... The version rules tell a conference paper and its
     # journal extension from two talks at two conferences by it.
     venue_type: str | None = None
+    # OpenAlex citation metrics of the work, observed at ingest: the number of
+    # citing works and the per-year breakdown [{"year", "works_count",
+    # "cited_by_count"}, ...].
+    cited_by_count: int | None = None
+    counts_by_year: list[dict] | None = None
     doi: str | None = None
     publication_date: date | None = None
     year: int | None = None

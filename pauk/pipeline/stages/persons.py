@@ -194,6 +194,8 @@ class _OpenAlexProfile:
     variants: list[str]
     orcid: str | None
     affiliations: list[Affiliation]
+    country: str | None
+    stats: dict
 
     @classmethod
     def parse(cls, payload: dict) -> Self:
@@ -208,7 +210,20 @@ class _OpenAlexProfile:
         orcid = payload.get("orcid")
         if orcid is not None and not isinstance(orcid, str):
             raise ValueError("Invalid OpenAlex author ORCID")
-        return cls(name, variants, verified_orcid(orcid), _openalex_affiliations(payload))
+        country = next((institution.get("country_code")
+                        for institution in payload.get("last_known_institutions") or []
+                        if institution.get("country_code")), None)
+        summary = payload.get("summary_stats") or {}
+        stats = {key: value for key, value in (
+            ("works_count", payload.get("works_count")),
+            ("cited_by_count", payload.get("cited_by_count")),
+            ("h_index", summary.get("h_index")),
+            ("i10_index", summary.get("i10_index")),
+        ) if isinstance(value, int)}
+        counts_by_year = payload.get("counts_by_year")
+        if isinstance(counts_by_year, list) and counts_by_year:
+            stats["counts_by_year"] = counts_by_year
+        return cls(name, variants, verified_orcid(orcid), _openalex_affiliations(payload), country, stats)
 
     def apply(self, person: Person) -> None:
         person.name_raw = self.name or person.name_raw
@@ -216,6 +231,10 @@ class _OpenAlexProfile:
         person.orcid = person.orcid or self.orcid
         extend_owner_sources(person, orcid_source_owner(person, person.orcid or ""), orcid_id=person.orcid)
         person.affiliations = _merge_affiliations(person.affiliations, self.affiliations)
+        person.country = person.country or self.country
+        for key, value in self.stats.items():
+            if getattr(person, key) is None:
+                setattr(person, key, value)
 
 
 @dataclass

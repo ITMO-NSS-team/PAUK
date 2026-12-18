@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 import mongomock
+from pydantic import ValidationError
 
 from pauk.graph.extract import NODE_REGISTRY, extract_relationships
 from pauk.models import Department, Organization, Person, Publication
@@ -333,6 +334,11 @@ class DepartmentsStageTest(unittest.TestCase):
 
 
 class DepartmentHierarchyTest(unittest.TestCase):
+    def test_department_rejects_two_parents(self):
+        # Two parents would publish two PART_OF edges from one department.
+        with self.assertRaises(ValidationError):
+            Department(id="d1", name_en="Dept", parent_id="d0", organization_id="itmo")
+
     def test_top_unit_links_to_organization_subunit_to_parent(self):
         # A megafaculty is PART_OF the Organization (organization_id); a faculty
         # under it is PART_OF that megafaculty Department (parent_id).

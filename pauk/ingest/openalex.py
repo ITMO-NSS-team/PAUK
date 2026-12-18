@@ -106,6 +106,8 @@ class OpenAlexAdapter(PublicationAdapter):
             year=int(publication_date[:4]) if publication_date else None,
             journal=venue.get("display_name"),
             venue_type=venue.get("type"),
+            cited_by_count=work.get("cited_by_count"),
+            counts_by_year=work.get("counts_by_year") or None,
             pdf_urls=list(
                 dict.fromkeys(
                     url

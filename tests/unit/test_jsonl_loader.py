@@ -434,6 +434,8 @@ class ExtractRepoLinksTest(unittest.TestCase):
         _, _, edges, _ = extract_repo_links(row, {})
         self.assertEqual(edges[0][2]["pdf_id"], ["", "W2"])
         self.assertEqual(edges[0][2]["page_number"], [0, 2])
+        self.assertEqual(edges[0][2]["context_source"], ["", ""])
+        self.assertEqual(edges[0][2]["reference_label"], ["", ""])
 
     def test_known_repository_matched_case_insensitively_by_stored_url(self):
         known = {(normalize_repo_url("https://github.com/Org/Repo"), None): "https://github.com/Org/Repo"}

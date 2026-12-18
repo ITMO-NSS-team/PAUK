@@ -220,6 +220,10 @@ def extract_repo_links(
             False preserves them during an incomplete classification; None applies
             the legacy non-null-only update.
 
+    MENTIONS_LINK contract: `context`, `page_number`, `pdf_id`, `context_source`
+    and `reference_label` are parallel arrays indexed by occurrence, or absent
+    together.
+
     Returns:
         Candidate nodes, repository edges matched by URL, candidate edges
         matched by id, and (candidate_id, repository_url) promotions.
@@ -265,13 +269,13 @@ def extract_repo_links(
         if ambiguous and synchronize_relevance is not False:
             props["is_relevant"] = None
         if occurrences and synchronize_relevance is not False:
+            # Publish writes `SET r += props`: an omitted key keeps its old value,
+            # so a conditionally absent array would desync the parallel indexes.
             props["context"] = [o.get("context") or "" for o in occurrences]
             props["page_number"] = [o.get("page_number") or 0 for o in occurrences]
             props["pdf_id"] = [o.get("pdf_id") or "" for o in occurrences]
-            if any(o.get("source") for o in occurrences):
-                props["context_source"] = [o.get("source") or "" for o in occurrences]
-            if any(o.get("reference_label") for o in occurrences):
-                props["reference_label"] = [o.get("reference_label") or "" for o in occurrences]
+            props["context_source"] = [o.get("source") or "" for o in occurrences]
+            props["reference_label"] = [o.get("reference_label") or "" for o in occurrences]
         key = repository_citation(url, link.get("repository_github_id"))
         stored_url = known_repository_urls.get(key)
         if stored_url is not None:
