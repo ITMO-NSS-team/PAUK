@@ -66,7 +66,6 @@ from copy import deepcopy
 from datetime import UTC, date, datetime
 from functools import partial
 from itertools import combinations
-from time import monotonic
 from typing import Any
 
 from pauk.aliases import flatten_merges
@@ -1258,8 +1257,10 @@ class DedupStage(EnrichmentStage):
     progress_label = "Deduplication"
 
     def run(self) -> dict[str, int]:
-        self._last_progress = None
-        started = monotonic()
+        with self._progress_scope():
+            return self._run()
+
+    def _run(self) -> dict[str, int]:
         steps = (
             ("publications", self._dedup_publications),
             ("repositories", self._dedup_repositories),
@@ -1272,11 +1273,8 @@ class DedupStage(EnrichmentStage):
                 if self.check_cancel is None:
                     self._report_progress(label, done, len(steps), force=True)
                 else:
-                    self.check_cancel()
-                    # Leave the first update available for author work when setup is quick.
-                    if entity != "authors" and monotonic() - started >= self.REPORT_SECONDS:
-                        self._report_progress(f"{self.progress_label}: publications, repositories and authors",
-                                              done, len(steps))
+                    self._progress_checkpoint()
+                    self._report_progress(label, done, len(steps))
                 if entity == "publications":
                     publication_merges = step()
                 elif entity == "repositories":
@@ -1285,6 +1283,8 @@ class DedupStage(EnrichmentStage):
                     report_progress = partial(self._report_progress, done=done, total=len(steps))
                     merged_persons, candidates, component_conflicts = step(report_progress=report_progress)
                 progress.update()
+            with suppress(Cancelled):
+                self._finish_progress()
             with suppress(Cancelled):
                 self._report_progress(label, len(steps), len(steps), force=True)
         return {
@@ -1635,9 +1635,8 @@ class DedupStage(EnrichmentStage):
 
 
     def _dedup_persons(self, *, report_progress: Callable[[str], None] | None = None) -> tuple[int, int, int]:
-        author_work = f"{self.progress_label}: authors: preparing and applying merges"
         if report_progress is not None:
-            report_progress(author_work)
+            report_progress(f"{self.progress_label}: authors: loading context")
         people = list(self.prepared.read_models("persons", Person))
         fields_of: dict[str, set[str]] = {}
         publication_details: dict[str, dict[str, Any]] = {}
@@ -1655,7 +1654,7 @@ class DedupStage(EnrichmentStage):
                     publications[publication.id] = publication
                     discovered.update((publication.id, *publication.merged_ids))
                 if report_progress is not None:
-                    report_progress(author_work)
+                    report_progress(f"{self.progress_label}: authors: loading publications")
             pending = discovered - checked
         for publication in publications.values():
             if publication.fields:
@@ -1686,7 +1685,7 @@ class DedupStage(EnrichmentStage):
         staff_ids = self._staff_ids(people)
         answers = review.decisions(self.prepared.db, folded_ids(people))
         if report_progress is not None:
-            report_progress(author_work)
+            report_progress(f"{self.progress_label}: authors: planning merges")
         if self.config.person_resolution_enabled:
             from pauk.graph.person_resolution import MODEL_FEATURES, ResolverPolicy
             from pauk.graph.person_resolution_model import load_logistic_model
@@ -1724,10 +1723,9 @@ class DedupStage(EnrichmentStage):
                 decisions=answers,
             )
 
-        if self.check_cancel is not None:
-            self.check_cancel()
         if report_progress is not None:
             report_progress(f"{self.progress_label}: authors: saving merges")
+        self._progress_checkpoint()
         preserve_person_sources(
             self.prepared.db,
             [person.id for canonical, duplicates in groups for person in (canonical, *duplicates)],

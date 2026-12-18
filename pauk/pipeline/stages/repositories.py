@@ -185,11 +185,11 @@ class RepositoriesStage(EnrichmentStage):
             return
         with self.request_window(client, label=f"Repositories: loading {len(pending)} GitHub organizations",
                                  done=0, total=0, show_elapsed=True, shared_progress=True):
-            if self.check_cancel is not None:
-                self.check_cancel()
+            self._progress_checkpoint()
             organizations = client.get_users(pending)
+        self._progress_checkpoint()
         if self.check_cancel is not None:
-            self.check_cancel()
+            self._report_progress("Repositories: applying organization profiles", 0, 0)
         for login, org in organizations.items():
             profile = pending[login]
             if isinstance(org, HttpRequestError):
@@ -531,7 +531,10 @@ class RepositoriesStage(EnrichmentStage):
                 repositories.setdefault(repo.id, repo)
 
     def run(self) -> dict[str, int]:
-        self._last_progress = None
+        with self._progress_scope():
+            return self._run()
+
+    def _run(self) -> dict[str, int]:
         rows = [row for row in self.prepared.read_models("repo_links", RepoLink) if self._row_in_scope(row)]
         repositories = {
             repository.id: repository for repository in self.prepared.read_models("repositories", Repository)
@@ -571,13 +574,7 @@ class RepositoriesStage(EnrichmentStage):
         pending = self._pending_repository_urls(rows, repositories, unlinked, lookup)
         citations = self._citations_to_check(rows, repositories, lookup)
         cited_urls = {url for _, url in citations}
-        metadata_label = "Repositories: loading GitHub metadata"
-        candidate_label = "Repositories: processing candidates"
-        if self.check_cancel is not None:
-            # A recent report can remain visible until the organization request returns.
-            metadata_label += " and organization profiles as needed"
-            candidate_label += " and loading organization profiles as needed"
-        with self.request_window(client, label=metadata_label,
+        with self.request_window(client, label="Repositories: loading GitHub metadata",
                                  done=0, total=0, show_elapsed=True, shared_progress=True):
             client.prefetch_repositories(pair for url in (*pending.values(), *cited_urls)
                                          if (pair := github_owner_name(url)))
@@ -586,7 +583,7 @@ class RepositoriesStage(EnrichmentStage):
             )
         checked = {key: checked_urls[key[1]] for key in citations}
         total = len(moved) + sum(len(row.links) for row in rows) + len(unlinked)
-        with self.progress_bar(total=total, label=candidate_label,
+        with self.progress_bar(total=total, label="Repositories: processing candidates",
                                unit="candidate", report_progress=True) as progress:
             if total:
                 progress.report(force=self.check_cancel is None)
@@ -678,6 +675,8 @@ class RepositoriesStage(EnrichmentStage):
                                         pending_orgs)
                 changed += 1
         self._refresh_organizations(client, profiles, pending_orgs)
+        if self.check_cancel is not None:
+            self._report_progress("Repositories: preparing results", 0, 0)
         current = list(self.prepared.get_models(
             "repo_links", [row.publication_id for row in rows], RepoLink, in_group=True,
         ))
@@ -767,8 +766,8 @@ class RepositoriesStage(EnrichmentStage):
                 if owners.setdefault(url, repo.github_id) != repo.github_id:
                     raise PreparedWriteConflict(f"Different GitHub repositories still use {url}; retry enrichment")
         if self.check_cancel is not None:
-            self.check_cancel()
             self._report_progress("Repositories: saving results", 0, 0)
+            self._progress_checkpoint()
         elif self.on_progress is not None:
             # Legacy reporters can only check for cancellation by being called.
             self.on_progress("Repositories: saving results", 0, 1)
@@ -781,6 +780,8 @@ class RepositoriesStage(EnrichmentStage):
                 continue
         self._save_profiles(profiles, original_profiles)
         # After saving, leave any pending stop request for the next stage boundary.
+        with suppress(Cancelled):
+            self._finish_progress()
         with suppress(Cancelled):
             progress.report()
         return {"repositories": changed, "github_profiles": len(profiles)}

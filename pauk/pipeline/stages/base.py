@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock, Timer
 from time import monotonic
 from typing import TypeVar
 
@@ -32,6 +33,91 @@ class _ProgressInterrupted(BaseException):
 
     def __init__(self, error: Exception) -> None:
         self.error = error
+
+
+class _TrailingProgress:
+    """Serialize progress writes and publish the latest suppressed update once due."""
+
+    def __init__(self, callback: OnProgress, interval: float) -> None:
+        self._callback = callback
+        self._interval = interval
+        self._lock = Lock()
+        self._last_at: float | None = None
+        self._pending: tuple[str, int, int] | None = None
+        self._timer: Timer | None = None
+        self._error: BaseException | None = None
+        self._closed = False
+
+    def _remaining(self) -> float:
+        return 0.0 if self._last_at is None else self._interval - (monotonic() - self._last_at)
+
+    def _publish(self, state: tuple[str, int, int]) -> None:
+        self._last_at = monotonic()
+        self._callback(*state)
+
+    def _schedule(self, delay: float) -> None:
+        timer = Timer(delay, lambda: self._publish_pending(timer))
+        timer.daemon = True
+        self._timer = timer
+        try:
+            timer.start()
+        except BaseException:
+            self._timer = None
+            raise
+
+    def _publish_pending(self, timer: Timer) -> None:
+        with self._lock:
+            if self._closed or self._timer is not timer:
+                return
+            self._timer = None
+            try:
+                if (remaining := self._remaining()) > 0:
+                    self._schedule(remaining)
+                    return
+                state, self._pending = self._pending, None
+                if state is not None:
+                    self._publish(state)
+            except BaseException as error:
+                self._error = error
+
+    def report(self, state: tuple[str, int, int]) -> None:
+        cancelled = None
+        try:
+            with self._lock:
+                if self._error is not None:
+                    raise self._error
+                if self._closed:
+                    return
+                if (remaining := self._remaining()) > 0:
+                    self._pending = state
+                    if self._timer is None:
+                        self._schedule(remaining)
+                else:
+                    cancelled, self._timer = self._timer, None
+                    if cancelled is not None:
+                        cancelled.cancel()
+                    self._pending = None
+                    self._publish(state)
+        finally:
+            if cancelled is not None:
+                cancelled.join()
+
+    def check_error(self) -> None:
+        with self._lock:
+            if self._error is not None:
+                raise self._error
+
+    def close(self) -> BaseException | None:
+        with self._lock:
+            self._closed = True
+            timer, self._timer = self._timer, None
+            self._pending = None
+            if timer is not None:
+                timer.cancel()
+            error = self._error
+        if timer is not None:
+            timer.join()
+        return error
 
 
 class _ReportingBar(tqdm):
@@ -70,8 +156,7 @@ class EnrichmentStage(ABC):
     name: str
     progress_label: str | None = None
 
-    #: Minimum seconds between hook calls; each call costs two Mongo round trips,
-    #: so it is throttled by the clock rather than by row count.
+    #: Ordinary progress reports are throttled by the clock rather than by row count.
     REPORT_SECONDS = 1.0
 
     def __init__(self, prepared: PreparedStore, raw: RawStore,
@@ -88,12 +173,44 @@ class EnrichmentStage(ABC):
         self.on_progress = on_progress
         self.check_cancel = check_cancel
         self._last_progress: tuple[float, tuple[str, int, int]] | None = None
+        self._trailing: _TrailingProgress | None = None
+
+    @contextmanager
+    def _progress_scope(self) -> Iterator[None]:
+        self._last_progress = None
+        if self.on_progress is not None and self.check_cancel is not None:
+            self._trailing = _TrailingProgress(self.on_progress, self.REPORT_SECONDS)
+        try:
+            yield
+        except BaseException as error:
+            if (background := self._close_progress()) is not None and background is not error:
+                error.add_note(f"Background progress callback also failed: {type(background).__name__}")
+            raise
+        else:
+            self._finish_progress()
+
+    def _close_progress(self) -> BaseException | None:
+        trailing, self._trailing = self._trailing, None
+        return trailing.close() if trailing is not None else None
+
+    def _finish_progress(self) -> None:
+        if (error := self._close_progress()) is not None:
+            raise error
+
+    def _progress_checkpoint(self) -> None:
+        if self._trailing is not None:
+            self._trailing.check_error()
+        if self.check_cancel is not None:
+            self.check_cancel()
 
     def _report_progress(self, label: str, done: int, total: int, force: bool = False) -> None:
         if self.on_progress is None:
             return
-        moment = monotonic()
         state = label, done, total
+        if self._trailing is not None:
+            self._trailing.report(state)
+            return
+        moment = monotonic()
         if self._last_progress is not None:
             last_at, last_state = self._last_progress
             if (force and state == last_state) or (not force and moment - last_at < self.REPORT_SECONDS):
@@ -183,6 +300,8 @@ class EnrichmentStage(ABC):
         try:
             report()
             yield
+            if shared_progress and self._trailing is not None:
+                self._trailing.check_error()
         except _ProgressInterrupted as exc:
             raise exc.error from None
         finally:

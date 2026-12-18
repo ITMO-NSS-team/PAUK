@@ -1,9 +1,12 @@
 import re
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
 from unittest.mock import Mock, patch
 
 import mongomock
@@ -25,6 +28,7 @@ from pauk.models import (
 )
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.progress_record import COLLECTION, ProgressRecord
+from pauk.pipeline.stages.base import _TrailingProgress
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.settings import Settings
@@ -36,9 +40,49 @@ from pauk.storage.prepared import PreparedWriteConflict
 URL = "https://github.com/org/"
 CANDIDATES = "Repositories: processing candidates"
 PREFETCH = "Repositories: loading GitHub metadata"
-CANDIDATES_AND_ORGS = f"{CANDIDATES} and loading organization profiles as needed"
-PREFETCH_AND_ORGS = f"{PREFETCH} and organization profiles as needed"
-AUTHOR_WORK = "Deduplication: authors: preparing and applying merges"
+AUTHOR_PLAN = "Deduplication: authors: planning merges"
+AUTHOR_SAVE = "Deduplication: authors: saving merges"
+
+
+class _ManualTimer:
+    def __init__(self, delay, callback, clock):
+        self.due = clock.now + delay
+        self.callback = callback
+        self.cancelled = False
+        self.joined = False
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelled = True
+
+    def join(self):
+        self.joined = True
+
+    def fire(self):
+        # Run even after cancellation to model a callback that has already started.
+        self.callback()
+
+
+class _ProgressClock:
+    def __init__(self):
+        self.now = 0.0
+        self.timers = []
+
+    def monotonic(self):
+        return self.now
+
+    def timer(self, delay, callback):
+        timer = _ManualTimer(delay, callback, self)
+        self.timers.append(timer)
+        return timer
+
+    def fire_latest(self):
+        timer = self.timers[-1]
+        self.now = timer.due + 0.001
+        timer.fire()
+
 
 
 def _stores():
@@ -354,54 +398,266 @@ class RepositoryCompletionTest(unittest.TestCase):
         self.assertEqual(after_cancel, self.completed())
 
 
+class TrailingProgressTest(unittest.TestCase):
+    def test_latest_state_wins_and_cancelled_timer_cannot_publish(self):
+        clock = _ProgressClock()
+        events = []
+        with (
+            patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+            patch("pauk.pipeline.stages.base.Timer", clock.timer),
+        ):
+            progress = _TrailingProgress(lambda *event: events.append((clock.now, *event)), 1.0)
+            progress.report(("initial", 0, 4))
+            clock.now = 0.1
+            progress.report(("old", 1, 4))
+            clock.now = 0.2
+            progress.report(("latest", 2, 4))
+            self.assertEqual(len(clock.timers), 1)
+            clock.fire_latest()
+            self.assertEqual(events[-1][1:], ("latest", 2, 4))
+            clock.now = 1.2
+            progress.report(("obsolete", 3, 4))
+            cancelled = clock.timers[-1]
+            clock.now = 2.1
+            progress.report(("new phase", 0, 0))
+            self.assertTrue(cancelled.cancelled and cancelled.joined)
+            cancelled.fire()
+            self.assertEqual(events[-1][1:], ("new phase", 0, 0))
+            progress.report(("pending", 0, 0))
+            closing = clock.timers[-1]
+            self.assertIsNone(progress.close())
+            closing.fire()
+            self.assertTrue(closing.cancelled and closing.joined)
+            self.assertEqual([event[1] for event in events], ["initial", "latest", "new phase"])
+            self.assertTrue(all(b[0] - a[0] >= 1.0 for a, b in zip(events, events[1:], strict=False)))
+
+    def test_real_timer_serializes_inflight_callback_and_close(self):
+        entered, release, closing, closed = Event(), Event(), Event(), Event()
+        events = []
+
+        def report(*event):
+            events.append((monotonic(), *event))
+            if event[0] == "second":
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test callback was not released")
+
+        progress = _TrailingProgress(report, 1.0)
+
+        def close():
+            closing.set()
+            error = progress.close()
+            closed.set()
+            return error
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                progress.report(("first", 0, 3))
+                progress.report(("second", 1, 3))
+                self.assertTrue(entered.wait(5))
+                future = pool.submit(close)
+                self.assertTrue(closing.wait(5))
+                self.assertFalse(closed.wait(0.1))
+            finally:
+                release.set()
+            self.assertIsNone(future.result(timeout=5))
+        self.assertGreaterEqual(events[1][0] - events[0][0], 1.0)
+        self.assertEqual([event[1] for event in events], ["first", "second"])
+        progress.report(("after close", 2, 3))
+        self.assertEqual(len(events), 2)
+
+
+    def test_awakened_timer_cannot_overtake_a_synchronous_report(self):
+        clock, entered, release, published = _ProgressClock(), Event(), Event(), Event()
+        events = []
+
+        def report(*event):
+            events.append(event)
+            if event[0] == "newest":
+                published.set()
+
+        progress = _TrailingProgress(report, 1.0)
+        callback = progress._publish_pending
+
+        def awakened(timer):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test timer was not released")
+            callback(timer)
+
+        with (
+            patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+            patch.object(progress, "_publish_pending", side_effect=awakened),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            progress.report(("initial", 0, 3))
+            progress.report(("stale", 1, 3))
+            try:
+                self.assertTrue(entered.wait(5))
+                clock.now = 1.0
+                future = pool.submit(progress.report, ("newest", 2, 3))
+                self.assertTrue(published.wait(5))
+                self.assertFalse(future.done())
+            finally:
+                release.set()
+            future.result(timeout=5)
+            self.assertIsNone(progress.close())
+        self.assertEqual(events, [("initial", 0, 3), ("newest", 2, 3)])
+
+
 class StageCheckpointTest(unittest.TestCase):
-    def test_quick_substeps_report_completed_count_through_the_long_author_plan(self):
-        for read_seconds in (0.0, 1.1):
-            with self.subTest(read_seconds=read_seconds), TemporaryDirectory() as root:
+    def test_long_author_plan_gets_latest_step_before_it_returns(self):
+        for publications, repositories, read_seconds in ((1.1, 0.1, 0), (0.25, 0.25, 0), (0.25, 0.25, 1.1)):
+            with self.subTest(times=(publications, repositories, read_seconds)), TemporaryDirectory() as root:
                 prepared, raw = _stores()
                 prepared.upsert_models("persons", [
                     Person(id="A1", is_itmo=True, authored=[Authorship(publication_id="W1")]),
                 ])
                 prepared.upsert_models("publications", [Publication(id="W1", title="An article")])
-                events, clock, check = [], Mock(return_value=0.0), Mock()
+                entered, release = Event(), Event()
+                events, clock, check = [], _ProgressClock(), Mock()
                 stage = DedupStage(
                     prepared, raw, Settings(data_dir=Path(root), person_resolution_enabled=False),
-                    on_progress=lambda *event, events=events: events.append(event), check_cancel=check,
+                    on_progress=lambda *event, events=events, clock=clock: events.append((clock.now, *event)),
+                    check_cancel=check,
                 )
                 original_read = prepared.get_models
 
-                def fast_step(clock=clock):
-                    clock.return_value += 0.25
+                def step(duration, clock=clock):
+                    clock.now += duration
                     return {}
 
                 def load(*args, clock=clock, read_seconds=read_seconds, read=original_read, **kwargs):
-                    clock.return_value += read_seconds
+                    clock.now += read_seconds
                     return read(*args, **kwargs)
 
-                expected = [(AUTHOR_WORK, 2, 3)] * (1 + bool(read_seconds))
-
-                def plan(*args, clock=clock, events=events, expected=expected, **kwargs):
-                    self.assertEqual(events, expected)
-                    clock.return_value = 50.0
-                    self.assertEqual(events[-1], (AUTHOR_WORK, 2, 3))
+                def plan(*args, entered=entered, release=release, clock=clock, **kwargs):
+                    started = clock.now
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test planner was not released")
+                    clock.now = started + 60.0
                     return [], []
 
                 with (
-                    patch("pauk.pipeline.stages.base.monotonic", clock),
-                    patch("pauk.pipeline.stages.dedup.monotonic", clock),
-                    patch.object(stage, "_dedup_publications", side_effect=fast_step),
-                    patch.object(stage, "_dedup_repositories", side_effect=fast_step),
+                    patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                    patch("pauk.pipeline.stages.base.Timer", clock.timer),
+                    patch.object(stage, "_dedup_publications", side_effect=lambda publications=publications: step(publications)),
+                    patch.object(stage, "_dedup_repositories", side_effect=lambda repositories=repositories: step(repositories)),
                     patch.object(prepared, "get_models", side_effect=load),
                     patch("pauk.pipeline.stages.dedup.plan_person_merges", side_effect=plan) as planner,
+                    ThreadPoolExecutor(max_workers=1) as pool,
                 ):
-                    stage.run()
+                    future = pool.submit(stage.run)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        self.assertNotIn((AUTHOR_PLAN, 2, 3), [event[1:] for event in events])
+                        clock.fire_latest()
+                        self.assertFalse(future.done())
+                        self.assertEqual(events[-1][1:], (AUTHOR_PLAN, 2, 3))
+                        if publications == 1.1:
+                            self.assertEqual(events[:2], [
+                                (0.0, "Deduplication: publications", 0, 3),
+                                (1.1, "Deduplication: repositories", 1, 3),
+                            ])
+                            self.assertAlmostEqual(events[-1][0], 2.1, places=2)
+                    finally:
+                        release.set()
+                    future.result(timeout=5)
                 planner.assert_called_once()
                 self.assertEqual(check.call_count, 4)
-                self.assertEqual(events, [
-                    *expected,
-                    ("Deduplication: authors: saving merges", 2, 3),
-                    ("Deduplication: authors", 3, 3),
-                ])
+                self.assertEqual(events[-2][1:], (AUTHOR_SAVE, 2, 3))
+                self.assertEqual(events[-1][1:], ("Deduplication: authors", 3, 3))
+                self.assertAlmostEqual(events[-1][0], publications + repositories + read_seconds + 60.0)
+                ordinary = events[:-1]
+                self.assertTrue(all(b[0] - a[0] >= 1.0 for a, b in zip(ordinary, ordinary[1:], strict=False)))
+
+    def test_timer_error_stops_before_save_or_is_handled_after_successful_save(self):
+        for error_type in (Cancelled, RuntimeError):
+            for during_save in (False, True):
+                with self.subTest(error=error_type, during_save=during_save), TemporaryDirectory() as root:
+                    clock = _ProgressClock()
+                    entered, release = Event(), Event()
+                    events = []
+                    config = Settings(data_dir=Path(root), person_resolution_enabled=False)
+                    failing_label = AUTHOR_SAVE if during_save else AUTHOR_PLAN
+
+                    def report(*event, events=events, failing_label=failing_label, error_type=error_type):
+                        events.append(event)
+                        if event[0] == failing_label:
+                            raise error_type("background failure")
+
+                    def block(entered=entered, release=release):
+                        entered.set()
+                        if not release.wait(5):
+                            raise RuntimeError("test phase was not released")
+
+                    def plan(*args, during_save=during_save, block=block, **kwargs):
+                        if not during_save:
+                            block()
+                        return [], []
+
+                    def save(*args, during_save=during_save, block=block):
+                        if during_save:
+                            block()
+
+                    stage = DedupStage(*_stores(), config, on_progress=report, check_cancel=lambda: None)
+                    with (
+                        patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                        patch("pauk.pipeline.stages.base.Timer", clock.timer),
+                        patch.object(stage, "_dedup_publications", return_value={}),
+                        patch.object(stage, "_dedup_repositories", return_value={}),
+                        patch("pauk.pipeline.stages.dedup.plan_person_merges", side_effect=plan),
+                        patch("pauk.pipeline.stages.dedup.preserve_person_sources", side_effect=save) as persistence,
+                        ThreadPoolExecutor(max_workers=1) as pool,
+                    ):
+                        future = pool.submit(stage.run)
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            clock.fire_latest()
+                            self.assertEqual(events[-1], (failing_label, 2, 3))
+                            self.assertFalse(future.done())
+                        finally:
+                            release.set()
+                        if during_save and error_type is Cancelled:
+                            self.assertEqual(future.result(timeout=5)["dedup_merged"], 0)
+                            self.assertEqual(events[-1], ("Deduplication: authors", 3, 3))
+                        else:
+                            with self.assertRaisesRegex(error_type, "background failure"):
+                                future.result(timeout=5)
+                            self.assertNotIn(("Deduplication: authors", 3, 3), events)
+                    self.assertEqual(persistence.call_count, int(during_save))
+                    self.assertEqual(bool(list(config.audit_dir.rglob("*.jsonl"))), during_save)
+
+    def test_fast_completion_or_failure_never_publishes_pending_state_after_exit(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as root:
+                clock, events = _ProgressClock(), []
+                config = Settings(data_dir=Path(root), person_resolution_enabled=False)
+                stage = DedupStage(*_stores(), config, on_progress=lambda *event, events=events: events.append(event),
+                                   check_cancel=lambda: None)
+
+                def plan(*args, fail=fail, **kwargs):
+                    if fail:
+                        raise ValueError("planner failed")
+                    return [], []
+
+                with (
+                    patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                    patch("pauk.pipeline.stages.base.Timer", clock.timer),
+                    patch("pauk.pipeline.stages.dedup.plan_person_merges", side_effect=plan),
+                ):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "planner failed"):
+                            stage.run()
+                    else:
+                        stage.run()
+                    self.assertTrue(clock.timers[0].cancelled and clock.timers[0].joined)
+                    clock.fire_latest()
+                expected = [("Deduplication: publications", 0, 3)]
+                if not fail:
+                    expected.append(("Deduplication: authors", 3, 3))
+                self.assertEqual(events, expected)
 
     def test_legacy_dedup_callback_can_cancel_at_a_throttled_checkpoint(self):
         def progress(label, done, total):
@@ -413,10 +669,12 @@ class StageCheckpointTest(unittest.TestCase):
             patch("pauk.pipeline.stages.base.monotonic", return_value=0.0),
             patch.object(stage, "_dedup_publications", return_value={}),
             patch.object(stage, "_dedup_repositories") as next_step,
+            patch("pauk.pipeline.stages.base.Timer") as timer,
             self.assertRaisesRegex(Cancelled, "requested"),
         ):
             stage.run()
         next_step.assert_not_called()
+        timer.assert_not_called()
 
     def test_only_final_dedup_report_can_ignore_cancel_after_saving(self):
         with TemporaryDirectory() as root:
@@ -487,31 +745,33 @@ class StageCheckpointTest(unittest.TestCase):
                     check.assert_called_once()
                     self.assertEqual(list(prepared.read_models("github_profiles", GitHubProfile)), [])
                     continue
-                self.assertEqual(events[0], (f"{PREFETCH_AND_ORGS} (0s)", 0, 0))
-                self.assertEqual(events[-1], (CANDIDATES_AND_ORGS, 2, 2))
+                self.assertEqual(events[0], (f"{PREFETCH} (0s)", 0, 0))
+                self.assertEqual(events[-1], (CANDIDATES, 2, 2))
                 self.assertEqual(len(events), 2 + bool(duration))
                 self.assertEqual(check.call_count, 3)
 
-    def test_single_slow_organization_request_keeps_context_and_checks_cancel_before_admission(self):
-        for cancel in (False, True):
+    def test_single_slow_organization_request_reports_before_response_or_stops_before_admission(self):
+        for cancel in (None, "before", Cancelled, RuntimeError):
             with self.subTest(cancel=cancel):
                 prepared, raw = _stores()
                 _add_links(prepared, "W1", "one", "two")
                 client = GitHubClient(1, "")
-                clock, events, requests = Mock(return_value=0.0), [], []
+                clock, events, requests = _ProgressClock(), [], []
+                entered, release = Event(), Event()
 
                 def check_cancel(*, cancel=cancel):
-                    if cancel:
+                    if cancel == "before":
                         raise Cancelled("before organization requests")
 
-                def respond(method, url, *, clock=clock, events=events, requests=requests, cancel=cancel, **kwargs):
+                def respond(method, url, *, clock=clock, requests=requests, entered=entered, release=release, **kwargs):
                     requests.append(url)
                     name = url.rsplit("/", 1)[-1]
                     if "/users/" in url:
-                        self.assertFalse(cancel)
-                        self.assertEqual(events[-1], (CANDIDATES_AND_ORGS, 1, 2))
-                        clock.return_value = 50.0
-                        self.assertEqual(events[-1], (CANDIDATES_AND_ORGS, 1, 2))
+                        started = clock.now
+                        entered.set()
+                        if not release.wait(5):
+                            raise RuntimeError("test HTTP response was not released")
+                        clock.now = started + 50.0
                         payload = {"login": "org", "type": "Organization", "name": "An organization"}
                     else:
                         payload = {"html_url": URL + name, "name": name, "id": 7 if name == "one" else 8,
@@ -521,30 +781,56 @@ class StageCheckpointTest(unittest.TestCase):
                     return response
 
                 def has_readme(owner, name, clock=clock):
-                    clock.return_value = 1.1
+                    clock.now = 1.1
                     return True
 
-                stage = RepositoriesStage(prepared, raw, check_cancel=check_cancel,
-                                          on_progress=lambda *event, events=events: events.append(event))
+                def report(*event, clock=clock, events=events, cancel=cancel):
+                    events.append((clock.now, *event))
+                    if event[0].startswith("Repositories: loading 1 GitHub organizations") and isinstance(cancel, type):
+                        raise cancel("background organization report")
+
+                stage = RepositoriesStage(prepared, raw, check_cancel=check_cancel, on_progress=report)
                 with (
                     patch("pauk.pipeline.stages.repositories.GitHubClient", return_value=client),
-                    patch("pauk.pipeline.stages.base.monotonic", clock),
+                    patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                    patch("pauk.pipeline.stages.base.Timer", clock.timer),
                     patch.object(client.session, "request", side_effect=respond),
                     patch.object(client, "has_readme", side_effect=has_readme),
+                    ThreadPoolExecutor(max_workers=1) as pool,
                 ):
-                    if cancel:
+                    future = pool.submit(stage.run)
+                    if cancel == "before":
                         with self.assertRaisesRegex(Cancelled, "before organization requests"):
-                            stage.run()
+                            future.result(timeout=5)
+                        self.assertFalse(entered.is_set())
                     else:
-                        self.assertEqual(stage.run()["github_profiles"], 1)
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            self.assertEqual(events[-1][1:], (CANDIDATES, 1, 2))
+                            clock.fire_latest()
+                            self.assertEqual(events[-1][1:], ("Repositories: loading 1 GitHub organizations (0s)", 0, 0))
+                            self.assertAlmostEqual(events[-1][0], 2.1, places=2)
+                            self.assertFalse(future.done())
+                        finally:
+                            release.set()
+                        if isinstance(cancel, type):
+                            with self.assertRaisesRegex(cancel, "background organization report"):
+                                future.result(timeout=5)
+                        else:
+                            self.assertEqual(future.result(timeout=5)["github_profiles"], 1)
                 self.assertEqual(requests, [
                     f"{GitHubClient.API_URL}/repos/org/one", f"{GitHubClient.API_URL}/repos/org/two",
-                    *([] if cancel else [f"{GitHubClient.API_URL}/users/org"]),
+                    *([] if cancel == "before" else [f"{GitHubClient.API_URL}/users/org"]),
                 ])
                 if cancel:
                     self.assertEqual(list(prepared.read_models("github_profiles", GitHubProfile)), [])
+                    self.assertEqual(list(prepared.read_models("repositories", Repository)), [])
+                    self.assertNotIn((CANDIDATES, 2, 2), [event[1:] for event in events])
                 else:
-                    self.assertEqual(events[-1], (CANDIDATES_AND_ORGS, 2, 2))
+                    self.assertEqual(events[-1][1:], (CANDIDATES, 2, 2))
+                    self.assertAlmostEqual(events[-1][0], 51.1)
+                    ordinary = events[:-1]
+                    self.assertTrue(all(b[0] - a[0] >= 1.0 for a, b in zip(ordinary, ordinary[1:], strict=False)))
 
     def test_check_cancel_reaches_stage_through_collect_and_pipeline_jobs(self):
         for kind in (JobKind.COLLECT, JobKind.PIPELINE):
@@ -571,7 +857,6 @@ class StageCheckpointTest(unittest.TestCase):
                         patch("pauk.ingest.normalizer.PublicationNormalizer.run", return_value={}),
                         patch("pauk.pipeline.enrich.ALL_STAGES", (DedupStage,)),
                         patch("pauk.pipeline.stages.base.monotonic", return_value=0.0),
-                        patch("pauk.pipeline.stages.dedup.monotonic", return_value=0.0),
                         patch.object(DedupStage, "_dedup_publications", side_effect=publications),
                         patch.object(DedupStage, "_dedup_repositories", return_value={}) as next_step,
                         patch.object(DedupStage, "_dedup_persons", autospec=True, side_effect=authors),
@@ -595,10 +880,63 @@ class StageCheckpointTest(unittest.TestCase):
                             self.assertEqual(finished.state, JobState.CANCELLED)
                     else:
                         next_step.assert_not_called()
-                        self.assertEqual(writes.call_count, 3)
-                        self.assertEqual(reads.call_count, 5)
-                        self.assertEqual(finished.progress["step"], "dedup")
+                        self.assertEqual(writes.call_count, 4)
+                        self.assertEqual(reads.call_count, 6)
+                        self.assertEqual(finished.progress["step"], "Deduplication: publications 0/3")
                         self.assertEqual(finished.state, JobState.CANCELLED)
+
+
+    def test_worker_timer_cancel_is_delivered_at_next_safe_boundary_in_both_job_kinds(self):
+        for kind in (JobKind.COLLECT, JobKind.PIPELINE):
+            with self.subTest(kind=kind), TemporaryDirectory() as root:
+                db = mongomock.MongoClient()["pauk_test"]
+                cfg = Settings(data_dir=Path(root), person_resolution_enabled=False)
+                job = store.enqueue(db, kind, {"group": "sample", "work_id": "W1"})
+                clock, entered, release = _ProgressClock(), Event(), Event()
+
+                def publications(clock=clock):
+                    clock.now = 1.1
+                    return {}
+
+                def repositories(clock=clock):
+                    clock.now = 1.2
+                    return {}
+
+                def plan(*args, entered=entered, release=release, **kwargs):
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test planner was not released")
+                    return [], []
+
+                with (
+                    patch("pauk.sources.llm.check_providers"),
+                    patch("pauk.pipeline.runner.Collector.collect", return_value=0),
+                    patch("pauk.ingest.normalizer.PublicationNormalizer.run", return_value={}),
+                    patch("pauk.pipeline.enrich.ALL_STAGES", (DedupStage,)),
+                    patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                    patch("pauk.pipeline.stages.base.Timer", clock.timer),
+                    patch.object(DedupStage, "_dedup_publications", side_effect=publications),
+                    patch.object(DedupStage, "_dedup_repositories", side_effect=repositories),
+                    patch("pauk.pipeline.stages.dedup.plan_person_merges", side_effect=plan),
+                    patch("pauk.pipeline.stages.dedup.preserve_person_sources") as persistence,
+                    patch.object(worker, "_publish") as publish,
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    future = pool.submit(worker.Worker(cfg, db, "test").run_once)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        store.request_cancel(db, job.id)
+                        clock.fire_latest()
+                        record = store.read(db, job.id)
+                        self.assertEqual(record.progress["step"], f"{AUTHOR_PLAN} 2/3")
+                        self.assertEqual(record.progress["phase"], 0 if kind == JobKind.PIPELINE else None)
+                        self.assertFalse(future.done())
+                    finally:
+                        release.set()
+                    self.assertTrue(future.result(timeout=5))
+                publish.assert_not_called()
+                persistence.assert_not_called()
+                self.assertEqual(store.read(db, job.id).state, JobState.CANCELLED)
 
 
 class CliProgressTest(unittest.TestCase):
@@ -608,13 +946,12 @@ class CliProgressTest(unittest.TestCase):
                 cfg = Settings(data_dir=Path(root), person_resolution_enabled=False)
                 mongo = mongomock.MongoClient()
                 db = mongo[cfg.mongo_db]
+                clock, entered, release = _ProgressClock(), Event(), Event()
 
-                def plan(*args, db=db, **kwargs):
-                    current = db[COLLECTION].find_one({"finished_at": None})
-                    self.assertEqual(current["stage"], "dedup")
-                    self.assertEqual(current["label"], AUTHOR_WORK)
-                    self.assertEqual(current["stage_index"], 0)
-                    self.assertEqual((current["rows_done"], current["rows_total"]), (2, 3))
+                def plan(*args, entered=entered, release=release, **kwargs):
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test planner was not released")
                     return [], []
 
                 args = (["run", "--id", "W1", "--name", "sample"] if command == "run"
@@ -628,10 +965,33 @@ class CliProgressTest(unittest.TestCase):
                     patch("pauk.pipeline.runner.Collector.collect", return_value=0),
                     patch("pauk.ingest.normalizer.PublicationNormalizer.run", return_value={}),
                     patch("pauk.pipeline.enrich.ALL_STAGES", (DedupStage,)),
+                    patch("pauk.pipeline.stages.base.monotonic", clock.monotonic),
+                    patch("pauk.pipeline.stages.base.Timer", clock.timer),
                     patch("pauk.pipeline.stages.dedup.plan_person_merges", side_effect=plan) as planner,
+                    ThreadPoolExecutor(max_workers=1) as pool,
                 ):
                     self.assertFalse(output.isatty())
-                    cli.main(args)
+                    future = pool.submit(cli.main, args)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        clock.fire_latest()
+                        current = db[COLLECTION].find_one({"_id": "sample"}, {
+                            "stage": 1, "label": 1, "rows_done": 1, "rows_total": 1,
+                            "stage_index": 1, "updated_at": 1, "finished_at": 1, "outcome": 1,
+                        })
+                        self.assertEqual(current["stage"], "dedup")
+                        self.assertEqual(current["label"], AUTHOR_PLAN)
+                        self.assertEqual(current["stage_index"], 0)
+                        self.assertEqual((current["rows_done"], current["rows_total"]), (2, 3))
+                        self.assertIsNone(current["finished_at"])
+                        self.assertIsNone(current["outcome"])
+                        self.assertFalse(future.done())
+                    finally:
+                        release.set()
+                    future.result(timeout=5)
+                    # Even a timer callback that was already awakened cannot write after CLI closes.
+                    for timer in clock.timers:
+                        timer.fire()
                 planner.assert_called_once()
                 row = db[COLLECTION].find_one()
                 self.assertEqual(row["outcome"], "done")
@@ -708,8 +1068,8 @@ class CliProgressTest(unittest.TestCase):
                     delayed("repositories", 0, 1)
                     delayed("Repositories: processing candidates 1/2", 0, 1)
                     self.assertEqual(rows.find_one()["run_id"], owner.run_id)
-                    owner(f"{AUTHOR_WORK} 2/3", 0, 1)
-                    self.assertEqual(rows.find_one()["label"], AUTHOR_WORK)
+                    owner(f"{AUTHOR_PLAN} 2/3", 0, 1)
+                    self.assertEqual(rows.find_one()["label"], AUTHOR_PLAN)
                 self.assertEqual(rows.find_one()["run_id"], owner.run_id)
                 self.assertEqual(rows.find_one()["outcome"], "done")
 

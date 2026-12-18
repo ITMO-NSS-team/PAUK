@@ -83,6 +83,25 @@ lines skipped) and builds `PreparedSelection(entity, ids)`;
 `EnrichmentStage.selected()` skips everything outside that set. The file can
 live anywhere and come from anywhere (hand-written, exported by a query).
 
+### Observe progress without a terminal
+
+`run` and `enrich` record progress in the `cli_progress` MongoDB
+collection even when stdout and stderr are redirected to a file. While a
+command such as `pauk enrich --group sample dedup >run.log 2>&1` is running,
+open another terminal in the repository root with the same `MONGO_URI`
+and `MONGO_DB` settings (or the same `.env` file) and run:
+
+```sh
+uv run python -c "import sys; from pprint import pprint; from pauk.settings import settings; from pauk.storage import get_mongo_client; client = get_mongo_client(settings); pprint(client[settings.mongo_db]['cli_progress'].find_one({'_id': sys.argv[1]}, {'stage': 1, 'label': 1, 'rows_done': 1, 'rows_total': 1, 'updated_at': 1, 'finished_at': 1, 'outcome': 1})); client.close()" sample
+```
+
+Replace `sample` with the actual group name. The record shows the stage,
+its latest progress label, and the count when the stage knows the total.
+The count fields are null during operations with an unknown total.
+`finished_at` and `outcome` are null while the recorded run is active and
+contain its finishing time and `done` or `failed` afterwards. A missing record
+means no progress has been recorded for that group.
+
 ## `publish graph`
 
 ```
