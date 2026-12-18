@@ -85,6 +85,7 @@ def ensure_indexes(db: Database) -> None:
     db.publications.create_index([("source_keys", 1)])
     db.publications.create_index([("identifiers.normalized_key", 1)])
     db.persons.create_index([("identifiers.normalized_key", 1)])
+    db.persons.create_index([("authored.publication_id", 1)])
     db.identity_keys.create_index([("entity", 1), ("entity_id", 1)])
     # The panel's change feed reads the audit two ways: the history of one
     # entity, and everything one person did.

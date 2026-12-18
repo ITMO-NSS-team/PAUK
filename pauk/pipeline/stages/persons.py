@@ -38,7 +38,7 @@ from .base import EnrichmentStage
 logger = logging.getLogger(__name__)
 
 PERSONS_POLL_SECONDS = 0.1
-CROSSREF_REPLAY_BATCH_SIZE = 1000
+CROSSREF_LOOKUP_BATCH_SIZE = 1000
 
 
 def _openalex_affiliations(payload: dict) -> list[Affiliation]:
@@ -484,12 +484,20 @@ class PersonsStage(EnrichmentStage):
         return done
 
     @staticmethod
+    def _crossref_known_orcids(person: Person) -> set[str]:
+        values = [person.orcid, *(item.value for item in person.identifiers if item.scheme == "orcid")]
+        return {key for value in values if (key := verified_orcid(value))}
+
+    @classmethod
     def _crossref_key(
-        doi: str, authors: dict[str, Person], eligible_ids: set[str],
+        cls, doi: str, authors: dict[str, Person], eligible_ids: set[str],
     ) -> str:
         if not doi:
             return ""
-        scope = [(key, person.name_raw, key in eligible_ids) for key, person in sorted(authors.items())]
+        scope = [
+            (key, person.name_raw, key in eligible_ids, bool(person.orcid), sorted(cls._crossref_known_orcids(person)))
+            for key, person in sorted(authors.items())
+        ]
         return doi + ":" + sha256(json.dumps(scope, ensure_ascii=False).encode()).hexdigest()
 
     @staticmethod
@@ -518,16 +526,14 @@ class PersonsStage(EnrichmentStage):
                     pairs[surname] = orcid
         return {name: key for name, key in pairs.items() if surnames[name] == identifiers[key] == 1}
 
-    @staticmethod
+    @classmethod
     def _apply_crossref(
-        remote: dict[str, str], authors: dict[str, Person], eligible_ids: set[str],
+        cls, remote: dict[str, str], authors: dict[str, Person], eligible_ids: set[str],
     ) -> list[Person]:
         local = defaultdict(list)
         assigned = set()
         for person in authors.values():
-            if person.orcid:
-                assigned.add(verified_orcid(person.orcid))
-            assigned.update(verified_orcid(item.value) for item in person.identifiers if item.scheme == "orcid")
+            assigned.update(cls._crossref_known_orcids(person))
             parts = (person.name_raw or "").split()
             if parts:
                 local[parts[-1].casefold()].append(person)
@@ -546,7 +552,7 @@ class PersonsStage(EnrichmentStage):
 
     def _saved_crossref(self, dois: dict[str, set[str]]) -> dict[str, dict[str, str]]:
         replay = {}
-        for keys in batched(sorted(dois), CROSSREF_REPLAY_BATCH_SIZE):
+        for keys in batched(sorted(dois), CROSSREF_LOOKUP_BATCH_SIZE):
             missing = set(keys)
             for all_groups in (False, True):
                 if not missing:
@@ -564,35 +570,58 @@ class PersonsStage(EnrichmentStage):
                         logger.warning("persons: ignoring invalid saved Crossref response for %s", doi)
         return replay
 
+    def _crossref_authors(
+        self, dois: set[str], people: list[Person],
+    ) -> tuple[dict[str, dict[str, Person]], dict[str, set[str]]]:
+        """Find all known coauthors of the target works, including other groups."""
+        by_doi = {doi: {} for doi in dois}
+        variants = {doi: {doi, f"https://doi.org/{doi}"} for doi in dois}
+        if not dois:
+            return by_doi, variants
+
+        work_dois = {}
+        for work_id, value in self.prepared.publication_dois():
+            doi = normalize_publication_doi(value)
+            if doi in dois:
+                work_dois[work_id] = doi
+                variants[doi].add(value)
+
+        def add(person: Person) -> None:
+            for authored in person.authored:
+                if doi := work_dois.get(authored.publication_id):
+                    by_doi[doi][person.id] = person
+
+        for person in people:
+            add(person)
+        for ids in batched(work_dois, CROSSREF_LOOKUP_BATCH_SIZE):
+            for person in self.prepared.authors_outside_group(ids):
+                add(person)
+        return by_doi, variants
+
     def _enrich_crossref(
         self, people: list[Person], eligible_ids: set[str], publications: dict[str, Publication],
     ) -> int:
-        by_publication = defaultdict(dict)
+        by_publication = defaultdict(set)
         for person in people:
             for authored in person.authored:
                 if authored.publication_id in publications:
-                    by_publication[authored.publication_id][person.id] = person
+                    by_publication[authored.publication_id].add(person.id)
 
-        by_doi = defaultdict(dict)
-        variants = defaultdict(set)
+        eligible_works = []
         for key, authors in by_publication.items():
-            value = publications[key].doi
-            if doi := normalize_publication_doi(value):
-                by_doi[doi].update(authors)
-                variants[doi].update((value, doi, f"https://doi.org/{doi}"))
+            if local_ids := eligible_ids.intersection(authors):
+                publication = publications[key]
+                eligible_works.append((publication, normalize_publication_doi(publication.doi), local_ids))
+        by_doi, variants = self._crossref_authors({doi for _, doi, _ in eligible_works if doi}, people)
 
         jobs = []
         failed = set()
-        for publication_id, local in by_publication.items():
-            if eligible_ids.isdisjoint(local):
-                continue
-            publication = publications[publication_id]
-            doi = normalize_publication_doi(publication.doi)
-            authors = by_doi[doi] if doi else local
+        for publication, doi, local_ids in eligible_works:
+            authors = by_doi[doi] if doi else {}
             state = publication.processing.get(self.crossref_name)
-            key = self._crossref_key(doi or "", authors, eligible_ids)
+            key = self._crossref_key(doi or "", authors, local_ids)
             if self._needs_source(state, key):
-                jobs.append((publication, doi, authors, state, key))
+                jobs.append((publication, doi, authors, local_ids, state))
                 if state and state.status == ProcessingStatus.FAILED:
                     failed.add(doi)
         if not jobs:
@@ -606,7 +635,7 @@ class PersonsStage(EnrichmentStage):
             progress = self.progress(
                 jobs, total=len(jobs), label="Publications: finding author ORCIDs via Crossref", unit="publication",
             )
-            for done, (publication, doi, authors, state, key) in enumerate(progress):
+            for done, (publication, doi, authors, local_ids, state) in enumerate(progress):
                 changed = []
                 error = None
                 if doi:
@@ -629,7 +658,6 @@ class PersonsStage(EnrichmentStage):
                                 self.raw.append("crossref", payload, {"doi": doi})
                                 replay[doi] = remote
                     if remote is not None:
-                        local_ids = eligible_ids.intersection(by_publication[publication.id])
                         changed = self._apply_crossref(remote, authors, local_ids)
                 if changed:
                     self.prepared.upsert_models("persons", changed)
@@ -639,7 +667,8 @@ class PersonsStage(EnrichmentStage):
                     ProcessingStatus.COMPLETED if changed else ProcessingStatus.COMPLETED_EMPTY
                 )
                 publication.processing[self.crossref_name] = ProcessingState(
-                    status=status, request_key=key, attempts=self._next_attempt(state),
+                    status=status, request_key=self._crossref_key(doi or "", authors, local_ids),
+                    attempts=self._next_attempt(state),
                     finished_at=datetime.now(UTC), result_count=None if error is not None else len(changed), error=error,
                 )
                 self.prepared.upsert_models("publications", [publication])

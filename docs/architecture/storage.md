@@ -87,6 +87,8 @@ keyed by `publication_id`.
   dicts or validated pydantic models.
 - **`get_rows`/`get_models`**: the same by specific ids (`$in`), with no group
   filter.
+- **`publication_dois`/`authors_outside_group`**: Crossref reads DOI references
+  across groups and looks up missing coauthors by indexed publication ID.
 - **`write_rows`/`write_models`**: set the **complete** state of the group for
   an entity. Each given row is an `update_one(upsert=True)` with `$set` of all
   fields and `$addToSet: {groups: self.group}`. Then any row the group held

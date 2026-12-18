@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from pauk.models import Person
 from pauk.urls import github_repo_id, normalize_repo_url
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,21 @@ class PreparedStore:
                    include_merged: bool = False, in_group: bool = False) -> Iterator[M]:
         for row in self.get_rows(entity, ids, include_merged=include_merged, in_group=in_group):
             yield model.model_validate(row)
+
+    def publication_dois(self) -> Iterator[tuple[str, str]]:
+        """Read publication IDs and their stored DOIs across groups."""
+        for row in self._collection("publications").find(
+            {"doi": {"$type": "string"}}, {"_id": False, "id": True, "doi": True},
+        ):
+            yield row["id"], row["doi"]
+
+    def authors_outside_group(self, ids: Iterable[str]) -> Iterator[Person]:
+        """Read authors of these publications who are absent from this group."""
+        ids = list(ids)
+        if ids:
+            query = {"groups": {"$ne": self.group}, "authored.publication_id": {"$in": ids}}
+            for row in self._collection("persons").find(query):
+                yield Person.model_validate(row)
 
     def repository_history(self, urls: set[str]) -> Iterator[dict]:
         """Find current and historical repository addresses across groups by normalized URL."""

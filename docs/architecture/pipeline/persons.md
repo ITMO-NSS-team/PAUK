@@ -117,14 +117,14 @@ next run. ORCID authorization is checked before starting record requests.
 ## Crossref pass: per publication, not per author
 
 Crossref backfills ORCIDs per publication. It checks surname uniqueness
-across all local records with the same normalized DOI, including skipped
-coauthors, and in the Crossref response.
-It ignores repeated ORCIDs and those already assigned to a coauthor.
-Only eligible authors receive an ORCID. Publications processed without a DOI
+in the Crossref response and across prepared records with the same normalized
+DOI, including other groups. It ignores repeated ORCIDs and those already
+assigned to a coauthor. Only eligible authors of the current group's
+publication receive an ORCID. Publications processed without a DOI
 are marked `NOT_APPLICABLE`.
 
 The Crossref request key records the DOI and the authors considered for
-matching. If eligibility or names change, the stage can apply the saved
+matching. If eligibility, names or known ORCIDs change, the stage can apply the saved
 response for the same DOI. It uses this group's latest response first,
 falling back to other groups only when none exists here. A forced run,
 a failed request or an invalid latest response requires a fresh lookup.
