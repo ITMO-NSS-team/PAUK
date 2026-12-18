@@ -23,15 +23,13 @@ from typing import Any
 from pauk.settings import Settings
 
 from .graph import Graph, index_usable
-from .index import ANALYZER, build, is_research, manifest_path, text_hash
+from .index import ANALYZER, README_FIELDS, build, is_research, manifest_path, text_hash
 from .models import Model
 from .models import get as get_model
 from .profiles import Profile
 from .readme import load_readme
 
 logger = logging.getLogger(__name__)
-
-README_FIELDS = {"readme", "readme_raw"}
 
 
 @dataclass(frozen=True)
@@ -148,7 +146,11 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
     uses_readme = label == "Repository" and README_FIELDS & set(target.profile.repository)
     for row in rows:
         if label == "Repository" and uses_readme:
-            cached = load_readme(config, row["id"])
+            if not row.get("has_readme"):
+                row["readme"] = ""  # mirror `index._build_label`: the graph's truth wins
+                cached = None
+            else:
+                cached = load_readme(config, row["id"])
             if cached is None and row.get("has_readme"):
                 # An already indexed node must not be rebuilt without its README:
                 # the cache is behind, not the graph. A node that was never
@@ -187,8 +189,9 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
 
     With `fetch_readmes` missing READMEs are downloaded first, even when the
     profile is otherwise fresh: the fetched text can itself make a node stale.
-    Without it a profile that needs a README stops instead of embedding a
-    shortened text: a silent downgrade of the index is worse than a failed sync.
+    A profile that still needs a README stops instead of embedding a shortened
+    text - with or without the flag: a silent downgrade of the index is worse
+    than a failed sync.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
@@ -215,10 +218,12 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
                                    target.key, entry["missing_readme"])
                 results[target.key] = {"status": "up to date", "stale": 0}
                 continue
-            if entry["missing_readme"] and not fetch_readmes:
+            if entry["missing_readme"]:
+                hint = ("fetching did not finish; run `pauk rag readmes` and retry"
+                        if fetch_readmes else
+                        "run `pauk rag readmes` or pass --fetch-readmes")
                 raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
-                                 f"cached README, and rebuilding would drop it from their text; "
-                                 f"run `pauk rag readmes` or pass --fetch-readmes")
+                                 f"cached README, and rebuilding would drop it from their text; {hint}")
             logger.info("%s: rebuilding %d changed, %d new, %d cleared",
                         target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
                         _count(before, target.key, "cleared"))

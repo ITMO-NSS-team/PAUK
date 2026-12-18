@@ -169,14 +169,22 @@ def run(args, config: Settings) -> None:
         profile = resolve(args.profile, _csv(args.publication_fields), _csv(args.repository_fields))
         if args.fetch_readmes and "Repository" in profile.labels():
             from .graph import Graph
-            from .readme import fetch
+            from .index import README_FIELDS
+            from .readme import fetch, readme_path
 
             graph = Graph(config)
             try:
                 repos = graph.read("MATCH (r:Repository) WHERE r.has_readme RETURN r.id AS id, r.url AS url")
             finally:
                 graph.close()
-            logger.info("READMEs: %s", fetch(config, repos))
+            stats = fetch(config, repos)
+            logger.info("READMEs: %s", stats)
+            if README_FIELDS & set(profile.repository):
+                missing = [row["id"] for row in repos if not readme_path(config, row["id"]).is_file()]
+                if missing:
+                    raise SystemExit(f"{len(missing)} repositories have has_readme but no cached README "
+                                     f"({stats}); rebuilding would drop them from their text; "
+                                     f"run `pauk rag readmes` and retry")
         print(json.dumps(build(config, profile, force=args.force, model=args.model), ensure_ascii=False, indent=2))
     elif command == "drop":
         from .graph import Graph

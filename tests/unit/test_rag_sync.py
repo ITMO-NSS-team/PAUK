@@ -324,6 +324,24 @@ class SyncTest(unittest.TestCase):
             sync.sync(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [self._repo(None)]}),
                       builder=lambda *a, **k: self.fail("must not build without the README"))
 
+    def test_a_failed_fetch_stops_the_sync(self):
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+        graph = _Graph({"Repository": [self._repo(None)],
+                        "Publication": [dict(PUBLICATION, hash="stale-hash")]})
+        fetched = []
+
+        def failing_fetch(config, repositories, **kwargs):
+            fetched.extend(row["id"] for row in repositories)
+            return {"fetched": 0, "failed": len(repositories)}
+
+        with mock.patch("pauk.rag.readme.fetch", failing_fetch), \
+                self.assertRaises(SystemExit) as raised:
+            sync.sync(self.config, [sync.built(self.config)[0]], graph=graph, fetch_readmes=True,
+                      builder=lambda *a, **k: self.fail("must not build without the README"))
+        self.assertIn("pauk rag readmes", str(raised.exception))
+        self.assertEqual(fetched, ["github_a_b"])  # the fetch was attempted, then the sync stopped
+
     def test_fetch_readmes_owns_the_graph_when_none_is_passed(self):
         profile = Profile("p", (), ("name", "readme"))
         _manifest(self.config, profile)

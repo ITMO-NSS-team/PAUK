@@ -37,6 +37,8 @@ WRITE_BATCH = 200
 # (`Rag.extract_keywords`, passed to retrieve as `bm25_query`), English stemming and stop words are what matter.
 ANALYZER = "english"
 NOT_RESEARCH = {"paratext", "peer-review"}
+# Repository fields whose text comes from the cached README.
+README_FIELDS = {"readme", "readme_raw"}
 FIGURE_LIKE = {"other", "dataset"}  # without an abstract: almost always one figure or table with its own DOI
 
 
@@ -131,9 +133,11 @@ def build(config: Settings, profile: Profile, *, force: bool = False, embedder: 
 def _build_label(config: Settings, graph: Graph, embedder: Embedder, cache: VectorCache, profile: Profile,
                  label: str, model: Model, force: bool) -> dict[str, int]:
     rows = graph.nodes(label, profile, model.alias)
-    if label == "Repository":
+    if label == "Repository" and README_FIELDS & set(profile.repository):
         for row in rows:
-            row["readme"] = readme.load_readme(config, row["id"])
+            # `has_readme` is the graph's truth: a stale cache must not keep a
+            # README the repository no longer has.
+            row["readme"] = readme.load_readme(config, row["id"]) if row.get("has_readme") else ""
     todo, unchanged, cleared = [], 0, []
     skipped = 0
     for row in rows:

@@ -192,9 +192,24 @@ class IndexBuildTest(unittest.TestCase):
         (readmes / "R1.md").write_text("A toolkit for sea ice forecasting with neural networks trained on "
                                        "satellite observations of the Arctic, with evaluation scripts, data loaders "
                                        "and pretrained weights for the Barents and Kara seas.")
-        graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": []}]})
+        graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
+                                             "has_readme": True}]})
         index.build(self.config, Profile("p", (), ("name", "readme")), embedder=_Embedder(), graph=graph)
         self.assertIn("sea ice forecasting", graph.stored["Repository"][0]["text"])
+
+    def test_a_deleted_readme_is_not_served_from_the_cache(self):
+        text = ("A toolkit for sea ice forecasting with neural networks trained on "
+                "satellite observations of the Arctic, with evaluation scripts, data loaders "
+                "and pretrained weights for the Barents and Kara seas.")
+        readmes = Path(self.tmp.name) / "rag" / "readmes"
+        readmes.mkdir(parents=True)
+        (readmes / "R1.md").write_text(text)
+        profile = Profile("p", (), ("name", "readme"))
+        stale_hash = index.text_hash("BAAI/bge-m3", profile.compose("Repository", {"name": "ice", "readme": text}))
+        graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
+                                             "has_readme": False, "hash": stale_hash}]})
+        index.build(self.config, profile, embedder=_Embedder(), graph=graph)
+        self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
 
 
 class _ExpertsGraph:
