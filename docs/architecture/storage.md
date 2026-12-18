@@ -106,12 +106,9 @@ keyed by `publication_id`.
 
 ### Versioning: `_version` and `revisions`
 
-Before writing, the store compares the new row content with what the document
-already holds (ignoring `_id`/`groups`/`_version`). **If the content is
-unchanged, nothing changes**: no `_version` bump, no history entry, only the
-`$addToSet` of the group (provenance). This is deliberate: every stage rereads
-and rewrites its whole working set on every run, and without the check the
-version would grow on every no-op run instead of on real events.
+Before writing, the store compares content, ignoring `_id`, `groups` and
+`_version`. An identical row only records group membership and creates no
+revision.
 
 If the content differs, the entire old document goes into the shared
 `revisions` collection (one for all entities, like `raw`), and `_version`
@@ -143,14 +140,10 @@ shown, because comparing with an empty document would look like a run that
 erased every field. The archive grows without bound and is trimmed by age
 with `pauk admin trim` ([cli.md](cli.md)).
 
-**Known simplification:** reading the previous state and writing it are two
-separate Mongo requests (`find_one` + `update_one`, not an atomic
-`find_one_and_update`). Truly concurrent writes to the same document from two
-groups can race. In practice runs are started by hand and do not overlap. A
-pipeline run holds its group (`PipelineRunner.run`) and publishing holds the
-graph, but nothing guards a single document across groups.
-`modify_model` uses a conditional version check for its own updates; the ordinary
-batch write methods retain the simplification above.
+Ordinary batch writes read and update separately. Concurrent batch writes
+from different groups can overwrite each other. `PipelineRunner.run` holds a
+group lock, publishing holds the graph lock, and `link_relevance` takes a lease
+per publication.
 
 ### Durable person merge sources
 
@@ -166,6 +159,14 @@ or publish does not silently reapply the fold.
 If the live aggregate contains later content changes not explained by its source
 snapshots, undo refuses before mutation rather than overwriting that enrichment.
 Missing historical originals cannot be reconstructed without a surviving copy.
+
+`person_split_checkpoints` retains the validated reconstruction plan before
+restoration starts. Prepared rows, source-identity/reference restoration, graph
+nodes/edges and relevant overrides can be replayed after interruption. The
+graph's fold marker is removed only after restoration succeeds; retries accept
+only the planned before/after states and reject newer conflicting edits or
+source ownership. A completed checkpoint makes a lost final response retryable
+without hiding a later, different fold.
 
 ## `mongo.py`
 
@@ -201,7 +202,7 @@ again updates the document instead of creating a second one.
 | Field | Meaning |
 |---|---|
 | `_id` | `<kind>:<id>:<id>...` with members sorted, so (a, b) and (b, a) are one question |
-| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, or the read-only diagnostic `person_alias_conflict` |
+| `kind` | `person_pair`, `person_group`, `github_person`, `staff_record`, `publication_version`, historical duplicate decisions `publication_pair`, or the read-only diagnostic `person_alias_conflict` |
 | `members` | who the question is about: person records, an account login, catalog records |
 | `evidence` | what the rules gathered: names, shared coauthors, departments, refusal reasons (`held_because`); refreshed on every repeated refusal so there is something to compare against |
 | `seen_at`, `source` | when the question was last asked and by whom: the collection stage (`stage`) or a graph pass (`graph`) |
@@ -211,6 +212,27 @@ again updates the document instead of creating a second one.
 | `skipped_at`, `skipped_by`, `disputed_at`, `disputed_rule` | the question was postponed; the rules changed their mind after a "different" answer |
 | `disputed_members`, `disputed_token` | the original members involved in a GitHub discrepancy and a fingerprint of its evidence |
 | `acknowledged_dispute_token` | the GitHub evidence a reviewer explicitly accepted with "оставить как есть" |
+| `write_id` (publication versions) | opaque token advanced by evidence/answer/skip/withdraw/retirement; CAS protects snapshot-based retirement from ABA changes |
+| `version_decided_order`, `version_withdrawn_order`, `version_skipped_order` | durable cross-row human-event order, allocated in `review_event_counters`; evidence refresh never advances it |
+| `withdrawn_at`, `withdrawn_by`, `withdrawn_answer` (publication versions) | original human withdrawal provenance, separate from automatic evidence freshness |
+| `version_retired_at` (publication versions) | inactive queue marker preserving withdrawal history or a pending repair; genuine reasks reactivate it |
+| `version_repair` | obligation stored atomically with a version answer/withdrawal: unique token, unordered members, current/reopen mode, due time and last error |
+
+Publication-version queue projection resolves aliases across original rows, so
+an old skipped source does not gain an unskipped canonical duplicate. New human
+answers/withdrawals take precedence without copying actor/time into another row;
+`seen_at` never changes human recency. A global event counter orders publication-version
+human actions even in one BSON millisecond or across clock rollback. New ordered
+actions outrank historical timestamp-only rows; an ambiguous legacy timestamp tie
+favors withdrawal. Restore `review_event_counters` together with `review_pairs`
+during selective recovery, and upgrade every writer together. The successful LLM
+verdict cache retains separate timestamp-based selection and cannot confirm a pair.
+Repair intents are also used by version relationship overrides. Worker polling
+rediscovers them independently of jobs; token-CAS acknowledgement happens after
+graph and questions both succeed. Sparse deadline indexes support this polling.
+All API, CLI and worker writers must be upgraded together: an old writer that
+does not advance review tokens defeats CAS assumptions. Legacy tokenless rows
+are supported and acquire tokens lazily; person/GitHub transitions are unchanged.
 
 An answer and its application are different things and live in different
 fields. Applying changes the graph once; the answer keeps all later runs in
@@ -262,12 +284,16 @@ conditionally. Readers verify the input fingerprint and digest. Files stay
 on disk when a pointer changes or a concurrent write wins.
 
 `PdfStore.exists(record_key)` resolves the stored filename before checking
-the disk. Legacy pointers and OpenAlex `W….pdf` files remain readable.
-`PdfStore.read()` closes the file before returning the bytes to the parser.
+the disk, keeping resolved paths (including symlinks) bounded inside `pdf_dir`.
+Legacy pointers, OpenAlex `W….pdf` files, publication source-record aliases, and
+URL-keyed `sources/<sha256(identity)>.pdf` caches remain readable.
+`cache_identity()` identifies the resolved physical file so aliases do not
+cause duplicate parsing. `PdfStore.read()` closes the file before returning the
+bytes to the parser.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 
-The full request and response of every LLM call goes into a separate
+The prompt and final provider response of each LLM assessment go into a separate
 collection **per use case**, not one shared collection with a tag:
 `llm_logs_link_relevance` for link classification and `llm_logs_author_names`
 for name splitting. New call sites should get their own collections the same
@@ -285,9 +311,9 @@ llm_log.record(
 )
 ```
 
-Every call is logged in full, with no diff filter (unlike prepared
-versioning): each LLM call is a real event on its own. `author_names` writes a
-separate document for the corrective semantic retry too; its number is in
+In `link_relevance`, the reply that stops the stage for a quota or login
+error is also logged. `author_names` writes a separate document for each
+corrective semantic retry. Its number is in
 `context.response_attempt`. `OpenRouterClient.last_response`
 (`pauk/sources/llm.py`) is the raw OpenRouter body of the latest
 `chat_json()`, alongside `last_usage`.

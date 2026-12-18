@@ -418,6 +418,17 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes["Publication", "W1"]["code_url"], '["https://github.com/org/repo"]')
         self.assertEqual(self.graph.nodes["Publication", "W1"]["funding"], "unknown")
 
+    def test_reapplying_an_old_override_does_not_convert_scalar_values(self):
+        self.graph.add("Publication", "W1", has_code=True, year=2025)
+        record_override(self.db, "Publication", "W1", SET,
+                        {"has_code": False, "year": 2026, "publication_date": "2026-12-08"})
+        self.db[COLLECTION].update_one({"target_id": "W1"},
+                                      {"$set": {"fields.has_code": "false", "fields.publication_date": 42}})
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["has_code"], "false")
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["year"], 2026)
+        self.assertEqual(self.graph.nodes["Publication", "W1"]["publication_date"], 42)
+
     def test_an_override_is_written_to_the_graph(self):
         record_override(self.db, "Person", "A1", "set", {"name_ru": "Иванов И. И."})
         result = apply_overrides(self.graph, self.db)
@@ -550,8 +561,8 @@ class CandidateTombstoneTest(unittest.TestCase):
         # The url is a known Repository, so the edge goes there instead. That
         # node has its own id and its own tombstone.
         record_override(self.db, "LinkCandidate", self.URL, "delete")
-        self.graph.add("Repository", "R1", url=self.URL)
-        self.rows["repositories.jsonl"] = [{"id": "R1", "url": self.URL}]
+        self.graph.add("Repository", "R1", url=self.URL, name="repo")
+        self.rows["repositories.jsonl"] = [{"id": "R1", "url": self.URL, "name": "repo"}]
         self.publish()
         self.assertIn(("Publication", "MENTIONS_LINK", "Repository", "W1", self.URL),
                       self.graph.relationships)

@@ -265,6 +265,10 @@ class GitHubClient(HttpClient):
             return prefetched[0]
         return self.get_json(f"{self.API_URL}/repos/{owner}/{name}")
 
+    def get_repository_by_id(self, github_id: int) -> dict:
+        """Fetch the current address of a known repository."""
+        return self.get_json(f"{self.API_URL}/repositories/{github_id}")
+
     def has_readme(self, owner: str, name: str) -> bool:
         """Use a prefetched file or ask GitHub for the preferred README."""
         prefetched = self._prefetched_repositories.get((owner.lower(), name.lower()))

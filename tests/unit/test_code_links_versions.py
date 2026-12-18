@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import mongomock
 
@@ -36,6 +37,29 @@ class CodeLinksVersionsTest(unittest.TestCase):
             CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config, force=True).run()
             http.return_value.get_bytes.assert_not_called()
         return next(self.prepared.read_models("repo_links", RepoLink))
+
+    def test_forced_extraction_preserves_only_retained_repository_identities(self):
+        self.prepared.upsert_models("publications", [Publication(id="W1", title="Paper")])
+        pdf = self.config.pdf_dir / "W1.pdf"
+        old_url = "https://github.com/org/old"
+        retained_url = "https://github.com/org/retained"
+        new_url = "https://github.com/org/new"
+        legacy_url = "https://github.com/org/legacy"
+        pdf.write_bytes(_make_pdf_bytes(f"Code: {old_url}\nCode: {retained_url}\nCode: {legacy_url}"))
+        row = self.run_stage()
+        for link in row.links:
+            if link.url == legacy_url:
+                link.availability = "available"
+            else:
+                link.bind_repository(1 if link.url == retained_url else 2)
+        self.prepared.upsert_models("repo_links", [row])
+
+        pdf.write_bytes(_make_pdf_bytes(f"Code: {new_url}\nCode: {retained_url}\nCode: {legacy_url}"))
+        for _ in range(2):
+            result = self.run_stage()
+            self.assertEqual({link.url: link.repository_github_id for link in result.links},
+                             {retained_url: 1, new_url: None, legacy_url: None})
+            self.assertEqual({link.url for link in result.links if link.needs_repository_history}, {legacy_url})
 
     def test_cached_merged_version_is_read_without_pdf_urls_and_keeps_its_page_numbers(self):
         self.prepared.write_models("publications", [Publication(
@@ -142,6 +166,33 @@ class CodeLinksVersionsTest(unittest.TestCase):
             self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list], [(primary,), (fallback,)])
         [pub] = self.prepared.read_models("publications", Publication)
         self.assertEqual(pub.processing["code_links"].status, "completed")
+
+    def test_secondary_record_doi_remains_a_crawler_candidate_with_its_own_identity(self):
+        self.config = Settings(data_dir=self.config.data_dir, pdf_crawler_url="http://crawler/api")
+        self.prepared.write_models("publications", [Publication(
+            id="pub_1", title="paper", schema_version=2,
+            source_records=[
+                PublicationSourceRecord(source="catalog", source_id="article", doi="10.1/article"),
+                PublicationSourceRecord(source="archive", source_id="preprint", doi="10.1/preprint"),
+            ],
+        )])
+
+        def download(url, **kwargs):
+            if url.endswith("/health"):
+                return b"ok"
+            doi = parse_qs(urlsplit(url).query)["url"][0]
+            if doi == "10.1/article":
+                raise RuntimeError("primary PDF unavailable")
+            self.assertEqual(doi, "10.1/preprint")
+            return _make_pdf_bytes("https://github.com/org/preprint-code")
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.side_effect = download
+            CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(link.occurrences[0].pdf_id, "archive:preprint")
+        self.assertIsNone(self.db.pdfs.find_one({"_id": "catalog:article"}))
+        self.assertIsNotNone(self.db.pdfs.find_one({"_id": "archive:preprint"}))
 
     def test_partial_failure_preserves_failed_version_not_replaced_main_evidence(self):
         for missing in (False, True):
@@ -409,6 +460,35 @@ class CodeLinksVersionsTest(unittest.TestCase):
         second = CodeLink(url=first.url, occurrences=[LinkOccurrence(context="same", page_number=1, pdf_id="W2")])
         _merge_code_link(first, second)
         self.assertEqual([o.pdf_id for o in first.occurrences], ["W1", "W2"])
+
+    def test_forced_extraction_restores_repository_ids_from_each_pdf_version(self):
+        url = "https://github.com/org/repo"
+        self.prepared.write_models("publications", [Publication(id="W1", title="paper", merged_ids=["W2"])])
+        for pdf_id in ("W1", "W2"):
+            (self.config.pdf_dir / f"{pdf_id}.pdf").write_bytes(_make_pdf_bytes(url))
+        [extracted] = self.run_stage().links
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            extracted.model_copy(update={"repository_github_id": identity, "occurrences": [occurrence]})
+            for identity, occurrence in enumerate(extracted.occurrences, start=1)
+        ])])
+
+        saved = self.run_stage()
+
+        self.assertEqual({link.repository_github_id: [occ.pdf_id for occ in link.occurrences] for link in saved.links},
+                         {1: ["W1"], 2: ["W2"]})
+
+    def test_merging_occurrences_keeps_a_pending_repository_lookup_until_bound(self):
+        url = "https://github.com/org/repo"
+        first = CodeLink(url=url, repository_github_id=None)
+        legacy = CodeLink(url=url, availability="available")
+        _merge_code_link(first, legacy)
+        saved = CodeLink.model_validate_json(first.model_dump_json())
+        self.assertTrue(saved.needs_repository_history)
+
+        _merge_code_link(saved, CodeLink(url=url, repository_github_id=123))
+        self.assertEqual(saved.repository_github_id, 123)
+        self.assertFalse(saved.needs_repository_history)
+        self.assertNotIn("repository_history_pending", saved.model_dump())
 
     def test_archived_repository_case_variant_does_not_create_a_duplicate_link(self):
         self.prepared.write_models("publications", [Publication(

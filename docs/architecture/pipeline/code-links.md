@@ -31,6 +31,19 @@ share the same context.
 `code_links` clears that stage's status when it replaces links or changes
 automatic evidence.
 
+Extraction persistence is row-scoped: first mark the attempt retryable and
+invalidate dependent relevance, then save `RepoLink` evidence, then commit the
+publication's extraction outcome. Interruption at any boundary remains retryable,
+including a forced attempt on a previously completed row. Point lookups retain
+evidence recorded by another group; unselected rows never lose group membership.
+Independent positive links with no occurrences are preserved as manual evidence,
+even when automatic extraction later rediscovers their canonical URL.
+
+PDF cache lookup accepts legacy flat work IDs, hashed source keys and their
+stored filename pointers, including source metadata on UUID publications.
+Pointers are constrained to the configured PDF directory; arbitrary paths and
+escaping symlinks are rejected.
+
 ## The regex `GITHUB_URL`
 
 ```python
@@ -68,11 +81,17 @@ GITHUB_URL = re.compile(
   `ff`/`fi`/`fl` as a single Unicode character, which `\w` matches as an
   ordinary letter. Without normalization the same link with and without a
   ligature would become two different URLs.
-- **A tail glued on without a separator is trimmed** (`_GLUED_TAIL`): a PDF
-  sometimes renders the next sentence or a footnote number right against the
-  link with no space. `repo.We evaluate...` becomes `repo`, `repo.12 citations`
-  becomes `repo`. A bare digit without a dot (`repo1`) is left alone, since a
-  GitHub repository can legitimately end in a digit (`detectron2`).
+- **Dotted repository names**. In visible text, `_text_url_end` keeps
+  uppercase suffixes such as `FEDOT.MAS`, hyphenated suffixes such as
+  `FEDOT.MAS-Demo` and version numbers such as `designer-v1.4`. A slash
+  after the name fixes its boundary, as in `FEDOT.Algs/blob/master/…`.
+  PDF hyperlink targets already have an explicit boundary.
+- **Glued prose and footnotes**. A PDF may join the next sentence to a
+  URL. A capitalized word after a dot is trimmed only if another word
+  follows after whitespace. For example, `repo.We evaluate…` yields
+  `repo`, while a standalone `repo.Algs` stays intact. A dotted number
+  after a non-digit is treated as a footnote (`repo.12` becomes `repo`).
+  The source offsets and raw URL exclude any trimmed tail.
 
 ## Alternatives at line breaks
 
@@ -165,13 +184,16 @@ footnotes and scans without a text layer are not recovered.
 
 ## Fallback through PDF-Crawler-Service
 
-For ordinary extraction, direct `pdf_urls` are tried in source order:
-`best_oa_location.pdf_url`, then the non-empty `locations[].pdf_url`.
-A full run tries known sources, including the crawler when applicable, before
-[`arxiv_versions`](arxiv-versions.md) looks for papers still missing text.
-Previously recorded arXiv sources are processed separately, even if a primary
-PDF was read. Within a pass they are tried before falling back to the crawler
-and use the same download queue, with arXiv paced
+The selected source record's own `pdf_urls` are tried before other records'
+URLs and aggregate candidates. Every fallback retains its actual source key,
+or its URL when ownership is unknown: a W2 download must never replace W1's
+cache or evidence. Native `10.48550/arXiv.<id>` DOIs also supply a direct
+`arxiv.org/pdf/<id>` candidate independently of the optional crawler.
+
+A full run tries known PDFs and the crawler before preprint discovery.
+The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
+processed separately, even if a primary PDF was read. They are tried before
+falling back to the crawler and use the same download queue, with arXiv paced
 at one request every 15 seconds per host. After a shared arXiv download,
 waiters check both the verified preprint cache and the URL cache again.
 If a publication needs the crawler, has a DOI and
@@ -338,3 +360,26 @@ plain list while still accepting the legacy single-string form. Third-party
 and undetermined links are not in the list. If at least one model request
 failed, publication-level `has_code` and `code_url` keep the last fully
 classified state until a successful retry.
+
+`link_relevance` processes up to `PAUK_LINK_RELEVANCE_CONCURRENCY`
+publications at a time (default 8). Each worker has its own client and checks
+one publication's links in order. CLI workers share the consecutive-failure
+limit. Confirmed OpenRouter budget or daily free quota exhaustion stops the stage.
+OpenRouter attempts use `PAUK_REQUEST_TIMEOUT` as a deadline for the response.
+Cancellation interrupts active reads. On quota exhaustion, in-flight responses
+can still be saved within that deadline.
+
+Overlapping `link_relevance` runs take turns per publication. Link verdicts
+are saved before the publication's result. A regular run reuses valid verdicts
+after a stop. `code_links` updates evidence on the current record and keeps
+verdicts for unchanged evidence. Before writing changed contexts, it marks
+extraction and assessment as pending. After normalization changes a source
+record, assessment waits for refreshed links. A title change also triggers
+reassessment. Manual links and archived deposits keep their verdicts under
+`--force`. Extraction keeps a retained URL's GitHub ID or
+its pending lookup in the published graph.
+
+`repositories` withdraws tracked automatic `IMPLEMENTS` claims when a
+completed assessment drops their last confirming link. Curated and untracked
+legacy claims persist. Scoped runs resolve older GitHub URLs through
+`cited_urls` and `merged_ids` before selecting the repository to update.

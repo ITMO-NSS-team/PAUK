@@ -71,7 +71,8 @@ _EMBEDDED_WRAP = re.compile(r"-\n[ \t]*")
 _AMBIGUOUS_WRAP = re.compile(r"-\n[ \t]*|(?<=_)\n[ \t]*")
 URL_TRAILING_PUNCT = ".,;:!?)]}>\"'-"
 GITHUB_HOST = "github.com"
-_GLUED_TAIL = re.compile(r"\.(?:[A-Z][a-z]+[\w-]*|[A-Z]{2,}[\w-]*|\d+(?:\.\d+)*)$")
+_GLUED_TAIL = re.compile(r"\.(?P<word>[A-Z][a-z]+)$|(?<!\d)\.\d+(?:\.\d+)*\.*$")
+_FOLLOWING_WORD = re.compile(r"\s+\w")
 _REFERENCE_HEADING = re.compile(
     r"(?im)^[ \t]*(?:\d+(?:\.\d+)*\.?[ \t]+)?"
     r"(?:references|bibliography|литература|список (?:использованной )?литературы)"
@@ -99,6 +100,12 @@ CONTEXT_WINDOW = 500
 CRAWLER_DOWNLOAD_TIMEOUT = 180
 PDF_POLL_SECONDS = 0.05
 PDF_CACHE_WRITE_ATTEMPTS = 2
+
+
+def _arxiv_pdf_url(doi: str | None) -> str | None:
+    """Resolve native arXiv DOIs independently of supplemental discovery."""
+    identity = arxiv_doi_identity(doi or "")
+    return f"https://arxiv.org/pdf/{''.join(identity)}" if identity else None
 
 
 def _normalize_ligatures(text: str) -> str:
@@ -132,14 +139,20 @@ def _canonical_github_url(url: str) -> str:
     return f"{parsed.scheme}://{netloc}/{owner}/{repo}"
 
 
-def _clean_match(raw: str) -> str:
-    """Clean a raw regex match into a canonical URL.
+def _text_url_end(match: re.Match[str]) -> int:
+    """Trim a glued sentence or footnote only in prose, never in a PDF hyperlink."""
+    end = match.end()
+    if match.string.startswith("/", end):
+        return end
+    tail = _GLUED_TAIL.search(match.group())
+    if tail is None or (tail["word"] and not _FOLLOWING_WORD.match(match.string, end)):
+        return end
+    return match.start() + tail.start()
 
-    Drops embedded line-wraps, trailing punctuation and a glued-on
-    sentence/footnote tail, and adds a scheme if the match was bare.
-    """
+
+def _clean_match(raw: str) -> str:
+    """Canonicalize the URL after its boundary has been established."""
     url = _EMBEDDED_WRAP.sub("", raw.strip()).rstrip(URL_TRAILING_PUNCT)
-    url = _GLUED_TAIL.sub("", url)
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
     return _canonical_github_url(url)
@@ -176,13 +189,14 @@ def _occurrences_in_text(text: str, page_number: int | None) -> dict[str, list[L
     source = "abstract" if page_number is None else "pdf_text"
     found: dict[str, list[LinkOccurrence]] = defaultdict(list)
     for match in GITHUB_URL.finditer(text):
-        raw = match.group()
+        end = _text_url_end(match)
+        raw = text[match.start():end]
         candidates = _url_candidates(raw)
         continuous = "\n" not in raw
         for url in candidates:
             found[url].append(LinkOccurrence(
-                context=_slice_context(text, match.start(), match.end()), page_number=page_number,
-                source=source, text_start=match.start(), text_end=match.end(),
+                context=_slice_context(text, match.start(), end), page_number=page_number,
+                source=source, text_start=match.start(), text_end=end,
                 raw_url=raw, raw_fragments=[raw],
                 candidate_urls=candidates, continuous=continuous,
             ))
@@ -760,10 +774,7 @@ def _pdf_record_ids(pub: Publication, primary_id: str) -> dict[str, None]:
 
 def _clear_verdict(link: CodeLink) -> bool:
     """Reset a link verdict to pending so relevance is re-assessed."""
-    link.classification_status = ClassificationStatus.PENDING
-    link.is_relevant = None
-    link.llm_confidence = None
-    link.llm_reason = None
+    link.set_verdict(ClassificationStatus.PENDING)
     return True
 
 
@@ -776,8 +787,7 @@ def _invalidate_automatic_verdict(link: CodeLink) -> bool:
 
 def _is_manual_link(link: CodeLink) -> bool:
     """Recognize the evidence-free positive verdict written by the manual-add recipe."""
-    return (not link.occurrences and link.is_relevant is True
-            and link.llm_confidence is None and link.llm_reason is None)
+    return not link.occurrences and link.is_relevant is True
 
 
 def _legacy_abstract(occurrence: LinkOccurrence) -> bool:
@@ -804,6 +814,10 @@ def _remove_stale_evidence(
         normalize_repo_url(url): {o.context for o in occurrences if o.source == "abstract"}
         for url, occurrences in fresh.items()
     }
+    bindings = defaultdict(set)
+    for link in row.links:
+        url, github_id = link.repository_citation
+        bindings[url].add(github_id)
     retained = []
     reopen = False
     for link in row.links:
@@ -834,7 +848,7 @@ def _remove_stale_evidence(
         if len(occurrences) != len(link.occurrences):
             link.occurrences = occurrences
             keep_archived = link.llm_reason == ARCHIVED_DEPOSIT_REASON and not stale_archived
-            if not occurrences and not known and not keep_archived:
+            if not occurrences and (not known or len(bindings[identity]) > 1) and not keep_archived:
                 reopen = True
                 continue
             reopen |= _clear_verdict(link) if stale_archived else _invalidate_automatic_verdict(link)
@@ -849,22 +863,27 @@ def _merge_additional_evidence(
     row: RepoLink, evidence: dict[str, list[LinkOccurrence]], archived: str | None,
 ) -> bool:
     """Append distinct occurrences and reopen only verdicts touched by new evidence."""
-    by_url: dict[str, CodeLink] = {}
+    by_url: dict[str, list[CodeLink]] = defaultdict(list)
     for link in row.links:
-        key = normalize_repo_url(link.url)
-        if key not in by_url or (_is_manual_link(by_url[key]) and not _is_manual_link(link)):
-            by_url[key] = link
+        by_url[normalize_repo_url(link.url)].append(link)
     archived_identity = normalize_repo_url(archived) if archived else None
     reopen = False
     for url, occurrences in evidence.items():
         identity = normalize_repo_url(url)
-        link = by_url.get(identity)
+        links = by_url[identity]
+        if len({link.repository_github_id for link in links}) > 1:
+            seen = {o.model_dump_json() for link in links for o in link.occurrences}
+            occurrences = [o for o in occurrences if o.model_dump_json() not in seen]
+            if not occurrences:
+                continue
+            links = [link for link in links if link.repository_github_id is None]
+        link = min(links, key=_is_manual_link, default=None)
         if link is not None and _is_manual_link(link):
             continue
         if link is None:
             link = CodeLink(url=url, host=urlparse(url).netloc)
             row.links.append(link)
-            by_url[identity] = link
+            by_url[identity].append(link)
             reopen = True
         if archived_identity and identity == archived_identity and (
             link.classification_status != ClassificationStatus.CLASSIFIED
@@ -872,10 +891,7 @@ def _merge_additional_evidence(
             or link.llm_confidence != 1.0
             or link.llm_reason != ARCHIVED_DEPOSIT_REASON
         ):
-            link.classification_status = ClassificationStatus.CLASSIFIED
-            link.is_relevant = True
-            link.llm_confidence = 1.0
-            link.llm_reason = ARCHIVED_DEPOSIT_REASON
+            link.set_verdict(ClassificationStatus.CLASSIFIED, True, 1.0, ARCHIVED_DEPOSIT_REASON)
             reopen = True
         seen = {occ.model_dump_json() for occ in link.occurrences}
         legacy_abstract = {
@@ -1539,6 +1555,7 @@ class CodeLinksStage(EnrichmentStage):
 
         def update_links(row: RepoLink) -> None:
             nonlocal checkpoint
+            previous = [link.model_copy(update={"occurrences": list(link.occurrences)}) for link in row.links]
             fresh = evidence
             if replace and fetched.error:
                 fresh = _preserve_pdf_occurrences(
@@ -1566,6 +1583,7 @@ class CodeLinksStage(EnrichmentStage):
                     reconcile_abstract=fetched.run_main, archived=archived,
                 )
             reopen |= _merge_additional_evidence(row, fresh, archived if fetched.run_main else None)
+            row.restore_repository_state(previous)
 
             def begin(current: Publication) -> None:
                 self._check_inputs(checkpoint, current)
@@ -1576,7 +1594,7 @@ class CodeLinksStage(EnrichmentStage):
                     if item.url in fetched.arxiv_states and not self._can_retry(item.state):
                         item.state = ProcessingState(attempts=item.state.attempts, request_key=item.state.request_key)
                 if reopen:
-                    current.processing.pop("link_relevance", None)
+                    current.invalidate_link_relevance()
 
             # Make the publication retryable before replacing evidence. A
             # conditional retry can repeat the same invalidation.
@@ -1866,6 +1884,18 @@ class CodeLinksStage(EnrichmentStage):
         primary = _primary_pdf_record(pub)
         primary_id = primary.key if primary else pub.id
         version_ids = _pdf_record_ids(pub, primary_id)
+        if previous is not None:
+            supplemental = {source.url for source in pub.arxiv_sources}
+            for link in previous.links:
+                for occurrence in link.occurrences:
+                    pdf_id = occurrence.pdf_id
+                    if (
+                        pdf_id
+                        and pdf_id.startswith(("http://", "https://"))
+                        and pdf_id not in supplemental
+                        and self.pdf_store.exists(pdf_id)
+                    ):
+                        version_ids.setdefault(pdf_id, None)
         inputs = publication_pdf_inputs(pub, primary_only=True)
         legacy_changed = legacy_pdf_source_check(self.prepared.db, pub.id, inputs)
         if pub.arxiv_sources:

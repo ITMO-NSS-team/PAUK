@@ -3,6 +3,7 @@ import type {
   AuthorDetail,
   AuthorNode,
   GraphData,
+  NodeKind,
   PubDetail,
   PubNode,
   RepoDetail,
@@ -15,8 +16,11 @@ import {
   buildAuthorRepoIndex,
   buildCoauthIndex,
   buildDeptEdgeIndex,
+  buildPublicationEdgeIndex,
+  buildPublicationVersionIndex,
   buildRepoAuthorIndex,
   buildRepoPubIndex,
+  edgePairKey,
   githubProfileUrl,
   githubShortPath,
   grantIndex,
@@ -26,17 +30,14 @@ import {
   toCsv,
   type GrantInfo,
 } from "../core/data";
+import type { DetailResource } from "../core/details";
 import { createLoadingIndicator, requireElement } from "../core/dom";
-import { kindLabel, localize, t } from "../core/i18n";
+import { kindLabel, localize, publicationVersionBucketLabel, t } from "../core/i18n";
 import { TAB_FOR_KIND, type AppState, type Selection, type Store } from "../core/state";
 
 /** The detail file has not arrived yet; differs from an empty value. */
 const LOADING: unique symbol = Symbol("panel-row-loading");
 
-/**
- * Plain text, external links (open in a new tab), refs to other graph
- * entities (a click selects them), or {@link LOADING}.
- */
 type PanelRowValue =
   | string
   | PanelLink[]
@@ -48,37 +49,30 @@ interface PanelLink {
   kind: "link";
   href: string;
   text: string;
-  /** Non-clickable suffix, e.g. affiliation years. */
   meta?: string;
-  /** File name: the link downloads instead of opening (grant CSV). */
   download?: string;
 }
-/** Numbered full-width list with the first {@link PANEL_CONFIG.listLimit} items and a "N more" toggle. */
 interface PanelList {
+  nodeKind?: NodeKind;
   kind: "list";
   items: (string | PanelText | PanelLink | PanelEntityRef)[];
 }
-/** First {@link PANEL_CONFIG.abstractWords} words, the rest on click. */
 interface PanelLongText {
   kind: "longText";
   text: string;
 }
-/** Non-clickable {@link PanelList} item styled like {@link PanelLink}. */
 interface PanelText {
   kind: "text";
   text: string;
   meta?: string;
 }
-/** Link to another node, department or grant; a click selects it. */
 interface PanelEntityRef {
   kind: "ref";
   selection: Extract<Selection, { kind: "node" } | { kind: "dept" } | { kind: "grant" }>;
   label: string;
-  /** Non-clickable suffix, e.g. a repo role. */
   meta?: string;
 }
 type PanelRow = [label: string, value: PanelRowValue];
-/** `null` title means no heading. */
 interface PanelSection {
   title: string | null;
   rows: PanelRow[];
@@ -92,7 +86,6 @@ function untitled(rows: PanelRow[]): PanelSection[] {
   return [{ title: null, rows }];
 }
 
-/** Accepts a bare DOI or a full https://doi.org/ URL. */
 function doiLink(doi: string): PanelLink {
   return {
     kind: "link",
@@ -109,19 +102,13 @@ function orcidLink(id: string): PanelLink {
   return { kind: "link", href: `https://orcid.org/${id}`, text: id };
 }
 
-/**
- * For URLs from harvested data: anything but http/https (e.g. `javascript:`)
- * becomes `about:blank`, with a console warning.
- */
 function safeHref(url: string, context: string): string {
   try {
     const parsed = new URL(url);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
     console.warn(`${context}: disallowed URL scheme, replaced with "about:blank": ${url}`);
   } catch {
-    console.warn(
-      `${context}: not a valid URL, replaced with "about:blank": ${url}`,
-    );
+    console.warn(`${context}: not a valid URL, replaced with "about:blank": ${url}`);
   }
   return "about:blank";
 }
@@ -130,7 +117,6 @@ function codeLink(url: string): PanelLink {
   return { kind: "link", href: safeHref(url, "codeLink"), text: githubShortPath(url) };
 }
 
-/** The URL is long and full of query params, so the text is fixed. */
 function googleScholarLink(url: string): PanelLink {
   return { kind: "link", href: safeHref(url, "googleScholarLink"), text: "Google Scholar" };
 }
@@ -154,10 +140,6 @@ function emailLink(email: string): PanelLink {
 
 const AFFILIATION_SOURCE_LABELS: Record<string, string> = { openalex: "OpenAlex", orcid: "ORCID" };
 
-/**
- * Merges OpenAlex and ORCID entries with the same name into one item: name
- * (linked to ror.org when known), year range and sources. Newest first.
- */
 function affiliationItems(affiliations: Affiliation[]): (PanelLink | PanelText)[] {
   const byName = new Map<string, { ror: string; years: number[]; sources: Set<string> }>();
   for (const aff of affiliations) {
@@ -186,7 +168,6 @@ function affiliationItems(affiliations: Affiliation[]): (PanelLink | PanelText)[
     });
 }
 
-/** Unparseable strings are returned as is. */
 function formatTimestamp(value: string, lang: AppState["lang"]): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
@@ -199,13 +180,13 @@ function formatTimestamp(value: string, lang: AppState["lang"]): string {
   });
 }
 
-/** @returns Unmount function. */
 export function mountPanel(
   store: Store<AppState>,
   data: GraphData,
   pubDetails: Map<string, PubDetail>,
   authorDetails: Map<string, AuthorDetail>,
   repoDetails: Map<string, RepoDetail>,
+  resources?: Partial<Record<NodeKind, DetailResource>>,
 ): () => void {
   const container = requireElement("panel");
 
@@ -219,7 +200,18 @@ export function mountPanel(
     })
     .catch((error: unknown) => console.warn("reports/index.json:", error));
 
-  // TODO: static file from paper_analysis run.json; move onto the IMPLEMENTS edge if this stays.
+  const videoKeys = new Set<string>();
+  fetch(DATA_CONFIG.videosIndexUrl, { cache: "no-cache" })
+    .then((response) => (response.ok ? response.json() : []))
+    .then((index: unknown) => {
+      if (!Array.isArray(index)) return;
+      for (const key of index) {
+        if (typeof key === "string") videoKeys.add(key);
+      }
+      if (videoKeys.size > 0) store.notify();
+    })
+    .catch((error: unknown) => console.warn("videos/index.json:", error));
+
   const implementationRates = new Map<
     string,
     { implemented: number; total: number; pct: number }
@@ -239,7 +231,6 @@ export function mountPanel(
     })
     .catch((error: unknown) => console.warn("implementation-rates.json:", error));
 
-  /** Repo/pub refs with the implementation rate in `meta`: "implemented 32/57 · 56%". */
   function withImplementationRate(
     refs: PanelEntityRef[],
     pairKeyOf: (ref: PanelEntityRef) => string,
@@ -256,7 +247,6 @@ export function mountPanel(
     });
   }
 
-  /** The number is clickable only when it was normalized (grant_key). */
   function fundingItem(entry: PubDetail["funding"][number]): PanelEntityRef | PanelText {
     if (entry.grant_key)
       return {
@@ -271,7 +261,6 @@ export function mountPanel(
       : { kind: "text", text: entry.funder };
   }
 
-  /** One CSV row per publication, newest first. */
   function grantCsvLink(grant: GrantInfo, pubKeys: string[], lang: AppState["lang"]): PanelLink {
     const rows = [
       ["OpenAlex ID", "Title", "Year", "DOI", "Journal", "Type", "Authors", "Funder", "Grant"],
@@ -307,7 +296,13 @@ export function mountPanel(
   /** No fallback to another language: a report the reader can't read is no report. */
   function reportLinksOf(key: string, lang: AppState["lang"]): PanelLink[] {
     return reportKeys.get(lang)?.has(key)
-      ? [{ kind: "link", href: `${DATA_CONFIG.reportsUrl}/${lang}/${encodeURIComponent(key)}.pdf`, text: "PDF" }]
+      ? [
+          {
+            kind: "link",
+            href: `${DATA_CONFIG.reportsUrl}/${lang}/${encodeURIComponent(key)}.pdf`,
+            text: "PDF",
+          },
+        ]
       : [];
   }
 
@@ -323,6 +318,8 @@ export function mountPanel(
   );
   const { authorPubs, pubAuthors } = buildAuthorPubIndex(data);
   const coauthIndex = buildCoauthIndex(data);
+  const publicationEdgeIndex = buildPublicationEdgeIndex(data);
+  const publicationVersionIndex = buildPublicationVersionIndex(data);
   const authorRepoIndex = buildAuthorRepoIndex(data);
   const deptEdgeIndex = buildDeptEdgeIndex(data);
   const repoAuthorIndex = buildRepoAuthorIndex(data);
@@ -336,7 +333,6 @@ export function mountPanel(
     });
   }
 
-  /** An unknown key keeps its raw text as the label. */
   function entityRefsOf(keys: string[], lang: AppState["lang"]): PanelEntityRef[] {
     return keys.map((key) => {
       const node = index.get(key);
@@ -367,7 +363,6 @@ export function mountPanel(
       .map((node) => node.key);
   }
 
-  /** Clickable name with the role as a suffix, e.g. "Ivanov I.I. (maintainer)". */
   function repoContributorRefsOf(repoKey: string, lang: AppState["lang"]): PanelEntityRef[] {
     return (repoAuthorIndex.get(repoKey) ?? []).map((edge) => {
       const author = index.get(edge.t);
@@ -390,11 +385,6 @@ export function mountPanel(
     container.replaceChildren();
   }
 
-  /**
-   * @param kind - Badge next to the title, so the user sees what kind of
-   *   entity they jumped to.
-   * @param showBack - Every card but the overview gets a back button.
-   */
   function show(
     title: string,
     kind: string,
@@ -431,6 +421,37 @@ export function mountPanel(
         onBack: () => store.set({ selection: null }),
         subtitle,
         extra,
+        loading: () => {
+          const state = store.get();
+          const selection = state.selection;
+          const kind =
+            selection?.kind === "node"
+              ? index.get(selection.key)?.kind
+              : selection?.kind === "grant"
+                ? "pub"
+                : state.tab === 1
+                  ? "author"
+                  : state.tab === 2
+                    ? "repo"
+                    : "pub";
+          const resource = kind ? resources?.[kind] : undefined;
+          if (resource?.status === "loaded") {
+            const message = document.createElement("span");
+            message.textContent = t("details.unavailable", state.lang);
+            return message;
+          }
+          if (resource?.status !== "failed") return createLoadingIndicator();
+          const message = document.createElement("span");
+          message.append(`${t("details.failed", state.lang)} `);
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = t("details.retry", state.lang);
+          retry.addEventListener("click", () => {
+            void resource.load();
+          });
+          message.append(retry);
+          return message;
+        },
       }),
     );
   }
@@ -443,14 +464,12 @@ export function mountPanel(
     return total === 0 ? LOADING : `${Math.round((count / total) * 100)}%`;
   }
 
-  /** Overview of the active tab, shown when nothing is selected. */
   function renderOverview(state: AppState): void {
     const { tab, lang } = state;
     const tabKind =
       tab === 1 ? t("tab.authors", lang) : tab === 2 ? t("tab.repos", lang) : t("tab.pubs", lang);
 
     if (tab === 1) {
-      // All authors, ITMO and external, regardless of the map filter.
       const authors: AuthorNode[] = data.authors;
       const external = authors.filter((a) => a.is_itmo === false).length;
       const avgPubs =
@@ -569,7 +588,6 @@ export function mountPanel(
     return buildBarChart(t("chart.authorsByDept", lang), bars);
   }
 
-  /** Chronological and not truncated: it is a time series. Unknown years are left out. */
   function pubsByYearChart(pubs: PubNode[], lang: AppState["lang"]): HTMLElement | null {
     const countByYear = new Map<number, number>();
     for (const pub of pubs) {
@@ -584,7 +602,6 @@ export function mountPanel(
     return buildBarChart(t("chart.pubsByYear", lang), bars);
   }
 
-  /** Roughly logarithmic: a few repos have thousands of stars, most have a handful. */
   const STAR_BUCKETS: { max: number; label: string }[] = [
     { max: 0, label: "0" },
     { max: 9, label: "1–9" },
@@ -607,7 +624,6 @@ export function mountPanel(
     return buildBarChart(t("chart.reposByStars", lang), bars);
   }
 
-  /** A selection missing from `data` hides the panel instead of showing an empty card. */
   function render(state: AppState): void {
     const { selection, lang } = state;
     if (selection === null) return renderOverview(state);
@@ -627,8 +643,6 @@ export function mountPanel(
       ];
       const rows: PanelRow[] = [deptRow];
       if (node.kind === "author") {
-        // Sections follow the field tags in pauk/cache/export.py: public and
-        // graph links, private, service fields.
         const general: PanelRow[] = [
           deptRow,
           [t("field.pubsCount", lang), String(node.pubs_count)],
@@ -636,8 +650,6 @@ export function mountPanel(
         const privateRows: PanelRow[] = [];
         const service: PanelRow[] = [keyRow, kindRow];
 
-        // Every author has a record, even with empty fields, so a missing
-        // record means the file has not arrived yet.
         const authorDetail = authorDetails.get(node.key);
         if (authorDetail) {
           const nameRu = authorDetail.name_ru ?? "";
@@ -670,7 +682,6 @@ export function mountPanel(
               { kind: "list", items: affiliationItems(authorDetail.affiliations) },
             ]);
           }
-          // Per source, see author_variants() in pauk/gui/graph_builder/nodes.py.
           if (authorDetail.name_variants?.openalex.length) {
             privateRows.push([
               t("field.nameVariantsOpenalex", lang),
@@ -698,6 +709,7 @@ export function mountPanel(
           privateRows.push([t("field.loadingDetails", lang), LOADING]);
         }
 
+        const connections: PanelRow[] = [];
         const pubKeys = pubKeysByYear(authorPubs.get(node.key) ?? []);
         if (pubKeys.length > 0) {
           const pubRefs = entityRefsOf(pubKeys, lang).map((ref, i) => {
@@ -714,22 +726,25 @@ export function mountPanel(
               : "";
             return meta ? { ...ref, meta } : ref;
           });
-          general.push([t("tab.pubs", lang), { kind: "list", items: pubRefs }]);
+          connections.push([
+            t("tab.pubs", lang),
+            { kind: "list", nodeKind: "pub", items: pubRefs },
+          ]);
         }
 
         const coauthors = topCoauthorKeys(node.key);
         if (coauthors.length > 0) {
-          general.push([
+          connections.unshift([
             t("field.topCoauthors", lang),
-            { kind: "list", items: entityRefsOf(coauthors, lang) },
+            { kind: "list", nodeKind: "author", items: entityRefsOf(coauthors, lang) },
           ]);
         }
 
         const authorRepos = authorRepoKeysOf(node.key);
         if (authorRepos.length > 0) {
-          general.push([
+          connections.push([
             t("tab.repos", lang),
-            { kind: "list", items: entityRefsOf(authorRepos, lang) },
+            { kind: "list", nodeKind: "repo", items: entityRefsOf(authorRepos, lang) },
           ]);
         }
 
@@ -737,6 +752,7 @@ export function mountPanel(
           title,
           kindLabel(node.kind, lang),
           [
+            { title: t("section.authorConnections", lang), rows: connections },
             { title: t("section.general", lang), rows: general },
             { title: t("section.private", lang), rows: privateRows },
             { title: t("section.service", lang), rows: service },
@@ -749,7 +765,6 @@ export function mountPanel(
         rows.push([t("field.stars", lang), String(node.stars)]);
         const group = node.group === undefined ? undefined : repoGroupById.get(node.group);
         if (group) rows.push([t(`group.kind.${group.kind}`, lang), deptRefsOf([group.id], lang)]);
-        // Every repo has a record, see the author card above.
         if (repoDetails.has(node.key)) {
           const repoDetail = repoDetails.get(node.key);
           if (repoDetail?.url) rows.push([t("field.github", lang), [codeLink(repoDetail.url)]]);
@@ -789,7 +804,24 @@ export function mountPanel(
           node.year === null ? t("field.yearUnknown", lang) : String(node.year),
         ]);
 
+        const versions = publicationVersionIndex.get(node.key) ?? [];
+        for (const [endpoint, label] of [
+          ["s", "field.versionOf"],
+          ["t", "field.hasVersions"],
+        ] as const) {
+          const related = versions
+            .filter((version) => version[endpoint] === node.key)
+            .flatMap((version) =>
+              entityRefsOf([endpoint === "s" ? version.t : version.s], lang).map((ref) => ({
+                ...ref,
+                meta: publicationVersionBucketLabel(version.bucket, lang),
+              })),
+            );
+          if (related.length > 0) rows.push([t(label, lang), { kind: "list", items: related }]);
+        }
+
         const detail = pubDetails.get(node.key);
+        if (!detail) rows.push([t("field.loadingDetails", lang), LOADING]);
         if (detail?.doi) rows.push([t("field.doi", lang), [doiLink(detail.doi)]]);
         if (detail?.source_links && detail.source_links.length > 0)
           rows.push([
@@ -798,11 +830,25 @@ export function mountPanel(
           ]);
         else if (detail?.openalex_url)
           rows.push([t("field.openalexUrl", lang), [openalexUrlLink(detail.openalex_url)]]);
+        if (videoKeys.has(node.key))
+          rows.push([
+            t("field.video", lang),
+            [
+              {
+                kind: "link",
+                href: `${DATA_CONFIG.videosUrl}/${encodeURIComponent(node.key)}.mp4`,
+                text: t("action.watchVideo", lang),
+              },
+            ],
+          ]);
         if (detail?.type) rows.push([t("field.pubType", lang), detail.type]);
         if (detail && detail.fields.length > 0)
           rows.push([t("field.pubFields", lang), detail.fields.join(", ")]);
         if (detail && detail.funding.length > 0)
-          rows.push([t("field.grants", lang), { kind: "list", items: detail.funding.map(fundingItem) }]);
+          rows.push([
+            t("field.grants", lang),
+            { kind: "list", items: detail.funding.map(fundingItem) },
+          ]);
         if (detail?.abstract)
           rows.push([t("field.abstract", lang), { kind: "longText", text: detail.abstract }]);
 
@@ -827,7 +873,10 @@ export function mountPanel(
 
         const pubAuthorKeys = pubAuthors.get(node.key) ?? [];
         if (pubAuthorKeys.length > 0)
-          rows.push([t("tab.authors", lang), { kind: "list", items: entityRefsOf(pubAuthorKeys, lang) }]);
+          rows.push([
+            t("tab.authors", lang),
+            { kind: "list", items: entityRefsOf(pubAuthorKeys, lang) },
+          ]);
       }
 
       return show(
@@ -843,15 +892,25 @@ export function mountPanel(
     }
 
     if (selection.kind === "edge") {
-      const from = index.get(selection.s);
-      const to = index.get(selection.t);
+      const publicationEdge = publicationEdgeIndex.get(edgePairKey(selection.s, selection.t));
+      const versions = publicationEdge?.versionEdges ?? [];
+      const direction = versions.length === 1 ? (versions[0] ?? selection) : selection;
+      const from = index.get(direction.s);
+      const to = index.get(direction.t);
       if (!from || !to) return hide();
 
       const rows: PanelRow[] = [
         [t("field.edgeFrom", lang), entityRefsOf([from.key], lang)],
         [t("field.edgeTo", lang), entityRefsOf([to.key], lang)],
-        [t("field.edgeWeight", lang), String(selection.w)],
       ];
+      if (!publicationEdge || publicationEdge.hasSharedAuthors)
+        rows.push([t("field.edgeWeight", lang), String(selection.w)]);
+      for (const version of versions) {
+        rows.push([
+          t("field.publicationVersion", lang),
+          [...entityRefsOf([version.s], lang), { kind: "text", text: "→" }, ...entityRefsOf([version.t], lang)],
+        ]);
+      }
 
       const via = repoEdgeVia.get(`${from.key}\u0000${to.key}`) ?? [];
       if (via.length > 0)
@@ -861,16 +920,24 @@ export function mountPanel(
         ]);
       if (from.kind === "author" && to.kind === "author") {
         const shared = pubKeysByYear(
-          (authorPubs.get(from.key) ?? []).filter((pub) => (authorPubs.get(to.key) ?? []).includes(pub)),
+          (authorPubs.get(from.key) ?? []).filter((pub) =>
+            (authorPubs.get(to.key) ?? []).includes(pub),
+          ),
         );
         if (shared.length > 0)
-          rows.push([t("field.sharedPubs", lang), { kind: "list", items: entityRefsOf(shared, lang) }]);
+          rows.push([
+            t("field.sharedPubs", lang),
+            { kind: "list", items: entityRefsOf(shared, lang) },
+          ]);
       } else if (from.kind === "pub" && to.kind === "pub") {
         const shared = (pubAuthors.get(from.key) ?? []).filter((author) =>
           (pubAuthors.get(to.key) ?? []).includes(author),
         );
         if (shared.length > 0)
-          rows.push([t("field.sharedAuthors", lang), { kind: "list", items: entityRefsOf(shared, lang) }]);
+          rows.push([
+            t("field.sharedAuthors", lang),
+            { kind: "list", items: entityRefsOf(shared, lang) },
+          ]);
       }
 
       return show(t("kind.edge", lang), t("kind.edge", lang), untitled(rows), true);
@@ -879,7 +946,6 @@ export function mountPanel(
     if (selection.kind === "grant") {
       const grant = grantIndex(pubDetails).get(selection.key);
       if (!grant) {
-        // Grants come from pubs-detail.json; wait for it instead of hiding.
         if (pubDetails.size > 0) return hide();
         return show(
           selection.key,
@@ -962,18 +1028,15 @@ export function mountPanel(
 }
 
 interface PanelCardOptions {
+  loading: () => HTMLElement;
   title: string;
   kind: string;
-  /** Empty sections are not drawn. */
   sections: PanelSection[];
   lang: AppState["lang"];
-  /** `null` hides the back button. */
   backLabel: string | null;
   onSelectRef: (selection: Selection) => void;
   onBack: () => void;
-  /** Name in the other language, small and grey under the title. */
   subtitle?: string | null;
-  /** Appended after the `<dl>`, e.g. overview charts. */
   extra?: HTMLElement | null;
 }
 
@@ -992,7 +1055,6 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     card.appendChild(back);
   }
 
-  // One block, so the subtitle sits right under the name.
   const head = document.createElement("div");
   head.className = "panel-card__head";
   const titles = document.createElement("div");
@@ -1024,7 +1086,6 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     return a;
   }
 
-  // <button>, not <a>: a click changes store.selection instead of navigating.
   function refElement(ref: PanelEntityRef): HTMLButtonElement {
     const button = document.createElement("button");
     button.type = "button";
@@ -1036,7 +1097,6 @@ function buildCard(options: PanelCardOptions): HTMLElement {
 
   function listItemElement(item: PanelList["items"][number]): HTMLLIElement {
     const li = document.createElement("li");
-    // Own column next to the number, so wrapped text does not drop below it.
     const body = document.createElement("span");
     body.className = "panel-list__body";
     li.appendChild(body);
@@ -1055,48 +1115,49 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     return li;
   }
 
+  function disclosureButton(update: (expanded: boolean) => void): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "panel-list__more";
+    let expanded = false;
+
+    function renderButton(): void {
+      button.textContent = t(expanded ? "list.showLess" : "list.showMore", lang);
+      button.setAttribute("aria-expanded", String(expanded));
+    }
+
+    button.addEventListener("click", () => {
+      expanded = !expanded;
+      update(expanded);
+      renderButton();
+    });
+    renderButton();
+    return button;
+  }
+
   function listElement(value: PanelList): HTMLUListElement {
     const ul = document.createElement("ul");
     ul.className = "panel-list";
-    const limit = PANEL_CONFIG.listLimit;
-    let shown = limit;
+    if (value.nodeKind) ul.dataset.nodeKind = value.nodeKind;
+    const limit = value.nodeKind ? 3 : PANEL_CONFIG.listLimit;
+    ul.append(...value.items.slice(0, limit).map(listItemElement));
+    if (value.items.length <= limit) return ul;
 
-    function button(text: string, onClick: () => void): HTMLButtonElement {
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "panel-list__more";
-      toggle.textContent = text;
-      toggle.addEventListener("click", () => {
-        onClick();
-        renderItems();
-      });
-      return toggle;
-    }
-
-    function renderItems(): void {
-      ul.replaceChildren(...value.items.slice(0, shown).map(listItemElement));
-      const buttons: HTMLButtonElement[] = [];
-      const hidden = value.items.length - shown;
-      if (hidden > 0) {
-        const next = Math.min(hidden, PANEL_CONFIG.listStep);
-        buttons.push(
-          button(t("panel.showMore", lang).replace("{n}", String(next)), () => (shown += next)),
-        );
-      }
-      if (shown > limit && value.items.length > limit)
-        buttons.push(button(t("panel.showLess", lang), () => (shown = limit)));
-      if (buttons.length === 0) return;
-
-      const toggleItem = document.createElement("li");
-      toggleItem.className = "panel-list__toggle";
-      buttons.forEach((b, i) => {
-        if (i > 0) toggleItem.append(" · ");
-        toggleItem.appendChild(b);
-      });
-      ul.appendChild(toggleItem);
-    }
-
-    renderItems();
+    const toggleItem = document.createElement("li");
+    toggleItem.className = "panel-list__toggle";
+    let extra: HTMLLIElement[] = [];
+    toggleItem.append(
+      disclosureButton((expanded) => {
+        if (expanded) {
+          extra = value.items.slice(limit).map(listItemElement);
+          toggleItem.before(...extra);
+        } else {
+          for (const item of extra) item.remove();
+          extra = [];
+        }
+      }),
+    );
+    ul.append(toggleItem);
     return ul;
   }
 
@@ -1104,26 +1165,20 @@ function buildCard(options: PanelCardOptions): HTMLElement {
     const el = document.createElement("div");
     const words = value.text.split(/\s+/).filter(Boolean);
     const limit = PANEL_CONFIG.abstractWords;
-    let expanded = false;
-
-    function render(): void {
-      if (words.length <= limit) {
-        el.textContent = value.text;
-        return;
-      }
-      el.textContent = expanded ? value.text : `${words.slice(0, limit).join(" ")}…`;
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "panel-list__more";
-      toggle.textContent = expanded ? t("panel.showLess", lang) : t("panel.readMore", lang);
-      toggle.addEventListener("click", () => {
-        expanded = !expanded;
-        render();
-      });
-      el.append(" ", toggle);
+    if (words.length <= limit) {
+      el.textContent = value.text;
+      return el;
     }
 
-    render();
+    const preview = `${words.slice(0, limit).join(" ")}…`;
+    const text = document.createTextNode(preview);
+    el.append(
+      text,
+      " ",
+      disclosureButton((expanded) => {
+        text.data = expanded ? value.text : preview;
+      }),
+    );
     return el;
   }
 
@@ -1148,7 +1203,7 @@ function buildCard(options: PanelCardOptions): HTMLElement {
       if (typeof value === "string") {
         dd.textContent = value;
       } else if (value === LOADING) {
-        dd.appendChild(createLoadingIndicator());
+        dd.appendChild(options.loading());
       } else if (!Array.isArray(value) && value.kind === "longText") {
         dt.classList.add("panel-row--block");
         dd.classList.add("panel-row--block");
@@ -1187,18 +1242,11 @@ function buildCard(options: PanelCardOptions): HTMLElement {
   return card;
 }
 
-/**
- * Plain DOM bar chart, widths in percent of the maximum.
- *
- * @param bars - Already sorted and truncated by the caller.
- * @returns `null` for no bars.
- */
 function buildBarChart(
   title: string,
   bars: { label: string; value: number }[],
 ): HTMLElement | null {
   if (bars.length === 0) return null;
-  // Avoids division by zero when every bar is 0.
   const max = Math.max(...bars.map((bar) => bar.value), 1);
 
   const container = document.createElement("div");

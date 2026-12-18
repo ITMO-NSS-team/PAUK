@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
+from pauk.models.identity import verified_openalex_author_id
 from pauk.models.person import (
     Affiliation,
     MembershipEvidence,
@@ -54,15 +55,20 @@ def iter_work_membership(person: Person) -> list[MembershipWorkSource | Authorsh
         for row in person.membership_work_sources
     }
     displays = {(row.publication_id, row.position) for row in person.membership_work_sources}
-    return [*person.membership_work_sources, *[
-        row for row in person.authored
-        if (row.institution_source_person_id, row.institution_source_id or row.publication_id) not in represented
-        and not (row.institution_source_id is None and (row.publication_id, row.position) in displays)
-    ]]
+    return [
+        *person.membership_work_sources,
+        *[
+            row
+            for row in person.authored
+            if (row.institution_source_person_id, row.institution_source_id or row.publication_id) not in represented
+            and not (row.institution_source_id is None and (row.publication_id, row.position) in displays)
+        ],
+    ]
 
 
 def merge_owner_sources(
-    first: list[MembershipOwnerSources], second: list[MembershipOwnerSources],
+    first: list[MembershipOwnerSources],
+    second: list[MembershipOwnerSources],
 ) -> list[MembershipOwnerSources]:
     """An ordinary merge may extend an inventory but cannot certify missing history."""
     merged: dict[str, MembershipOwnerSources] = {}
@@ -77,15 +83,22 @@ def merge_owner_sources(
         for field in ("work_ids", "orcid_ids"):
             old, new = getattr(current, field), getattr(incoming, field)
             setattr(current, field, None if old is None or new is None else sorted(set(old) | set(new)))
-        stamps = [stamp for value in (current.observed_at, incoming.observed_at)
-                  if (stamp := source_observed_at(value)) is not None]
+        stamps = [
+            stamp
+            for value in (current.observed_at, incoming.observed_at)
+            if (stamp := source_observed_at(value)) is not None
+        ]
         current.observed_at = max(stamps, default=None)
     return [merged[owner] for owner in sorted(merged)]
 
 
 def extend_owner_sources(
-    person: Person, owner: str | None, *, work_id: str | None = None,
-    orcid_id: str | None = None, observed_at: datetime | None = None,
+    person: Person,
+    owner: str | None,
+    *,
+    work_id: str | None = None,
+    orcid_id: str | None = None,
+    observed_at: datetime | None = None,
 ) -> None:
     """A partial refresh extends an existing inventory without inventing completeness."""
     for source in person.membership_owner_sources:
@@ -102,14 +115,41 @@ def extend_owner_sources(
             source.observed_at = stamp
 
 
+def membership_source_owners(person: Person) -> set[str]:
+    """Keep source-owned evidence under its original owner, not an opaque PAUK ID."""
+    internal_ids = {person.id, *person.merged_ids}
+    if person.schema_version < 2 or not person.id.startswith("per_"):
+        return internal_ids
+    owners = {row.source_person_id for row in person.membership_owner_sources}
+    owners.update(
+        row.institution_source_person_id for row in iter_work_membership(person) if row.institution_source_person_id
+    )
+    owners.update(
+        row.source_person_id
+        for row in [*person.affiliations, *person.membership_evidence, *person.membership_orcid_sources]
+        if row.source_person_id
+    )
+    owners.update(
+        identifier
+        for value in [person.openalex_id, *(item.value for item in person.identifiers if item.scheme == "openalex")]
+        if (identifier := verified_openalex_author_id(value))
+    )
+    owners.update(identifier for identifier in person.merged_ids if not identifier.startswith("per_"))
+    return owners or internal_ids
+
+
 def membership_sources_complete(person: Person) -> bool:
     """Prove negative coverage for every original owner, not just visible source rows."""
-    owners = {person.id, *person.merged_ids}
+    owners = membership_source_owners(person)
     manifests = {row.source_person_id: row for row in merge_owner_sources(person.membership_owner_sources, [])}
     if any(owner not in manifests for owner in owners):
         return False
-    if any(manifests[owner].policy != POLICY_VERSION or manifests[owner].work_ids is None
-           or manifests[owner].orcid_ids is None for owner in owners):
+    if any(
+        manifests[owner].policy != POLICY_VERSION
+        or manifests[owner].work_ids is None
+        or manifests[owner].orcid_ids is None
+        for owner in owners
+    ):
         return False
     expected_works = {(owner, work) for owner in owners for work in manifests[owner].work_ids or []}
     observed_works = set()
@@ -126,8 +166,11 @@ def membership_sources_complete(person: Person) -> bool:
         return False
     if person.orcid and not any(source == person.orcid for _, source in expected_orcids):
         return False
-    return all((row.source_person_id, row.source_id) in expected_orcids
-               for row in person.affiliations if row.source == "orcid")
+    return all(
+        (row.source_person_id, row.source_id) in expected_orcids
+        for row in person.affiliations
+        if row.source == "orcid"
+    )
 
 
 def _capture_work_membership(person: Person) -> None:
@@ -139,10 +182,15 @@ def _capture_work_membership(person: Person) -> None:
 def refresh_authorship_summary(person: Person) -> None:
     """Project source facts onto display rows without dropping authorship data."""
     for row in person.authored:
-        sources = [source for source in person.membership_work_sources
-                   if (source.publication_id, source.position) == (row.publication_id, row.position)
-                   and (row.institution_source_person_id is None
-                        or source.institution_source_person_id == row.institution_source_person_id)]
+        sources = [
+            source
+            for source in person.membership_work_sources
+            if (source.publication_id, source.position) == (row.publication_id, row.position)
+            and (
+                row.institution_source_person_id is None
+                or source.institution_source_person_id == row.institution_source_person_id
+            )
+        ]
         if not sources:
             continue
         rors = sorted({ror for source in sources for ror in source.institution_rors or []})
@@ -196,35 +244,55 @@ def coalesce_authorships(person: Person) -> None:
 
 
 def refresh_authorship_membership(
-    person: Person, row: Authorship | MembershipWorkSource, raw_authorship: dict,
-    source_person_id: str, source_work_id: str,
+    person: Person,
+    row: Authorship | MembershipWorkSource,
+    raw_authorship: dict,
+    source_person_id: str,
+    source_work_id: str,
     observed_at: datetime | None = None,
-    *, snapshot_accepted: bool = False,
+    *,
+    snapshot_accepted: bool = False,
 ) -> None:
     """Replace only a source slot that actually supplied institution evidence."""
     extend_owner_sources(person, source_person_id, work_id=source_work_id, observed_at=observed_at)
     rors = authorship_institution_rors(raw_authorship)
     if rors is None:
         return
-    if not snapshot_accepted and not authorship_snapshot_is_current(person, source_person_id, source_work_id, observed_at):
-        if source_observed_at(observed_at) == source_observed_at(row.institution_observed_at) and rors != row.institution_rors:
+    if not snapshot_accepted and not authorship_snapshot_is_current(
+        person, source_person_id, source_work_id, observed_at
+    ):
+        if (
+            source_observed_at(observed_at) == source_observed_at(row.institution_observed_at)
+            and rors != row.institution_rors
+        ):
             logger.warning("Conflicting equal-time authorship snapshot for %s / %s", source_person_id, source_work_id)
         return
-    if isinstance(row, Authorship) and row.institution_source_id is None and not any(
-        (source.publication_id, source.position) == (row.publication_id, row.position)
-        for source in person.membership_work_sources
+    if (
+        isinstance(row, Authorship)
+        and row.institution_source_id is None
+        and not any(
+            (source.publication_id, source.position) == (row.publication_id, row.position)
+            for source in person.membership_work_sources
+        )
     ):
         row.institution_source_person_id = source_person_id
         row.institution_source_id = source_work_id
     _capture_work_membership(person)
-    source_row = next((entry for entry in person.membership_work_sources
-                       if (entry.institution_source_person_id, entry.institution_source_id, entry.position)
-                       == (source_person_id, source_work_id, row.position)), None)
+    source_row = next(
+        (
+            entry
+            for entry in person.membership_work_sources
+            if (entry.institution_source_person_id, entry.institution_source_id, entry.position)
+            == (source_person_id, source_work_id, row.position)
+        ),
+        None,
+    )
     if source_row is None:
         source_row = MembershipWorkSource(publication_id=row.publication_id, position=row.position)
         person.membership_work_sources.append(source_row)
     person.membership_evidence = [
-        claim for claim in person.membership_evidence
+        claim
+        for claim in person.membership_evidence
         if not (
             claim.source == "openalex_work"
             and claim.source_person_id == source_person_id
@@ -252,28 +320,38 @@ def source_observed_at(value: object) -> datetime | None:
 
 
 def authorship_snapshot_is_current(
-    person: Person, source_person_id: str, source_work_id: str, observed_at: datetime | None,
+    person: Person,
+    source_person_id: str,
+    source_work_id: str,
+    observed_at: datetime | None,
 ) -> bool:
     incoming = source_observed_at(observed_at)
     previous = [
-        stamp for row in iter_work_membership(person)
-        if row.institution_source_person_id == source_person_id and row.institution_source_id == source_work_id
+        stamp
+        for row in iter_work_membership(person)
+        if row.institution_source_person_id == source_person_id
+        and row.institution_source_id == source_work_id
         and (stamp := source_observed_at(row.institution_observed_at)) is not None
     ]
     return not previous or incoming is not None and incoming > max(previous)
 
 
 def reconcile_authorship_snapshot(
-    person: Person, source_work_id: str,
-    slots: dict[tuple[str, int], list[str] | None], observed_at: datetime | None,
-    *, complete: bool,
+    person: Person,
+    source_work_id: str,
+    slots: dict[tuple[str, int], list[str] | None],
+    observed_at: datetime | None,
+    *,
+    complete: bool,
 ) -> None:
     """Retire superseded membership claims without deleting authorship history."""
     _capture_work_membership(person)
     owners = {owner for owner, _ in slots}
     current_owners = {
-        row.institution_source_person_id for row in person.membership_work_sources
-        if row.institution_source_id == source_work_id and row.institution_source_person_id is not None
+        row.institution_source_person_id
+        for row in person.membership_work_sources
+        if row.institution_source_id == source_work_id
+        and row.institution_source_person_id is not None
         and authorship_snapshot_is_current(person, row.institution_source_person_id, source_work_id, observed_at)
     }
     for row in person.membership_work_sources:
@@ -283,8 +361,11 @@ def reconcile_authorship_snapshot(
         if owner not in current_owners:
             expected = slots.get((owner, row.position))
             if source_observed_at(observed_at) == source_observed_at(row.institution_observed_at) and (
-                expected is not None and expected != row.institution_rors
-                or complete and owner not in owners and row.institution_rors
+                expected is not None
+                and expected != row.institution_rors
+                or complete
+                and owner not in owners
+                and row.institution_rors
             ):
                 logger.warning("Conflicting equal-time authorship snapshot for %s / %s", owner, source_work_id)
             continue
@@ -296,61 +377,85 @@ def reconcile_authorship_snapshot(
         if owner in owners and any(rors is None for (source_owner, _), rors in slots.items() if source_owner == owner):
             continue
         refresh_authorship_membership(
-            person, row, {"institutions": []}, owner, source_work_id, observed_at, snapshot_accepted=True,
+            person,
+            row,
+            {"institutions": []},
+            owner,
+            source_work_id,
+            observed_at,
+            snapshot_accepted=True,
         )
 
 
 def orcid_source_owner(person: Person, source_id: str) -> str | None:
     """A merged scalar ORCID does not identify which original person supplied it."""
-    if not person.merged_ids:
-        return person.id
+    expected_owners = membership_source_owners(person)
+    if not person.merged_ids and len(expected_owners) == 1:
+        return next(iter(expected_owners))
     owners = {
         row.source_person_id
         for row in [*person.affiliations, *person.membership_evidence]
-        if row.source == "orcid" and row.source_id == source_id
-        and row.source_person_id in {person.id, *person.merged_ids}
+        if row.source == "orcid" and row.source_id == source_id and row.source_person_id in expected_owners
     }
     owners.update(
-        row.source_person_id for row in person.membership_orcid_sources
-        if row.source_id == source_id and row.source_person_id in {person.id, *person.merged_ids}
+        row.source_person_id
+        for row in person.membership_orcid_sources
+        if row.source_id == source_id and row.source_person_id in expected_owners
     )
     return next(iter(owners)) if len(owners) == 1 else None
 
 
 def refresh_orcid_membership(
-    person: Person, affiliations: list[Affiliation], source_person_id: str | None, source_id: str,
-    *, observed_at: datetime | None = None,
+    person: Person,
+    affiliations: list[Affiliation],
+    source_person_id: str | None,
+    source_id: str,
+    *,
+    observed_at: datetime | None = None,
 ) -> None:
     """A successful ORCID response supersedes this owner's earlier response."""
     incoming = source_observed_at(observed_at)
-    previous = [stamp for row in person.membership_orcid_sources
-                if (row.source_person_id, row.source_id) == (source_person_id, source_id)
-                and (stamp := source_observed_at(row.observed_at)) is not None]
+    previous = [
+        stamp
+        for row in person.membership_orcid_sources
+        if (row.source_person_id, row.source_id) == (source_person_id, source_id)
+        and (stamp := source_observed_at(row.observed_at)) is not None
+    ]
     if previous and (incoming is None or incoming <= max(previous)):
         return
     extend_owner_sources(person, source_person_id, orcid_id=source_id, observed_at=observed_at)
+
     def belongs_to_source(owner: str | None, record: str | None) -> bool:
         if source_person_id is None:
             return owner is None and record == source_id
-        return owner == source_person_id and record in {None, source_id} or (
-            owner is None and not person.merged_ids and record in {None, source_id}
+        return (
+            owner == source_person_id
+            and record in {None, source_id}
+            or (owner is None and not person.merged_ids and record in {None, source_id})
         )
 
     person.affiliations = [
-        row for row in person.affiliations
+        row
+        for row in person.affiliations
         if not (row.source == "orcid" and belongs_to_source(row.source_person_id, row.source_id))
     ]
     person.membership_evidence = [
-        row for row in person.membership_evidence
+        row
+        for row in person.membership_evidence
         if not (row.source == "orcid" and belongs_to_source(row.source_person_id, row.source_id))
     ]
     person.membership_orcid_sources = [
-        row for row in person.membership_orcid_sources
+        row
+        for row in person.membership_orcid_sources
         if (row.source_person_id, row.source_id) != (source_person_id, source_id)
     ]
-    person.membership_orcid_sources.append(MembershipOrcidSource(
-        source_id=source_id, source_person_id=source_person_id, observed_at=source_observed_at(observed_at),
-    ))
+    person.membership_orcid_sources.append(
+        MembershipOrcidSource(
+            source_id=source_id,
+            source_person_id=source_person_id,
+            observed_at=source_observed_at(observed_at),
+        )
+    )
     for affiliation in affiliations:
         row = affiliation.model_copy(deep=True)
         row.source_person_id = source_person_id
@@ -367,28 +472,37 @@ def evaluate_membership(person: Person) -> MembershipResult:
     work_sources = iter_work_membership(person)
     refreshed_work_keys = {
         (row.institution_source_person_id, row.institution_source_id or row.publication_id, row.position)
-        for row in work_sources if row.institution_rors is not None
+        for row in work_sources
+        if row.institution_rors is not None
     }
     evidence = [
-        row.model_copy(deep=True) for row in person.membership_evidence
+        row.model_copy(deep=True)
+        for row in person.membership_evidence
         if normalize_ror(row.ror) == ITMO_ROR_ID
-        and not (row.source == "openalex_work"
-                 and (row.source_person_id, row.source_id, row.position) in refreshed_work_keys)
+        and not (
+            row.source == "openalex_work"
+            and (row.source_person_id, row.source_id, row.position) in refreshed_work_keys
+        )
     ]
     for row in work_sources:
         if any(normalize_ror(ror) == ITMO_ROR_ID for ror in row.institution_rors or []):
             claim = MembershipEvidence(
-                source="openalex_work", source_person_id=row.institution_source_person_id,
-                ror=ITMO_ROR_ID, publication_id=row.publication_id,
-                source_id=row.institution_source_id or row.publication_id, position=row.position,
+                source="openalex_work",
+                source_person_id=row.institution_source_person_id,
+                ror=ITMO_ROR_ID,
+                publication_id=row.publication_id,
+                source_id=row.institution_source_id or row.publication_id,
+                position=row.position,
             )
             if claim not in evidence:
                 evidence.append(claim)
     for row in person.affiliations:
         if row.source == "orcid" and normalize_ror(row.ror) == ITMO_ROR_ID:
             claim = MembershipEvidence(
-                source="orcid", source_person_id=row.source_person_id,
-                ror=ITMO_ROR_ID, source_id=row.source_id,
+                source="orcid",
+                source_person_id=row.source_person_id,
+                ror=ITMO_ROR_ID,
+                source_id=row.source_id,
             )
             if claim not in evidence:
                 evidence.append(claim)

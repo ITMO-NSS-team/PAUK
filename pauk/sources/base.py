@@ -45,7 +45,7 @@ RATE_LIMITER = HostRateLimiter()
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
 
-class _DownloadDeadline(requests.Timeout):
+class _RequestDeadline(requests.Timeout):
     """Distinguish the attempt deadline from a socket timeout."""
 
 
@@ -98,6 +98,7 @@ class HttpClient:
         self.session.headers.update(headers or {})
         self.rate_limits = PUBLIC_LIMITS | (rate_limits or {})
         self.rate_limiter = rate_limiter if rate_limiter is not None else RATE_LIMITER
+        self.on_wait: Callable[[], None] | None = None
         self.default_rate_limit = default_rate_limit
         self.default_rate_limiter = default_rate_limiter if default_rate_limiter is not None else self.rate_limiter
         self._cancel = cancel
@@ -205,17 +206,17 @@ class HttpClient:
             if self._cancelled.is_set():
                 raise CancelledError
             if end is not None and time.monotonic() >= end:
-                raise _DownloadDeadline
+                raise _RequestDeadline
             yield
             if self._cancelled.is_set():
                 raise CancelledError
             if expired.is_set() or (end is not None and time.monotonic() >= end):
-                raise _DownloadDeadline
+                raise _RequestDeadline
         except (requests.RequestException, UrllibError, OSError):
             if self._cancelled.is_set():
                 raise CancelledError from None
             if expired.is_set() or (end is not None and time.monotonic() >= end):
-                raise _DownloadDeadline from None
+                raise _RequestDeadline from None
             raise
         finally:
             if timer is not None:
@@ -234,14 +235,27 @@ class HttpClient:
             response.close()
 
     @contextmanager
-    def _watch_headers(self, url: str, end: float | None) -> Iterator[None]:
-        with watch_headers(self.session, url, lambda sock: self._watch_read(lambda: shutdown_socket(sock), end)):
+    def _watch_response(self, end: float | None) -> Iterator[dict[str, Callable[..., requests.Response]]]:
+        """Interrupt header and body reads on cancellation or deadline expiry."""
+        if self._cancelled.is_set():
+            raise CancelledError
+        with ExitStack() as cleanup:
+            cleanup.enter_context(watch_headers(
+                self.session, lambda sock: self._watch_read(lambda: shutdown_socket(sock), end),
+            ))
+
+            def register(response, **_kwargs):
+                # Requests can consume a redirect body before returning from send().
+                cleanup.enter_context(self._stream_response(response, end))
+                return response
+
             try:
-                yield
+                yield {"response": register}
             except (requests.RequestException, UrllibError, OSError):
-                # urllib3 can wrap a header deadline as a transport error.
+                if self._cancelled.is_set():
+                    raise CancelledError from None
                 if end is not None and time.monotonic() >= end:
-                    raise _DownloadDeadline from None
+                    raise _RequestDeadline from None
                 raise
 
     def get_bytes_with_url(self, url: str, *, retries: int = 3, timeout: float | tuple[float, float] | None = None,
@@ -293,7 +307,7 @@ class HttpClient:
                     raise CancelledError from None
                 delay = self._backoff_delay(attempt)
                 if attempt == retries or (max_wait is not None and delay > max_wait):
-                    cause = "download deadline exceeded" if isinstance(exc, (_DownloadDeadline, TimeoutError)) else type(exc).__name__
+                    cause = "download deadline exceeded" if isinstance(exc, (_RequestDeadline, TimeoutError)) else type(exc).__name__
                     raise HttpRequestError(method, safe_url, cause_type=cause) from None
                 reason = type(exc).__name__
             else:
@@ -326,6 +340,8 @@ class HttpClient:
         while True:
             if self._cancel is not None and self._cancel.is_set():
                 raise CancelledError
+            if self.on_wait is not None:
+                self.on_wait()
             current_url = prepared.url if prepared is not None else url
             try:
                 host = urlsplit(current_url).hostname or ""
@@ -351,7 +367,7 @@ class HttpClient:
                          if consume is not None else {"cancel": self._cancel})
             scoped = (self.default_rate_limiter, scoped_limit) if scoped_limit is not None else None
             with ExitStack() as cleanup:
-                cleanup.enter_context(self.rate_limiter.slot(host, limit, scoped=scoped, **admission))
+                cleanup.enter_context(self.rate_limiter.slot(host, limit, on_wait=self.on_wait, scoped=scoped, **admission))
                 request_kwargs = dict(kwargs)
                 if consume is not None:
                     if self._cancelled.is_set():
@@ -363,19 +379,13 @@ class HttpClient:
                     if end is not None:
                         remaining = end - time.monotonic()
                         if remaining <= 0:
-                            raise _DownloadDeadline
+                            raise _RequestDeadline
                         timeout = kwargs["timeout"]
                         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
                         request_kwargs["timeout"] = Timeout(total=remaining, connect=min(connect, remaining),
                                                             read=min(read, remaining))
 
-                    # Requests may read redirect bodies before send() returns.
-                    def registered(response, cleanup=cleanup, end=end, **_kwargs):
-                        cleanup.enter_context(self._stream_response(response, end))
-                        return response
-
-                    request_kwargs.update(stream=True, hooks={"response": registered})
-                    cleanup.enter_context(self._watch_headers(current_url, end))
+                    request_kwargs.update(stream=True, hooks=cleanup.enter_context(self._watch_response(end)))
                 if prepared is None:
                     response = self.session.request(method, url, **(request_kwargs | {"allow_redirects": False}))
                 else:
@@ -446,11 +456,10 @@ class HttpClient:
         except requests.RequestException:
             return redact_url(url)
 
-    @staticmethod
-    def _wait(delay: float, reason: str, method: str, safe_url: str, attempt: int, retries: int, *,
+    def _wait(self, delay: float, reason: str, method: str, safe_url: str, attempt: int, retries: int, *,
               cancel: threading.Event | None = None,
               state: DownloadState | None = None) -> None:
-        """Sleep before a retry, logging any wait of LONG_WAIT_SECONDS or more."""
+        """Sleep before a retry, reporting progress and logging long waits."""
         if delay >= LONG_WAIT_SECONDS:
             resume_at = (datetime.now().astimezone() + timedelta(seconds=delay)).isoformat(timespec="seconds")
             logger.warning(
@@ -463,10 +472,26 @@ class HttpClient:
             state.prepared = None
             state.history.clear()
             raise RequestDeferred(time.monotonic() + delay)
-        if cancel is None:
-            time.sleep(delay)
-        elif cancel.wait(delay):
-            raise CancelledError
+        cancel = cancel if cancel is not None else self._cancel
+        if self.on_wait is None:
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                raise CancelledError
+            return
+        deadline = time.monotonic() + delay
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+            self.on_wait()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            interval = min(1.0, remaining)
+            if cancel is None:
+                time.sleep(interval)
+            elif cancel.wait(interval):
+                raise CancelledError
 
     def _retry_reason(self, response: requests.Response) -> str:
         return f"HTTP {response.status_code}"

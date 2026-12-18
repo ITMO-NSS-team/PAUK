@@ -25,6 +25,7 @@ from pauk.graph.overrides import (
     record_override,
     tombstoned_relationships,
 )
+from pauk.gui.graph_builder.nodes import dense_rank
 from pauk.settings import Settings
 from tests.unit.admin_forms import RenderedForms
 from tests.unit.test_mutations import FakeGraph
@@ -53,6 +54,10 @@ class FakePanelGraph(FakeGraph):
     def fetch_publications_for_dedup(self, ids):
         return [{"id": work_id, **props} for (label, work_id), props in self.nodes.items()
                 if label == "Publication" and work_id in ids]
+
+    def fetch_repository_references(self):
+        return [{"id": repo_id, **props} for (label, repo_id), props in self.nodes.items()
+                if label == "Repository" and props.get("url")]
 
     def fetch_version_edges(self, members):
         return {(src, tgt): props.copy()
@@ -1373,6 +1378,7 @@ class FieldNormalizationTest(unittest.TestCase):
                     else:
                         response = self.submit(
                             f"/nodes/{label}/new", "Создать", id=node_id,
+                            **({"name": "Repository", "url": f"https://example.org/{node_id}"} if label == "Repository" else {}),
                             **{name: json.dumps(value)},
                         )
                     self.assertEqual(response.status_code, 303)
@@ -1384,6 +1390,41 @@ class FieldNormalizationTest(unittest.TestCase):
                     response = self.submit(f"/nodes/{label}/{node_id}", **{name: invalid})
                     self.assertEqual(response.status_code, 400)
                     self.assertEqual(self.graph.nodes[label, node_id], before)
+
+    def test_unchanged_missing_repository_name_does_not_block_other_edits(self):
+        for index, value in enumerate((None, "", "   ")):
+            with self.subTest(name=value):
+                node_id = f"legacy-repo-{index}"
+                self.graph.add("Repository", node_id, name=value, description="Before")
+                response = self.submit(f"/nodes/Repository/{node_id}", description="After")
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["name"], value)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["description"], "After")
+                decision = self.db[COLLECTION].find_one({"target_id": node_id})
+                self.assertEqual(decision["fields"], {"description": "After"})
+                response = self.submit(f"/nodes/Repository/{node_id}", name="Recovered")
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["name"], "Recovered")
+
+    def test_repository_form_cannot_clear_a_filled_name(self):
+        self.graph.add("Repository", "named-repo", name="Keep", description="Before")
+        before = dict(self.graph.nodes["Repository", "named-repo"])
+        for value in ("", "   "):
+            with self.subTest(name=value):
+                response = self.submit("/nodes/Repository/named-repo", name=value, description="After")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.graph.nodes["Repository", "named-repo"], before)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+    def test_repository_form_requires_a_name_on_creation(self):
+        for index, value in enumerate(("", "   ")):
+            with self.subTest(name=value):
+                node_id = f"invalid-repo-{index}"
+                response = self.submit("/nodes/Repository/new", "Создать", id=node_id,
+                                       name=value, url="https://github.com/org/repo")
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(("Repository", node_id), self.graph.nodes)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
 
     def test_a_publication_cannot_be_created_manually(self):
         response = self.submit(
@@ -1489,7 +1530,7 @@ class FieldNormalizationTest(unittest.TestCase):
         for value in ("2024", "true"):
             with self.subTest(value=value):
                 response = self.submit("/nodes/Repository/new", "Создать", id="R" + value,
-                                       name="Repository", topics=value)
+                                       name="Repository", url=f"https://example.org/{value}", topics=value)
                 self.assertEqual(response.status_code, 303)
                 self.assertEqual(self.graph.nodes["Repository", "R" + value]["topics"], [value])
 
@@ -1628,17 +1669,93 @@ class FieldTypeTest(unittest.TestCase):
         self.submit(stars_num="")
         self.assertIsNone(self.graph.nodes[("Repository", "R1")]["stars_num"])
 
-    def test_a_new_node_reads_values_as_json(self):
-        # New scalar fields still use the CLI's JSON-first rule.
-        import re
-        page = self.client.get("/nodes/Repository/new").text
-        csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
-        self.client.post("/nodes/Repository/new", data={
-            "csrf": csrf, "id": "R9", "name": "new", "stars_num": "7", "has_readme": "true"})
-        node = self.graph.nodes[("Repository", "R9")]
+    def test_previously_empty_fields_take_their_types_from_the_model(self):
+        self.graph.add("Publication", "W9", title="Paper", has_code=None, year=None)
+        form = RenderedForms(self.client.get("/nodes/Publication/W9").text).with_button("Сохранить")
+        response = self.client.post(form["action"], data={**form["fields"], "has_code": "false", "year": "2026"})
+        self.assertEqual(response.status_code, 303)
+        node = self.graph.nodes["Publication", "W9"]
+        self.assertIs(node["has_code"], False)
+        self.assertEqual(node["year"], 2026)
+        fields = self.db[COLLECTION].find_one({"target_id": "W9"})["fields"]
+        self.assertIs(fields["has_code"], False)
+        self.assertEqual(fields["year"], 2026)
+
+        self.graph.nodes["Repository", "R1"]["stars_num"] = None
+        self.assertEqual(self.submit(stars_num="5").status_code, 303)
+        stars = self.graph.nodes["Repository", "R1"]["stars_num"]
+        ranks = dense_rank({"R1": stars, "R2": 1})
+        self.assertGreater(ranks["R1"], ranks["R2"])
+        self.assertEqual(self.db[COLLECTION].find_one({"target_id": "R1"})["fields"]["stars_num"], 5)
+
+    def test_invalid_scalar_input_leaves_the_graph_and_decision_intact(self):
+        before = dict(self.graph.nodes["Repository", "R1"])
+        for name, value in (
+            ("stars_num", "five"), ("stars_num", "5.5"), ("stars_num", str(2**63)),
+            ("has_readme", "maybe"), ("has_readme", ""),
+        ):
+            with self.subTest(name=name, value=value):
+                response = self.submit(**{name: value, "name": "Do not save"})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(name, response.json()["detail"])
+                self.assertEqual(self.graph.nodes["Repository", "R1"], before)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+    def test_unrelated_edits_leave_old_invalid_scalar_values_untouched(self):
+        self.graph.nodes["Repository", "R1"]["stars_num"] = "42"
+        self.graph.nodes["Repository", "R1"]["has_readme"] = "unknown"
+        self.assertEqual(self.submit(name="PAUK 2").status_code, 303)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["stars_num"], "42")
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["has_readme"], "unknown")
+        self.assertEqual(self.db[COLLECTION].find_one()["fields"], {"name": "PAUK 2"})
+
+    def test_dates_are_checked_and_saved_as_iso_text(self):
+        for value in ("0", "86400", "1765152000", "42", "2026-02-31"):
+            with self.subTest(value=value):
+                response = self.submit(last_updated=value)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("last_updated", response.json()["detail"])
+        self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+        self.assertEqual(self.submit(last_updated="2026-12-08").status_code, 303)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["last_updated"], "2026-12-08")
+        self.assertEqual(self.db[COLLECTION].find_one()["fields"]["last_updated"], "2026-12-08")
+        self.assertEqual(self.submit(last_updated="").status_code, 303)
+        self.assertIsNone(self.graph.nodes["Repository", "R1"]["last_updated"])
+
+    def test_a_new_person_validates_membership_and_timestamp_before_writing(self):
+        form = RenderedForms(self.client.get("/nodes/Person/new").text).with_button("Создать")
+        data = {**form["fields"], "id": "A9", "name_en": "New", "membership_status": "supported",
+                "enriched_at": "2026-12-08T10:00:00Z"}
+        for name, value in (("membership_status", "true"), ("membership_status", "unlisted"),
+                            ("enriched_at", "1234567890"), ("enriched_at", "2026-12-08")):
+            with self.subTest(name=name, value=value):
+                response = self.client.post(form["action"], data={**data, name: value})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(name, response.json()["detail"])
+        self.assertNotIn(("Person", "A9"), self.graph.nodes)
+        self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+        self.assertEqual(self.client.post(form["action"], data=data).status_code, 303)
+        fields = self.db[COLLECTION].find_one()["fields"]
+        for name in ("membership_status", "enriched_at"):
+            self.assertEqual(self.graph.nodes["Person", "A9"][name], data[name])
+            self.assertEqual(fields[name], data[name])
+
+    def test_a_new_node_parses_model_fields_before_writing(self):
+        form = RenderedForms(self.client.get("/nodes/Repository/new").text).with_button("Создать")
+        data = {**form["fields"], "id": "R9", "name": "2024", "url": "https://example.org/R9",
+                "stars_num": "7", "has_readme": "true"}
+        invalid = self.client.post(form["action"], data={**data, "stars_num": "seven"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("stars_num", invalid.json()["detail"])
+        self.assertNotIn(("Repository", "R9"), self.graph.nodes)
+        self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+        self.assertEqual(self.client.post(form["action"], data=data).status_code, 303)
+        node = self.graph.nodes["Repository", "R9"]
         self.assertEqual(node["stars_num"], 7)
         self.assertIs(node["has_readme"], True)
-        self.assertEqual(node["name"], "new")
+        self.assertEqual(node["name"], "2024")
 
 
 class UrlAsIdTest(unittest.TestCase):

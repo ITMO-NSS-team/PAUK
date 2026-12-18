@@ -54,18 +54,17 @@ class _StreamingAdapter(HTTPAdapter):
 
 
 @contextmanager
-def watch_headers(session: Session, url: str, watch: _SocketWatcher) -> Iterator[None]:
-    """Use the socket watcher with the default Requests transport during this send."""
-    adapter = session.get_adapter(url)
-    if type(adapter) is HTTPAdapter:
-        prefix = next(key for key in session.adapters if url.lower().startswith(key.lower()))
-        session.mount(prefix, _StreamingAdapter(
-            pool_connections=adapter._pool_connections,
-            pool_maxsize=adapter._pool_maxsize,
-            pool_block=adapter._pool_block,
-            max_retries=adapter.max_retries,
-        ))
-        adapter.close()
+def watch_headers(session: Session, watch: _SocketWatcher) -> Iterator[None]:
+    """Watch header reads on the session's default transports, including redirects."""
+    for prefix, adapter in tuple(session.adapters.items()):
+        if type(adapter) is HTTPAdapter:
+            session.mount(prefix, _StreamingAdapter(
+                pool_connections=adapter._pool_connections,
+                pool_maxsize=adapter._pool_maxsize,
+                pool_block=adapter._pool_block,
+                max_retries=adapter.max_retries,
+            ))
+            adapter.close()
     token = _watch_socket.set(watch)
     try:
         yield
