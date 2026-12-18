@@ -490,7 +490,7 @@ class RussianNamesCatalog:
                 continue
             row = self.identity_by_key.get(_fold(name))
             if row is not None:
-                return None if self._contradicts(person.name_raw, row) else _record_id(row)
+                return None if self._contradicts(person, row) else _record_id(row)
         return None
 
     def namesakes(self, person: Person) -> list[dict]:
@@ -511,21 +511,11 @@ class RussianNamesCatalog:
         return []
 
     @staticmethod
-    def _contradicts(name: str | None, row: dict) -> bool:
-        """Whether this name states a patronymic the record does not have.
-
-        "A. D. Dmitriev" is not Дмитриев Алексей Андреевич, however well another
-        spelling ("Alexey Dmitriev") fits: in a name written down to initials the
-        middle one is the only informative part, and here it disagrees. Refusing
-        costs a merge; accepting would hand one employee another's publications.
-
-        Only the record's own display name is checked: display_name_alternatives
-        often contains a stray spelling from a mis-attributed paper, which must
-        not outweigh the display name.
-
-        The match is a prefix test because an initial does not fold to one
-        letter: "Yu." becomes "iu", "Zh." becomes "zh".
-        """
+    def _contradicts(person: Person, row: dict) -> bool:
+        """A variant cannot override a conflicting given name or patronymic in the display name."""
+        name = person.name_raw
+        if not catalog_given_name_matches(name, person.name_variants, row):
+            return True
         patronymic = _fold(row.get("patronymic") or "")
         surname = _fold(row.get("surname") or "")
         tokens = _fold(name or "").split()
@@ -546,7 +536,7 @@ class RussianNamesCatalog:
                 continue
             row = self.by_key.get(_fold(name))
             if row is not None:
-                return None if self._contradicts(person.name_raw, row) else row
+                return None if self._contradicts(person, row) else row
         return None
 
 

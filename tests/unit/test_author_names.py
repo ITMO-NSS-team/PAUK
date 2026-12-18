@@ -782,6 +782,15 @@ class StaffIdentityTest(unittest.TestCase):
         self.assertIsNone(catalog.match(person(
             "A1", "A. D. Dmitriev", variants=["A. D. Dmitriev", "Alexey Dmitriev"])))
 
+    def test_variant_cannot_supply_a_different_employees_degree_or_identity(self):
+        catalog = self.catalog(
+            ("Дмитриев Алексей Андреевич", "Дмитриев", "Алексей", "Андреевич", "к.т.н."))
+        for raw in ("Alexander Dmitriev", "B. Dmitriev", "Александр Дмитриев"):
+            with self.subTest(raw=raw):
+                author = person("A1", raw, variants=["Alexey Dmitriev"])
+                self.assertIsNone(catalog.match(author))
+                self.assertIsNone(catalog.staff_id(author))
+
     def test_a_spelled_out_variant_restores_the_claim(self):
         catalog = self.dukhanov()
         self.assertEqual(
