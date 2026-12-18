@@ -110,9 +110,10 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
 
     Returns:
         A flat dict of fourteen tables. GraphDataBuilder consumes the entity
-        and relationship tables, including confirmed rows of `pub_versions`.
-        The snapshot retains every version status; `organizations`,
-        `mentions_repos` and `mentions_candidates` have no consumer yet.
+        and relationship tables, including confirmed rows of `pub_versions`
+        (also used by the offline project overview). The snapshot retains every
+        version status; `organizations`, `mentions_repos` and
+        `mentions_candidates` have no consumer yet.
     """
     # Deferred so `tables` can pick a subset without running the rest.
     queries: dict[str, Callable[[], list[dict]]] = {}
@@ -203,6 +204,9 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
         "r.is_fork AS is_fork, "
         "gh.login AS owner, "
         "gh.type AS owner_type, "
+        "gh.name AS owner_name, "
+        "gh.description AS owner_description, "
+        "gh.company AS owner_company, "
         # service
         "toString(r.access_date) AS access_date, "
         "toString(r.last_updated) AS last_updated, "
@@ -250,6 +254,7 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
         "p.id AS per, "
         # public
         "rel.position AS position, "
+        "rel.institution_rors AS institution_rors, "
         "rel.is_corresponding AS is_corresponding",
     )
 
@@ -396,7 +401,9 @@ class GraphSnapshotExporter:
             tables = {table for group in only for table in SNAPSHOT_GROUPS[group]}
             base_path = latest_snapshot(self.config.cache_dir)
             base = read_snapshot(base_path, tables=SNAPSHOT_COLUMNS.keys() - tables)
-            logger.info("cache export --only %s: re-reading %s, the rest from %s", ",".join(only), sorted(tables), base_path)
+            logger.info(
+                "cache export --only %s: re-reading %s, the rest from %s", ",".join(only), sorted(tables), base_path
+            )
 
         # Resolved so a relative --output does not depend on the working directory.
         target = (path or dated_snapshot_path(self.config.cache_dir)).resolve()

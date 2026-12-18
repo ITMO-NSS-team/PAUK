@@ -441,7 +441,10 @@ class AdminSuggestionsTest(unittest.TestCase):
         client = RecordingNeo4jClient()
         rows = {
             "publications.jsonl": [{"id": "W1", "_processing": {"code_links": {"status": "completed_empty"}}}],
-            "repositories.jsonl": [{"id": "r-existing", "url": moved}, {"id": "other", "url": url}],
+            "repositories.jsonl": [
+                {"id": "r-existing", "name": "moved", "url": moved},
+                {"id": "other", "name": "existing", "url": url},
+            ],
             "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
         }
         client.edges[*key, moved] = edge

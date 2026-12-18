@@ -367,7 +367,7 @@ class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
         stale = {
             "publications.jsonl": [{"id": "paper", "merged_ids": ["old"], "has_code": False,
                                     "_processing": {"link_relevance": {"status": "completed_empty"}}}],
-            "repositories.jsonl": [{"id": "repo", "url": url, "publication_ids": ["old"]}],
+            "repositories.jsonl": [{"id": "repo", "name": "shared", "url": url, "publication_ids": ["old"]}],
         }
         load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),
                            claimed_relationships=claimed_relationships(db))
@@ -409,7 +409,7 @@ class FoldedSourceRelevanceIntegrationTest(unittest.TestCase):
                                     "code_url": json.dumps([removed, independent]),
                                     "_processing": {"link_relevance": {"status": "completed"},
                                                     "code_links": {"status": "completed"}}}],
-            "repositories.jsonl": [{"id": "removed", "url": removed, "publication_ids": ["paper"]}],
+            "repositories.jsonl": [{"id": "removed", "name": "removed", "url": removed, "publication_ids": ["paper"]}],
         }
         for _ in range(2):
             load_prepared_rows(_client, stale, tombstoned_relationships(db), prepared=PreparedStore(db, "group"),

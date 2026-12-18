@@ -298,7 +298,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         for key, pdf, second in (("W1", "withdrawn", local_only), ("W2", "retained", outside)):
             store = PreparedStore(db, key)
             store.write_rows("publications", [{"id": key, "_processing": complete}])
-            store.write_rows("repositories", [{"id": "repo", "url": shared}])
+            store.write_rows("repositories", [{"id": "repo", "name": "shared", "url": shared}])
             occurrence = {"pdf_id": pdf, "context": key, "page_number": 7, "source": "reference", "reference_label": "9"}
             store.write_rows("repo_links", [{"publication_id": key, "links": [
                 {"url": url, "occurrences": [occurrence]} for url in (shared, second)
@@ -460,7 +460,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         ]
         rows = {
             "publications.jsonl": [{"id": "W1", "merged_ids": ["W2"]}, {"id": "W2"}],
-            "repositories.jsonl": [{"id": "repo", "url": url}],
+            "repositories.jsonl": [{"id": "repo", "name": "shared", "url": url}],
             "repo_links.jsonl": [
                 {"publication_id": "W1", "links": [], "revoked_pdf_ids": ["withdrawn"]},
                 {"publication_id": "W2", "links": [{"url": url, "occurrences": occurrences}]},
