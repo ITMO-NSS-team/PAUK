@@ -39,7 +39,7 @@ class PipelineRunner:
 
     def _run_after_preflight(self, selector: WorkSelector | PeriodSelector | WorksFileSelector,
                              on_stage: OnStage | None = None, source: str = "openalex") -> dict[str, int]:
-        """The CLI checks providers before opening MongoDB and creating indexes."""
+        """Run under the group lock after the entry point has checked providers."""
         with held(self.db, f"group:{self.group}"):
             return self._run(selector, on_stage, source)
 
