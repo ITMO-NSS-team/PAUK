@@ -21,6 +21,7 @@ from pauk.redaction import redact_text
 from pauk.sources.base import HttpRequestError
 from pauk.sources.semantic_scholar import MAX_BATCH, SemanticScholarClient, arxiv_id
 from pauk.storage.pdf import pdf_inputs_key
+from pauk.storage.prepared import PreparedRowMissing
 
 from .base import EnrichmentStage
 
@@ -170,6 +171,10 @@ def wants_arxiv_copy(publication: Publication) -> bool:
             and not has_arxiv_link(publication))
 
 
+class _StaleLookup(Exception):
+    """The publication changed while the DOI lookup was in flight."""
+
+
 class ArxivVersionsStage(EnrichmentStage):
     name = "arxiv_versions"
     progress_label = "Publications: looking up arXiv copies of papers without full text"
@@ -196,16 +201,34 @@ class ArxivVersionsStage(EnrichmentStage):
             except (HttpRequestError, ValueError) as exc:
                 logger.warning("arxiv_versions: Semantic Scholar batch failed: %s", redact_text(exc))
                 for publication in batch:
-                    self._record(publication, ProcessingStatus.FAILED, 0, redact_text(exc))
-                failed += len(batch)
+                    if self._save_response(publication, None, error=redact_text(exc)):
+                        failed += 1
             else:
                 self.raw.append("semantic_scholar", {"records": records}, {"dois": dois})
                 updated = {publication.id for publication, record in zip(batch, records, strict=True)
-                           if self._apply(publication, arxiv_id(record))}
+                           if self._save_response(publication, arxiv_id(record))}
                 self.updated_publications.update(updated)
                 found += len(updated)
-            self.prepared.upsert_models("publications", batch)
         return {"arxiv_looked_up": len(candidates), "arxiv_found": found, "arxiv_failed": failed}
+
+    def _save_response(self, requested: Publication, identifier: str | None, *, error: str | None = None) -> bool:
+        """Only apply a lookup to a still eligible version of the requested paper."""
+        def update(current: Publication) -> None:
+            if (current.doi != requested.doi or not wants_arxiv_copy(current)
+                    or current.processing.get(self.name) != requested.processing.get(self.name)):
+                raise _StaleLookup
+            if error is not None:
+                self._record(current, ProcessingStatus.FAILED, 0, error)
+            else:
+                self._apply(current, identifier)
+
+        try:
+            saved = self.prepared.modify_model("publications", requested.id, Publication, update, in_group=True)
+        except (PreparedRowMissing, _StaleLookup):
+            return False
+        state = saved.processing.get(self.name)
+        expected = ProcessingStatus.FAILED if error is not None else ProcessingStatus.COMPLETED
+        return state is not None and state.status == expected and state != requested.processing.get(self.name)
 
     def seed_native_pdfs(self, publications: Iterable[Publication]) -> set[str]:
         """Restore the primary candidate for native arXiv DOI records without a PDF URL."""

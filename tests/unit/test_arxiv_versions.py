@@ -183,6 +183,35 @@ class ArxivVersionsStageTest(unittest.TestCase):
         names = [stage.name for stage in ALL_STAGES]
         self.assertLess(names.index("code_links"), names.index("arxiv_versions"))
 
+    def test_batch_response_cannot_overwrite_changes_or_restore_group_membership(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                self.db.publications.delete_many({})
+                papers = [Publication(id=f"W{i}", title="old", doi=f"10.1/{i}") for i in range(4)]
+                self.prepared.write_models("publications", papers)
+
+                def lookup(dois, papers=papers, failure=failure):
+                    papers[0].doi = "10.1/new"
+                    papers[1].full_text = "New text"
+                    papers[2].pdf_urls = ["https://publisher.example/new.pdf"]
+                    PreparedStore(self.db, "other").upsert_models("publications", papers)
+                    self.db.publications.update_one({"_id": "W3"}, {"$pull": {"groups": "sample"}})
+                    if failure:
+                        raise ValueError("lookup failed")
+                    return [_record("2201.06114") for _ in dois]
+
+                self.client.papers_by_doi.side_effect = lookup
+                rows = self._run()
+                self.assertNotIn("W3", rows)
+                self.assertEqual(rows["W0"].doi, "10.1/new")
+                self.assertEqual(rows["W1"].full_text, "New text")
+                for key in ("W0", "W1"):
+                    self.assertNotIn("arxiv_versions", rows[key].processing)
+                    self.assertFalse(rows[key].arxiv_sources)
+                self.assertEqual(rows["W2"].pdf_urls[0], "https://publisher.example/new.pdf")
+                self.assertEqual(bool(rows["W2"].arxiv_sources), not failure)
+                self.assertIn("arxiv_versions", rows["W2"].processing)
+
     def test_an_arxiv_link_is_appended_after_the_existing_ones(self):
         self.prepared.write_models("publications", [Publication(
             id="W1", title="t", doi="https://doi.org/10.1103/PRXQuantum.3.040307",
