@@ -191,6 +191,25 @@ class MembershipIntegrationTest(unittest.TestCase):
         self.assertEqual(DedupStage(self.prepared, self.raw, config).run()["dedup_merged"], 0)
         self.assertEqual(review.questions(self.db, answered=False), [])
 
+    @patch("pauk.pipeline.stages.persons.OrcidClient")
+    @patch("pauk.pipeline.stages.persons.OpenAlexClient")
+    def test_refreshed_redirect_target_in_another_group_vetoes_an_automatic_merge(self, openalex, orcid):
+        self._namesakes()
+        config = replace(self.config, person_resolution_enabled=True, openrouter_api_key="",
+                         person_resolution_provider="openrouter")
+        first, second = "0000-0002-1825-0097", "0000-0001-5109-3700"
+        openalex.return_value.get_authors.return_value = {
+            "A1": {"id": "A1", "orcid": first}, "A2": {"id": "A2", "orcid": second},
+        }
+        orcid.return_value.get_record.return_value = {"person": {}}
+        PersonsStage(self.prepared, self.raw, config).run()
+        other = RawStore(self.db, "second")
+        other.append("openalex_authors", {"id": "https://openalex.org/A10"}, {"author_id": "A1"})
+        other.append("openalex_authors", {"id": "https://openalex.org/A10", "orcid": first}, {"author_id": "A10"})
+
+        self.assertEqual(DedupStage(self.prepared, self.raw, config).run()["dedup_merged"], 0)
+        self.assertEqual(self.db.persons.count_documents({"name_raw": "Ivan Petrov"}), 2)
+
     @patch("pauk.pipeline.stages.persons.OpenAlexClient")
     def test_failed_external_identity_check_holds_an_otherwise_automatic_merge(self, openalex):
         self._namesakes()

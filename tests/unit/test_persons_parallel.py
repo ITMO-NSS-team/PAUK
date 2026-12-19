@@ -241,7 +241,7 @@ class PersonsParallelTest(unittest.TestCase):
         other.append("openalex_authors", self.author("A3") | {"orcid": people["P1"].orcid}, {})
         self.assertEqual(openalex_orcid_references(self.db)["A1"], people["P1"].orcid)
         dedup = DedupStage(self.prepared, self.raw, self.config)
-        self.assertIsNone(dedup._trusted_orcids(list(self.rows().values()))["P1"])
+        self.assertEqual(dedup._trusted_orcids(list(self.rows().values()))["P1"], people["P1"].orcid)
 
     def test_malformed_single_author_does_not_enter_raw_or_break_dedup(self):
         self.people(1)

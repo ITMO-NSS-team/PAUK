@@ -132,8 +132,8 @@ a failed request or an invalid latest response requires a fresh lookup.
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for
 the author, dedup uses its ORCID, including an explicit absence. Both dedup
-layers resolve external author identities before consulting raw responses,
-including requested-author redirects. When OpenAlex merges an author, both
+layers use the same raw author history across groups, including chains of
+requested-author redirects. When OpenAlex merges an author, both
 IDs refer to the latest profile of the survivor. Conflicting nonempty
 authoritative ORCIDs fail closed instead of silently falling back to a
 permissive unknown identity.

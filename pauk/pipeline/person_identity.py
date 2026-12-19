@@ -1,7 +1,6 @@
 """Validated OpenAlex author identities shared by enrichment and deduplication."""
 
 import re
-from collections.abc import Iterable
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingStatus
@@ -38,47 +37,17 @@ def person_openalex_id(person: Person) -> str | None:
     return person.openalex_author_id()
 
 
-def raw_author_orcids(envelopes: Iterable[dict]) -> dict[str, str | None]:
-    """Index time-ordered responses by returned and requested IDs, following redirects."""
-    values: dict[str, str | None] = {}
-    aliases: dict[str, str] = {}
-    for envelope in envelopes:
-        payload = envelope.get("payload")
-        if not isinstance(payload, dict) or not isinstance(payload.get("orcid"), (str, type(None))):
-            continue
-        returned = openalex_author_id(payload.get("id"))
-        if not returned:
-            continue
-        request = envelope.get("request")
-        requested = openalex_author_id(request.get("author_id")) if isinstance(request, dict) else None
-        for identifier in (returned, requested):
-            if identifier:
-                values[identifier] = payload.get("orcid") or None
-        if requested:
-            if returned != requested:
-                aliases[requested] = returned
-            else:
-                aliases.pop(requested, None)
-    resolved: dict[str, str | None] = {}
-    for identifier in values:
-        target = identifier
-        seen: set[str] = set()
-        while target in aliases and target not in seen:
-            seen.add(target)
-            target = aliases[target]
-        resolved[identifier] = None if target in seen else values[target]
-    return resolved
-
-
-def missing_external_profile(person: Person, raw_orcids: dict[str, str | None]) -> bool:
+def missing_openalex_profile(person: Person, raw_orcids: dict[str, str | None]) -> bool:
     """An explicit empty ORCID is a checked profile. A missing response is not."""
-    if not has_only_external_works(person):
-        return False
     state = person.processing.get("openalex_author")
     if state and state.status == ProcessingStatus.FAILED:
         return True
     identities = person_openalex_ids(person)
     return not identities or not identities.issubset(raw_orcids)
+
+
+def missing_external_profile(person: Person, raw_orcids: dict[str, str | None]) -> bool:
+    return has_only_external_works(person) and missing_openalex_profile(person, raw_orcids)
 
 
 def trusted_person_orcid(person: Person, raw_orcids: dict[str, str | None]) -> str | None:

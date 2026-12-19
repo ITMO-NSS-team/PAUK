@@ -68,11 +68,10 @@ membership uses that timestamp for `observed_at`, so replaying the same
 stored response cannot falsely look older than its prepared facts.
 
 `raw` has compound indexes for group and cross-group reads ordered by
-`fetched_at` and partial indexes for Crossref DOIs and OpenAlex author requests.
-Cross-group scans (for example
-`pauk/graph/dedup.py::collect_raw_orcids`, "which ORCID does author A1 have
-across all groups, latest fetch wins") are a plain `find({"source": ...})`
-without a group filter.
+`fetched_at` and a partial index for Crossref DOIs.
+`person_identity.py::openalex_orcid_references` reads only author IDs and
+ORCIDs across all groups, resolving OpenAlex redirects in fetch order.
+Normalization and both dedup passes share this lookup.
 
 ## `prepared.py::PreparedStore`
 

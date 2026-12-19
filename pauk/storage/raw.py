@@ -51,15 +51,6 @@ class RawStore:
         cursor = self.db.raw.find(query, {"_id": False}).sort("fetched_at", 1)
         yield from cursor
 
-    def read_author_profiles(self, completed: set[str]) -> Iterator[dict[str, Any]]:
-        """Include refreshes of shared author requests in chronological order."""
-        scopes = [{"group": self.group}]
-        if completed:
-            scopes.append({"request.author_id": {"$in": sorted(completed)}})
-        query = {"source": "openalex_authors", "$or": scopes, "payload.id": {"$type": "string"}}
-        fields = {"payload.id": 1, "payload.orcid": 1, "request": 1, "_id": 0}
-        yield from self.db.raw.find(query, fields).sort("fetched_at", 1)
-
     def read_provider(self, provider: str) -> Iterator[dict[str, Any]]:
         """Read v2 envelopes, plus the provider's v1 compatibility rows."""
         legacy_source = "openalex_works" if provider == "openalex" else f"{provider}_publications"

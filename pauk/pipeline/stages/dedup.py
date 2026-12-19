@@ -93,7 +93,6 @@ from pauk.pipeline.normalize import (
 from pauk.pipeline.person_identity import (
     missing_external_profile,
     person_openalex_ids,
-    raw_author_orcids,
     trusted_person_orcid,
 )
 from pauk.pipeline.publication_identity import (
@@ -105,6 +104,7 @@ from pauk.pipeline.work_authorships import WorkAuthorships
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.identity_refs import repoint_person_references
+from pauk.storage.person_identity import openalex_orcid_references
 from pauk.storage.person_merge_sources import preserve as preserve_person_sources
 from pauk.storage.review import DIFFERENT, SAME
 from pauk.urls import deduplicate_repo_urls, normalize_repo_url, repository_merge_groups
@@ -1682,7 +1682,7 @@ class DedupStage(EnrichmentStage):
 
             _, deleted = version_relationship_overrides(self.prepared.db, publication_aliases)
             confirmed_versions.difference_update(deleted)
-        raw_orcids = self._author_references(people)
+        raw_orcids = openalex_orcid_references(self.prepared.db)
         trusted_orcids = self._trusted_orcids(people, raw_orcids)
         unchecked_ids = {p.id for p in people if missing_external_profile(p, raw_orcids)}
         staff_ids = self._staff_ids(people)
@@ -1789,15 +1789,6 @@ class DedupStage(EnrichmentStage):
                            source=review.STAGE)
         return staff_identities(catalog, people, chosen)
 
-    def _author_references(self, people: list[Person]) -> dict[str, str | None]:
-        """A completed profile can belong to another group sharing the same person."""
-        completed = {
-            state.request_key for person in people
-            if (state := person.processing.get("openalex_author"))
-            and state.status == ProcessingStatus.COMPLETED and state.request_key
-        }
-        return raw_author_orcids(self.raw.read_author_profiles(completed))
-
     def _trusted_orcids(
         self, people: list[Person], raw_orcids: dict[str, str | None] | None = None,
     ) -> dict[str, str | None]:
@@ -1812,8 +1803,7 @@ class DedupStage(EnrichmentStage):
         from pauk.graph.person_resolution import _normalize_orcid
 
         if raw_orcids is None:
-            raw_orcids = self._author_references(people)
-        raw_orcids = {key: _normalize_orcid(value) or None for key, value in raw_orcids.items()}
+            raw_orcids = openalex_orcid_references(self.prepared.db)
         return {person.id: _normalize_orcid(trusted_person_orcid(person, raw_orcids)) or None for person in people}
 
     def _person_scope(self, people: list[Person]) -> set[str] | None:

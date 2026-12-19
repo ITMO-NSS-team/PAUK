@@ -30,8 +30,9 @@ repositories) are shared: `graph/dedup.py` imports them from
 
 Both passes send proposed automatic matches to review if an external author
 has no OpenAlex ID, no saved profile or a failed refresh. A successful lookup
-with no ORCID counts as checked. For completed OpenAlex requests, dedup
-uses the latest response for that author ID across groups.
+with no ORCID counts as checked. Both passes read the same latest author
+profiles across groups. Graph dedup also holds published external authors
+with missing profiles if their prepared records are no longer available.
 If a later run merges the pair, its unanswered question leaves the queue.
 Manual matches still go through the component conflict checks.
 

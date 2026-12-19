@@ -496,7 +496,7 @@ class RecordingNeo4jClient:
                 "id": person_id,
                 **{field: props.get(field) for field in (
                     "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
-                    "github", "google_scholar", "merged_ids")},
+                    "github", "google_scholar", "merged_ids", "membership_policy")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
                     tgt_id for (src_primary, rel_type, _tgt, src_id, tgt_id) in self.edges

@@ -736,6 +736,7 @@ class Neo4jClient:
                    p.github AS github,
                    p.google_scholar AS google_scholar, p.merged_ids AS merged_ids,
                    coalesce(p.is_itmo, false) AS is_itmo,
+                   p.membership_policy AS membership_policy,
                    collect(DISTINCT w.id) AS publication_ids,
                    collect(DISTINCT d.id) AS department_ids
         """
