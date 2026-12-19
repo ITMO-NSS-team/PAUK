@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from pauk.models import Person
+from pauk.models import Person, Publication
 from pauk.urls import github_repo_id, normalize_repo_url
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,15 @@ def trim_revisions(db: Database, before: str, apply: bool = False) -> dict[str, 
     removed = db[REVISIONS].delete_many(query).deleted_count
     logger.info("revisions: %d version(s) replaced before %s removed", removed, before)
     return {"revisions_matched": matched, "revisions_removed": removed}
+
+
+def prepared_row(model: BaseModel) -> dict:
+    """Serialize a complete model, including fields that must be unset in MongoDB."""
+    row = model.model_dump(mode="json", by_alias=True)
+    if isinstance(model, Publication) and not model.arxiv_sources:
+        # Empty source lists are omitted from exports. A database update must retire old URLs.
+        row["arxiv_sources"] = None
+    return row
 
 
 class PreparedStore:
@@ -217,7 +226,7 @@ class PreparedStore:
         # write_rows and is $unset - dropping it here would leave the old
         # value in Mongo forever, since $set only ever touches keys present
         # in its payload.
-        self.write_rows(entity, (row.model_dump(mode="json", by_alias=True) for row in rows))
+        self.write_rows(entity, (prepared_row(row) for row in rows))
 
     def upsert_models(self, entity: str, rows: Iterable[BaseModel]) -> None:
         """Persist changed rows without redefining this group's full membership.
@@ -225,7 +234,7 @@ class PreparedStore:
         Enrichment stages use this after an external request completes. Unlike
         write_models(), it never removes the group marker from untouched rows.
         """
-        self.upsert_rows(entity, (model.model_dump(mode="json", by_alias=True) for model in rows))
+        self.upsert_rows(entity, (prepared_row(model) for model in rows))
 
     def upsert_rows(self, entity: str, rows: Iterable[dict]) -> None:
         """Persist complete changed rows without retracting other group members."""
@@ -266,7 +275,7 @@ class PreparedStore:
             else:
                 current = model.model_validate(before)
             change(current)
-            row = current.model_dump(mode="json", by_alias=True)
+            row = prepared_row(current)
             if row[key_field] != identifier:
                 raise ValueError("a conditional edit cannot change the row's identity")
             if before is None:

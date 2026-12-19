@@ -452,6 +452,48 @@ class RelationshipScreenTest(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
         self.assertIn(("Person", "AUTHORED", "Publication", "A1", "W1"), self.graph.relationships)
 
+    def test_manual_implementation_edits_reconcile_publication_fields_from_either_card(self) -> None:
+        url = "https://github.com/org/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        paper = self.graph.nodes["Publication", "W1"]
+        form = self.link_data(self.sign_in(), triple="|".join(edge[:3]), other_id="R1")
+        result = self.client.post("/nodes/Publication/rel/add/W1", data=form)
+        self.assertEqual(result.status_code, 303)
+        self.assertIn(edge, self.graph.relationships)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        paper.update(has_code=False, code_url=None)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        form.update(other_id="W1", note="Correction")
+        result = self.client.post("/nodes/Repository/rel/delete/R1", data=form)
+        self.assertEqual(result.status_code, 303)
+        self.assertNotIn(edge, self.graph.relationships)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+        self.assertEqual(self.db[COLLECTION].find_one({"op": "delete"})["note"], "Correction")
+        paper.update(has_code=True, code_url=url)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+
+    def test_failed_implementation_delete_restores_fields_and_edge(self) -> None:
+        url = "https://github.com/org/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        self.graph.relationships[edge] = {"source": "import"}
+        paper = self.graph.nodes["Publication", "W1"]
+        paper.update(has_code=True, code_url=url)
+        form = self.link_data(self.sign_in(), triple="|".join(edge[:3]))
+        with patch("pauk.graph.overrides.record_relationship_override", side_effect=AutoReconnect("offline")):
+            response = self.client.post("/nodes/Repository/rel/delete/R1", data=form)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.graph.relationships[edge], {"source": "import"})
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(paper["code_url"], url)
+
     def test_a_created_link_is_claimed_as_somebody_decision(self):
         # Nothing ever reapplies it - publishing leaves an edge it has no
         # row for alone. It is written down so a prune can tell it from an
@@ -1378,6 +1420,7 @@ class FieldNormalizationTest(unittest.TestCase):
                     else:
                         response = self.submit(
                             f"/nodes/{label}/new", "Создать", id=node_id,
+                            **({"name": "Repository", "url": f"https://example.org/{node_id}"} if label == "Repository" else {}),
                             **{name: json.dumps(value)},
                         )
                     self.assertEqual(response.status_code, 303)
@@ -1389,6 +1432,41 @@ class FieldNormalizationTest(unittest.TestCase):
                     response = self.submit(f"/nodes/{label}/{node_id}", **{name: invalid})
                     self.assertEqual(response.status_code, 400)
                     self.assertEqual(self.graph.nodes[label, node_id], before)
+
+    def test_unchanged_missing_repository_name_does_not_block_other_edits(self):
+        for index, value in enumerate((None, "", "   ")):
+            with self.subTest(name=value):
+                node_id = f"legacy-repo-{index}"
+                self.graph.add("Repository", node_id, name=value, description="Before")
+                response = self.submit(f"/nodes/Repository/{node_id}", description="After")
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["name"], value)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["description"], "After")
+                decision = self.db[COLLECTION].find_one({"target_id": node_id})
+                self.assertEqual(decision["fields"], {"description": "After"})
+                response = self.submit(f"/nodes/Repository/{node_id}", name="Recovered")
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(self.graph.nodes["Repository", node_id]["name"], "Recovered")
+
+    def test_repository_form_cannot_clear_a_filled_name(self):
+        self.graph.add("Repository", "named-repo", name="Keep", description="Before")
+        before = dict(self.graph.nodes["Repository", "named-repo"])
+        for value in ("", "   "):
+            with self.subTest(name=value):
+                response = self.submit("/nodes/Repository/named-repo", name=value, description="After")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.graph.nodes["Repository", "named-repo"], before)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
+
+    def test_repository_form_requires_a_name_on_creation(self):
+        for index, value in enumerate(("", "   ")):
+            with self.subTest(name=value):
+                node_id = f"invalid-repo-{index}"
+                response = self.submit("/nodes/Repository/new", "Создать", id=node_id,
+                                       name=value, url="https://github.com/org/repo")
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(("Repository", node_id), self.graph.nodes)
+                self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
 
     def test_a_publication_cannot_be_created_manually(self):
         response = self.submit(
@@ -1494,7 +1572,7 @@ class FieldNormalizationTest(unittest.TestCase):
         for value in ("2024", "true"):
             with self.subTest(value=value):
                 response = self.submit("/nodes/Repository/new", "Создать", id="R" + value,
-                                       name="Repository", topics=value)
+                                       name="Repository", url=f"https://example.org/{value}", topics=value)
                 self.assertEqual(response.status_code, 303)
                 self.assertEqual(self.graph.nodes["Repository", "R" + value]["topics"], [value])
 
@@ -1707,7 +1785,8 @@ class FieldTypeTest(unittest.TestCase):
 
     def test_a_new_node_parses_model_fields_before_writing(self):
         form = RenderedForms(self.client.get("/nodes/Repository/new").text).with_button("Создать")
-        data = {**form["fields"], "id": "R9", "name": "2024", "stars_num": "7", "has_readme": "true"}
+        data = {**form["fields"], "id": "R9", "name": "2024", "url": "https://example.org/R9",
+                "stars_num": "7", "has_readme": "true"}
         invalid = self.client.post(form["action"], data={**data, "stars_num": "seven"})
         self.assertEqual(invalid.status_code, 400)
         self.assertIn("stars_num", invalid.json()["detail"])
@@ -1911,12 +1990,12 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
         self.assertNotIn(("Repository", "OWNED_BY", "GitHubProfile", "R1", "octocat"),
                          self.graph.relationships)
 
-    def test_the_decision_names_the_edge_the_way_the_loader_does(self):
+    def test_the_decision_blocks_the_repository_id_while_the_form_uses_its_url(self):
         action, fields = self.form_on("Repository", "R1", "Publication|MENTIONS_LINK|Repository")
         self.client.post(action, data={**fields, "csrf": self.csrf})
         self.assertEqual(
             tombstoned_relationships(self.db),
-            {("Publication", "MENTIONS_LINK", "Repository", "W1", self.URL)})
+            {("Publication", "MENTIONS_LINK", "Repository", "W1", "R1")})
 
     def test_an_empty_match_field_is_refused_rather_than_silently_missing(self):
         # Posted straight at the route rather than read off the page: the

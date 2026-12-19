@@ -12,14 +12,20 @@ import logging
 from contextlib import suppress
 from datetime import date, datetime
 from types import NoneType
-from typing import Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Literal, get_args, get_origin
+from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from pauk.models import Department, GitHubProfile, LinkCandidate, Organization, Person, Publication, Repository
+from pauk.urls import normalize_repo_url_query
 
 from .client import Neo4jClient
 from .extract import JSON_TEXT_FIELDS, NODE_REGISTRY
+from .validation import validate_repository_name, validate_repository_url
+
+if TYPE_CHECKING:
+    from .implementation_edits import ImplementationChange
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +340,13 @@ def normalize_fields(
         validate_snapshot_fields(label, props)
         return as_stored(props)
     validate_fields(label, props)
+    if label == "Repository":
+        for field, validator in (("name", validate_repository_name), ("url", validate_repository_url)):
+            if field in props:
+                try:
+                    validator(props[field])
+                except ValueError as exc:
+                    raise MutationError(str(exc)) from None
     fields = dict(props)
     for name in fields:
         if label == "Publication" and name == "code_url":
@@ -383,6 +396,22 @@ def read_node(client: Neo4jClient, label: str, node_id: str) -> dict:
     if props is None:
         raise NotFound(f"{label} {node_id} does not exist")
     return props
+
+
+def find_repositories_by_url(client: Neo4jClient, url: str) -> list[dict]:
+    """Find Repository nodes matching a normalized approved URL via url or cited_urls."""
+    normalized = normalize_repo_url_query(url)
+    if normalized is None:
+        return []
+    fragment = urlsplit(normalized).path
+    if not fragment:
+        return []
+    matches: list[dict] = []
+    for props in client.fetch_repositories_by_url_path(fragment):
+        candidates = [props.get("url"), *(props.get("cited_urls") or [])]
+        if any(isinstance(candidate, str) and normalize_repo_url_query(candidate) == normalized for candidate in candidates):
+            matches.append(props)
+    return sorted(matches, key=lambda props: str(props.get("id") or ""))
 
 
 def person_facts(client: Neo4jClient, node_ids: list[str]) -> dict[str, dict]:
@@ -496,6 +525,12 @@ def _insert_node(
     restoring: bool = False,
 ) -> dict:
     """Insert a missing node after its caller has established why it is allowed."""
+    if label == "Repository" and not restoring:
+        try:
+            validate_repository_name(props.get("name"))
+            validate_repository_url(props.get("url"))
+        except ValueError as exc:
+            raise MutationError(str(exc)) from None
     props = normalize_fields(label, props, from_snapshot=restoring)
     if client.fetch_node_properties(label, node_id) is not None:
         raise MutationError(f"{label} {node_id} already exists; edit it instead of creating it")
@@ -642,6 +677,23 @@ def delete_relationship(client: Neo4jClient, src_label: str, rel_type: str, tgt_
     return removed
 
 
+def edit_implementation(
+    client: Neo4jClient, repository_id: str, publication_id: str, *, linked: bool,
+    mutate_edge: bool = True, edge_props: dict | None = None,
+) -> ImplementationChange:
+    """Apply a manual implementation decision and return its before/after images."""
+    return client.edit_implementation(
+        repository_id, publication_id, linked=linked, mutate_edge=mutate_edge, edge_props=edge_props,
+    )
+
+
+def rollback_implementation(
+    client: Neo4jClient, repository_id: str, publication_id: str, change: ImplementationChange,
+) -> ImplementationChange:
+    """Reverse a failed implementation decision without overwriting newer edits."""
+    return client.rollback_implementation(repository_id, publication_id, change)
+
+
 MERGEABLE = {
     "Person": "merge_person_nodes_batch",
     "Publication": "merge_publication_nodes_batch",
@@ -672,7 +724,11 @@ def merge_nodes(client: Neo4jClient, label: str, duplicate_id: str, canonical_id
         if swallowed not in merged_ids and swallowed != canonical_id:
             merged_ids.append(swallowed)
     # Before the fold: afterwards the duplicate is gone and could reappear.
-    client.upsert_nodes_batch(label, [(canonical_id, {"merged_ids": merged_ids})])
+    fields = {"merged_ids": merged_ids}
+    if label == "Repository":
+        urls = [*(canonical.get("cited_urls") or []), duplicate.get("url"), *(duplicate.get("cited_urls") or [])]
+        fields["cited_urls"] = list(dict.fromkeys(url for url in urls if url and url != canonical.get("url")))
+    client.upsert_nodes_batch(label, [(canonical_id, fields)])
     removed = getattr(client, MERGEABLE[label])([(duplicate_id, canonical_id)])
     logger.info("merged %s %s into %s", label, duplicate_id, canonical_id)
     return removed

@@ -81,11 +81,17 @@ GITHUB_URL = re.compile(
   `ff`/`fi`/`fl` as a single Unicode character, which `\w` matches as an
   ordinary letter. Without normalization the same link with and without a
   ligature would become two different URLs.
-- **A tail glued on without a separator is trimmed** (`_GLUED_TAIL`): a PDF
-  sometimes renders the next sentence or a footnote number right against the
-  link with no space. `repo.We evaluate...` becomes `repo`, `repo.12 citations`
-  becomes `repo`. A bare digit without a dot (`repo1`) is left alone, since a
-  GitHub repository can legitimately end in a digit (`detectron2`).
+- **Dotted repository names**. In visible text, `_text_url_end` keeps
+  uppercase suffixes such as `FEDOT.MAS`, hyphenated suffixes such as
+  `FEDOT.MAS-Demo` and version numbers such as `designer-v1.4`. A slash
+  after the name fixes its boundary, as in `FEDOT.Algs/blob/master/…`.
+  PDF hyperlink targets already have an explicit boundary.
+- **Glued prose and footnotes**. A PDF may join the next sentence to a
+  URL. A capitalized word after a dot is trimmed only if another word
+  follows after whitespace. For example, `repo.We evaluate…` yields
+  `repo`, while a standalone `repo.Algs` stays intact. A dotted number
+  after a non-digit is treated as a footnote (`repo.12` becomes `repo`).
+  The source offsets and raw URL exclude any trimmed tail.
 
 ## Alternatives at line breaks
 
@@ -265,7 +271,11 @@ deciding whether to call the crawler.
 A cache write error retries the same bytes once. If that write
 also fails, the stage records the error and stops processing that PDF.
 If an old cached file cannot be read, direct links and the crawler are tried.
-Normalized page texts are joined into `Publication.full_text` with `"\n\n"`.
+Normalized page texts are joined with `"\n\n"`. Up to 1 MiB stays inline as
+`Publication.full_text`. Larger texts are stored in GridFS (up to 64 MiB of
+UTF-8 text), with a 64 KiB preview in the publication and a `full_text_ref`
+for the emails stage. Link extraction scans the complete page text before
+storage limits apply. The graph receives only the inline `full_text` field.
 
 After the highest-ranked source record, the stage reads already-cached files
 from the other `source_keys`, `merged_ids` and `versions[].openalex_id`.
@@ -273,7 +283,7 @@ If no cached PDF is usable, it tries the source records' URLs and DOIs in
 rank order. A corrupt cache or missing PDF with saved evidence can trigger a
 download, including when another group saved that evidence.
 
-Texts are combined in `full_text`, and every occurrence keeps its own `pdf_id`
+Every occurrence keeps its own `pdf_id`
 and local page number. Caches are read even without `pdf_urls`. Failure or
 disappearance of a version's cached PDF preserves its old occurrences and
 keeps it retryable even when a supplemental arXiv PDF succeeded. A changed
@@ -292,7 +302,46 @@ to the same file. Reading that file once replaces earlier link evidence under
 either key. A current source record can also replace evidence from its
 missing legacy file. Separate files keep separate evidence.
 
+Editor-approved additional PDF URLs are extracted independently of the primary PDF
+and merged versions. Their cache and occurrence IDs use `approved-<SHA256 of URL>`.
+If a parsed native cache already records that exact URL, its occurrences are reused.
+The stage records the active IDs in its processing request key. Adding or removing
+an approval triggers extraction on the next run, including for completed publications.
+Withdrawal removes evidence and text unique to that file and invalidates the
+publication's previous relevance verdict. The inline preview and its GridFS
+reference are cleared together before rebuilding text from remaining PDFs.
+The prepared `RepoLink.revoked_pdf_ids` retains withdrawn IDs across retries
+until the source becomes active again.
+On retry, older rows recover those IDs from approved full-text decisions and
+retained PDF overrides, including decisions for a merged publication ID.
+When Neo4j is configured, the stage also checks the published alias map for
+folds recorded only in the graph. If that lookup fails, it keeps previously
+seen PDF inputs whose reviews are still active and uses the prepared aliases
+for other decisions. Publishing reapplies approved URLs to the survivor.
+The decisions keep their original IDs for history and undo, which takes
+effect on the current survivor.
+Publishing applies those withdrawals even if another PDF timed out. A mention
+survives when another source supports it or an editor claimed the relationship.
+For older primary caches without
+provenance, a cache potentially downloaded after a recorded PDF decision is
+excluded until it can be rebuilt from a current source.
+
+The approved-URL downloader connects directly to a validated public DNS address
+and repeats validation for every redirect. HTTPS retains the original host for TLS
+verification. The download accepts at most five redirects and 100 MiB.
+
 ## Statuses
+
+If a completed publication lacks a `repo_links` row in the current group, the
+stage reuses an existing row from another group, including its verdicts.
+Pending mentions from the abstract alone stay in their original group until
+assessment starts. A manual deletion suppresses recovery of missing rows.
+Changes in PDF approvals still trigger a review of inherited evidence.
+
+If no group has a row, extraction runs again, including completed arXiv
+sources and active approved PDFs. This invalidates the previous relevance
+assessment even when the rebuilt row is empty. A saved empty row counts
+as evidence on later runs.
 
 - No PDF candidates and (the crawler is off, or the publication has no `doi`):
   the stage still works from the abstract, `COMPLETED` or `COMPLETED_EMPTY`
@@ -352,7 +401,11 @@ preserve the prepared/Neo4j contract, and the GUI generator decodes it into a
 plain list while still accepting the legacy single-string form. Third-party
 and undetermined links are not in the list. If at least one model request
 failed, publication-level `has_code` and `code_url` keep the last fully
-classified state until a successful retry.
+classified state until a successful retry. An explicit PDF withdrawal
+also invalidates any graph verdict that depended on that PDF, even if
+reassessment fails. A surviving occurrence of the same URL can still
+be shown as a mention. It needs an independent positive assessment or
+a manual confirmation to count as the authors' code.
 
 `link_relevance` processes up to `PAUK_LINK_RELEVANCE_CONCURRENCY`
 publications at a time (default 8). Each worker has its own client and checks
