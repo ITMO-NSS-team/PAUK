@@ -19,6 +19,7 @@ from pauk.pipeline.membership import (
     orcid_source_owner,
     refresh_orcid_membership,
 )
+from pauk.pipeline.person_identity import person_openalex_id
 from pauk.redaction import redact_text
 from pauk.sources import OpenAlexClient
 from pauk.sources.base import HttpRequestError
@@ -120,27 +121,24 @@ def _orcid_other_names(record: dict) -> set[str]:
     return {value.strip() for value in found if value and value.strip()}
 
 
-def _orcid_affiliations(record: dict) -> list[Affiliation] | None:
-    """Return listed employments, or None when the response omits them."""
+def _orcid_affiliations(record: dict) -> list[Affiliation]:
+    """Employments the author listed on their own ORCID profile."""
     activities = record.get("activities-summary")
-    if activities is not None and not isinstance(activities, dict):
-        raise ValueError("Invalid ORCID activities summary")
-    employments = (activities or {}).get("employments")
-    if employments is None:
-        return None
-    if not isinstance(employments, dict) or not isinstance(employments.get("affiliation-group"), list):
-        raise ValueError("Invalid ORCID employments")
+    employments = activities.get("employments") if isinstance(activities, dict) else None
+    groups = employments.get("affiliation-group") if isinstance(employments, dict) else None
+    if not isinstance(groups, list):
+        raise ValueError("ORCID employments are missing or malformed")
     affiliations = []
-    for group in employments["affiliation-group"]:
-        summaries = group.get("summaries")
+    for group in groups:
+        summaries = group.get("summaries") if isinstance(group, dict) else None
         if not isinstance(summaries, list) or not summaries:
-            raise ValueError("Invalid ORCID employment group")
+            raise ValueError("ORCID employment group has no summaries")
         for summary in summaries:
-            employment = summary.get("employment-summary") or {}
-            organization = employment.get("organization") or {}
-            name = organization.get("name")
+            employment = summary.get("employment-summary") if isinstance(summary, dict) else None
+            organization = employment.get("organization") if isinstance(employment, dict) else None
+            name = organization.get("name") if isinstance(organization, dict) else None
             if not isinstance(name, str) or not name.strip():
-                raise ValueError("Missing ORCID employer name")
+                raise ValueError("ORCID employment has no organization name")
             disambiguated = organization.get("disambiguated-organization") or {}
             ror = None
             if (disambiguated.get("disambiguation-source") or "").upper() == "ROR":
@@ -225,7 +223,7 @@ class _OrcidProfile:
     emails: list[str]
     names: set[str]
     profiles: dict[str, str]
-    affiliations: list[Affiliation] | None
+    affiliations: list[Affiliation]
 
     @classmethod
     def parse(cls, payload: dict) -> Self:
@@ -251,8 +249,15 @@ class _OrcidProfile:
             if (field == "github" and value and person.github_match
                     and person.github and value.casefold() == person.github.casefold()):
                 person.github_match.github = None
-        if self.affiliations is not None:
-            refresh_orcid_membership(person, self.affiliations, orcid_source_owner(person, key), key, observed_at=observed_at)
+        owner = orcid_source_owner(person, key)
+        if any(affiliation.ror is None for affiliation in self.affiliations):
+            affiliations = [affiliation.model_copy(deep=True) for affiliation in self.affiliations]
+            for affiliation in affiliations:
+                affiliation.source_person_id = owner
+                affiliation.source_id = key
+            person.affiliations = _merge_affiliations(person.affiliations, affiliations)
+        else:
+            refresh_orcid_membership(person, self.affiliations, owner, key, observed_at=observed_at)
 
 
 class PersonsStage(EnrichmentStage):
@@ -408,7 +413,9 @@ class PersonsStage(EnrichmentStage):
         candidates = []
         for person in people:
             try:
-                key = (person.openalex_author_id() if openalex else person.orcid) or ""
+                key = (person_openalex_id(person) if openalex else person.orcid) or ""
+                if openalex and key:
+                    person.openalex_id = key
             except ValueError as error:
                 candidates.append((person, "", error))
             else:
@@ -494,26 +501,28 @@ class PersonsStage(EnrichmentStage):
                     status=ProcessingStatus.NOT_APPLICABLE, request_key="", attempts=self._next_attempt(state),
                     finished_at=datetime.now(UTC), result_count=0)
             else:
-                try:
-                    payload = crossref.get_work(publication.doi)
-                    self.raw.append("crossref", payload, {"doi": publication.doi})
-                    matches_count = 0
-                    for author in payload.get("message", {}).get("author", []):
-                        family = (author.get("family") or "").casefold()
-                        orcid = (author.get("ORCID") or "").rstrip("/").split("/")[-1] or None
-                        matches = [p for p in authors if p.name_raw and p.name_raw.split()[-1].casefold() == family]
-                        if orcid and len(matches) == 1 and not matches[0].orcid:
-                            matches[0].orcid = orcid
-                            extend_owner_sources(matches[0], orcid_source_owner(matches[0], orcid), orcid_id=orcid)
-                            matches_count += 1
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.COMPLETED if matches_count else ProcessingStatus.COMPLETED_EMPTY,
-                        request_key=key, attempts=self._next_attempt(state), finished_at=datetime.now(UTC),
-                        result_count=matches_count)
-                except Exception as exc:
-                    publication.processing[self.crossref_name] = ProcessingState(
-                        status=ProcessingStatus.FAILED, request_key=key, attempts=self._next_attempt(state),
-                        finished_at=datetime.now(UTC), error=redact_text(exc))
+                with self.request_window(crossref, label="Crossref: finding author ORCIDs",
+                                         done=crossref_changed, total=len(by_publication)):
+                    try:
+                        payload = crossref.get_work(publication.doi)
+                        self.raw.append("crossref", payload, {"doi": publication.doi})
+                        matches_count = 0
+                        for author in payload.get("message", {}).get("author", []):
+                            family = (author.get("family") or "").casefold()
+                            orcid = (author.get("ORCID") or "").rstrip("/").split("/")[-1] or None
+                            matches = [p for p in authors if p.name_raw and p.name_raw.split()[-1].casefold() == family]
+                            if orcid and len(matches) == 1 and not matches[0].orcid:
+                                matches[0].orcid = orcid
+                                extend_owner_sources(matches[0], orcid_source_owner(matches[0], orcid), orcid_id=orcid)
+                                matches_count += 1
+                        publication.processing[self.crossref_name] = ProcessingState(
+                            status=ProcessingStatus.COMPLETED if matches_count else ProcessingStatus.COMPLETED_EMPTY,
+                            request_key=key, attempts=self._next_attempt(state), finished_at=datetime.now(UTC),
+                            result_count=matches_count)
+                    except Exception as exc:
+                        publication.processing[self.crossref_name] = ProcessingState(
+                            status=ProcessingStatus.FAILED, request_key=key, attempts=self._next_attempt(state),
+                            finished_at=datetime.now(UTC), error=redact_text(exc))
             self.prepared.upsert_models("publications", [publication])
             self.prepared.upsert_models("persons", authors)
             crossref_changed += 1

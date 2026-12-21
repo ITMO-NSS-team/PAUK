@@ -165,7 +165,7 @@ def has_arxiv_link(publication: Publication) -> bool:
 
 
 def wants_arxiv_copy(publication: Publication) -> bool:
-    return (bool(publication.doi) and not (publication.full_text or "").strip()
+    return (bool(publication.doi) and not publication.has_full_text
             and not arxiv_doi_identity(publication.doi or "")
             and not has_arxiv_link(publication))
 
@@ -208,7 +208,7 @@ class ArxivVersionsStage(EnrichmentStage):
         """Restore the primary candidate for native arXiv DOI records without a PDF URL."""
         changed = []
         for publication in publications:
-            if not self.selected("publications", publication.id) or (publication.full_text or "").strip():
+            if not self.selected("publications", publication.id) or publication.has_full_text:
                 continue
             updated = False
             if url := native_arxiv_pdf_url(publication):

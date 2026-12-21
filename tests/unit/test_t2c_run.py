@@ -42,6 +42,60 @@ class _Cypher:
 
 
 class RunTest(unittest.TestCase):
+    def test_batch_continues_after_rag_param_without_judgments(self):
+        questions = [{"id": qid, "question": qid, "type": "mixed", "targets": "publications"}
+                     for qid in ("q1t2", "q2t2")]
+        plans = {}
+        for meta, param in zip(questions, ("repositories", "publications"), strict=True):
+            qid = meta["id"]
+            plans[qid] = _plan_record(qid, {
+                "type": "mixed", "answer_type": "list", "entities": [],
+                "rag": {"targets": ["publications"], "keywords": "topic"},
+                "rag_param": param, "cypher": f"MATCH (n) WHERE n.id IN ${param} RETURN n.id",
+            })
+        _Cypher.calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "judgments_luna.json"
+            path.write_text(json.dumps({q["id"]: {"publications:w1": 0} for q in questions}), encoding="utf-8")
+            run_dir = root / "example"
+            run_dir.mkdir()
+            with (
+                patch.object(t2c_run, "RUNS_DIR", root),
+                patch.object(t2c_run, "JUDGMENTS", {"2": {"luna": path}}),
+                patch.object(t2c_run, "read_bank", return_value=questions),
+                patch.object(t2c_run, "snapshot_year", return_value=2026),
+                patch.object(t2c_run, "make_plans", return_value=plans),
+                patch.object(t2c_run, "load_department_index"),
+                patch.object(t2c_run, "load_person_index"),
+                patch.object(t2c_run, "Cypher", _Cypher),
+            ):
+                t2c_run.run("example", pools=False, config=SimpleNamespace(search_dir=root))
+            first, second = t2c_run._read_jsonl(run_dir / "answers.jsonl")
+        self.assertEqual((first["id"], second["id"]), ("q1t2", "q2t2"))
+        self.assertTrue(first["missing_rag_input"])
+        self.assertIn("rag_param=repositories", first["error"])
+        self.assertIsNone(first["error_class"])
+        self.assertIsNone(first["answer"])
+        self.assertEqual(second["answer"]["value"], ["A1", "A2"])
+        self.assertEqual(_Cypher.calls, [(plans["q2t2"]["plan"]["cypher"], {"publications": []})])
+
+    def test_mixed_judgments_are_required_before_planning_even_without_pools(self):
+        questions = [{"id": "q1t2", "type": "mixed", "targets": "publications"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "judgments_luna.json"
+            with (
+                patch.object(t2c_run, "JUDGMENTS", {"2": {"luna": path}}),
+                patch.object(t2c_run, "read_bank", return_value=questions),
+                patch.object(t2c_run, "make_plans") as planning,
+            ):
+                with self.assertRaisesRegex(SystemExit, "q1t2.*judgments_luna"):
+                    t2c_run.run("example", pools=False)
+                path.write_text('{"q1t2": {"publications:w1": 0}}', encoding="utf-8")
+                t2c_run.validate_judgments(questions, pools=False)
+                self.assertEqual(t2c_run.judged_items("q1t2", "publications"), [])
+                planning.assert_not_called()
+
     def test_rows_take_the_shape_of_the_answer(self):
         rows = [{"department": "d1", "count": 3}, {"department": "d2", "count": 1}]
         self.assertEqual(t2c_run.normalize([{"value": 34}], "scalar"), {"type": "scalar", "value": 34})

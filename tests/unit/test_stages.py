@@ -92,6 +92,9 @@ class StagesTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(
+            patch("pauk.pipeline.stages.base.settings", Settings(data_dir=self.root / "data", pdf_crawler_url=""))
+        )
 
     def test_source_key_and_legacy_id_do_not_parse_the_same_pdf_twice(self):
         config = Settings(data_dir=self.root / "data", pdf_crawler_url="")
@@ -180,6 +183,26 @@ class StagesTest(unittest.TestCase):
 
             [link] = next(prepared.read_models("repo_links", RepoLink)).links
             self.assertEqual([item.text_start for item in link.occurrences], [shifted.index(url)])
+
+    def test_code_links_recovers_completed_publication_with_no_saved_links(self):
+        prepared = PreparedStore(self.db, "sample")
+        raw = RawStore(self.db, "sample")
+        state = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1, result_count=1)
+        prepared.write_models("publications", [
+            Publication(id="W1", title="interrupted write", abstract="https://github.com/org/recover",
+                        processing={"code_links": state}),
+            Publication(id="W2", title="intact", abstract="https://github.com/org/other",
+                        processing={"code_links": state}),
+        ])
+        prepared.write_models("repo_links", [RepoLink(
+            publication_id="W2",
+            links=[CodeLink(url="https://github.com/org/other", host="github.com", is_relevant=True)],
+        )])
+        config = Settings(data_dir=self.root, pdf_crawler_url="")
+        self.assertEqual(CodeLinksStage(prepared, raw, config).run()["publications"], 1)
+        links = {r.publication_id: r for r in prepared.read_models("repo_links", RepoLink)}
+        self.assertEqual(links["W1"].links[0].url, "https://github.com/org/recover")
+        self.assertTrue(links["W2"].links[0].is_relevant)
 
     def test_code_links_strips_sentence_ending_period_from_url(self):
         prepared = PreparedStore(self.db, "sample")

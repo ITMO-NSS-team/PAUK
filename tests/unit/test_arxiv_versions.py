@@ -423,6 +423,22 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
     def _work(self) -> Publication:
         return next(pub for pub in self.prepared.read_models("publications", Publication) if pub.id == "W1")
 
+    def test_missing_evidence_rereads_completed_arxiv_source_from_cache(self):
+        url = "https://arxiv.org/pdf/2401.01234"
+        link = "https://github.com/org/preprint"
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Journal", arxiv_sources=[ArxivSource(url=url)],
+        )])
+        PdfStore(self.db, self.config.pdf_dir).save_source(url, _pdf(link))
+        with mock.patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            self._extract()
+            self.assertIn(link, self._links())
+            self.db.repo_links.delete_one({"_id": "W1"})
+            self.assertEqual(self._extract()["publications"], 1)
+            self.assertIn(link, self._links())
+            self.assertEqual(self._extract()["publications"], 0)
+            http.assert_not_called()
+
     def _source_state(self, url: str) -> ProcessingState:
         return next(source.state for source in self._work().arxiv_sources if source.url == url)
 

@@ -2,8 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import mongomock
+from mongomock.gridfs import enable_gridfs_integration
 
 from pauk.ingest.aggregate import build_publication
 from pauk.models import (
@@ -19,6 +21,7 @@ from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.pdf import pdf_inputs_key
+from pauk.storage.publication_text import PublicationTextStore
 from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
 
@@ -166,6 +169,33 @@ class CodeLinksVersionsTest(unittest.TestCase):
         [pub] = self.prepared.read_models("publications", Publication)
         self.assertEqual(pub.processing["code_links"].status, "completed")
 
+    def test_secondary_record_doi_remains_a_crawler_candidate_with_its_own_identity(self):
+        self.config = Settings(data_dir=self.config.data_dir, pdf_crawler_url="http://crawler/api")
+        self.prepared.write_models("publications", [Publication(
+            id="pub_1", title="paper", schema_version=2,
+            source_records=[
+                PublicationSourceRecord(source="catalog", source_id="article", doi="10.1/article"),
+                PublicationSourceRecord(source="archive", source_id="preprint", doi="10.1/preprint"),
+            ],
+        )])
+
+        def download(url, **kwargs):
+            if url.endswith("/health"):
+                return b"ok"
+            doi = parse_qs(urlsplit(url).query)["url"][0]
+            if doi == "10.1/article":
+                raise RuntimeError("primary PDF unavailable")
+            self.assertEqual(doi, "10.1/preprint")
+            return _make_pdf_bytes("https://github.com/org/preprint-code")
+
+        with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            http.return_value.get_bytes.side_effect = download
+            CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
+        [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
+        self.assertEqual(link.occurrences[0].pdf_id, "archive:preprint")
+        self.assertIsNone(self.db.pdfs.find_one({"_id": "catalog:article"}))
+        self.assertIsNotNone(self.db.pdfs.find_one({"_id": "archive:preprint"}))
+
     def test_partial_failure_preserves_failed_version_not_replaced_main_evidence(self):
         for missing in (False, True):
             with self.subTest(missing=missing):
@@ -187,6 +217,26 @@ class CodeLinksVersionsTest(unittest.TestCase):
                 publication = next(self.prepared.read_models("publications", Publication))
                 self.assertEqual(publication.processing["code_links"].status, "failed")
                 self.assertEqual(publication.full_text, "Previously complete text")
+
+    def test_partial_read_keeps_gridfs_text_even_with_a_blank_preview(self):
+        enable_gridfs_integration()
+        texts = PublicationTextStore(self.db)
+        pub = Publication(id="W1", title="Paper", merged_ids=["W2"])
+        original = "    Text from the complete set of PDFs"
+        with (
+            patch("pauk.storage.publication_text.INLINE_TEXT_BYTES", 16),
+            patch("pauk.storage.publication_text.PREVIEW_TEXT_BYTES", 4),
+        ):
+            texts.save(pub, original)
+        self.assertEqual(pub.full_text, "    ")
+        self.prepared.write_models("publications", [pub])
+        (self.config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Partial text"))
+        (self.config.pdf_dir / "W2.pdf").write_bytes(b"broken")
+        self.run_stage()
+        saved = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(saved.processing["code_links"].status, "failed")
+        self.assertEqual(saved.full_text_ref, pub.full_text_ref)
+        self.assertEqual(texts.read(saved), original)
 
     def test_corrupt_preprint_is_replaced_even_when_another_version_is_readable(self):
         preprint = "archive:preprint"

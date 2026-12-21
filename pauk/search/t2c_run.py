@@ -77,6 +77,32 @@ def group(question_id: str) -> str:
     return question_id.rsplit("t", 1)[-1]
 
 
+def validate_judgments(questions: list[dict[str, str]], *, pools: bool) -> None:
+    """Check the selected questions' evaluation inputs before planning."""
+    loaded: dict[Path, dict[str, Any]] = {}
+    for meta in questions:
+        qid = meta["id"]
+        question_group = group(qid)
+        if question_group != "2" and (not pools or meta["type"] == "no_answer"):
+            continue
+        for judge, path in JUDGMENTS.get(question_group, {}).items():
+            if path not in loaded:
+                try:
+                    loaded[path] = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise SystemExit(f"Cannot load {judge} judgments for {qid}: {path}: {exc}") from exc
+            grades = loaded[path].get(qid) or {}
+            kinds = {key.partition(":")[0] for key, grade in grades.items() if grade is not None}
+            if not kinds:
+                raise SystemExit(f"No {judge} judgments for {qid} in {path}")
+            if pools and meta["type"] != "no_answer":
+                # Person grades may be derived from rated publications or repositories.
+                available = kinds | ({"persons"} if kinds & {"publications", "repositories"} else set())
+                missing = {kind.strip() for kind in meta.get("targets", "").split(",") if kind.strip()} - available
+                if missing:
+                    raise SystemExit(f"No {judge} judgments for {qid} targets {sorted(missing)} in {path}")
+
+
 def snapshot_year(gold_path: Path) -> int:
     """The current year of the graph snapshot, for "за последние N лет"."""
     return int(json.loads(gold_path.read_text(encoding="utf-8"))["snapshot_date"][:4])
@@ -138,16 +164,20 @@ def normalize(rows: list[dict[str, Any]], answer_type: str) -> dict[str, Any]:
     return {"type": "list", "value": [next(iter(row.values())) for row in rows if row]}
 
 
-def judged_items(question_id: str, kind: str, min_grade: int = MIN_GRADE) -> list[str]:
-    """Ids of `kind` graded at least `min_grade` by any judge of the question's group."""
+def judged_items(question_id: str, kind: str, min_grade: int = MIN_GRADE) -> list[str] | None:
+    """Relevant IDs, or None if the question's judges have no grades for this kind."""
     items: set[str] = set()
     prefix = f"{kind}:"
+    known = False
     for path in JUDGMENTS.get(group(question_id), {}).values():
         if not path.is_file():
             continue
         grades = json.loads(path.read_text(encoding="utf-8")).get(question_id, {})
+        known |= any(key.startswith(prefix) and grade is not None for key, grade in grades.items())
         items |= {key[len(prefix):] for key, grade in grades.items()
                   if key.startswith(prefix) and grade is not None and grade >= min_grade}
+    if group(question_id) in JUDGMENTS and not known:
+        return None
     return sorted(items)
 
 
@@ -222,7 +252,12 @@ def answer_all(questions: list[dict[str, str]], plans: dict[str, dict[str, Any]]
             if plan.type == "rag":
                 continue  # answered by the pool (stage 3)
             if plan.type == "mixed":
-                row["params"][plan.rag_param] = judged_items(meta["id"], plan.rag_param)
+                items = judged_items(meta["id"], plan.rag_param)
+                if items is None:
+                    row["missing_rag_input"] = True
+                    row["error"] = f"No judgments for {meta['id']} Cypher input rag_param={plan.rag_param}"
+                    continue
+                row["params"][plan.rag_param] = items
             start = time.perf_counter()
             rows, error_class, error = cypher.run(plan.cypher, row["params"])
             row["seconds"]["cypher"] = round(time.perf_counter() - start, 3)
@@ -293,9 +328,13 @@ def run(name: str, ids: list[str] | None = None, *, pools: bool = True, replan: 
         if unknown:
             raise SystemExit(f"not in the bank: {sorted(unknown)}")
         questions = [q for q in questions if q["id"] in ids]
+    validate_judgments(questions, pools=pools)
     year = snapshot_year(GOLD)
     plans = make_plans(run_dir, questions, config, year, replan=replan)
     answers = answer_all(questions, plans, config, timeout)
+    manifest = run_dir / "run.json"
+    # Invalidate the previous pool inventory before replacing its artifacts.
+    manifest.unlink(missing_ok=True)
     with (run_dir / "answers.jsonl").open("w", encoding="utf-8") as fh:
         for row in answers:
             fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
@@ -305,7 +344,7 @@ def run(name: str, ids: list[str] | None = None, *, pools: bool = True, replan: 
                                          for t in ("graph", "mixed", "rag")}}
     if pools:
         summary["pools"] = build_pools(run_dir, questions, plans, config)
-    _write_json(run_dir / "run.json", summary)
+    _write_json(manifest, summary)
     return summary
 
 

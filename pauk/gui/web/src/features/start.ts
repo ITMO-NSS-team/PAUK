@@ -1,3 +1,5 @@
+// The menu is shown while loading; URL hydration chooses the screen once the graph is ready.
+
 import { requireElement } from "../core/dom";
 import { t, type LocaleKey } from "../core/i18n";
 import type { AppState, Store } from "../core/state";

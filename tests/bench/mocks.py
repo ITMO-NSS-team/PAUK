@@ -13,9 +13,11 @@ from pauk.aliases import flatten_merges
 from pauk.graph.client import (
     MEMBERSHIP_FIELDS,
     _merge_duplicate_properties,
+    _merge_mention_occurrences,
     _person_membership_update,
     _preserve_merged_person_lists,
 )
+from pauk.graph.implementation_code import implementation_code_properties
 from pauk.models import Person
 from pauk.pipeline.stages.author_names import (
     _CYR_TO_LAT,
@@ -375,6 +377,27 @@ class RecordingNeo4jClient:
                 matched += 1
         return matched
 
+    def fetch_mention_occurrences_batch(self, label, pairs):
+        return {pair: dict(self.edges.get(("Publication", "MENTIONS_LINK", label, *pair), {})) for pair in pairs}
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Record additions from partial publishes without simulating PDF removal."""
+        for row in publications:
+            if row["pdf_ids"]:
+                raise NotImplementedError("PDF withdrawal requires the Neo4j integration tests")
+            paper = row["publication_id"]
+            urls = []
+            for citation in row["confirmed_code_urls"]:
+                repo, url = citation["repository_id"], citation["url"]
+                edge = (("Repository", "IMPLEMENTS", "Publication", repo, paper) if repo is not None
+                        else ("Publication", "MENTIONS_LINK", "LinkCandidate", paper, url))
+                if edge in self.edges:
+                    urls.append(url)
+            if urls:
+                node = self.nodes["Publication"][paper]
+                self._set_properties(node, implementation_code_properties(node.get("code_url"), added_urls=sorted(urls)))
+        return 0
+
     def sync_mentions_links_batch(self, publications) -> int:
         removed = 0
         for publication_id, repository_keys, candidate_ids in publications:
@@ -433,7 +456,10 @@ class RecordingNeo4jClient:
                 del self.edges[key]
                 moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
-                self.edges.setdefault(key, {}).update(props)
+                existing = self.edges.setdefault(key, {})
+                occurrences = _merge_mention_occurrences([existing, props])
+                existing.update(props)
+                existing.update(occurrences)
             if not any(tgt == "LinkCandidate" and node == candidate_id for _, _, tgt, _, node in self.edges):
                 del self.nodes["LinkCandidate"][candidate_id]
 
@@ -468,6 +494,8 @@ class RecordingNeo4jClient:
                     continue
                 existing = self.edges.get(moved_key, {})
                 merged = {**props, **existing}
+                if rel_type == "MENTIONS_LINK":
+                    merged.update(_merge_mention_occurrences([existing, props]))
                 if rel_type == "AUTHORED" and any(value is not None for value in (
                     props.get("is_corresponding"), existing.get("is_corresponding")
                 )):
@@ -545,8 +573,8 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": publication_id,
                 **{field: props.get(field) for field in (
-                    "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
-                    "openalex_url", "pdf_urls", "abstract", "versions", "merged_ids")},
+                    "schema_version", "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
+                    "openalex_url", "pdf_urls", "abstract", "abstract_provenance", "versions", "merged_ids")},
                 "author_count": len(authors),
                 "authors": authors,
             })

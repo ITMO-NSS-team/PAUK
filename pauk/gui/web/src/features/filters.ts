@@ -5,17 +5,27 @@ import { requireElement } from "../core/dom";
 import { t, type Lang } from "../core/i18n";
 import type { AppState, Store } from "../core/state";
 
+type Filters = AppState["filters"];
+
+interface FilterControl {
+  key: keyof AppState["filters"];
+  row: HTMLElement;
+  sync: (filters: Filters) => void;
+  dispose: () => void;
+}
+
 interface FilterRowOptions {
   key: keyof AppState["filters"];
   label: string;
   min: number;
   max: number;
   step?: number;
-  value: number;
+  value: (filters: Filters) => number;
+  /** Debounced: applying a filter rebuilds the whole graph. */
   onChange: (value: number) => void;
 }
 
-function buildFilterRow(options: FilterRowOptions): HTMLElement {
+function buildFilterRow(options: FilterRowOptions, filters: Filters): FilterControl {
   const row = document.createElement("label");
   row.className = "filter-row";
 
@@ -23,60 +33,86 @@ function buildFilterRow(options: FilterRowOptions): HTMLElement {
   label.className = "filter-row__label";
   label.textContent = options.label;
 
+  let appliedValue = options.value(filters);
   const input = document.createElement("input");
   input.type = "range";
   input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.value);
   input.min = String(options.min);
-  input.max = String(Math.max(options.max, options.value));
+  input.max = String(Math.max(options.max, appliedValue));
   input.step = String(options.step ?? 1);
-  input.value = String(options.value);
+  input.value = String(appliedValue);
 
   const value = document.createElement("span");
   value.className = "filter-row__value";
-  value.textContent = String(options.value);
+  value.textContent = String(appliedValue);
 
   // The value label updates on every tick, onChange is debounced: a graph
   // rebuild per pixel of dragging lags.
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastValue = options.value;
-  input.addEventListener("filter-sync", () => {
-    clearTimeout(debounceTimer);
-    lastValue = Number(input.value);
-    value.textContent = input.value;
-  });
-  input.addEventListener("pointerdown", () => delete input.dataset.tilt);
-  input.addEventListener("input", () => {
+  // The thumb tilts toward the drag direction, see index.html.
+  let lastValue = appliedValue;
+  function onPointerDown(): void {
+    delete input.dataset.tilt;
+  }
+  function onInput(): void {
     value.textContent = input.value;
     const parsed = Number(input.value);
     if (parsed !== lastValue) input.dataset.tilt = parsed < lastValue ? "left" : "right";
     lastValue = parsed;
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => options.onChange(parsed), FILTER_CONFIG.debounceMs);
-  });
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      options.onChange(parsed);
+    }, FILTER_CONFIG.debounceMs);
+  }
+  input.addEventListener("pointerdown", onPointerDown);
+  input.addEventListener("input", onInput);
 
   row.append(label, input, value);
-  return row;
+  return {
+    key: options.key,
+    row,
+    sync(nextFilters) {
+      const next = options.value(nextFilters);
+      // Other fields and lazy details must not interrupt an in-progress drag.
+      if (next === appliedValue) return;
+      appliedValue = next;
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
+      input.max = String(Math.max(Number(input.max), next));
+      input.value = String(next);
+      value.textContent = String(next);
+      lastValue = next;
+      delete input.dataset.tilt;
+    },
+    dispose() {
+      clearTimeout(debounceTimer);
+      input.removeEventListener("pointerdown", onPointerDown);
+      input.removeEventListener("input", onInput);
+    },
+  };
 }
 
 interface CheckboxRowOptions {
   key: keyof AppState["filters"];
   label: string;
   hint?: string;
-  checked: boolean;
+  checked: (filters: Filters) => boolean;
   onChange: (checked: boolean) => void;
 }
 
-function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
+function buildCheckboxRow(options: CheckboxRowOptions, filters: Filters): FilterControl {
   const row = document.createElement("label");
   row.className = "filter-row";
 
   const input = document.createElement("input");
   input.type = "checkbox";
   input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.checked);
-  input.checked = options.checked;
-  input.addEventListener("change", () => options.onChange(input.checked));
+  input.checked = options.checked(filters);
+  function onChange(): void {
+    options.onChange(input.checked);
+  }
+  input.addEventListener("change", onChange);
 
   const label = document.createElement("span");
   label.className = "filter-row__label";
@@ -98,9 +134,32 @@ function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
     input.replaceWith(control);
     control.append(input, description);
   }
-  return row;
+  return {
+    key: options.key,
+    row,
+    sync(nextFilters) {
+      input.checked = options.checked(nextFilters);
+    },
+    dispose() {
+      input.removeEventListener("change", onChange);
+    },
+  };
 }
 
+const ADVANCED_FILTER_KEYS = new Set<keyof AppState["filters"]>([
+  "edgeZoomThreshold",
+  "labelZoomThreshold",
+  "regionZoomThreshold",
+  "regionMinNodes",
+]);
+
+/**
+ * Rebuilds the rows only on tab, language or screen change, discarding pending
+ * edits. Other updates synchronize existing controls without interrupting other
+ * fields.
+ *
+ * @returns Unmount function.
+ */
 export function mountFilters(store: Store<AppState>): () => void {
   const container = requireElement("filter-bar");
   const sectionLabel = requireElement("filters-section-label");
@@ -108,6 +167,7 @@ export function mountFilters(store: Store<AppState>): () => void {
   let prevTab: AppState["tab"] | null = null;
   let prevLang: Lang | null = null;
   let prevScreen: AppState["screen"] | null = null;
+  let controls: FilterControl[] = [];
 
   function setFilter(patch: Partial<AppState["filters"]>): void {
     store.set({ filters: { ...store.get().filters, ...patch } });
@@ -115,179 +175,166 @@ export function mountFilters(store: Store<AppState>): () => void {
 
   function render(state: AppState): void {
     if (state.tab === prevTab && state.lang === prevLang && state.screen === prevScreen) {
-      for (const input of container.querySelectorAll<HTMLInputElement>("input[data-filter]")) {
-        const key = input.dataset.filter as keyof AppState["filters"];
-        const next =
-          key === "showRegions"
-            ? state.filters.showRegions[state.tab]
-            : key === "labelZoomThreshold"
-              ? (state.filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default)
-              : state.filters[key];
-        if (input.dataset.syncedValue === String(next)) continue;
-        input.dataset.syncedValue = String(next);
-        if (input.type === "checkbox") input.checked = Boolean(next);
-        else {
-          input.max = String(Math.max(Number(input.max), Number(next)));
-          input.value = String(next);
-          input.dispatchEvent(new Event("filter-sync"));
-        }
-      }
+      controls.forEach((control) => control.sync(state.filters));
       return;
     }
+    controls.forEach((control) => control.dispose());
     prevTab = state.tab;
     prevLang = state.lang;
     prevScreen = state.screen;
 
     const { lang, filters } = state;
+    const rangeRow = (options: FilterRowOptions) => buildFilterRow(options, filters);
+    const checkboxRow = (options: CheckboxRowOptions) => buildCheckboxRow(options, filters);
     sectionLabel.textContent = t("section.filters", lang);
-    const rows: HTMLElement[] = [
-      buildFilterRow({
+    const rows: FilterControl[] = [
+      rangeRow({
+        key: "edgeZoomThreshold",
         label: t("filter.edgeZoom", lang),
         min: FILTER_CONFIG.edgeZoom.min,
         max: FILTER_CONFIG.edgeZoom.max,
         step: FILTER_CONFIG.edgeZoom.step,
-        key: "edgeZoomThreshold",
-        value: filters.edgeZoomThreshold,
+        value: (f) => f.edgeZoomThreshold,
         onChange: (value) => setFilter({ edgeZoomThreshold: value }),
       }),
-      buildFilterRow({
+      rangeRow({
+        key: "labelZoomThreshold",
         label: t("filter.labelZoom", lang),
         min: FILTER_CONFIG.labelZoom.min,
         max: FILTER_CONFIG.labelZoom.max,
         step: FILTER_CONFIG.labelZoom.step,
-        key: "labelZoomThreshold",
-        value: filters.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default,
+        value: (f) => f.labelZoomThreshold ?? FILTER_CONFIG.labelZoom.default,
         onChange: (value) => setFilter({ labelZoomThreshold: value }),
       }),
     ];
 
     if (state.tab === 1) {
       rows.push(
-        buildFilterRow({
+        rangeRow({
+          key: "minCoauth",
           label: t("filter.coauth", lang),
           min: FILTER_CONFIG.coauth.min,
           max: FILTER_CONFIG.coauth.max,
-          key: "minCoauth",
-          value: filters.minCoauth,
+          value: (f) => f.minCoauth,
           onChange: (value) => setFilter({ minCoauth: value }),
         }),
-        buildCheckboxRow({
-          label: t("filter.showNoDept", lang),
+        checkboxRow({
           key: "showNoDeptAuthors",
-          checked: filters.showNoDeptAuthors,
+          label: t("filter.showNoDept", lang),
+          checked: (f) => f.showNoDeptAuthors,
           onChange: (checked) => setFilter({ showNoDeptAuthors: checked }),
         }),
-        buildCheckboxRow({
-          label: t("filter.showExternal", lang),
+        checkboxRow({
           key: "showExternalAuthors",
-          checked: filters.showExternalAuthors,
+          label: t("filter.showExternal", lang),
+          checked: (f) => f.showExternalAuthors,
           onChange: (checked) => setFilter({ showExternalAuthors: checked }),
         }),
-        buildCheckboxRow({
+        checkboxRow({
+          key: "showIsolatedAuthors",
           label: t("filter.showIsolated", lang),
           hint: t("filter.showIsolatedHint", lang),
-          key: "showIsolatedAuthors",
-          checked: filters.showIsolatedAuthors,
+          checked: (f) => f.showIsolatedAuthors,
           onChange: (checked) => setFilter({ showIsolatedAuthors: checked }),
         }),
       );
     } else if (state.tab === 3) {
       rows.push(
-        buildFilterRow({
+        rangeRow({
+          key: "minSharedAuthors",
           label: t("filter.sharedAuthors", lang),
           min: FILTER_CONFIG.sharedAuthors.min,
           max: FILTER_CONFIG.sharedAuthors.max,
-          key: "minSharedAuthors",
-          value: filters.minSharedAuthors,
+          value: (f) => f.minSharedAuthors,
           onChange: (value) => setFilter({ minSharedAuthors: value }),
         }),
-        buildFilterRow({
+        rangeRow({
+          key: "yearMax",
           label: t("filter.yearMax", lang),
           min: FILTER_CONFIG.year.min,
           max: FILTER_CONFIG.year.max,
-          key: "yearMax",
-          value: filters.yearMax,
+          value: (f) => f.yearMax,
           onChange: (value) => setFilter({ yearMax: value }),
         }),
-        buildCheckboxRow({
-          label: t("filter.showNoDept", lang),
+        checkboxRow({
           key: "showNoDeptPubs",
-          checked: filters.showNoDeptPubs,
+          label: t("filter.showNoDept", lang),
+          checked: (f) => f.showNoDeptPubs,
           onChange: (checked) => setFilter({ showNoDeptPubs: checked }),
         }),
       );
     }
 
     rows.push(
-      buildCheckboxRow({
-        label: t("filter.showRegions", lang),
+      checkboxRow({
         key: "showRegions",
-        checked: filters.showRegions[state.tab],
+        label: t("filter.showRegions", lang),
+        checked: (f) => f.showRegions[state.tab],
         onChange: (checked) =>
           setFilter({ showRegions: { ...store.get().filters.showRegions, [state.tab]: checked } }),
       }),
-      buildFilterRow({
+      rangeRow({
+        key: "regionZoomThreshold",
         label: t("filter.regionZoom", lang),
         min: FILTER_CONFIG.regionZoom.min,
         max: FILTER_CONFIG.regionZoom.max,
         step: FILTER_CONFIG.regionZoom.step,
-        key: "regionZoomThreshold",
-        value: filters.regionZoomThreshold,
+        value: (f) => f.regionZoomThreshold,
         onChange: (value) => setFilter({ regionZoomThreshold: value }),
       }),
-      buildFilterRow({
+      rangeRow({
+        key: "regionMinNodes",
         label: t("filter.regionMinNodes", lang),
         min: FILTER_CONFIG.regionMinNodes.min,
         max: FILTER_CONFIG.regionMinNodes.max,
-        key: "regionMinNodes",
-        value: filters.regionMinNodes,
+        value: (f) => f.regionMinNodes,
         onChange: (value) => setFilter({ regionMinNodes: value }),
       }),
     );
 
+    controls = rows;
     container.hidden = false;
     const advanced = document.createElement("details");
     advanced.className = "filter-settings";
     const summary = document.createElement("summary");
     summary.textContent = t("filter.displayOptions", lang);
     advanced.append(summary);
-    const basic = rows.filter((row) => {
-      const key = row.querySelector<HTMLInputElement>("input")?.dataset.filter;
-      if (
-        key === "edgeZoomThreshold" ||
-        key === "labelZoomThreshold" ||
-        key === "regionZoomThreshold" ||
-        key === "regionMinNodes"
-      ) {
-        advanced.append(row);
-        return false;
+    const basic: HTMLElement[] = [];
+    for (const control of controls) {
+      if (ADVANCED_FILTER_KEYS.has(control.key)) {
+        advanced.append(control.row);
+      } else {
+        basic.push(control.row);
       }
-      return true;
-    });
-    for (const slider of container.querySelectorAll('input[type="range"]')) {
-      slider.dispatchEvent(new Event("filter-sync"));
     }
     container.replaceChildren(...basic, advanced);
   }
 
   render(store.get());
-  return store.subscribe(render);
+  const unsubscribe = store.subscribe(render);
+  return () => {
+    unsubscribe();
+    controls.forEach((control) => control.dispose());
+  };
 }
 
 /**
- * Reveals a selected author/publication hidden by node filters,
- * e.g. after a global search or a link from another card. Must subscribe before
- * map/build.ts::mountReactiveGraph, which drops selections missing from the graph.
+ * Reveals a selected author/publication hidden by node filters on
+ * node-selection/navigation transitions, not on explicit filter changes. Must
+ * subscribe before map/build.ts::mountReactiveGraph, which drops selections
+ * missing from the graph.
  */
 export function mountHiddenAuthorReveal(store: Store<AppState>, data: GraphData): () => void {
   const authors = new Map(data.authors.map((node) => [node.key, node]));
   const pubs = new Map(data.pubs.map((node) => [node.key, node]));
   const excludedDept = noDeptId(data);
-  let previousSelection = store.get().selection;
+  let prev = store.get();
   return store.subscribe((state) => {
+    const navigated =
+      state.selection !== prev.selection || state.tab !== prev.tab || state.screen !== prev.screen;
+    prev = state;
     const { selection, filters } = state;
-    if (selection === previousSelection) return;
-    previousSelection = selection;
+    if (!navigated) return;
     const notice = document.getElementById("filter-notice");
     if (notice) notice.hidden = true;
     if (selection?.kind !== "node") return;

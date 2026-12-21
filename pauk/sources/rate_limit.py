@@ -132,8 +132,8 @@ class HostRateLimiter:
         return self._state(host, limit) if limit is not None else None
 
     @contextmanager
-    def slot(self, host: str, limit: RateLimit | None, *, cancel=None,
-             deadline: float | None = None, max_wait: float | None = None, defer: bool = False,
+    def slot(self, host: str, limit: RateLimit | None, *, on_wait: Callable[[], None] | None = None,
+             cancel=None, deadline: float | None = None, max_wait: float | None = None, defer: bool = False,
              scoped: tuple[HostRateLimiter, RateLimit] | None = None) -> Iterator[None]:
         """Record the request start only when all applicable limits admit it."""
         if scoped is not None and scoped[0] is self:
@@ -146,12 +146,21 @@ class HostRateLimiter:
             limiter, profile = scoped
             states.append((limiter._configured_state(host, profile), limiter))
         if not states:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+            if on_wait is not None:
+                on_wait()
             yield
             return
         # Requests can share the scoped limiter and acquire the same pair in either order.
         states.sort(key=lambda entry: id(entry[0]))
         condition = states[0][0].condition
         while True:
+            # Reporting can access Mongo; do not hold host locks during it.
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+            if on_wait is not None:
+                on_wait()
             with ExitStack() as locks:
                 for state, _limiter in states:
                     locks.enter_context(state.condition)
@@ -177,6 +186,8 @@ class HostRateLimiter:
                     resume = now + (delay if delay > 0 else POLL_SECONDS)
                     raise RequestDeferred(min(resume, deadline) if deadline is not None else resume, host=host)
                 timeout = min(delay, threading.TIMEOUT_MAX) if delay > 0 else None
+                if on_wait is not None:
+                    timeout = min(timeout, 1.0) if timeout is not None else 1.0
                 if deadline is not None:
                     timeout = min(timeout, deadline - now) if timeout is not None else deadline - now
                 if cancel is not None:

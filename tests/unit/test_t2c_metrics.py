@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from pauk.search import t2c_metrics as m
 
@@ -41,6 +43,12 @@ class CompareTest(unittest.TestCase):
 
 
 class RagPartTest(unittest.TestCase):
+    def test_missing_grades_are_distinct_from_explicit_zero_grades(self):
+        entry = {"rankings": {m.BEST_VARIANT: {"publications": ["w1"]}}}
+        self.assertIsNone(m.rag_part(entry, {}, ["publications"])["strict"])
+        part = m.rag_part(entry, {"publications:w1": 0}, ["publications"])
+        self.assertEqual((part["nDCG"], part["F1"], part["strict"]), (0.0, 0.0, False))
+
     def test_strict_needs_grade_two_recall_and_little_grade_zero(self):
         ranked = [f"w{i}" for i in range(10)]
         grades = {f"publications:w{i}": 2 for i in range(9)} | {"publications:w9": 0, "publications:x": 2}
@@ -115,6 +123,10 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(graph["error_shares"]["3"], 0.5)
         self.assertEqual(rag["score"], {"luna": 0.6, "qwen50": 0.4})
         self.assertEqual(summary["types"]["mixed"]["judge"], "luna")
+        rows.append(row("rag", None, None, None))
+        incomplete = m.summarize(rows)
+        self.assertEqual(incomplete["types"]["rag"]["scored_questions"], {"luna": 1, "qwen50": 1})
+        self.assertEqual(incomplete["types"]["rag"]["score"], rag["score"])
         # (0.5 + 0.8 + rag + 1.0) / 4 per judge
         self.assertEqual(summary["macro_score"], {"luna": round((0.5 + 0.8 + 0.6 + 1.0) / 4, 3),
                                                   "qwen50": round((0.5 + 0.8 + 0.4 + 1.0) / 4, 3)})
@@ -130,6 +142,38 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(table["all"]["questions"], 4)
         self.assertEqual(table["all"]["shares"]["2"], 0.5)
         self.assertEqual(sum(table["all"]["counts"].values()), 4)  # every question in exactly one column
+
+
+class CurrentPoolTest(unittest.TestCase):
+    def test_missing_cypher_input_is_unscored_even_for_no_answer(self):
+        row = {**_row("mixed"), "missing_rag_input": True, "error": "No judgments"}
+        meta = {"id": "q1t2", "type": "mixed", "answer_type": "list", "targets": "publications"}
+        gold = {"type": "no_answer", "answer": {"type": "list", "value": []}}
+        scored = m.score_question(row, meta, gold, {}, {})
+        self.assertIsNone(scored["error_class"])
+        self.assertIsNone(scored["score_luna"])
+        self.assertIsNone(scored["strict_luna"])
+
+    def test_scoring_uses_only_the_current_route(self):
+        qid = "q001t3"
+        meta = {"id": qid, "type": "rag", "answer_type": "list", "targets": "publications"}
+        pools = {"rag": {qid: {"rankings": {}}}}
+        graph = m.score_question(_row("graph"), meta, None, pools, {})
+        self.assertEqual(graph["error_class"], 2)
+        self.assertEqual(graph["strict_luna"], 0.0)
+
+        pools["mixed"] = {qid: {"rankings": {}}}
+        grades = {"mixed": {"luna": {qid: {"publications:missing": 2}}}}
+        mixed = m.score_question(_row("mixed"), meta, None, pools, grades)
+        self.assertEqual(mixed["publications_R2_luna"], 0.0)
+
+    def test_no_pool_manifest_ignores_leftover_pool_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            (run_dir / "rag").mkdir()
+            (run_dir / "rag" / "pool.json").write_text("stale pool", encoding="utf-8")
+            (run_dir / "run.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(m._load_pools(run_dir), ({}, {}))
 
 
 if __name__ == "__main__":

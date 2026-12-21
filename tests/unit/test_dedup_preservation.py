@@ -1,19 +1,171 @@
 import json
+import tempfile
 import unittest
 from copy import deepcopy
 from itertools import permutations, product
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import mongomock
 
 from pauk.aliases import flatten_merges
-from pauk.graph.client import Neo4jClient
-from pauk.graph.dedup import dedup_graph_persons
+from pauk.graph.client import Neo4jClient, _merge_mention_occurrences
+from pauk.graph.dedup import dedup_graph_persons, dedup_graph_publications
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.models import Affiliation, Authorship, Person
+from pauk.models import Affiliation, Authorship, Person, Publication
 from pauk.pipeline.normalize import OpenAlexNormalizer, _merge_person
+from pauk.pipeline.stages.dedup import DedupStage, _merge_publication
+from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from tests.bench.mocks import RecordingNeo4jClient
+
+
+class PublicationIdentityPreservationTest(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient().db
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.prepared = PreparedStore(self.db, "current")
+        self.stage = DedupStage(self.prepared, RawStore(self.db, "current"),
+                                Settings(data_dir=Path(temporary.name)))
+        self.graph = RecordingNeo4jClient()
+
+    def seed(self, rows):
+        self.prepared.write_models("publications", rows)
+        self.graph.upsert_nodes_batch("Publication", [
+            (row.id, row.model_dump(mode="json")) for row in rows
+        ])
+
+    def assert_both_survivors(self, expected):
+        self.stage._dedup_publications()
+        dedup_graph_publications(self.graph, self.db)
+        self.assertEqual({row.id for row in self.prepared.read_models("publications", Publication)}, expected)
+        self.assertEqual(set(self.graph.nodes["Publication"]), expected)
+
+    def test_reintroduced_better_ranked_alias_cannot_replace_its_owner(self):
+        self.seed([
+            Publication(id="W1", title="Work", type="preprint", merged_ids=["W2"]),
+            Publication(id="W2", title="Work", type="article"),
+        ])
+        self.assert_both_survivors({"W1"})
+        self.assertEqual(self.graph.nodes["Publication"]["W1"]["merged_ids"], ["W2"])
+        self.assertEqual(self.graph.fetch_merged_id_map("Publication"), {"W2": "W1"})
+
+    def test_alias_chain_survives_better_ranked_old_members(self):
+        self.seed([
+            Publication(id="W1", title="First", type="preprint", merged_ids=["W2"]),
+            Publication(id="W2", title="Second", merged_ids=["W3"]),
+            Publication(id="W3", title="Third", type="article"),
+        ])
+        self.assert_both_survivors({"W1"})
+        self.assertEqual(set(self.graph.nodes["Publication"]["W1"]["merged_ids"]), {"W2", "W3"})
+
+    def test_invalid_historical_aliases_fail_before_any_fold_writes(self):
+        for aliases in ((["W2"], ["W1"]), (["old"], ["old"])):
+            with self.subTest(aliases=aliases):
+                self.seed([
+                    Publication(id="W1", title="Work", merged_ids=aliases[0]),
+                    Publication(id="W2", title="Work", merged_ids=aliases[1]),
+                ])
+                mongo_before = list(self.db.publications.find())
+                graph_before = deepcopy(self.graph.nodes)
+                with self.assertRaises(ValueError):
+                    self.stage._dedup_publications()
+                with self.assertRaises(ValueError):
+                    dedup_graph_publications(self.graph, self.db)
+                self.assertEqual(list(self.db.publications.find()), mongo_before)
+                self.assertEqual(self.graph.nodes, graph_before)
+
+    def test_prepared_alias_routes_to_owner_outside_current_group(self):
+        PreparedStore(self.db, "other").write_models("publications", [
+            Publication(id="W1", title="Work", type="preprint", merged_ids=["W2"]),
+        ])
+        self.prepared.write_models("publications", [Publication(id="W2", title="Work", type="article")])
+        self.assertEqual(self.stage._dedup_publications(), {"W2": "W1"})
+        self.assertEqual({row.id for row in self.prepared.read_models("publications", Publication)}, {"W1"})
+        self.assertEqual(set(self.db.publications.find_one({"id": "W1"})["groups"]), {"current", "other"})
+
+    def test_historical_publication_pair_refusal_blocks_transitive_title_merge(self):
+        self.seed([Publication(id=f"W{index}", title="Work") for index in (1, 2, 3)])
+        self.db.review_pairs.insert_one({
+            "_id": "publication_pair:W1:W3", "kind": "publication_pair",
+            "members": ["W1", "W3"], "verdict": "different",
+        })
+        self.assert_both_survivors({"W1", "W3"})
+
+    def test_refusal_under_old_alias_still_applies(self):
+        self.seed([
+            Publication(id="W1", title="Work", merged_ids=["old"]),
+            Publication(id="W2", title="Work"),
+        ])
+        self.db.review_pairs.insert_one({
+            "_id": "publication_pair:W2:old", "kind": "publication_pair",
+            "members": ["W2", "old"], "verdict": "different",
+        })
+        self.assert_both_survivors({"W1", "W2"})
+
+    def test_version_relationship_answers_are_not_duplicate_identity_answers(self):
+        self.seed([Publication(id=f"W{index}", title="Work") for index in (1, 2)])
+        self.db.review_pairs.insert_one({
+            "_id": "publication_version:W1:W2", "kind": "publication_version",
+            "members": ["W1", "W2"], "verdict": "different",
+        })
+        self.assert_both_survivors({"W1"})
+
+    def test_publication_fold_preserves_source_identity_and_newest_watermark(self):
+        for base_is_newer in (False, True):
+            with self.subTest(base_is_newer=base_is_newer):
+                older = {
+                    "key": "openalex:W2",
+                    "title": "Old",
+                    "legacy": "retained",
+                    "metadata": {"observed_at": "2026-01-01T00:00:00+00:00", "extra": "retained"},
+                }
+                newer = {
+                    "key": "openalex:W2",
+                    "title": "Corrected",
+                    "metadata": {"observed_at": "2026-02-01T00:00:00+00:00"},
+                }
+                base = Publication(id="W1", title="Work", source_records=[newer if base_is_newer else older])
+                extra = Publication(
+                    id="W2",
+                    title="Work",
+                    schema_version=2,
+                    source_records=[older if base_is_newer else newer],
+                    sources=["openalex"],
+                    source_keys=["openalex:W2"],
+                    identifiers=[{"scheme": "openalex", "value": "W2", "normalized_key": "openalex:W2"}],
+                )
+                before = extra.model_dump()
+                _merge_publication(base, extra)
+                self.assertEqual(extra.model_dump(), before)
+                [record] = base.source_records
+                self.assertEqual(record.title, "Corrected")
+                self.assertEqual(record.metadata["observed_at"], "2026-02-01T00:00:00+00:00")
+                self.assertEqual(record.metadata["extra"], "retained")
+                self.assertEqual(record.model_dump()["legacy"], "retained")
+                self.assertEqual(base.source_keys, ["openalex:W2"])
+                self.assertEqual(base.sources, ["openalex"])
+                self.assertEqual(base.identifiers, extra.identifiers)
+                self.assertEqual(base.schema_version, 2)
+                _merge_publication(base, extra)
+                self.assertEqual(len(base.source_records), 1)
+                self.assertEqual(len(base.identifiers), 1)
+
+    def test_publication_fold_preserves_text_and_duplicate_pdf_ledger(self):
+        base = Publication(id="W1", title="Work", type="article")
+        extra = Publication(id="W2", title="Work", type="preprint", full_text="Source PDF text",
+                            pdf_urls=["https://example.org/preprint.pdf"])
+        self.seed([base, extra])
+        self.stage._dedup_publications()
+        survivor = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(survivor.full_text, extra.full_text)
+        ledger = {version.openalex_id: version for version in survivor.versions}
+        self.assertEqual(ledger["W2"].pdf_urls, extra.pdf_urls)
+        self.assertEqual(survivor.merged_ids, ["W2"])
+        base.full_text = "Existing survivor text"
+        _merge_publication(base, extra)
+        self.assertEqual(base.full_text, "Existing survivor text")
 
 
 class PersonPreservationTest(unittest.TestCase):
@@ -161,6 +313,67 @@ class PersonPreservationTest(unittest.TestCase):
         self.assertEqual(base.homepage, "https://example.org")
         self.assertEqual((base.biography, base.works_count), ("Keep this", 0))
         self.assertEqual([a.is_corresponding for a in base.authored], [True, False])
+
+
+class MentionPreservationTest(unittest.TestCase):
+    def test_source_verdict_merging_keeps_last_classified_value_and_suppresses_unknown_duplicates(self):
+        occurrence = {"pdf_id": ["W2"], "page_number": [1], "context": ["same"]}
+        rejected = {**occurrence, "source_relevance": ["rejected"]}
+        positive = {**occurrence, "source_relevance": ["positive"]}
+        unknown = {**occurrence, "source_relevance": ["unknown"]}
+
+        self.assertEqual(_merge_mention_occurrences([positive, unknown]), {
+            **occurrence, "source_relevance": ["positive"],
+        })
+        self.assertEqual(_merge_mention_occurrences([positive, rejected]), {
+            **occurrence, "source_relevance": ["rejected"],
+        })
+        unclassified = {**occurrence, "source_relevance": ["unclassified"]}
+        self.assertEqual(_merge_mention_occurrences([positive, unclassified]), unclassified)
+
+    def test_failed_reclassification_inherits_only_verdicts_for_current_occurrences(self):
+        previous = {"pdf_id": ["W2", "W3"], "page_number": [1, 2], "context": ["same", "old"],
+                    "source_relevance": ["positive", "positive"]}
+        current = {"pdf_id": ["W2", "W4"], "page_number": [1, 3], "context": ["same", "new"],
+                   "source_relevance": ["unknown", "unknown"]}
+        self.assertEqual(_merge_mention_occurrences([previous, current], replace=True), {
+            **current, "source_relevance": ["positive", "unknown"],
+        })
+
+    def test_legacy_single_source_verdict_is_seeded_but_unaligned_or_ambiguous_is_unknown(self):
+        legacy = {"pdf_id": ["W2"], "context": ["quote"], "page_number": [1], "is_relevant": True}
+        self.assertEqual(_merge_mention_occurrences([legacy, {"context": ["other"]}]), {
+            "pdf_id": ["W2", ""], "page_number": [1, 0], "context": ["quote", "other"],
+            "source_relevance": ["positive", "unknown"],
+        })
+        ambiguous = {**legacy, "url_ambiguous": True}
+        merged = _merge_mention_occurrences([ambiguous, {"context": ["other"]}])
+        self.assertNotIn("source_relevance", merged)
+
+    def test_merge_keeps_distinct_tuples_and_pads_optional_and_short_columns(self):
+        primary = {"pdf_id": ["A"], "page_number": [1], "context": ["same", "unknown"]}
+        secondary = {"pdf_id": ["B", "B"], "page_number": [1, 1], "context": ["same", "same"],
+                     "context_source": ["reference", "citation"], "reference_label": ["12", "12"]}
+        expected = {"pdf_id": ["A", "", "B", "B"], "page_number": [1, 0, 1, 1],
+                    "context": ["same", "unknown", "same", "same"],
+                    "context_source": ["", "", "reference", "citation"], "reference_label": ["", "", "12", "12"]}
+        self.assertEqual(_merge_mention_occurrences([primary, secondary]), expected)
+        self.assertEqual(_merge_mention_occurrences([expected, secondary, primary]), expected)
+
+    def test_malformed_legacy_evidence_survives_without_inferring_a_pdf_identity(self):
+        primary = {"pdf_id": ["A"], "context": ["current"], "llm_reason": "current verdict"}
+        old = {"pdf_id": "unverified", "context": "legacy", "llm_reason": "old verdict"}
+        self.assertEqual(_merge_mention_occurrences([primary, old]),
+                         {"pdf_id": ["A", ""], "context": ["current", "legacy"]})
+
+    def test_scalar_reference_label_does_not_discard_pdf_ids_or_attach_to_a_quote(self):
+        primary = {"pdf_id": ["A"], "page_number": [1], "context": ["first"], "reference_label": ["12"]}
+        mixed = {"pdf_id": ["B", "C"], "page_number": [2, 8], "context": ["second", "third"],
+                 "reference_label": "9"}
+        self.assertEqual(_merge_mention_occurrences([primary, mixed]), {
+            "pdf_id": ["A", "B", "C"], "page_number": [1, 2, 8], "context": ["first", "second", "third"],
+            "reference_label": ["12", "", ""],
+        })
 
 
 class CorrespondingPreservationTest(unittest.TestCase):
