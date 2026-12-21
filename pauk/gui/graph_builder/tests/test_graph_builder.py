@@ -112,15 +112,11 @@ class BuildGraphDataIntegrationTest(unittest.TestCase):
         self.assertCountEqual(summary["all_edges"], [{"s": "A1", "t": "P1"}, {"s": "E1", "t": "P1"}])
         self.assertEqual({a["key"] for a in detail["authors"]}, {"A1", "E1"})
 
-    def test_private_summary_uses_surname_and_initial(self):
+    def test_private_summary_uses_full_name(self):
         summary, _detail = GraphDataBuilder(self._sample_db(), seed=1).build()
-        self.assertEqual(summary["authors"][0]["label"], "Иванов И.")
+        self.assertEqual(summary["authors"][0]["label"], "Иванов Иван")
 
     def test_summary_label_en_falls_back_to_name_en_when_split_en_name_parts_are_missing(self):
-        # The real snapshot has surname_en/first_name_en/second_name_en as None
-        # for every person, so author_label() returns ""; without a name_en
-        # fallback label_en would equal label_ru for all authors regardless of
-        # the UI language.
         db = self._sample_db()
         db["persons"][0]["surname_en"] = None
         db["persons"][0]["first_name_en"] = None

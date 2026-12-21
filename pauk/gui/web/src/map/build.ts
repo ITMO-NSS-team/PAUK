@@ -25,7 +25,9 @@ export function parseDeptNodeKey(key: string): number | null {
   return Number.isNaN(id) ? null : id;
 }
 
-function truncateLabel(label: string, maxLength: number): string {
+export function mapLabel(kind: GraphNode["kind"], label: string): string {
+  const maxLength = MAP_CONFIG.node.labelMaxLength;
+  if (kind === "author") return label;
   return label.length > maxLength ? `${label.slice(0, maxLength - 1)}…` : label;
 }
 
@@ -155,7 +157,7 @@ export function populateGraph(
       dept: groupIdOf(node),
       size: MAP_CONFIG.node.radius,
       color: groups.get(groupIdOf(node))?.color ?? MAP_CONFIG.node.fallbackColor,
-      label: truncateLabel(nodeLabel(node, lang, pubDetails), MAP_CONFIG.node.labelMaxLength),
+      label: mapLabel(node.kind, nodeLabel(node, lang, pubDetails)),
     });
   }
 
@@ -617,7 +619,7 @@ export function mountReactiveGraph(
           graph.setNodeAttribute(
             key,
             "label",
-            truncateLabel(detail.label, MAP_CONFIG.node.labelMaxLength),
+            mapLabel("pub", detail.label),
           );
       });
     }

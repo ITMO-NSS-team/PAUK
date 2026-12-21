@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from pauk.gui.graph_builder.nodes import _parse_json_list, author_label, author_variants, dense_rank
+from pauk.gui.graph_builder.nodes import _parse_json_list, author_labels, author_variants, dense_rank
 
 
 class ParseJsonListTest(unittest.TestCase):
@@ -34,31 +34,14 @@ class DenseRankTest(unittest.TestCase):
 
 
 class AuthorLabelTest(unittest.TestCase):
-    def test_full_triplet_becomes_surname_and_initials(self):
-        self.assertEqual(author_label("Иванов", "Иван", "Иванович"), "Иванов И.И.")
+    def test_full_names_in_both_languages(self):
+        row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович",
+               "surname_en": "Ivanov", "first_name_en": "Ivan"}
+        self.assertEqual(author_labels(row), ("Иванов Иван Иванович", "Ivanov Ivan"))
 
-    def test_patronymic_only_is_used_as_the_initial(self):
-        self.assertEqual(author_label("Иванов", None, "Иванович"), "Иванов И.")
-
-    def test_private_build_initials_a_lone_given_name(self):
-        self.assertEqual(author_label("Иванов", "Пётр", None), "Иванов П.")
-        self.assertEqual(author_label("Morozov", "Alexey", None), "Morozov A.")
-
-    def test_a_bare_initial_given_name_gets_its_period_even_in_private(self):
-        # The data says "only the initial is known", so the period is correct either way.
-        self.assertEqual(author_label("Иванов", "И", None), "Иванов И.")
-
-    def test_a_given_name_already_carrying_a_period_is_not_doubled(self):
-        self.assertEqual(author_label("Иванов", "И.", None), "Иванов И.")
-
-    def test_surname_only(self):
-        self.assertEqual(author_label("Иванов", None, None), "Иванов")
-
-    def test_no_surname_returns_empty_the_caller_owns_the_fallback(self):
-        # author_label doesn't guess a combined raw string; AuthorNodeBuilder
-        # falls back to name_ru / the other language's label.
-        self.assertEqual(author_label(None, "Иван", "Иванович"), "")
-        self.assertEqual(author_label("", "", ""), "")
+    def test_unparsed_name_is_preserved_in_both_languages(self):
+        self.assertEqual(author_labels({"name_en": "Morozov Alexey"}), ("Morozov Alexey", "Morozov Alexey"))
+        self.assertEqual(author_labels({}), ("", ""))
 
 
 class AuthorVariantsTest(unittest.TestCase):

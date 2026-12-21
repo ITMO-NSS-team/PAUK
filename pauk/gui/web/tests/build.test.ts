@@ -258,6 +258,23 @@ describe("populateGraph on fixture data", () => {
     }
   });
 
+  it("keeps author names longer than the map label limit", async () => {
+    const data = await loadSampleGraphData();
+    const author = data.authors[0];
+    if (!author) throw new Error("the fixture must contain an author");
+    const name = "Кочемазов Степан Евгеньевич Александров";
+    const graph = new Graph();
+    populateGraph(
+      graph,
+      { ...data, authors: [{ ...author, label: name }, ...data.authors.slice(1)] },
+      "ru",
+      1,
+      NO_FILTER,
+      NO_PUB_DETAILS,
+    );
+    expect(graph.getNodeAttribute(author.key, "label")).toBe(name);
+  });
+
   it("truncates a long label to MAP_CONFIG.node.labelMaxLength with an ellipsis", async () => {
     const data = await loadSampleGraphData();
     const longTitle = "А".repeat(MAP_CONFIG.node.labelMaxLength + 10);

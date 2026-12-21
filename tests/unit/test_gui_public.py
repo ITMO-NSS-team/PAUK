@@ -13,7 +13,8 @@ from pathlib import Path
 
 from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
 from pauk.gui.graph_builder.builder import write_site_data
-from pauk.gui.graph_builder.public import public_abstract, public_author_labels
+from pauk.gui.graph_builder.nodes import author_labels
+from pauk.gui.graph_builder.public import public_abstract
 from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
 
 PERSONAL_FIELDS = {
@@ -95,11 +96,10 @@ class PublicBuildTest(unittest.TestCase):
                 data = {k: v for k, v in data.items() if k not in ("departments", "repo_groups")}
             self.assertEqual(_keys(data) & forbidden, set(), name)
 
-    def test_map_labels_show_initials_and_details_keep_full_names(self):
+    def test_map_labels_match_full_names_in_details(self):
         labels = {(a["label"], a["label_en"]) for a in self.graph["authors"]}
-        self.assertEqual(labels, {("Иванов И.", "Ivanov I."), ("Петров П.П.", "Petrov P.P."),
-                                  ("Кочемазов С.Е.", "Kochemazov S.E.")})
         details = {a["key"]: (a["name_ru"], a["name_en"]) for a in self.files["authors-detail.json"]}
+        self.assertEqual(labels, set(details.values()))
         self.assertEqual(
             set(details.values()),
             {
@@ -127,9 +127,9 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class PublicTextTest(unittest.TestCase):
-    def test_english_label_falls_back_to_short_russian_name(self):
+    def test_english_label_falls_back_to_full_russian_name(self):
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович"}
-        self.assertEqual(public_author_labels(row), ("Иванов И.И.", "Иванов И.И."))
+        self.assertEqual(author_labels(row), ("Иванов Иван Иванович", "Иванов Иван Иванович"))
 
     def test_abstracts_lose_emails_and_scraped_author_blocks(self):
         self.assertEqual(public_abstract("Data. Contact: a.b@itmo.ru for details"), "Data. Contact:  for details")

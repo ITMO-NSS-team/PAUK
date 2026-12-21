@@ -6,7 +6,7 @@ import { groupIdOf, groupsById, nodeLabel } from "../../core/data";
 import { kindLabel, t } from "../../core/i18n";
 import type { AppState, Store } from "../../core/state";
 import { themeById } from "../../core/themes";
-import type { SandboxBranch } from "../../map/build";
+import { mapLabel, type SandboxBranch } from "../../map/build";
 import { buildDisplaySliders, type DisplaySettings } from "../filterControls";
 import { renderNodeSummaryCard, renderPanelList, type NodeDetails } from "../panels";
 import { buildSearchIndex, searchHits } from "../search";
@@ -556,11 +556,10 @@ export function mountSandbox(
         const node = graph().nodes.get(key);
         if (!node) throw new Error(`sandbox node missing: ${key}`);
         const name = nodeLabel(node, lang(), details.publications);
-        const limit = MAP_CONFIG.node.labelMaxLength;
         return {
           kind: node.kind,
           dept: node.dept,
-          label: name.length > limit ? `${name.slice(0, limit - 1)}…` : name,
+          label: mapLabel(node.kind, name),
           color: groups.get(groupIdOf(node))?.color ?? MAP_CONFIG.node.fallbackColor,
         };
       });

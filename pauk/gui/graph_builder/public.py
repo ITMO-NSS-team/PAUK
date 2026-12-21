@@ -5,7 +5,7 @@ CSS is still in the JSON anyone can download. Every row is cut down to a
 whitelist, so a field added to the builder later stays private until someone
 adds it here on purpose.
 
-- Author labels show surnames and initials. Full names are stored in the cards.
+- Author labels and cards show full names.
 - Author keys are renumbered (`a0`, `a1`, ...). The real ones are OpenAlex ids,
   which lead to the full name in one lookup, or `manual_person_<surname>_<name>`,
   which spell it out. Sequential keys mean a shared public link to an author
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 
-from .nodes import author_label
+from .nodes import author_labels, full_name
 
 AUTHOR_FIELDS = ("key", "kind", "is_itmo", "dept", "label", "label_en", "pubs_count", "rank", "gx", "gy")
 REPO_FIELDS = ("key", "kind", "dept", "group", "label", "stars", "rank", "gx", "gy")
@@ -51,33 +51,6 @@ SCRAPED_AUTHOR_BLOCK = re.compile(r"orcid\.org/|More by ", re.IGNORECASE)
 AUTHOR_EDGE_ENDS = {"coauth_edges": ("s", "t"), "repo_author_edges": ("t",), "all_edges": ("s",)}
 
 
-def _full_name(row: dict, lang: str) -> str:
-    """Prefer the structured name, with the original display name as a fallback."""
-    parts = [row.get(f"{part}_{lang}") for part in ("surname", "first_name", "second_name")]
-    if parts[0] and any(parts[1:]):
-        return " ".join(part.strip() for part in parts if part and part.strip())
-    return (row.get(f"name_{lang}") or parts[0] or "").strip()
-
-
-def _short_name(row: dict, lang: str) -> str:
-    surname, first, second = (row.get(f"{part}_{lang}") for part in ("surname", "first_name", "second_name"))
-    if surname and (first or second):
-        return author_label(surname, first, second)
-    parts = _full_name(row, lang).split(maxsplit=1)
-    if len(parts) < 2:
-        return " ".join(parts)
-    surname, given = parts
-    initials = "".join(f"{word[0].upper()}." for word in given.replace(".", " ").split())
-    return f"{surname} {initials}" if initials else surname
-
-
-def public_author_labels(row: dict) -> tuple[str, str]:
-    """Short Russian and English labels for map nodes."""
-    label_ru = _short_name(row, "ru")
-    label_en = _short_name(row, "en")
-    return label_ru or label_en, label_en or label_ru
-
-
 def _pick(row: dict, fields: tuple[str, ...]) -> dict:
     return {field: row[field] for field in fields if field in row}
 
@@ -105,7 +78,7 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
 
     authors = []
     for author in summary["authors"]:
-        label, label_en = public_author_labels(person_by_id.get(author["key"], {}))
+        label, label_en = author_labels(person_by_id.get(author["key"], {}))
         authors.append(
             {**_pick(author, AUTHOR_FIELDS), "key": new_key[author["key"]], "label": label, "label_en": label_en}
         )
@@ -124,8 +97,8 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
             {
                 **_pick(row, AUTHOR_DETAIL_FIELDS),
                 "key": new_key[row["key"]],
-                "name_ru": _full_name(person_by_id.get(row["key"], {}), "ru"),
-                "name_en": _full_name(person_by_id.get(row["key"], {}), "en"),
+                "name_ru": full_name(person_by_id.get(row["key"], {}), "ru"),
+                "name_en": full_name(person_by_id.get(row["key"], {}), "en"),
             }
             for row in detail["authors"]
             if row["key"] in new_key

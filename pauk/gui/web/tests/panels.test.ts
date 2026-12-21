@@ -747,7 +747,7 @@ describe("mountPanel", () => {
     expect(panel.querySelector("h3")?.textContent).toBe("Ivan Ivanov");
   });
 
-  it("the author card title stays the short label until detail arrives", async () => {
+  it("the author card title uses the map label until detail arrives", async () => {
     const data = await loadSampleGraphData();
     const author = data.authors.find((a) => a.key === "A1");
     if (!author) throw new Error("the fixture must contain author A1");
@@ -761,7 +761,7 @@ describe("mountPanel", () => {
     expect(panel.querySelector("h3")?.textContent).toBe(author.label);
   });
 
-  it("the author card title stays the short label if the full name is empty, even when detail has already arrived", async () => {
+  it("the author card title uses the map label if the full name is empty, even when detail has already arrived", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());
     const author2 = data.authors.find((a) => a.key === "A2");

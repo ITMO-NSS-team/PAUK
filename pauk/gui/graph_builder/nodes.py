@@ -46,32 +46,25 @@ def _parse_json_list(text: str | None) -> list:
     return parsed if isinstance(parsed, list) else [parsed]
 
 
-def _initial(value: str) -> str:
-    """First letter, capitalized, with a trailing period."""
-    return f"{value[0].upper()}."
+def full_name(row: dict, lang: str) -> str:
+    """Prefer the structured name, with the original display name as a fallback."""
+    parts = [row.get(f"{part}_{lang}") for part in ("surname", "first_name", "second_name")]
+    if parts[0] and any(parts[1:]):
+        return " ".join(part.strip() for part in parts if part and part.strip())
+    return (row.get(f"name_{lang}") or parts[0] or "").strip()
 
 
-def author_label(surname: str | None, first: str | None, second: str | None) -> str:
-    """One format for any author: surname first, then initials.
-
-    Takes the three name parts of one language; a label per language is
-    assembled separately. An empty surname returns "", and the caller picks
-    the fallback.
-    """
-    surname, first, second = surname or "", first or "", second or ""
-    if not surname:
-        return ""
-    initials = [_initial(part) for part in (first.strip(" ."), second.strip(" .")) if part]
-    formatted = "".join(initials)
-    return f"{surname} {formatted}" if formatted else surname
+def author_labels(row: dict) -> tuple[str, str]:
+    """Full Russian and English labels for map nodes."""
+    label_ru = full_name(row, "ru")
+    label_en = full_name(row, "en")
+    return label_ru or label_en, label_en or label_ru
 
 
 def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[str]]:
     """Other spellings of this person's name, minus whatever is already the card title.
 
-    The private card's title (`pauk/gui/web/src/features/panels.ts`) is the
-    truncated label until detail has merged in, then the full `name_ru`/`name_en`.
-    Those are excluded here so the same name does not show twice. Sources are
+    Full names are excluded so the same name does not appear twice. Sources are
     kept separate: `name_variants` is what OpenAlex saw across publications,
     `other_names` is the ORCID credit name plus self-registered variants (see
     `field.nameVariantsOpenAlex`/`field.nameVariantsOrcid` in
@@ -123,8 +116,7 @@ class AuthorNodeBuilder:
             `(summary, detail)` - `summary` goes into `graph-data.json`,
             `detail` into `authors-detail.json`. These are the private rows;
             `public.py::to_public` derives the published ones from them. The
-            map label is the full "Surname I.O." form,
-            `author_label(...)`.
+            map and cards use the full available names.
         """
         # set() because a data mismatch could count a publication twice.
         pubs_count = {per: len(set(self.authorship.author_pubs.get(per, []))) for per in self.assignment.static_depts}
@@ -140,18 +132,7 @@ class AuthorNodeBuilder:
         for row in self.db["persons"]:
             pid_ = row["id"]  # "id", not "key": the snapshot column name
             x, y = self.pos[pid_]
-            # Full surname + initials, see build()'s docstring.
-            label_ru = author_label(row.get("surname_ru"), row.get("first_name_ru"), row.get("second_name_ru")) or row.get("name_ru") or ""
-            # The *_en name parts are not populated by any pipeline stage, but
-            # name_en (free-text transliteration) is. Falling back to it, not
-            # to label_ru, keeps the EN interface from showing Russian names.
-            # It is not run through author_label(): there is no reliable
-            # surname/given-name split for free text.
-            label_en = (
-                author_label(row.get("surname_en"), row.get("first_name_en"), row.get("second_name_en"))
-                or row.get("name_en")
-                or label_ru
-            )
+            label_ru, label_en = author_labels(row)
             summary.append(
                 {
                     "key": pid_,
@@ -170,8 +151,8 @@ class AuthorNodeBuilder:
                 {
                     "key": pid_,
                     "openalex_id": row.get("openalex_id") or "",
-                    "name_ru": row.get("name_ru") or "",
-                    "name_en": row.get("name_en") or "",
+                    "name_ru": full_name(row, "ru"),
+                    "name_en": full_name(row, "en"),
                     "name_variants": author_variants(row, label_ru, label_en),
                     "degree": row.get("degree") or "",
                     "github": row.get("github") or "",
