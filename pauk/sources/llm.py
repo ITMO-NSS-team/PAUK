@@ -23,7 +23,7 @@ import requests
 from urllib3.util import Timeout
 
 from pauk.logging import Throttled
-from pauk.redaction import redact_text
+from pauk.redaction import redact_payload, redact_text
 
 from .base import HttpClient, HttpRequestError
 
@@ -306,7 +306,11 @@ class ChatCompletionsClient(HttpClient):
             raise RuntimeError(f"{self.provider} request loop finished without a response")
 
         payload = self._response_payload(response)
-        self.last_response = payload
+        is_error = response.status_code >= 400 or isinstance(payload, dict) and "error" in payload
+        self.last_response = redact_payload(payload, (self.api_key,)) if is_error else payload
+        if self.provider == "Cloud.ru" and _cloud_key_rejected(response.status_code, payload):
+            self.last_error = f"HTTP {response.status_code}: API key was rejected"
+            raise CloudRuKeyError("Cloud.ru: API key was rejected")
         try:
             response.raise_for_status()
         except requests.HTTPError:
@@ -399,6 +403,17 @@ class OpenRouterClient(ChatCompletionsClient):
         return float(self.get_json(OPENROUTER_KEY_URL)["data"]["usage"])
 
 
+def _cloud_key_rejected(status: int, payload: Any) -> bool:
+    if status in (401, 403):
+        return True
+    if status != 400 and not (status == 200 and isinstance(payload, dict) and "error" in payload):
+        return False
+    # Inspect only the provider's error, never echoed input or generated text.
+    error = payload.get("error", payload) if isinstance(payload, dict) else payload
+    message = error.get("message", error.get("_raw_text")) if isinstance(error, dict) else error
+    return isinstance(message, str) and "invalid api key" in message.lower()
+
+
 class CloudRuClient(ChatCompletionsClient):
     """Cloud.ru Foundation Models through its OpenAI-compatible API."""
 
@@ -411,10 +426,48 @@ class CloudRuClient(ChatCompletionsClient):
                          provider="Cloud.ru", key_setting="CLOUDRU_API_KEY", cancel=cancel)
 
     def available_models(self) -> set[str]:
-        payload = self.get_json(f"{self.base_url}/models")
+        payload = self.get_json(f"{self.base_url}/models", retries=0)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             raise ValueError("Cloud.ru returned an invalid models response")
         return {row["id"] for row in payload["data"] if isinstance(row, dict) and isinstance(row.get("id"), str)}
+
+    def check_access(self, models: set[str]) -> None:
+        """Check the catalogue once, then prove access with one synthetic request per model."""
+        require_http_credentials(self)
+        try:
+            missing = models - self.available_models()
+        except (requests.RequestException, ValueError) as error:
+            if isinstance(error, HttpRequestError) and error.status_code in (401, 403):
+                raise CloudRuKeyError("Cloud.ru: API key was rejected") from None
+            raise LlmConfigurationError(f"Cloud.ru model check failed: {type(error).__name__}") from None
+        if missing:
+            raise LlmConfigurationError(f"Cloud.ru model is unavailable: {', '.join(sorted(missing))}")
+        for model in sorted(models):
+            self._probe_model(model)
+
+    def _probe_model(self, model: str) -> None:
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+            self._token_limit_parameter: 1,
+        }
+        try:
+            response = self.session.post(self.url, json=body, timeout=min(self.timeout, 15), allow_redirects=False)
+        except (requests.RequestException, ValueError) as error:
+            raise LlmConfigurationError(f"Cloud.ru access check for {model} failed: {type(error).__name__}") from None
+        payload = self._response_payload(response)
+        if _cloud_key_rejected(response.status_code, payload):
+            raise CloudRuKeyError(f"Cloud.ru: API key was rejected for {model} (HTTP {response.status_code})")
+        if response.status_code != 200:
+            raise LlmConfigurationError(f"Cloud.ru access check for {model} failed: HTTP {response.status_code}")
+        # A reasoning model can spend its only token before returning any visible text.
+        choices = payload.get("choices") if isinstance(payload, dict) and "error" not in payload else None
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        truncated = isinstance(message, dict) and choice.get("finish_reason") == "length"
+        if not truncated and not (isinstance(content, str) and content.strip()):
+            raise LlmConfigurationError(f"Cloud.ru returned an invalid completion for {model}")
 
 
 class LlmClient(Protocol):
@@ -434,6 +487,10 @@ class LlmClient(Protocol):
 
 class LlmConfigurationError(ValueError):
     """The selected HTTP provider cannot run with these credentials, model or endpoint."""
+
+
+class CloudRuKeyError(LlmConfigurationError):
+    """Cloud.ru rejected the supplied credentials for the selected model."""
 
 
 def require_http_credentials(client: LlmClient) -> None:
@@ -883,15 +940,9 @@ def check_providers(
                 raise LlmConfigurationError(f"{stage}: {key_setting.upper()} not set")
         cloud_models = {model or config.cloudru_model for _, name, model in providers if name == "cloudru"}
         if cloud_models:
-            client = CloudRuClient(5, config.cloudru_api_key, config.cloudru_model, config.cloudru_base_url)
+            client = CloudRuClient(15, config.cloudru_api_key, config.cloudru_model, config.cloudru_base_url)
             try:
-                try:
-                    available = client.available_models()
-                except (HttpRequestError, ValueError) as error:
-                    raise LlmConfigurationError(f"Cloud.ru model check failed: {error}") from None
-                missing = cloud_models - available
-                if missing:
-                    raise LlmConfigurationError(f"Cloud.ru model is unavailable: {', '.join(sorted(missing))}")
+                client.check_access(cloud_models)
             finally:
                 client.close()
 

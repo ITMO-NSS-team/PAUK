@@ -192,8 +192,7 @@ class ReportsBuilder:
         try:
             if isinstance(self.llm, OpenRouterClient):
                 return self.llm.usage()
-            if self.llm.model not in self.llm.available_models():
-                raise RuntimeError(f"Cloud.ru model is unavailable: {self.llm.model}")
+            self.llm.check_access({self.llm.model})
             return None
         except (HttpRequestError, ValueError) as error:
             raise RuntimeError(f"{self.llm.provider} is not reachable with this key: {error}") from None

@@ -357,10 +357,12 @@ class VersionLinkTest(unittest.TestCase):
             patch.object(CloudRuClient, "get_json", return_value={
                 "data": [{"id": self.config.cloudru_model}],
             }) as models,
+            patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
             self.run_link(llm=True)
-        models.assert_called_once_with(f"{self.config.cloudru_base_url.rstrip('/')}/models")
+        probe.assert_called_once_with(self.config.cloudru_model)
+        models.assert_called_once_with(f"{self.config.cloudru_base_url.rstrip('/')}/models", retries=0)
         (row,) = versions(self.graph).values()
         self.assertEqual(row["bucket"], "MEDIUM_FUZZY_RELATED")
 

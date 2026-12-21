@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import replace
@@ -63,11 +64,15 @@ class ProviderSelectionTest(unittest.TestCase):
 class CredentialPreflightTest(unittest.TestCase):
     def test_cloud_models_are_checked_once_before_processing(self):
         settings = configured(cloudru_api_key="cloud-test", versions_provider="cloudru:GigaChat/other")
-        with patch.object(CloudRuClient, "get_json", return_value={"data": [
-            {"id": settings.cloudru_model}, {"id": "GigaChat/other"},
-        ]}) as get:
+        with (
+            patch.object(CloudRuClient, "get_json", return_value={"data": [
+                {"id": settings.cloudru_model}, {"id": "GigaChat/other"},
+            ]}) as get,
+            patch.object(CloudRuClient, "_probe_model") as probe,
+        ):
             check_providers(settings, require_keys=True)
         get.assert_called_once()
+        self.assertCountEqual([c.args[0] for c in probe.call_args_list], [settings.cloudru_model, "GigaChat/other"])
         with (
             patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}),
             self.assertRaisesRegex(LlmConfigurationError, "GigaChat/other"),
@@ -89,16 +94,24 @@ class CredentialPreflightTest(unittest.TestCase):
             configured(cloudru_api_key="cloud-test"),
             configured(llm_provider="openrouter", openrouter_api_key="or-test"),
         ):
-            with self.subTest(provider=settings.llm_provider), (
-                patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]})
-            ), patch("requests.sessions.Session.request") as request:
+            with (
+                self.subTest(provider=settings.llm_provider),
+                patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}),
+                patch.object(CloudRuClient, "_probe_model") as probe,
+                patch("requests.sessions.Session.request") as request,
+            ):
                 check_providers(settings, require_keys=True)
                 request.assert_not_called()
+                self.assertEqual(probe.call_count, int(settings.llm_provider == "cloudru"))
 
     def test_unselected_stage_does_not_require_its_key(self):
         settings = configured(cloudru_api_key="cloud-test", versions_provider="openrouter")
-        with patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}):
+        with (
+            patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}),
+            patch.object(CloudRuClient, "_probe_model") as probe,
+        ):
             check_providers(settings, stages=("link_relevance", "author_names"), require_keys=True)
+        probe.assert_called_once_with(settings.cloudru_model)
         with self.assertRaisesRegex(ValueError, "OPENROUTER_API_KEY"):
             check_providers(settings, stages=("versions",), require_keys=True)
 
@@ -122,6 +135,48 @@ class CredentialPreflightTest(unittest.TestCase):
 
 
 class FullCollectionPreflightTest(unittest.TestCase):
+    def test_public_catalog_does_not_authorize_collection_or_expose_a_rejected_key(self):
+        settings = configured(cloudru_api_key="cloud-secret", person_resolution_provider="cloudru:restricted")
+        requests_seen = []
+
+        def send(request, **kwargs):
+            requests_seen.append(request)
+            response = requests.Response()
+            response.status_code = 200
+            if request.method == "GET":
+                body = {"data": [{"id": settings.cloudru_model}, {"id": "restricted"}]}
+            elif json.loads(request.body)["model"] == "restricted":
+                response.status_code = 400
+                body = {"error": {"message": "invalid api key secret: cloud-secret"}}
+            else:
+                body = {"choices": [{"message": {"content": None}, "finish_reason": "length"}]}
+            response._content = json.dumps(body).encode()
+            return response
+
+        parser = cli._build_parser()
+        stderr = io.StringIO()
+        with (
+            patch.object(cli, "settings", settings),
+            patch.object(cli, "get_mongo_client") as mongo,
+            patch("requests.Session.send", side_effect=send),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            cli._dispatch(parser.parse_args(["run", "--work", "W1"]), parser)
+        self.assertEqual(exc.exception.code, 2)
+        mongo.assert_not_called()
+        self.assertIn("restricted", stderr.getvalue())
+        self.assertNotIn("cloud-secret", stderr.getvalue())
+        self.assertEqual([r.method for r in requests_seen], ["GET", "POST", "POST"])
+        for request in requests_seen[1:]:
+            self.assertEqual(request.url, f"{settings.cloudru_base_url}/chat/completions")
+            self.assertEqual(request.headers["Authorization"], "Bearer cloud-secret")
+            body = json.loads(request.body)
+            self.assertEqual(body["max_completion_tokens"], 1)
+            self.assertNotIn("max_tokens", body)
+            self.assertNotIn("cloud-secret", str(body))
+            self.assertNotIn("W1", str(body))
+
     def test_cli_checks_cloud_models_once_per_run_before_opening_mongo(self):
         settings = configured(cloudru_api_key="cloud-test")
         parser = cli._build_parser()
@@ -133,14 +188,17 @@ class FullCollectionPreflightTest(unittest.TestCase):
             patch.object(CloudRuClient, "get_json", side_effect=[
                 {"data": [{"id": settings.cloudru_model}]}, {"data": []},
             ]) as models,
+            patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
             cli._dispatch(args, parser)
-            models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
+            models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models", retries=0)
+            probe.assert_called_once_with(settings.cloudru_model)
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 cli._dispatch(args, parser)
         self.assertEqual(error.exception.code, 2)
         self.assertEqual(models.call_count, 2)
+        probe.assert_called_once_with(settings.cloudru_model)
         mongo.assert_called_once()
         collect.assert_called_once()
 
@@ -150,11 +208,13 @@ class FullCollectionPreflightTest(unittest.TestCase):
         with (
             patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}) as models,
             patch.object(PipelineRunner, "_run", return_value={"raw_works": 1}),
+            patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
             result = worker._collect(settings, mongomock.MongoClient().db, payload, lambda: False, MagicMock())
         self.assertEqual(result, {"raw_works": 1})
-        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
+        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models", retries=0)
+        probe.assert_called_once_with(settings.cloudru_model)
 
     def test_missing_key_stops_before_lock_collection_or_database_mutation(self):
         db = mongomock.MongoClient().pauk_test
@@ -182,11 +242,13 @@ class FullCollectionPreflightTest(unittest.TestCase):
             patch.object(CloudRuClient, "get_json", return_value={
                 "data": [{"id": settings.cloudru_model}],
             }) as models,
+            patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
             self.assertEqual(runner.run(WorkSelector("W1")), {"raw_works": 1})
         collect.assert_called_once()
-        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models")
+        models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models", retries=0)
+        probe.assert_called_once_with(settings.cloudru_model)
 
 
 class VersionCommandPreflightTest(unittest.TestCase):
@@ -203,6 +265,7 @@ class VersionCommandPreflightTest(unittest.TestCase):
                     patch.object(version_link, "find_version_candidates") as find,
                     patch.object(version_link, "_link_locked", return_value={}),
                     patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}) as models,
+                    patch.object(CloudRuClient, "_probe_model") as probe,
                     patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
                 ):
                     if via_cli:
@@ -211,6 +274,7 @@ class VersionCommandPreflightTest(unittest.TestCase):
                     else:
                         version_link.run_version_link(settings, mongomock.MongoClient().db, llm=llm)
                     self.assertEqual(models.call_count, int(llm))
+                    self.assertEqual(probe.call_count, int(llm))
                     self.assertEqual(find.call_count, int(llm))
 
     def test_preflight_validates_only_stages_the_command_will_use(self):
@@ -475,6 +539,27 @@ class DirectStageCredentialTest(unittest.TestCase):
 
 
 class HttpAuthenticationFailureTest(unittest.TestCase):
+    def test_invalid_key_stops_mid_run_but_echoed_input_is_not_an_auth_error(self):
+        client = CloudRuClient(5, "cloud-secret", "test")
+        for status, body in (
+            (400, {"error": {"message": "invalid api key secret cloud-secret"}}),
+            (200, {"error": "invalid api key secret cloud-secret"}),
+            (400, {"message": "Invalid API Key"}),
+        ):
+            response = requests.Response()
+            response.status_code = status
+            response._content = json.dumps(body).encode()
+            with self.subTest(status=status), patch.object(client.session, "post", return_value=response):
+                with self.assertRaises(LlmConfigurationError):
+                    client.chat_json("prompt")
+                self.assertNotIn("cloud-secret", str(client.last_response))
+        response = requests.Response()
+        response.status_code = 400
+        response._content = b'{"error":{"message":"input too long cloud-secret","metadata":{"input":"invalid api key"}}}'
+        with patch.object(client.session, "post", return_value=response):
+            self.assertIsNone(client.chat_json("prompt"))
+        self.assertNotIn("cloud-secret", str(client.last_response))
+
     def test_openrouter_content_block_is_a_record_failure(self):
         for error in (
             {"code": 403, "message": "Request blocked by content filter"},

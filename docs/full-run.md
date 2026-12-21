@@ -75,8 +75,10 @@ accounts, and Antigravity's terms do not support calling `agy` from third-party
 applications on consumer plans. Gemini models are available through OpenRouter.
 `run`, `enrich`, `dedup` and `versions link --llm` check the providers needed
 by the selected stages before work starts: malformed selectors, missing HTTP
-keys and CLIs missing from `PATH` stop the command. Cloud.ru model access is
-checked through `/models` before processing. HTTP 401/404 and access-related
+keys and CLIs missing from `PATH` stop the command. After checking the public
+Cloud.ru catalogue, PAUK sends one authenticated test completion per distinct
+selected model. Each probe uses synthetic input and a one-token output limit
+and may incur a charge. HTTP 401/404 and access-related
 403 stop processing rather than producing failed records or manual-review
 entries. OpenRouter content-blocked 403 remains a per-record failure. Twenty
 consecutive HTTP 400/422 responses also stop the run, since they may indicate

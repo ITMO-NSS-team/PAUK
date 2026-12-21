@@ -8,21 +8,10 @@ from typing import Any
 
 from pymongo.database import Database
 
-from pauk.redaction import configured_secret_values, redact_text
+from pauk.redaction import configured_secret_values, redact_payload
 from pauk.sources.llm import LlmClient, LlmConfigurationError
 
 logger = logging.getLogger(__name__)
-
-
-def _redacted(value: Any, secrets: tuple[str, ...]) -> Any:
-    """Keep the response structure while removing credentials echoed by a provider."""
-    if isinstance(value, str):
-        return redact_text(value, secrets)
-    if isinstance(value, dict):
-        return {_redacted(key, secrets): _redacted(item, secrets) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redacted(item, secrets) for item in value]
-    return value
 
 
 class LlmLogStore:
@@ -47,10 +36,10 @@ class LlmLogStore:
             secrets = configured_secret_values() + ((key,) if isinstance(key, str) and key else ())
             try:
                 self.record(
-                    group=group, model=_redacted(client.model, secrets), prompt=_redacted(prompt, secrets),
-                    raw_response=_redacted(client.last_response, secrets), parsed=None,
-                    usage=_redacted(client.last_usage, secrets), error=_redacted(str(error), secrets),
-                    context=_redacted(context, secrets),
+                    group=group, model=redact_payload(client.model, secrets), prompt=redact_payload(prompt, secrets),
+                    raw_response=redact_payload(client.last_response, secrets), parsed=None,
+                    usage=redact_payload(client.last_usage, secrets), error=redact_payload(str(error), secrets),
+                    context=redact_payload(context, secrets),
                 )
             except Exception as log_error:
                 logger.error("Could not save fatal LLM diagnostic (%s)", type(log_error).__name__)

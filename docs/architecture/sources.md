@@ -145,7 +145,10 @@ responses stop the stage as a likely request configuration error. Dedup, author 
 this counter across their workers and processing blocks within one operation;
 once triggered, a late response cannot clear the stop. Independent runs do not
 share the counter.
-Cloud.ru models are checked through `/models` before an LLM run starts. Its LLM
+Before each run, PAUK checks the Cloud.ru catalogue once and sends a synthetic
+`POST /chat/completions` with `max_completion_tokens=1` to each selected model.
+OPS reuses its own result for five minutes on success or one minute on failure.
+Cloud.ru's `invalid api key` error also stops a running stage. Its LLM
 log keeps the response and record identifiers before the exception propagates,
 with credentials redacted. Other request failures retain the per-record retry
 and failure handling.

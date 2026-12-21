@@ -98,8 +98,9 @@ rebuilt from the disk at the end of every run, failed or interrupted.
 `/app/data/osa`, mounted from `runs/itmo/osa` on NFS.
 
 When every report already exists the step only rebuilds the index, with no
-key, uvx or network. Otherwise preflight checks the Cloud.ru model through
-`GET /models`, or reads key spending for OpenRouter. Cloud.ru reports return
+key, uvx or network. Otherwise preflight checks the Cloud.ru catalogue and
+requests a one-token completion from the reports model, or reads key spending
+for OpenRouter. Cloud.ru reports return
 `spent_usd: null` because no USD spending endpoint is used. OpenRouter reports
 return the change in key spending (which may lag the last requests).
 

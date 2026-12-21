@@ -37,7 +37,7 @@ def published_ports(row: dict) -> str:
     return ", ".join(str(group[0]) if len(group) == 1 else f"{group[0]}-{group[-1]}" for group in ranges) or "—"
 
 
-def observed(engine: Engine):
+def observed(engine: Engine, *, llm_checks=None):
     services, checks, storage = [], [], []
     error = ""
     try:
@@ -127,7 +127,7 @@ def observed(engine: Engine):
         ("Воркер · heartbeat", heartbeat),
         ("Сайт · данные карты", lambda: engine.http_check(8520, full=False)),
         ("GitHub API", github),
-        *provider_checks(settings),
+        *(provider_checks(settings) if llm_checks is None else llm_checks),
     ]
     with ThreadPoolExecutor(max_workers=5) as pool:
         checks = list(pool.map(lambda item: check(*item), probes))

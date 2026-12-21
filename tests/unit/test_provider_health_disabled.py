@@ -2,10 +2,11 @@ import re
 from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from pauk.ops.provider_health import TokenIssue, provider_checks
 from pauk.settings import Settings
+from pauk.sources.llm import CloudRuClient
 
 
 def configured(**changes):
@@ -29,11 +30,12 @@ class DisabledProviderHealthTest(TestCase):
     def test_disabled_dedup_needs_no_openrouter_key_or_request(self):
         checks = provider_checks(configured())
         self.assertEqual([label for label, _ in checks], ["Cloud.ru · соединение"])
-        with patch("pauk.ops.provider_health.requests.get", return_value=MagicMock(status_code=200)) as get:
+        with patch.object(CloudRuClient, "check_access", autospec=True) as check:
             checks[0][1]()
-        get.assert_called_once()
-        self.assertEqual(get.call_args.args[0], "https://foundation-models.api.cloud.ru/v1/models")
-        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer cloud-test")
+        check.assert_called_once()
+        client, models = check.call_args.args
+        self.assertEqual(models, {configured().cloudru_model})
+        self.assertEqual(client.session.headers["Authorization"], "Bearer cloud-test")
 
     def test_invalid_disabled_dedup_selector_does_not_fail_active_providers(self):
         checks = provider_checks(configured(person_resolution_provider="misspelled"))

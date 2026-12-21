@@ -10,7 +10,7 @@ from pauk.reports.builder import ReportsBuilder
 from pauk.reports.osa import OsaRunner
 from pauk.reports.settings import ReportsSettings
 from pauk.settings import Settings
-from pauk.sources.llm import OpenRouterClient, check_providers, llm_client
+from pauk.sources.llm import CloudRuClient, LlmConfigurationError, OpenRouterClient, check_providers, llm_client
 
 
 class CloudRuProviderTest(TestCase):
@@ -138,6 +138,26 @@ class CloudRuProviderTest(TestCase):
             with self.subTest(base_url=base_url), self.assertRaises(ValueError):
                 self.factory(cloudru_base_url=base_url)
 
+    def test_probe_rejects_malformed_and_failed_completions_without_disclosing_details(self):
+        client = self.factory("cloudru")
+        for status, payload in (
+            (200, {"error": {"message": "cloud-secret"}}), (200, {"choices": []}),
+            (200, {"choices": [None]}), (200, {"choices": [{"message": {}}]}),
+            (200, None), (200, ValueError("cloud-secret")),
+            (302, {}), (429, {}), (503, {}),
+        ):
+            response = MagicMock(status_code=status)
+            response.json.side_effect = [payload]
+            with (
+                self.subTest(status=status, payload=payload),
+                patch.object(client.session, "post", return_value=response) as post,
+                self.assertRaises(LlmConfigurationError) as error,
+            ):
+                client._probe_model(client.model)
+            self.assertNotIn("cloud-secret", str(error.exception))
+            post.assert_called_once()
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
     def test_secrets_are_hidden_in_settings_repr(self):
         config = Settings(cloudru_api_key="cloud-secret", openrouter_api_key="or-secret")
         self.assertNotIn("cloud-secret", repr(config))
@@ -168,9 +188,27 @@ class CloudRuReportsTest(TestCase):
         with (
             patch("pauk.reports.builder.shutil.which", return_value="uvx"),
             patch.object(builder.llm, "get_json", return_value={"data": [{"id": builder.llm.model}]}) as get,
+            patch.object(builder.llm.session, "post", return_value=CloudRuProviderTest.reply()) as post,
         ):
             self.assertIsNone(builder._preflight())
-        get.assert_called_once_with("https://foundation-models.api.cloud.ru/v1/models")
+        get.assert_called_once_with("https://foundation-models.api.cloud.ru/v1/models", retries=0)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["json"]["model"], builder.llm.model)
+
+    def test_report_override_needs_access_before_osa(self):
+        builder = ReportsBuilder(self.config(reports_provider="cloudru:private"))
+        denied = requests.Response()
+        denied.status_code = 400
+        denied._content = b"invalid api key secret cloud-secret"
+        with (
+            patch("pauk.reports.builder.shutil.which", return_value="uvx"),
+            patch.object(builder.llm, "get_json", return_value={"data": [{"id": "private"}]}),
+            patch.object(builder.llm.session, "post", return_value=denied) as post,
+            self.assertRaisesRegex(RuntimeError, "private") as error,
+        ):
+            builder._preflight()
+        self.assertNotIn("cloud-secret", str(error.exception))
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "private")
 
     def test_unknown_model_stops_before_osa(self):
         builder = ReportsBuilder(self.config())
@@ -242,11 +280,22 @@ class ProviderHealthTest(TestCase):
         checks = provider_checks(config)
         self.assertEqual(len(checks), 1)
         self.assertIn("Cloud.ru", checks[0][0])
-        with patch("pauk.ops.provider_health.requests.get") as get:
+        with (
+            patch("pauk.ops.provider_health.requests.get") as get,
+            patch.object(CloudRuClient, "check_access", autospec=True) as access,
+            patch("pauk.ops.provider_health.monotonic", return_value=10) as clock,
+        ):
             checks[0][1]()
-        self.assertEqual(get.call_args.args[0], f"{config.cloudru_base_url}/models")
-        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer cloud-key")
-        self.assertIsNone(get.call_args.kwargs["proxies"])
+            checks[0][1]()
+            access.assert_called_once()
+            client, models = access.call_args.args
+            self.assertEqual(models, {config.cloudru_model})
+            self.assertEqual(client.session.headers["Authorization"], "Bearer cloud-key")
+            self.assertIsNone(client.proxies)
+            clock.return_value += 301
+            checks[0][1]()
+            self.assertEqual(access.call_count, 2)
+        get.assert_not_called()
 
     def test_mixed_setup_checks_both_selected_http_providers(self):
         from pauk.ops.provider_health import provider_checks
@@ -260,10 +309,11 @@ class ProviderHealthTest(TestCase):
         )
         checks = provider_checks(config)
         self.assertEqual(len(checks), 2)
-        with patch("pauk.ops.provider_health.requests.get") as get:
+        with patch("pauk.ops.provider_health.requests.get") as get, patch.object(CloudRuClient, "check_access") as access:
             for _, probe in checks:
                 probe()
-        self.assertEqual(get.call_count, 2)
+        access.assert_called_once_with({config.cloudru_model})
+        get.assert_called_once()
         self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer or-key")
         self.assertEqual(get.call_args.kwargs["proxies"]["https"], "http://or-proxy")
 
@@ -274,11 +324,34 @@ class ProviderHealthTest(TestCase):
             with self.subTest(key_present=bool(key)):
                 checks = provider_checks(Settings(llm_provider="cloudru", cloudru_api_key=key))
                 with (
-                    patch("pauk.ops.provider_health.requests.get", return_value=MagicMock(status_code=401)),
+                    patch.object(CloudRuClient, "available_models", return_value={Settings().cloudru_model}),
+                    patch("requests.Session.post", return_value=MagicMock(status_code=401)),
                     self.assertRaises(TokenIssue) as error,
                 ):
                     checks[0][1]()
                 self.assertNotIn("cloud-secret", str(error.exception))
+
+    def test_ops_checks_report_override_and_retries_rejected_access_after_one_minute(self):
+        from pauk.ops.provider_health import TokenIssue, provider_checks
+
+        config = Settings(llm_provider="cloudru:alpha", reports_provider="cloudru:beta", cloudru_api_key="test-key")
+        probe = provider_checks(config)[0][1]
+        denied = MagicMock(status_code=400)
+        denied.json.return_value = {"error": {"message": "invalid api key secret test-key"}}
+        ok = CloudRuProviderTest.reply()
+        with (
+            patch.object(CloudRuClient, "available_models", return_value={"alpha", "beta"}),
+            patch("requests.Session.post", side_effect=[ok, denied, ok, ok]) as post,
+            patch("pauk.ops.provider_health.monotonic", return_value=10) as clock,
+        ):
+            for _ in range(2):
+                with self.assertRaises(TokenIssue) as error:
+                    probe()
+                self.assertNotIn("test-key", str(error.exception))
+            self.assertEqual([call.kwargs["json"]["model"] for call in post.call_args_list], ["alpha", "beta"])
+            clock.return_value += 61
+            probe()
+            self.assertEqual(post.call_count, 4)
 
     def test_invalid_selector_becomes_failed_probe(self):
         from pauk.ops.provider_health import provider_checks

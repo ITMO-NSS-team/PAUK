@@ -1,11 +1,13 @@
-"""Read-only connection checks for the HTTP LLM providers selected by the stages."""
+"""Connection checks for the HTTP LLM providers selected by the stages."""
 
 from collections.abc import Callable
+from threading import Lock
+from time import monotonic
 
 import requests
 
 from pauk.settings import Settings
-from pauk.sources.llm import CloudRuClient, parse_provider
+from pauk.sources.llm import LLM_STAGES, CloudRuClient, CloudRuKeyError, LlmConfigurationError, parse_provider
 
 
 class TokenIssue(ValueError):
@@ -14,11 +16,10 @@ class TokenIssue(ValueError):
 
 def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
     """Check selected HTTP providers once; subscription CLIs have no API-key probe."""
-    stages = ("author_names", "link_relevance", "person_resolution", "versions", "reports")
     try:
-        providers = {
-            parse_provider(config.provider_for(stage))[0]
-            for stage in stages
+        selected = {
+            parse_provider(config.provider_for(stage))
+            for stage in (*LLM_STAGES, "reports")
             if stage != "person_resolution" or config.person_resolution_enabled
         }
     except ValueError:
@@ -28,33 +29,49 @@ def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
 
         return [("LLM · конфигурация", invalid_configuration)]
 
-    def probe(label: str, key: str, url: str, proxy: str = "") -> None:
-        if not key.strip():
-            raise TokenIssue(f"{label}: API key is not configured")
+    providers = {name for name, _ in selected}
+    models = {model or config.cloudru_model for name, model in selected if name == "cloudru"}
+    lock = Lock()
+    expires = 0.0
+    failure = None
+
+    def cloudru() -> None:
+        nonlocal expires, failure
+        if not config.cloudru_api_key.strip():
+            raise TokenIssue("Cloud.ru: API key is not configured")
+        # OPS polls every 15 seconds. Share a bounded result across viewers of this app only.
+        with lock:
+            if monotonic() >= expires:
+                client = CloudRuClient(5, config.cloudru_api_key, config.cloudru_model, config.cloudru_base_url)
+                try:
+                    client.check_access(models)
+                except CloudRuKeyError:
+                    failure = TokenIssue
+                except LlmConfigurationError:
+                    failure = LlmConfigurationError
+                else:
+                    failure = None
+                finally:
+                    client.close()
+                expires = monotonic() + (60 if failure else 300)
+            if failure is TokenIssue:
+                raise TokenIssue("Cloud.ru: API key was rejected")
+            if failure:
+                raise LlmConfigurationError("Cloud.ru model check failed")
+
+    def openrouter() -> None:
+        if not config.openrouter_api_key.strip():
+            raise TokenIssue("OpenRouter: API key is not configured")
+        proxy = config.openrouter_proxy_url
         response = requests.get(
-            url,
-            headers={"Authorization": f"Bearer {key}"},
+            "https://openrouter.ai/api/v1/auth/key",
+            headers={"Authorization": f"Bearer {config.openrouter_api_key}"},
             timeout=5,
             proxies={"http": proxy, "https": proxy} if proxy else None,
         )
         if response.status_code in (401, 403):
-            raise TokenIssue(f"{label}: API key was rejected")
+            raise TokenIssue("OpenRouter: API key was rejected")
         response.raise_for_status()
-
-    def cloudru() -> None:
-        client = CloudRuClient(5, config.cloudru_api_key, config.cloudru_model, config.cloudru_base_url)
-        try:
-            probe("Cloud.ru", client.api_key, f"{client.base_url}/models")
-        finally:
-            client.session.close()
-
-    def openrouter() -> None:
-        probe(
-            "OpenRouter",
-            config.openrouter_api_key,
-            "https://openrouter.ai/api/v1/auth/key",
-            config.openrouter_proxy_url,
-        )
 
     return [
         (f"{label} · соединение", call)
