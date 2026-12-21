@@ -21,6 +21,7 @@ import { mountZoomControls } from "../features/zoomControls";
 import { mountSelection } from "../features/selection";
 import { mountStart } from "../features/start";
 import { mountTabs } from "../features/tabs";
+import { mountQuestions } from "../features/questions";
 import { mountThemePicker } from "../features/themePicker";
 import { mountUrlSync } from "../features/urlSync";
 import { mountNodeProximity } from "../map/proximity";
@@ -208,6 +209,7 @@ function renderApp(data: GraphData): void {
     repoDetailsByKey,
   );
   mountFilters(store);
+  mountQuestions(requireElement("ask-graph"), store);
   mountZoomControls(renderer.getCamera(), store);
   mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);
 
