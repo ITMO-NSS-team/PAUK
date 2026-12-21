@@ -3,7 +3,8 @@
 **What it covers:** reference for the `pauk ...` commands: what each does
 and which flags it takes.
 
-**Files:** `pauk/cli.py`, `pauk/admin/cli.py` (the `admin` subcommands).
+**Files:** `pauk/cli.py`, `pauk/admin/cli.py` (the `admin` subcommands),
+`pauk/search/cli.py` (the `search` subcommands).
 
 A single argparse parser, no typer or click. The entry point is `pauk` (see
 `[project.scripts]` in `pyproject.toml`) or `uv run python -m pauk.cli`.
@@ -330,3 +331,61 @@ the newest snapshot from `cache_dir` and writes to `gui_dir`
 (`data/gui/{public,private}`): `private/` for the lab server, `public/`
 (masked names, no personal or service fields) for GitHub Pages. See
 [gui.md](gui.md).
+
+## `search`
+
+```
+pauk search fetch-readmes [--force]
+pauk search build-index
+```
+
+`fetch-readmes` caches repository READMEs from GitHub under
+`<data_dir>/search`. `--force` fetches already cached files again.
+`build-index` reads Neo4j and writes local search indexes under the same
+directory.
+
+### Cypher template combination
+
+```
+pauk search ask <question> [--mode <mode>] [--ranking <ranking>] [--top N] [--no-llm-parse] [--no-llm-answer]
+pauk search batch <questions> [--out <dir>] [--force] [--mode <mode>] [--ranking <ranking>] [--top N] [--no-llm-parse] [--no-llm-answer]
+pauk search pool [--run <dir>] [--k N]
+pauk search metrics [--run <dir>] [--judge <name>]
+```
+
+`ask` prints one answer as JSON. `batch` takes a TXT file with one question
+per line or a CSV with a `question` column. It writes each run to its own
+directory under `<data_dir>/search/batch` or `--out` and reports its
+`run_dir`. A rerun reuses eligible results with matching options unless
+`--force` is set.
+
+For `ask` and `batch`, `--mode` selects `bm25`, `dense` or `hybrid`
+(default), and `--ranking` selects `graph` (default) or `authorship`.
+`--top` limits each ranked section (default 10). `--no-llm-parse` uses the
+whole question as the search topic. `--no-llm-answer` skips text generation
+and keeps the structured output.
+
+`pool` writes `pool.json` from the top `--k` results per search variant
+(default 10). `metrics` scores the pool against its `judgments.json`.
+`--judge <name>` uses `judgments_<name>.json` and reports agreement with the
+main judgments. Both commands accept an absolute `--run` path or a path
+relative to `<data_dir>/search`. By default they select the latest completed
+run under `<data_dir>/search/batch`. See
+[Cypher template combination](search.md#old_cypher-templates).
+
+### LLM-based Cypher generation
+
+```
+pauk search t2c-run --run <name> [--ids <id>[,<id>...]] [--no-pool] [--replan] [--timeout <seconds>]
+pauk search t2c-metrics --run <name>
+```
+
+`t2c-run` runs the validation bank and saves artifacts under
+`<data_dir>/search/validation/runs/<name>`. `--ids` selects specific
+questions, `--no-pool` skips retrieval pool construction, `--replan`
+regenerates saved plans, and `--timeout` sets the Cypher transaction
+timeout (default 30 seconds). `t2c-metrics` scores the saved run against
+the labelled bank using the same `--run` name. See
+[LLM-based Cypher generation](search.md#llm-generation-baseline) for setup
+and validation data.
+

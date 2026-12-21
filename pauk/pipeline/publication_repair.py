@@ -31,6 +31,8 @@ from pauk.pipeline.stages.persons import PersonsStage
 from pauk.pipeline.stages.repositories import REPOSITORY_METADATA_FIELDS, RepositoriesStage
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
+from pauk.storage.prepared import prepared_row
+from pauk.storage.publication_text import PublicationTextStore
 from pauk.storage.static import StaticStore
 from pauk.urls import RepositoryLookup, github_repo_id, normalize_repo_url
 
@@ -51,7 +53,7 @@ def _fingerprint(doc):
 
 
 def _dump(model):
-    return model.model_dump(mode="json", by_alias=True)
+    return prepared_row(model)
 
 
 def _save_change(scratch, entity, row, before, groups):
@@ -68,8 +70,11 @@ def _save_change(scratch, entity, row, before, groups):
 
 def apply_prepared_changes(db, scratch):
     pending = []
+    texts = PublicationTextStore(db)
     for change in scratch.changes.find().sort("_id", 1):
         entity, key, row, groups = (change[field] for field in ("entity", "key", "row", "groups"))
+        if entity == "publications" and row.get("full_text_ref"):
+            row["full_text_ref"] = texts.copy_from(scratch, row["full_text_ref"])
         before = db[PreparedStore.COLLECTIONS[entity]].find_one({"_id": key})
         after = {name: value for name, value in row.items() if value is not None}
         if _content(before) == after and set(groups) <= set(before.get("groups") or []):
@@ -171,6 +176,7 @@ def _department_rows(config, publications, people):
 
 
 def _fold_sources(prepared, raw, config, publications, people, aliases):
+    texts = PublicationTextStore(prepared.db)
     authors = defaultdict(list)
     for person in people:
         for authored in person.authored:
@@ -196,7 +202,8 @@ def _fold_sources(prepared, raw, config, publications, people, aliases):
         _merge_publication(main, extra, authors[alias])
         main.merged_ids.append(alias)
         main.invalidate_link_relevance()
-        main.full_text = "\n\n".join(dict.fromkeys(filter(None, [main.full_text, extra.full_text]))) or None
+        if extra.has_full_text and (main.full_text_ref, main.full_text) != (extra.full_text_ref, extra.full_text):
+            texts.save(main, "\n\n".join(dict.fromkeys([texts.read(main), texts.read(extra)])))
     prepared.write_models("publications", [
         pub for pub in publications.values() if pub.id not in aliases
     ])
@@ -380,7 +387,7 @@ def stage_repair(db, scratch, config, staging_dir, targets, aliases, source_data
         state = pub.processing["code_links"]
         if state.status == ProcessingStatus.FAILED:
             raise CannotRebuild(f"{pub.id}: code extraction failed: {state.error}")
-        if pub.id in needs_pdf and not pub.full_text:
+        if pub.id in needs_pdf and not pub.has_full_text:
             raise CannotRebuild(f"{pub.id}: unable to attribute a PDF to this version")
     people = list(prepared.read_models("persons", Person))
     persons_stage = PersonsStage(prepared, raw, config)

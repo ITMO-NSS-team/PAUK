@@ -77,6 +77,21 @@ class CloudRuProviderTest(TestCase):
                     else:
                         self.assertEqual(body[parameter], limit)
 
+    def test_openrouter_reasoning_is_independent_of_the_provider_token_limit(self):
+        for provider in ("cloudru", "openrouter"):
+            client = self.factory(provider)
+            client.session.post = MagicMock(return_value=self.reply())
+            for limit in (None, 512):
+                with self.subTest(provider=provider, limit=limit):
+                    client.chat_json("prompt", max_tokens=limit, reasoning={"effort": "minimal"})
+                    body = client.session.post.call_args.kwargs["json"]
+                    if provider == "openrouter":
+                        self.assertEqual(body["reasoning"], {"effort": "minimal"})
+                        self.assertEqual(body.get("max_tokens"), limit)
+                    else:
+                        self.assertNotIn("reasoning", body)
+                        self.assertEqual(body.get("max_completion_tokens"), limit)
+
     def test_length_truncated_response_is_rejected_even_when_json_is_valid(self):
         for provider in ("cloudru", "openrouter"):
             for content in (None, '{"decision":', '{"decision":"merge"}'):

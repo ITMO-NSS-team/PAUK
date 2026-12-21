@@ -19,6 +19,8 @@ from pauk.pipeline.runner import COLLECTION_LLM_STAGES, PipelineRunner
 from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
+from pauk.rag import cli as rag_cli
+from pauk.search import cli as search_cli
 from pauk.settings import settings
 from pauk.sources import OpenAlexClient
 from pauk.sources.llm import (
@@ -226,6 +228,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_versions_parsers(sub)
     _add_reports_parsers(sub)
     admin_cli.add_parser(sub)
+
+    search_cli.add_parser(sub)
+    rag_cli.add_parser(sub)
     return parser
 
 
@@ -490,6 +495,10 @@ def _dispatch(args, parser: argparse.ArgumentParser) -> None:
         _cmd_enrich(args, parser)
     elif args.command == "publish":
         _cmd_publish(args)
+    elif args.command == "search":
+        search_cli.run(args, settings)
+    elif args.command == "rag":
+        rag_cli.run(args, settings)
     elif args.command == "dedup":
         _cmd_dedup()
     elif args.command == "cache":

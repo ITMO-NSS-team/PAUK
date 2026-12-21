@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import mongomock
 import pymupdf
+from mongomock.gridfs import enable_gridfs_integration
 
 from pauk.graph import version_split as split
 from pauk.graph.overrides import LINK, record_relationship_override
@@ -19,6 +20,7 @@ from pauk.pipeline.publication_repair import _save_change, _stage_repositories, 
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
+from pauk.storage.publication_text import TEXT_BUCKET, PublicationTextStore
 from tests.bench.mocks import RecordingNeo4jClient
 
 TITLE = "Deep learning for spider web classification"
@@ -225,6 +227,21 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("W9", self.report["progress"]["W2"]["error"])
         self.assertEqual(self.db.publications.find_one("W2")["merged_ids"], ["W1", "W9"])
         self.assertEqual(self.db.repositories.find_one("github_lab_preprint")["publication_ids"], ["W2", "W7"])
+
+    def test_resumed_split_keeps_gridfs_text_after_staging_database_is_dropped(self):
+        enable_gridfs_integration()
+        with (
+            patch("pauk.storage.publication_text.INLINE_TEXT_BYTES", 16),
+            patch("pauk.storage.publication_text.PREVIEW_TEXT_BYTES", 8),
+        ):
+            self.repair(already_split=False, fail_graph=True)
+        texts = PublicationTextStore(self.db)
+        self.assertEqual(self.db[f"{TEXT_BUCKET}.files"].count_documents({}), 2)
+        for key, url in (("W1", self.preprint), ("W2", self.article)):
+            pub = Publication.model_validate(self.db.publications.find_one(key))
+            self.assertIsNotNone(pub.full_text_ref)
+            self.assertNotIn(url, pub.full_text)
+            self.assertIn(url, texts.read(pub))
 
     def test_resumes_after_mongo_and_repairs_already_detached_rows(self):
         self.repair(already_split=True, fail_graph=True)

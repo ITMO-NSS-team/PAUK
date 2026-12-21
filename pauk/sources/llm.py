@@ -231,6 +231,7 @@ class ChatCompletionsClient(HttpClient):
         *,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
+        reasoning: dict | None = None,
     ) -> dict | None:
         """Return a parsed JSON object, or None on failure.
 
@@ -266,6 +267,8 @@ class ChatCompletionsClient(HttpClient):
         }
         if max_tokens is not None:
             body[self._token_limit_parameter] = max_tokens
+        if reasoning is not None and self.provider == "OpenRouter":
+            body["reasoning"] = reasoning
 
         response = None
         for attempt in range(_TRANSIENT_RETRIES + 1):
