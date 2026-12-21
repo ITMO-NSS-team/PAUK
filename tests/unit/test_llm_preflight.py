@@ -550,7 +550,7 @@ class HttpAuthenticationFailureTest(unittest.TestCase):
             response.status_code = status
             response._content = json.dumps(body).encode()
             with self.subTest(status=status), patch.object(client.session, "post", return_value=response):
-                with self.assertRaises(LlmConfigurationError):
+                with self.assertRaisesRegex(LlmConfigurationError, f"HTTP {status}"):
                     client.chat_json("prompt")
                 self.assertNotIn("cloud-secret", str(client.last_response))
         response = requests.Response()

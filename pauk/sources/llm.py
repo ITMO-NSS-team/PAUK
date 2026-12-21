@@ -311,9 +311,9 @@ class ChatCompletionsClient(HttpClient):
         payload = self._response_payload(response)
         is_error = response.status_code >= 400 or isinstance(payload, dict) and "error" in payload
         self.last_response = redact_payload(payload, (self.api_key,)) if is_error else payload
-        if self.provider == "Cloud.ru" and _cloud_key_rejected(response.status_code, payload):
+        if self.provider == "Cloud.ru" and _cloud_invalid_key_message(response.status_code, payload):
             self.last_error = f"HTTP {response.status_code}: API key was rejected"
-            raise CloudRuKeyError("Cloud.ru: API key was rejected")
+            raise CloudRuKeyError(f"Cloud.ru: {self.last_error}")
         try:
             response.raise_for_status()
         except requests.HTTPError:
@@ -406,9 +406,7 @@ class OpenRouterClient(ChatCompletionsClient):
         return float(self.get_json(OPENROUTER_KEY_URL)["data"]["usage"])
 
 
-def _cloud_key_rejected(status: int, payload: Any) -> bool:
-    if status in (401, 403):
-        return True
+def _cloud_invalid_key_message(status: int, payload: Any) -> bool:
     if status != 400 and not (status == 200 and isinstance(payload, dict) and "error" in payload):
         return False
     # Inspect only the provider's error, never echoed input or generated text.
@@ -459,7 +457,7 @@ class CloudRuClient(ChatCompletionsClient):
         except (requests.RequestException, ValueError) as error:
             raise LlmConfigurationError(f"Cloud.ru access check for {model} failed: {type(error).__name__}") from None
         payload = self._response_payload(response)
-        if _cloud_key_rejected(response.status_code, payload):
+        if response.status_code in (401, 403) or _cloud_invalid_key_message(response.status_code, payload):
             raise CloudRuKeyError(f"Cloud.ru: API key was rejected for {model} (HTTP {response.status_code})")
         if response.status_code != 200:
             raise LlmConfigurationError(f"Cloud.ru access check for {model} failed: HTTP {response.status_code}")
