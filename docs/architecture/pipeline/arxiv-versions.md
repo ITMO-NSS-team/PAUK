@@ -14,7 +14,7 @@ carries the preprint's id in `externalIds.ArXiv`.
 
 ## What the stage does
 
-It takes publications that have a non-arXiv DOI, no `full_text` (empty or
+It takes publications that have a non-arXiv DOI, no GridFS reference, and no `full_text` (empty or
 only whitespace), and no recognized arXiv link in `pdf_urls`. A full enrichment
 run first gives `code_links` a chance to fill `full_text` from known sources.
 Readable publisher text prevents a lookup even if it contains no code links.

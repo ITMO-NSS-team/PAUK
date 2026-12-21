@@ -15,7 +15,7 @@ from pauk.graph import prune
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
-from pauk.graph.overrides import record_override, record_relationship_override
+from pauk.graph.overrides import claimed_relationships, record_override, record_relationship_override
 from pauk.graph.unmerge import split_person
 from pauk.jobs import locks
 from pauk.jobs.models import PrunePayload
@@ -69,6 +69,70 @@ class PruneTest(unittest.TestCase):
 
 
 class NothingToDoTest(PruneTest):
+    def test_manual_mention_survives_a_pending_refold_of_the_same_github_repository(self) -> None:
+        original = repository("R1", "https://github.com/org/original")
+        moved = repository("R2", "https://github.com/org/moved")
+        original.github_id = moved.github_id = 1
+        self.write(publications=[Publication(id="W1", title="Work")], repositories=[original, moved])
+        self.publish()
+        work = Publication(id="W1", title="Work", processing={
+            stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+        })
+        self.write(publications=[work], repo_links=[RepoLink(publication_id="W1")])
+        self.graph.nodes["Repository", "R2"].update(merged_ids=["R1"], cited_urls=[original.url])
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        record_relationship_override(self.db, *triple, "W1", original.url, op="link", mention_repository_id="R1")
+        self.graph.relationships[*triple, "W1", moved.url] = {"manual_evidence": ["approved"]}
+        self.assertEqual(self.plan().edges, {})
+
+    def test_manual_mention_follows_a_repository_rename_in_sync_and_prune(self) -> None:
+        old, new = "https://github.com/lab/tool", "https://github.com/lab/moved"
+        moved = repository("R1", new)
+        moved.cited_urls.append(old)
+        other = repository("R2", "https://github.com/lab/other")
+        work = Publication(id="W1", title="Work", processing={
+            stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+        })
+        self.write(publications=[Publication(id="W1", title="Work")], repositories=[moved, other])
+        self.publish()
+        self.write(publications=[work], repo_links=[RepoLink(publication_id="W1")])
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        self.graph.relationships[(*triple, "W1", new)] = {"manual_evidence": ["quote"]}
+        self.graph.relationships[(*triple, "W1", other.url)] = {}
+        for label in ("Repository", "LinkCandidate"):
+            with self.subTest(label=label):
+                self.db.graph_overrides.delete_many({})
+                record_relationship_override(self.db, "Publication", "MENTIONS_LINK", label, "W1", old, op="link")
+                with (patch.object(self.graph, "sync_mentions_links_batch", create=True, return_value=0) as sync,
+                      patch.object(self.graph, "sync_implements_relationships_batch", create=True, return_value=0)):
+                    load_prepared_rows(self.graph, {
+                        filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
+                    }, claimed_relationships=claimed_relationships(self.db),
+                       repository_references=self.graph.fetch_repository_references())
+                self.assertIn("R1", sync.call_args.args[0][0][1])
+                self.assertNotIn("R2", sync.call_args.args[0][0][1])
+                self.assertEqual(self.plan().edges, {triple: [("W1", other.url)]})
+
+    def test_renewed_pdf_approval_blocks_pruning_of_evidence_awaiting_extraction(self) -> None:
+        from pauk.graph.overrides import SET
+        from pauk.urls import approved_pdf_id
+
+        url, pdf = "https://github.com/lab/tool", "https://publisher.org/work.pdf"
+        work = Publication(id="W1", title="Work", mentions_links=[{"target_kind": "repository", "repository_url": url}])
+        self.write(publications=[work], repositories=[repository("R1", url, ["W1"])])
+        self.publish()
+        work = Publication(id="W1", title="Work", processing={
+            stage: {"status": "completed_empty"} for stage in ("code_links", "link_relevance")
+        })
+        self.write(publications=[work], repositories=[repository("R1", url)],
+                   repo_links=[RepoLink(publication_id="W1", revoked_pdf_ids=[approved_pdf_id(pdf)])])
+        self.assertEqual(self.plan().edges, {
+            ("Publication", "MENTIONS_LINK", "Repository"): [("W1", url)],
+            ("Repository", "IMPLEMENTS", "Publication"): [("R1", "W1")],
+        })
+        record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [pdf]})
+        self.assertEqual(self.plan().edges, {})
+
     def test_preview_keeps_the_older_citation_to_a_reused_address(self):
         old_url = "https://github.com/lab/old"
         new_url = "https://github.com/lab/new"

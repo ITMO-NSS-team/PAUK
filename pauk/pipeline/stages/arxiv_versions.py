@@ -166,7 +166,7 @@ def has_arxiv_link(publication: Publication) -> bool:
 
 
 def wants_arxiv_copy(publication: Publication) -> bool:
-    return (bool(publication.doi) and not (publication.full_text or "").strip()
+    return (bool(publication.doi) and not publication.has_full_text
             and not arxiv_doi_identity(publication.doi or "")
             and not has_arxiv_link(publication))
 
@@ -230,12 +230,15 @@ class ArxivVersionsStage(EnrichmentStage):
         expected = ProcessingStatus.FAILED if error is not None else ProcessingStatus.COMPLETED
         return state is not None and state.status == expected and state != requested.processing.get(self.name)
 
-    def seed_native_pdfs(self, publications: Iterable[Publication]) -> set[str]:
-        """Restore the primary candidate for native arXiv DOI records without a PDF URL."""
-        changed = []
-        for publication in publications:
-            if not self.selected("publications", publication.id) or (publication.full_text or "").strip():
-                continue
+    def seed_native_pdfs(self, publications: list[Publication]) -> set[str]:
+        """Seed eligible rows atomically and refresh the snapshots used for extraction."""
+        changed = set()
+        missing = set()
+
+        def update(publication: Publication) -> None:
+            changed.discard(publication.id)
+            if publication.has_full_text:
+                return
             updated = False
             if url := native_arxiv_pdf_url(publication):
                 publication.pdf_urls.append(url)
@@ -249,9 +252,24 @@ class ArxivVersionsStage(EnrichmentStage):
                     updated = True
             if updated:
                 publication.processing.pop("code_links", None)
-                changed.append(publication)
-        self.prepared.upsert_models("publications", changed)
-        return {publication.id for publication in changed}
+                changed.add(publication.id)
+
+        for index, publication in enumerate(publications):
+            if not self.selected("publications", publication.id) or publication.has_full_text:
+                continue
+            if not native_arxiv_pdf_url(publication) and not any(
+                not record.pdf_urls and arxiv_doi_identity(record.doi or "") for record in publication.source_records
+            ):
+                continue
+            try:
+                publications[index] = self.prepared.modify_model(
+                    "publications", publication.id, Publication, update, in_group=True,
+                )
+            except PreparedRowMissing:
+                missing.add(publication.id)
+        if missing:
+            publications[:] = [pub for pub in publications if pub.id not in missing]
+        return changed - missing
 
     def _apply(self, publication: Publication, identifier: str | None) -> bool:
         identity = _parse_arxiv_id(identifier) if identifier else None

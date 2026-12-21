@@ -597,6 +597,24 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
                 self.assertEqual(self._work().full_text or "", text + "\n" if text else "")
                 self.assertEqual(result["arxiv_found"], 1)
 
+    def test_native_seed_refreshes_changed_rows_and_drops_removed_members(self):
+        papers = [Publication(id=key, title="Old", doi="10.48550/arXiv.2201.06114")
+                  for key in ("W1", "W2", "W3")]
+        self.prepared.write_models("publications", papers)
+        self.db.publications.update_one({"_id": "W1"}, {"$set": {
+            "title": "New", "full_text": "Fresh text", "pdf_urls": ["https://example.org/new.pdf"],
+        }})
+        self.db.publications.update_one({"_id": "W2"}, {"$set": {"groups": ["another"]}})
+        self.db.publications.update_one({"_id": "W3"}, {"$set": {"title": "Updated"}})
+        stage = ArxivVersionsStage(self.prepared, self.raw, self.config)
+        self.assertEqual(stage.seed_native_pdfs(papers), {"W3"})
+        self.assertEqual([paper.id for paper in papers], ["W1", "W3"])
+        self.assertEqual(papers[0].full_text, "Fresh text")
+        self.assertEqual(papers[0].pdf_urls, ["https://example.org/new.pdf"])
+        self.assertEqual(papers[1].title, "Updated")
+        self.assertEqual(papers[1].pdf_urls, ["https://arxiv.org/pdf/2201.06114"])
+        self.assertEqual(self.db.publications.find_one({"_id": "W2"})["groups"], ["another"])
+
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     @mock.patch(STAGE_CLIENT)
     def test_forced_discovery_preserves_an_unchanged_abstract_verdict(self, s2, http):
@@ -638,6 +656,7 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
 
         pub = self._work()
         pub.full_text = "Old text"
+        pub.full_text_ref = "stale-gridfs-id"
         pub.pdf_urls = ["https://publisher.example/new.pdf"]
         self.prepared.upsert_models("publications", [pub])
         PdfStore(self.db, self.config.pdf_dir).save(
@@ -743,6 +762,22 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
 
     def _work(self) -> Publication:
         return next(pub for pub in self.prepared.read_models("publications", Publication) if pub.id == "W1")
+
+    def test_missing_evidence_rereads_completed_arxiv_source_from_cache(self):
+        url = "https://arxiv.org/pdf/2401.01234"
+        link = "https://github.com/org/preprint"
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Journal", arxiv_sources=[ArxivSource(url=url)],
+        )])
+        PdfStore(self.db, self.config.pdf_dir).save_source(url, _pdf(link))
+        with mock.patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            self._extract()
+            self.assertIn(link, self._links())
+            self.db.repo_links.delete_one({"_id": "W1"})
+            self.assertEqual(self._extract()["publications"], 1)
+            self.assertIn(link, self._links())
+            self.assertEqual(self._extract()["publications"], 0)
+            http.assert_not_called()
 
     def _source_state(self, url: str) -> ProcessingState:
         return next(source.state for source in self._work().arxiv_sources if source.url == url)

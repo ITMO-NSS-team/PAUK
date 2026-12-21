@@ -95,6 +95,7 @@ def build_publication(
             "has_code",
             "code_url",
             "full_text",
+            "full_text_ref",
             "department_ids",
             "mentions_links",
             "merged_ids",
@@ -115,6 +116,7 @@ def build_publication(
                 publication.invalidate_link_relevance()
             publication.arxiv_sources = []
             publication.full_text = None
+            publication.full_text_ref = None
             publication.mentions_links = []
             publication.has_code = False
             publication.code_url = None
