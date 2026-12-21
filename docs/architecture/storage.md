@@ -291,6 +291,15 @@ URL-keyed `sources/<sha256(identity)>.pdf` caches remain readable.
 cause duplicate parsing. `PdfStore.read()` closes the file before returning the
 bytes to the parser.
 
+Extracted text over 1 MiB is stored separately through
+`publication_text.py::PublicationTextStore`. The two Mongo GridFS collections,
+`publication_text.files` and `publication_text.chunks`, keep the full retained
+text (up to 64 MiB) out of publication documents and their revisions. Keep
+both collections in snapshots alongside the publications that refer to them.
+When splitting publication versions, the repair copies staged GridFS data
+into the destination database before saving each publication. It reuses
+matching text by SHA-256 so a resumed repair keeps the same reference.
+
 ## LLM logs: `llm_log.py::LlmLogStore`
 
 The prompt and final provider response of each LLM assessment go into a separate

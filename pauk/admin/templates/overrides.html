@@ -90,6 +90,7 @@
       <tr>
         <td class="val">
           {% if row.kind == "rel" %}{{ row.title }}
+            {% if row.mention_repository_id %}<br><code>{{ row.mention_repository_id }}</code>{% endif %}
           {% else %}<a href="/nodes/{{ row.label }}/{{ row.target_id | urlencode }}">{{ row.title }}</a>{% endif %}
         </td>
         <td>
@@ -116,7 +117,7 @@
             {% else %}
             <input type="hidden" name="label" value="{{ row.label }}">
             {% endif %}
-            <input type="hidden" name="target_id" value="{{ row.target_id }}">
+            <input type="hidden" name="target_id" value="{{ row.mention_repository_id or row.target_id }}">
             <button type="submit" class="ghost">отменить</button>
           </form>
           {% endif %}

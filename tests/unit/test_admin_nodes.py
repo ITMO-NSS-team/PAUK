@@ -456,6 +456,48 @@ class RelationshipScreenTest(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
         self.assertIn(("Person", "AUTHORED", "Publication", "A1", "W1"), self.graph.relationships)
 
+    def test_manual_implementation_edits_reconcile_publication_fields_from_either_card(self) -> None:
+        url = "https://github.com/org/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        paper = self.graph.nodes["Publication", "W1"]
+        form = self.link_data(self.sign_in(), triple="|".join(edge[:3]), other_id="R1")
+        result = self.client.post("/nodes/Publication/rel/add/W1", data=form)
+        self.assertEqual(result.status_code, 303)
+        self.assertIn(edge, self.graph.relationships)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        paper.update(has_code=False, code_url=None)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        form.update(other_id="W1", note="Correction")
+        result = self.client.post("/nodes/Repository/rel/delete/R1", data=form)
+        self.assertEqual(result.status_code, 303)
+        self.assertNotIn(edge, self.graph.relationships)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+        self.assertEqual(self.db[COLLECTION].find_one({"op": "delete"})["note"], "Correction")
+        paper.update(has_code=True, code_url=url)
+        self.assertEqual(apply_overrides(self.graph, self.db)["overrides_applied"], 1)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+
+    def test_failed_implementation_delete_restores_fields_and_edge(self) -> None:
+        url = "https://github.com/org/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        self.graph.relationships[edge] = {"source": "import"}
+        paper = self.graph.nodes["Publication", "W1"]
+        paper.update(has_code=True, code_url=url)
+        form = self.link_data(self.sign_in(), triple="|".join(edge[:3]))
+        with patch("pauk.graph.overrides.record_relationship_override", side_effect=AutoReconnect("offline")):
+            response = self.client.post("/nodes/Repository/rel/delete/R1", data=form)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.graph.relationships[edge], {"source": "import"})
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(paper["code_url"], url)
+
     def test_a_created_link_is_claimed_as_somebody_decision(self):
         # Nothing ever reapplies it - publishing leaves an edge it has no
         # row for alone. It is written down so a prune can tell it from an
@@ -1499,6 +1541,27 @@ class FieldNormalizationTest(unittest.TestCase):
         node = self.graph.nodes["Person", "A1"]
         self.assertEqual(node["github_accounts"], ["first", "second", "third", "fourth"])
 
+    def test_republish_folded_author_respects_edit_and_withdrawal(self):
+        primary = PreparedStore(self.db, "first")
+        other = PreparedStore(self.db, "other")
+        primary.write_models("persons", [Person(id="A1", is_itmo=True, github="first")])
+        other.write_models("persons", [Person(id="A2", is_itmo=True, github="third",
+                                             github_accounts=["third", "fourth"])])
+        with (patch.object(load, "audited_client", return_value=self.graph),
+              patch.object(load, "create_constraints")):
+            for store in (primary, other):
+                load.load_jsonl_group(Settings(), self.db, store.group)
+            self.assertEqual(self.submit("/nodes/Person/A2", github_accounts='["manual"]').status_code, 303)
+            merge_nodes(self.graph, "Person", "A2", "A1")
+            other.write_models("persons", [Person(id="A2", is_itmo=True, github="third",
+                                                 github_match={"withdrawn_logins": ["fourth"]})])
+            for _ in range(2):
+                load.load_jsonl_group(Settings(), self.db, other.group)
+                self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "manual"])
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A2")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "third"])
+
     def test_undo_after_a_partial_publish_keeps_accounts_from_another_group(self):
         primary = PreparedStore(self.db, "first")
         primary.write_models("persons", [
@@ -2103,12 +2166,12 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
         self.assertNotIn(("Repository", "OWNED_BY", "GitHubProfile", "R1", "octocat"),
                          self.graph.relationships)
 
-    def test_the_decision_names_the_edge_the_way_the_loader_does(self):
+    def test_the_decision_blocks_the_repository_id_while_the_form_uses_its_url(self):
         action, fields = self.form_on("Repository", "R1", "Publication|MENTIONS_LINK|Repository")
         self.client.post(action, data={**fields, "csrf": self.csrf})
         self.assertEqual(
             tombstoned_relationships(self.db),
-            {("Publication", "MENTIONS_LINK", "Repository", "W1", self.URL)})
+            {("Publication", "MENTIONS_LINK", "Repository", "W1", "R1")})
 
     def test_an_empty_match_field_is_refused_rather_than_silently_missing(self):
         # Posted straight at the route rather than read off the page: the

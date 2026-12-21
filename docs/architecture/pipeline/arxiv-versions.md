@@ -14,8 +14,8 @@ carries the preprint's id in `externalIds.ArXiv`.
 
 ## What the stage does
 
-It takes publications that have a non-arXiv DOI, no `full_text` (empty or
-only whitespace), and no recognized arXiv link in `pdf_urls`. On the first
+It takes publications that have a non-arXiv DOI, no GridFS reference, empty
+or whitespace-only `full_text`, and no recognized arXiv link in `pdf_urls`. On the first
 collect of a group nothing has text yet, so this includes open-access papers.
 
 The DOIs go to `POST /graph/v1/paper/batch?fields=externalIds`, 500 per
