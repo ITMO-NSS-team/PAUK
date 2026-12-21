@@ -14,6 +14,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from pauk.models import Publication
+from pauk.redaction import redact_url
 
 from .atomic import atomic_write_bytes
 from .prepared import REVISIONS
@@ -241,6 +242,30 @@ class PdfStore:
             return path, data, source
         return path, data, None
 
+    def source_digest(self, publication_id: str) -> str | None:
+        """Return the identity of the source URL without exposing signed query values."""
+        _, _, pointer = self._location(publication_id)
+        if digest := pointer.get("source_digest"):
+            return digest
+        source = pointer.get("source_url")
+        return sha256(source.encode()).hexdigest() if isinstance(source, str) else None
+
+    def unattributed_since(self, publication_id: str, decision_at: datetime | None, *, missing_evidence: bool) -> bool:
+        """Whether a legacy cache might have been written from a reviewed URL."""
+        _, _, pointer = self._location(publication_id)
+        if not pointer and not self.exists(publication_id):
+            return missing_evidence
+        if pointer.get("source_url") or pointer.get("inputs_key"):
+            return False
+        fetched = pointer.get("fetched_at")
+        if not fetched or not decision_at:
+            return True
+        try:
+            fetched_at = fetched if isinstance(fetched, datetime) else datetime.fromisoformat(fetched)
+            return fetched_at.replace(tzinfo=UTC) >= decision_at.replace(tzinfo=UTC)
+        except (ValueError, TypeError):
+            return True
+
     def save(
         self, record_key: str, data: bytes, *, source_url: str | None = None, inputs_key: str | None = None,
         confirm: Callable[[], None] | None = None,
@@ -256,7 +281,8 @@ class PdfStore:
             "filename": filename,
             "fetched_at": datetime.now(UTC).isoformat(),
             "inputs_key": inputs_key,
-            "source_url": source_url,
+            "source_url": redact_url(source_url) if source_url else None,
+            "source_digest": sha256(source_url.encode()).hexdigest() if source_url else None,
             "sha256": digest,
             "_write_id": uuid4().hex,
         }}

@@ -9,6 +9,13 @@ from pauk.graph.client import (
     _preserve_merged_person_lists,
 )
 from pauk.graph.extract import NODE_REGISTRY
+from pauk.graph.implementation_code import repository_code_urls
+from pauk.graph.implementation_edits import (
+    ImplementationChange,
+    ImplementationSnapshot,
+    implementation_edge_properties,
+    updated_implementation_fields,
+)
 from pauk.graph.mutations import (
     NODE_FIELDS,
     RELATIONSHIPS,
@@ -75,6 +82,17 @@ class FakeGraph:
         found = self.nodes.get((label, node_id))
         return dict(found) if found else None
 
+    def fetch_repositories_by_url_path(self, path_fragment):
+        needle = path_fragment.lower()
+        found = []
+        for (node_label, _node_id), props in sorted(self.nodes.items()):
+            if node_label != "Repository":
+                continue
+            candidates = [props.get("url"), *(props.get("cited_urls") or [])]
+            if any(isinstance(candidate, str) and needle in candidate.lower() for candidate in candidates):
+                found.append(dict(props))
+        return found
+
     def upsert_nodes_batch(self, labels, nodes):
         self.calls.append("upsert_nodes_batch")
         label = labels if isinstance(labels, str) else ":".join(labels)
@@ -93,6 +111,75 @@ class FakeGraph:
             return before, None
         self.upsert_nodes_batch(label, [(node_id, properties)])
         return before, dict(self.nodes[label, node_id])
+
+    def _implementation_snapshot(
+        self, key: tuple[str, str, str, str, str],
+    ) -> ImplementationSnapshot:
+        publication = self.fetch_node_properties("Publication", key[-1])
+        if publication is None or ("Repository", key[-2]) not in self.nodes:
+            raise NotFound("Publication or Repository no longer exists")
+        edge = self.relationships.get(key)
+        return ImplementationSnapshot(publication, dict(edge) if edge is not None else None)
+
+    def _write_implementation(
+        self,
+        key: tuple[str, str, str, str, str],
+        before: ImplementationSnapshot,
+        edge: dict | None,
+        fields: dict,
+    ) -> ImplementationChange:
+        if edge is None:
+            self.relationships.pop(key, None)
+        else:
+            self.relationships[key] = dict(edge)
+        publication = self.nodes["Publication", key[-1]]
+        if any(publication.get(name) != value for name, value in fields.items()):
+            for name, value in fields.items():
+                if value is None:
+                    publication.pop(name, None)
+                else:
+                    publication[name] = value
+            publication["updated_at"] = self._tick()
+        return ImplementationChange(before, self._implementation_snapshot(key))
+
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> ImplementationChange:
+        """Apply the same field projection as the transactional graph client."""
+        key = ("Repository", "IMPLEMENTS", "Publication", repository_id, publication_id)
+        before = self._implementation_snapshot(key)
+        if not mutate_edge and linked != (before.edge is not None):
+            return ImplementationChange(before, before)
+        others = {
+            src: self.nodes["Repository", src]
+            for src_label, rel_type, tgt_label, src, tgt in self.relationships
+            if (src_label, rel_type, tgt_label, tgt) == ("Repository", "IMPLEMENTS", "Publication", publication_id)
+            and src != repository_id
+        }
+        ambiguous_urls = [
+            url for (label, node_id), props in self.nodes.items() if label == "Repository" and node_id != repository_id
+            for url in repository_code_urls(props)
+        ]
+        fields = updated_implementation_fields(
+            before.publication, self.nodes["Repository", repository_id], others.values(),
+            linked=linked, ambiguous_urls=ambiguous_urls,
+        )
+        edge = implementation_edge_properties(before.edge, edge_props) if linked else None
+        return self._write_implementation(key, before, edge, fields)
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> ImplementationChange:
+        """Restore the fake graph only if the applied edit still owns the state."""
+        if not change.changed:
+            return change
+        key = ("Repository", "IMPLEMENTS", "Publication", repository_id, publication_id)
+        before = self._implementation_snapshot(key)
+        if before != change.after:
+            raise VersionConflict("Publication or implementation changed after the decision")
+        fields = {name: change.before.publication.get(name) for name in ("code_url", "has_code")}
+        return self._write_implementation(key, before, change.before.edge, fields)
 
     def delete_nodes_batch(self, label, ids, detach=True):
         self.calls.append("delete_nodes_batch")
@@ -293,9 +380,17 @@ class FakeGraph:
                 for (node_label, node_id), props in self.nodes.items() if node_label == label
                 for alias in props.get("merged_ids") or []}
 
-    def fetch_canonical_id(self, label, node_id):
+    def fetch_canonical_id(self, label: str, node_id: str, *, require_unique: bool | None = None) -> str | None:
         """One alias resolved, the way the real client resolves it."""
-        return self.fetch_merged_id_map(label).get(node_id)
+        if require_unique is None:
+            require_unique = label == "Repository"
+        matches = [
+            key for (kind, key), props in self.nodes.items()
+            if kind == label and node_id in (props.get("merged_ids") or ())
+        ]
+        if require_unique and len(matches) > 1:
+            return None
+        return next(iter(matches), None)
 
 
 class WhitelistTest(unittest.TestCase):
@@ -378,6 +473,52 @@ class NodeEditTest(unittest.TestCase):
     def test_creating_a_node_the_pipeline_does_not_know(self):
         created = create_node(self.graph, "Department", "D1", {"name_en": "New lab"})
         self.assertEqual(created["name_en"], "New lab")
+
+    def test_repository_creation_requires_a_nonblank_string_name(self):
+        for name_fields in ({}, {"name": None}, {"name": ""}, {"name": " \t\n"}, {"name": 42}):
+            with self.subTest(name_fields=name_fields):
+                self.graph = FakeGraph()
+                with self.assertRaisesRegex(MutationError, "Repository.name"):
+                    create_node(self.graph, "Repository", "R1", {
+                        "url": "https://github.com/org/repo", **name_fields,
+                    })
+                self.assertNotIn(("Repository", "R1"), self.graph.nodes)
+                self.assertEqual(self.graph.calls, [])
+
+    def test_repository_name_cannot_be_cleared_by_an_ordinary_edit(self):
+        self.graph.add("Repository", "R1", name="repo", description="old")
+        before = self.graph.fetch_node_properties("Repository", "R1")
+        for name in (None, "", " \t\n", 42):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(MutationError, "Repository.name"):
+                    update_node(self.graph, "Repository", "R1", {"name": name})
+                self.assertEqual(self.graph.fetch_node_properties("Repository", "R1"), before)
+                self.assertEqual(self.graph.calls, [])
+
+    def test_repository_valid_names_and_unrelated_partial_edits_are_preserved(self):
+        created = create_node(self.graph, "Repository", "R1", {
+            "name": "Mixed_Case.repo", "url": "https://example.org/repo",
+        })
+        self.assertEqual(created["name"], "Mixed_Case.repo")
+        updated = update_node(self.graph, "Repository", "R1", {"description": None, "stars_num": 0})
+        self.assertEqual(updated["name"], "Mixed_Case.repo")
+        self.assertIsNone(updated["description"])
+        self.assertEqual(updated["stars_num"], 0)
+        self.graph.add("Repository", "legacy", description="old")
+        updated = update_node(self.graph, "Repository", "legacy", {"description": "new"})
+        self.assertNotIn("name", updated)
+
+    def test_repository_snapshot_restore_preserves_historical_empty_names(self):
+        for index, fields in enumerate(({}, {"name": None}, {"name": ""}, {"name": " \t"})):
+            with self.subTest(fields=fields):
+                node_id = f"R{index}"
+                restored = restore_node(self.graph, "Repository", node_id, fields)
+                self.assertEqual("name" in restored, "name" in fields)
+                self.assertEqual(restored.get("name"), fields.get("name"))
+                update_node(self.graph, "Repository", node_id, {"name": "repo"})
+                restored = update_node(self.graph, "Repository", node_id, {"name": fields.get("name")},
+                                       from_snapshot=True)
+                self.assertEqual(restored.get("name"), fields.get("name"))
 
     def test_creating_a_node_that_exists_is_refused(self):
         # Otherwise "create" would quietly become "overwrite".

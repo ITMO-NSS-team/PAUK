@@ -11,14 +11,14 @@ __pycache__/
 !data/static/
 !data/static/**
 data/static/*.draft.json
-
 data/static/russian_names.csv
-
 data/cache/*
 data/pdf/*
 data/audit/*
 data/reports/*
 data/backups/*
+data/search/*
+data/rag/*
 data/osa/
 
 # RAG: cached READMEs, index manifests and validation runs (pool, judgments).
@@ -58,3 +58,4 @@ graphify-out/
 data/backups/
 
 *.log
+

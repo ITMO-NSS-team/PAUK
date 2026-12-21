@@ -22,6 +22,8 @@ dependencies = [
     "jinja2>=3.1.6",
     "python-multipart>=0.0.32",
     "numpy>=2.0",
+    "rank-bm25>=0.2.2",
+    "rapidfuzz>=3.9",
 ]
 
 [project.optional-dependencies]
@@ -31,8 +33,16 @@ rag = [
     "sentence-transformers>=5.0",
 ]
 
+search = [
+    "sentence-transformers>=5.0",
+]
+mcp = [
+    "mcp==1.28.0",
+]
+
 [project.scripts]
 pauk = "pauk.cli:main"
+pauk-mcp = "pauk.mcp.server:main"
 
 [build-system]
 requires = ["hatchling"]

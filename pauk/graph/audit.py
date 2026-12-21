@@ -19,13 +19,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, LiteralString, Protocol, cast
+from typing import TYPE_CHECKING, Any, LiteralString, Protocol, cast
 
 from pymongo.database import Database
 
 from pauk.settings import Settings
 
 from .client import CandidatePromotion, Neo4jClient
+
+if TYPE_CHECKING:
+    from .implementation_edits import ImplementationChange
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +360,41 @@ class AuditedNeo4jClient:
             self._emit_diffs("upsert_nodes", label, {node_id: before}, {node_id: after})
         return before, after
 
+    def _emit_implementation_diffs(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> None:
+        before, after = change.before, change.after
+        if before.edge != after.edge:
+            pair = f"{repository_id} -> {publication_id}"
+            self._emit_diffs(
+                "delete_relationships" if after.edge is None else "upsert_relationships",
+                "(Repository)-[:IMPLEMENTS]->(Publication)",
+                {pair: before.edge} if before.edge is not None else {},
+                {pair: after.edge} if after.edge is not None else {},
+            )
+        self._emit_diffs(
+            "upsert_nodes", "Publication", {publication_id: before.publication}, {publication_id: after.publication},
+        )
+
+    def edit_implementation(
+        self, repository_id: str, publication_id: str, *, linked: bool,
+        mutate_edge: bool = True, edge_props: dict | None = None,
+    ) -> ImplementationChange:
+        """Audit a committed manual implementation edit."""
+        change = self._client.edit_implementation(
+            repository_id, publication_id, linked=linked, mutate_edge=mutate_edge, edge_props=edge_props,
+        )
+        self._emit_implementation_diffs(repository_id, publication_id, change)
+        return change
+
+    def rollback_implementation(
+        self, repository_id: str, publication_id: str, change: ImplementationChange,
+    ) -> ImplementationChange:
+        """Audit the compensation of a failed implementation decision."""
+        restored = self._client.rollback_implementation(repository_id, publication_id, change)
+        self._emit_implementation_diffs(repository_id, publication_id, restored)
+        return restored
+
     def upsert_person_nodes_batch(self, nodes: list[tuple[str, dict]]):
         if not nodes:
             return
@@ -408,6 +446,26 @@ class AuditedNeo4jClient:
         after = self._fetch_rel_props(src_label, tgt_label, rel_type, tgt_match_prop, pairs)
         self._emit_diffs("set_relationship_properties", entity_type, before, after)
         return matched
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Audit the effects of withdrawing PDF evidence after the graph commits."""
+        ids = [row["publication_id"] for row in publications
+               if row.get("publication_props") or row.get("confirmed_code_urls")]
+        pairs = [
+            (repository_id, row["publication_id"])
+            for row in publications for repository_id in row.get("withdrawn_repository_ids", ())
+        ]
+        nodes_before = self._fetch_node_props("Publication", ids) if ids else {}
+        edges_before = self._fetch_rel_props("Repository", "Publication", "IMPLEMENTS", "id", pairs) if pairs else {}
+        changed = self._client.revoke_mention_pdfs_batch(publications)
+        if changed:
+            self._emit_bulk_summary("revoke_mention_pdfs", "(Publication)-[:MENTIONS_LINK]->()", changed)
+        if ids:
+            self._emit_diffs("upsert_nodes", "Publication", nodes_before, self._fetch_node_props("Publication", ids))
+        if pairs:
+            edges_after = self._fetch_rel_props("Repository", "Publication", "IMPLEMENTS", "id", pairs)
+            self._emit_diffs("delete_relationships", "(Repository)-[:IMPLEMENTS]->(:Publication)", edges_before, edges_after)
+        return changed
 
     def sync_mentions_links_batch(
         self, publications: list[tuple[str, list[str], list[str]]]
