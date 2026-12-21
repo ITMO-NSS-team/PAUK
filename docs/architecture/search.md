@@ -306,6 +306,19 @@ macro score is 0.677.
 
 ### Running the baseline
 
+[Как получить данные для макета PAUK](../search-for-mocks.md)
+
+For a live question, use `uv run --extra rag --extra search pauk search t2c-ask "Who works on microscopy?"`.
+The runner in `ask.py` needs OpenRouter, Neo4j, local name indexes for named
+entities and the full Qwen3 RAG profile for semantic questions. It uses the
+current year and skips validation files, judges and answer generation.
+RAG returns ranked IDs per requested target. Mixed queries bind live IDs to
+`rag_param` before executing Cypher. Both use `full@qwen3:hybrid:en+kw`;
+`--top-k` defaults to 50 per kind. If the best dense match for a kind is
+below the model threshold, the entire kind is dropped before ranking authors.
+Counts in mixed answers are therefore limited to the retrieved candidates.
+See the [CLI reference](cli.md#llm-based-cypher-generation) for run files.
+
 #### Prerequisites
 
 On the `feature/text-to-cypher` branch, from the project root:

@@ -46,6 +46,10 @@ def add_parser(subparsers) -> None:
     p.add_argument("--judge", help="use judgments_<judge>.json instead of judgments.json, and report "
                                     "how far that judge agrees with judgments.json")
 
+    p = sub.add_parser("t2c-ask", help="run the LLM baseline on one question and save the result")
+    p.add_argument("question")
+    p.add_argument("--top-k", type=int, default=50, help="semantic retrieval depth (default: 50)")
+
     p = sub.add_parser("t2c-run", help="run the text-to-Cypher baseline over the validation bank (pauk.search.t2c_run)")
     p.add_argument("--run", required=True, help="run name, a directory under <data_dir>/search/validation/runs")
     p.add_argument("--ids", default=None, help="comma-separated question ids (default: the whole bank)")
@@ -99,6 +103,14 @@ def run(args, config: Settings) -> None:
                 print(f"\nagreement of {args.judge} with judgments.json on items both graded:")
                 for row in agreement(run_dir, args.judge) or [{"items": 0}]:
                     print("  ".join(f"{key}={value}" for key, value in row.items()))
+    elif args.search_command == "t2c-ask":
+        from .ask import ask
+
+        try:
+            result = ask(args.question, config, args.top_k)
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif args.search_command == "t2c-run":
         from .t2c_run import run as run_t2c
 
