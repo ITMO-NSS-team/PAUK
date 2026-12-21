@@ -220,7 +220,7 @@ function mountMarkup(): void {
     <div id="app" hidden>
       <button id="brand"></button><button id="map-back" hidden></button>
       <div id="map"></div><div id="panel"></div><div id="detail-errors" hidden></div>
-      <div id="tab-buttons"><button data-tab="1"></button><button data-tab="2"></button><button data-tab="3"></button></div>
+      <div id="tab-buttons"><button data-tab="1"></button><button data-tab="2"></button><button data-tab="3"></button><button id="ask-graph"></button></div>
       <div id="tab-content"></div><div id="filters-section-label"></div><div id="filter-bar"></div>
       <button id="mobile-list"></button><button id="mobile-details"></button>
       <button id="mobile-close"></button><div id="mobile-backdrop"></div>
