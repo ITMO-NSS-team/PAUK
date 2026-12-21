@@ -61,7 +61,6 @@ import logging
 import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from functools import partial
@@ -69,7 +68,6 @@ from itertools import combinations
 from typing import Any
 
 from pauk.aliases import flatten_merges
-from pauk.jobs.worker import Cancelled
 from pauk.models import (
     ClassificationStatus,
     CodeLink,
@@ -1283,10 +1281,7 @@ class DedupStage(EnrichmentStage):
                     report_progress = partial(self._report_progress, done=done, total=len(steps))
                     merged_persons, candidates, component_conflicts = step(report_progress=report_progress)
                 progress.update()
-            with suppress(Cancelled):
-                self._finish_progress()
-            with suppress(Cancelled):
-                self._report_progress(label, len(steps), len(steps), force=True)
+            self._finish_saved_progress(partial(self._report_progress, label, len(steps), len(steps), force=True))
         return {
             "dedup_publications_merged": len(publication_merges),
             "dedup_repositories_merged": len(repository_merges),

@@ -1,10 +1,9 @@
 import logging
 from collections import defaultdict
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import partial
 
-from pauk.jobs.worker import Cancelled
 from pauk.models import CodeLink, GitHubProfile, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.redaction import redact_text
@@ -184,7 +183,8 @@ class RepositoriesStage(EnrichmentStage):
         if not pending:
             return
         with self.request_window(client, label=f"Repositories: loading {len(pending)} GitHub organizations",
-                                 done=0, total=0, show_elapsed=True, shared_progress=True):
+                                 done=0, total=0, show_elapsed=True, shared_progress=True,
+                                 independent_cancel=True):
             self._progress_checkpoint()
             organizations = client.get_users(pending)
         self._progress_checkpoint()
@@ -575,16 +575,25 @@ class RepositoriesStage(EnrichmentStage):
         citations = self._citations_to_check(rows, repositories, lookup)
         cited_urls = {url for _, url in citations}
         with self.request_window(client, label="Repositories: loading GitHub metadata",
-                                 done=0, total=0, show_elapsed=True, shared_progress=True):
-            client.prefetch_repositories(pair for url in (*pending.values(), *cited_urls)
-                                         if (pair := github_owner_name(url)))
+                                 done=0, total=0, show_elapsed=True, shared_progress=True,
+                                 independent_cancel=True) as on_batch:
+            pairs = (pair for url in (*pending.values(), *cited_urls) if (pair := github_owner_name(url)))
+            if on_batch is None:
+                client.prefetch_repositories(pairs)
+            else:
+                client.prefetch_repositories(pairs, on_batch=on_batch)
             checked_urls, fetched, moved = self._check_citations(
                 client, cited_urls, repositories, original_repositories, lookup,
             )
         checked = {key: checked_urls[key[1]] for key in citations}
         total = len(moved) + sum(len(row.links) for row in rows) + len(unlinked)
-        with self.progress_bar(total=total, label="Repositories: processing candidates",
-                               unit="candidate", report_progress=True) as progress:
+        with (
+            self.progress_bar(total=total, label="Repositories: processing candidates",
+                              unit="candidate", report_progress=True) as progress,
+            self.request_window(client, label="Repositories: processing candidates", done=0, total=total,
+                                shared_progress=True, independent_cancel=True,
+                                on_wait_progress=partial(progress.report, force=False)),
+        ):
             if total:
                 progress.report(force=self.check_cancel is None)
             for repo_id, payload in progress.track(moved.items()):
@@ -779,9 +788,5 @@ class RepositoriesStage(EnrichmentStage):
             except PreparedRowMissing:
                 continue
         self._save_profiles(profiles, original_profiles)
-        # After saving, leave any pending stop request for the next stage boundary.
-        with suppress(Cancelled):
-            self._finish_progress()
-        with suppress(Cancelled):
-            progress.report()
+        self._finish_saved_progress(progress.report)
         return {"repositories": changed, "github_profiles": len(profiles)}
