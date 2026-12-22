@@ -337,7 +337,7 @@ role `editor`). `user` needs MongoDB only. See [../admin-panel.md](../admin-pane
 ## `rag`: retrieval over the graph
 
 `pauk rag readmes | index | profiles | drop | status | sync | ask | pool |
-metrics`: indexes built as profiles in Neo4j (only `rag_*` properties and
+metrics | web`: indexes built as profiles in Neo4j (only `rag_*` properties and
 indexes), search in `dense`/`bm25`/`hybrid` modes, pooling and metrics for
 ablations. MongoDB is not needed. See [rag.md](rag.md).
 
