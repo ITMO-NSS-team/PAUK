@@ -135,6 +135,23 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(counts["stale"], 0)
         self.assertEqual(report["missing_readme"], 1)
 
+    def test_an_empty_cached_readme_counts_as_cached(self):
+        # `pauk rag readmes` does not refetch an existing file, even an empty
+        # one: index and sync must agree that it is a cache, not a gap.
+        self.config.rag_embedding_model = "qwen3"
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+        readmes = Path(self.tmp.name) / "rag" / "readmes"
+        readmes.mkdir(parents=True)
+        (readmes / "github_a_b.md").write_text("", encoding="utf-8")
+        repository = {"id": "github_a_b", "name": "tool", "description": "", "has_readme": True,
+                      "hash": text_hash(MODEL_NAME, profile.compose("Repository", {"name": "tool", "readme": ""}))}
+        report = sync.status(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [repository]}))
+        counts = report["targets"]["p@qwen3"]["labels"]["Repository"]
+        self.assertEqual(counts["readme_missing"], 0)
+        self.assertEqual(counts["fresh"], 1)
+        self.assertEqual(report["missing_readme"], 0)
+
     def test_new_repository_with_missing_readme_is_stale(self):
         profile = Profile("p", (), ("name", "readme"))
         _manifest(self.config, profile)

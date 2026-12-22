@@ -134,21 +134,23 @@ def _build_label(config: Settings, graph: Graph, embedder: Embedder, cache: Vect
                  label: str, model: Model, force: bool) -> dict[str, int]:
     rows = graph.nodes(label, profile, model.alias)
     if label == "Repository" and README_FIELDS & set(profile.repository):
-        missing = [row["id"] for row in rows
-                   if row.get("has_readme") and not readme.load_readme(config, row["id"])]
+        missing = []
+        for row in rows:
+            # `has_readme` is the graph's truth: a stale cache must not keep a
+            # README the repository no longer has.
+            row["readme"] = readme.load_readme(config, row["id"]) if row.get("has_readme") else ""
+            # Only a repo that still has a README but lost its cache file (None)
+            # is a gap: an empty cached file is what `pauk rag readmes` leaves
+            # in place, and rebuilding on it keeps `sync` and `index` on the
+            # same text. A repo without a README rebuilds on the readme-less
+            # text by design.
+            if row.get("has_readme") and row["readme"] is None:
+                missing.append(row["id"])
         if missing:
-            # A missing cache is an environment problem, not a fact about the
-            # graph: indexing here would silently drop README from the text of
-            # every affected repository and rewrite their embeddings, even
-            # without --force. `--fetch-readmes` refuses the same way.
             raise SystemExit(
                 f"{len(missing)} repositories have has_readme but no cached README "
                 f"(first: {missing[0]}); indexing would drop README from their text; "
                 f"run `pauk rag readmes` and retry")
-    for row in rows:
-        # `has_readme` is the graph's truth: a stale cache must not keep a
-        # README the repository no longer has.
-        row["readme"] = readme.load_readme(config, row["id"]) if row.get("has_readme") else ""
     todo, unchanged, cleared = [], 0, []
     skipped = 0
     for row in rows:

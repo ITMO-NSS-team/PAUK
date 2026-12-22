@@ -214,6 +214,18 @@ class IndexBuildTest(unittest.TestCase):
         index.build(self.config, profile, embedder=_Embedder(), graph=graph)
         self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
 
+    def test_an_empty_cached_readme_is_a_cache_not_a_gap(self):
+        # `pauk rag readmes` does not refetch an existing file, even an empty
+        # one: the rebuild must go through on the readme-less text instead of
+        # demanding a refetch that cannot happen.
+        readmes = Path(self.tmp.name) / "rag" / "readmes"
+        readmes.mkdir(parents=True)
+        (readmes / "R1.md").write_text("", encoding="utf-8")
+        graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
+                                             "has_readme": True}]})
+        index.build(self.config, Profile("p", (), ("name", "readme")), embedder=_Embedder(), graph=graph)
+        self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
+
     def test_index_stops_when_the_readme_cache_is_missing(self):
         # A fresh environment against the same Neo4j: has_readme holds, the
         # local cache does not. Indexing would shrink the text of every
