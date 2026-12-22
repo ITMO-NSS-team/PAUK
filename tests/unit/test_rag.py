@@ -214,6 +214,25 @@ class IndexBuildTest(unittest.TestCase):
         index.build(self.config, profile, embedder=_Embedder(), graph=graph)
         self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
 
+    def test_index_stops_when_the_readme_cache_is_missing(self):
+        # A fresh environment against the same Neo4j: has_readme holds, the
+        # local cache does not. Indexing would shrink the text of every
+        # affected repository and rewrite their embeddings.
+        profile = Profile("p", (), ("name", "readme"))
+        for force in (False, True):
+            graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
+                                                 "has_readme": True}]})
+            with self.assertRaises(SystemExit) as raised:
+                index.build(self.config, profile, embedder=_Embedder(), graph=graph, force=force)
+            self.assertIn("pauk rag readmes", str(raised.exception))
+        self.assertEqual(graph.stored, {})
+
+    def test_a_profile_without_readme_fields_needs_no_cache(self):
+        graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
+                                             "has_readme": True}]})
+        index.build(self.config, Profile("p", (), ("name",)), embedder=_Embedder(), graph=graph)
+        self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
+
 
 class _ExpertsGraph:
     def read(self, query, **params):
@@ -417,6 +436,40 @@ class AskTest(unittest.TestCase):
         person = next(p for p in payload["experts"] if p["name"] == "В")
         self.assertEqual(person["sources"], [sources["R1"]])
         self.assertTrue(all(e["sources"] for e in payload["experts"]))
+
+    def test_the_evidence_check_sees_the_answer_window_not_the_full_list(self):
+        # top_n=3: the context holds the first three publications, but the
+        # evidence check used to scan the first ANSWER_SOURCES of the full
+        # list - an expert whose only work ranks fifth got no source in the
+        # prompt and was dropped from it, though the narrower window never
+        # had that work anyway.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = _Config(Path(tmp.name))
+        manifest = index.manifest_path(config, "full", "bge")
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"profile": PRESETS["full"].to_dict(), "embedding_model": "BAAI/bge-m3"}))
+
+        class _NarrowGraph(_AskGraph):
+            def vector_search(self, label, index, vector, k):
+                if label == "Publication":
+                    # W5 ranks fifth: inside the first eight of the full
+                    # list, outside the three-item window.
+                    return [("W1", 0.9), ("W2", 0.88), ("W3", 0.86), ("W6", 0.84), ("W5", 0.82)]
+                return []
+
+            def read(self, query, **params):
+                if "AUTHORED]->(pub" in query:
+                    return [{"item": "W5", "person": "c"}]
+                return super().read(query, **params)
+
+        rag = Rag(config, graph=_NarrowGraph(), embedder=_Embedder(), llm=_AnswerLlm())
+        result = rag.ask("Кто занимается RT-DETR?", query_keywords="RT-DETR detector", abstain=False, top_n=3)
+        sources = {s["id"]: s["n"] for s in result["answer"]["sources"]}
+        self.assertIn("W5", sources)  # appended for its expert, not from the window
+        person = next(p for p in rag.llm.payload["experts"] if p["name"] == "В")
+        self.assertEqual(person["sources"], [sources["W5"]])
+        self.assertTrue(all(e["sources"] for e in rag.llm.payload["experts"]))
 
 
 class MetricsTest(unittest.TestCase):
@@ -681,6 +734,37 @@ class CliTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 rag_cli.run(args, _Config(Path(tmp.name)))
         self.assertIn("pauk rag readmes", str(raised.exception))
+
+    def test_sync_all_models_respects_the_given_profile(self):
+        targets = [SimpleNamespace(profile=SimpleNamespace(name=name), model=SimpleNamespace(alias=alias))
+                   for name, alias in (("p", "qwen3"), ("p", "bge"), ("q", "qwen3"))]
+        args = SimpleNamespace(rag_command="sync", profile="p", model=None, all_models=True,
+                               fetch_readmes=False, force=False)
+        with mock.patch("pauk.rag.sync.built", return_value=targets), \
+                mock.patch("pauk.rag.sync.sync", return_value={}) as sync_call:
+            rag_cli.run(args, _Config(Path(".")))
+        given = sync_call.call_args[0][1]
+        self.assertEqual([(t.profile.name, t.model.alias) for t in given], [("p", "qwen3"), ("p", "bge")])
+
+    def test_sync_all_models_without_a_profile_keeps_everything(self):
+        # The parser's default ("full") must not act as an explicit choice:
+        # a bare --all-models covers every built combination.
+        targets = [SimpleNamespace(profile=SimpleNamespace(name=name), model=SimpleNamespace(alias=alias))
+                   for name, alias in (("p", "qwen3"), ("q", "bge"))]
+        args = SimpleNamespace(rag_command="sync", profile=None, model=None, all_models=True,
+                               fetch_readmes=False, force=False)
+        with mock.patch("pauk.rag.sync.built", return_value=targets), \
+                mock.patch("pauk.rag.sync.sync", return_value={}) as sync_call:
+            rag_cli.run(args, _Config(Path(".")))
+        self.assertEqual(len(sync_call.call_args[0][1]), 2)
+
+    def test_sync_without_flags_defaults_to_the_production_profile(self):
+        args = SimpleNamespace(rag_command="sync", profile=None, model=None, all_models=False,
+                               fetch_readmes=False, force=False)
+        with mock.patch("pauk.rag.sync.production", return_value="t") as production, \
+                mock.patch("pauk.rag.sync.sync", return_value={}):
+            rag_cli.run(args, _Config(Path(".")))
+        production.assert_called_once()
 
 
 if __name__ == "__main__":

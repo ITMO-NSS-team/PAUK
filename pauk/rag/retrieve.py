@@ -445,7 +445,11 @@ class Rag:
         people = self.experts(hits, top_n=top_n, only_itmo=only_itmo)
         timings["experts"] = round(time.perf_counter() - start - timings["retrieve"], 3)
         shown = {label: items[:top_n] for label, items in hits.items()}
-        evidence = self._evidence_hits(hits, people) if with_answer else []
+        # The evidence check must see the same window the prompt will: the
+        # first min(top_n, ANSWER_SOURCES) items. Scanning the first
+        # ANSWER_SOURCES of the full list would call a work "cited" that the
+        # narrower window never sends, and drop its expert from the prompt.
+        evidence = self._evidence_hits(hits, people, sources=min(top_n, ANSWER_SOURCES)) if with_answer else []
         self.describe(shown, profile, model)
         if evidence:
             self.describe({label: [hit for hit in evidence if hit.label == label] for label in LABELS},

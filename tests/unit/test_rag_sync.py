@@ -324,6 +324,23 @@ class SyncTest(unittest.TestCase):
             sync.sync(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [self._repo(None)]}),
                       builder=lambda *a, **k: self.fail("must not build without the README"))
 
+    def test_a_failed_fetch_stops_even_a_fresh_profile(self):
+        # The node itself is stale after a publish (the description changed),
+        # but with the README gone its hash is not compared and the stale
+        # count misses it. The flag was asked for explicitly, so a failed
+        # fetch must not read as success.
+        profile = Profile("p", (), ("name", "readme"))
+        _manifest(self.config, profile)
+
+        def failing_fetch(config, repositories, **kwargs):
+            return {"fetched": 0, "failed": len(repositories)}
+
+        with mock.patch("pauk.rag.readme.fetch", failing_fetch), \
+                self.assertRaises(SystemExit) as raised:
+            sync.sync(self.config, [sync.built(self.config)[0]], graph=_Graph({"Repository": [self._repo("old")]}),
+                      fetch_readmes=True, builder=lambda *a, **k: self.fail("must not build"))
+        self.assertIn("after fetching", str(raised.exception))
+
     def test_a_failed_fetch_stops_the_sync(self):
         profile = Profile("p", (), ("name", "readme"))
         _manifest(self.config, profile)

@@ -61,7 +61,8 @@ def add_parser(subparsers) -> None:
                         "for a deployment check")
 
     p = sub.add_parser("sync", help="rebuild the built indexes after pauk publish, only where the hash changed")
-    p.add_argument("--profile", default="full")
+    p.add_argument("--profile", default=None,
+                   help="limit to one profile (default: full; with --all-models: no limit)")
     p.add_argument("--model", choices=list(MODELS), default=None,
                    help="default: PAUK_RAG_EMBEDDING_MODEL, the model the deployment keeps current")
     p.add_argument("--all-models", action="store_true", help="every model with a manifest, for an ablation")
@@ -242,12 +243,16 @@ def run(args, config: Settings) -> None:
 
         if args.all_models:
             targets = built(config)
+            # Only a flag the user actually passed narrows the list: the
+            # parser's default must not pretend to be an explicit choice.
+            if args.profile:
+                targets = [target for target in targets if target.profile.name == args.profile]
             if args.model:
                 targets = [target for target in targets if target.model.alias == args.model]
             if not targets:
                 raise SystemExit("no built profile to sync; run `pauk rag index` first")
         else:
-            targets = [production(config, args.profile, args.model)]
+            targets = [production(config, args.profile or "full", args.model)]
         result = sync(config, targets, fetch_readmes=args.fetch_readmes, force=args.force)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif command == "ask":

@@ -191,7 +191,9 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
     profile is otherwise fresh: the fetched text can itself make a node stale.
     A profile that still needs a README stops instead of embedding a shortened
     text - with or without the flag: a silent downgrade of the index is worse
-    than a failed sync.
+    than a failed sync. An explicit `--fetch-readmes` that could not fetch
+    stops even a fresh profile: the fetch was asked for, so its failure is a
+    failed sync, not a warning.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
@@ -205,6 +207,12 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
         results = {}
         for target in targets:
             entry = before["targets"][target.key]
+            if entry["missing_readme"] and fetch_readmes:
+                # The flag is an explicit request: a failed fetch must not read
+                # as success even when the stale count misses the node - with
+                # the README gone its hash is not compared at all.
+                raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no cached "
+                                 f"README after fetching; run `pauk rag readmes` and retry")
             if entry["stale"] == 0 and not force:
                 if entry["missing_indexes"]:
                     logger.info("%s: restoring %d missing indexes: %s",
@@ -219,9 +227,7 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
                 results[target.key] = {"status": "up to date", "stale": 0}
                 continue
             if entry["missing_readme"]:
-                hint = ("fetching did not finish; run `pauk rag readmes` and retry"
-                        if fetch_readmes else
-                        "run `pauk rag readmes` or pass --fetch-readmes")
+                hint = "run `pauk rag readmes` or pass --fetch-readmes"
                 raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
                                  f"cached README, and rebuilding would drop it from their text; {hint}")
             logger.info("%s: rebuilding %d changed, %d new, %d cleared",
