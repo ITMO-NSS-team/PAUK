@@ -970,11 +970,11 @@ def _compatible_catalog_rows(person: Person, parsed: dict, candidates: list[dict
                 for response_name in response_names
                 for actual, expected in zip(response_name, catalog_name, strict=True)
             ):
-                raise _CatalogMatchError("the returned surname or given name disagrees with the selected catalog record")
+                raise _CatalogMatchError("The returned surname or given name disagrees with the selected catalog record")
             compatible.append(row)
             continue
         if index == matched or (all(catalog_name) and catalog_name in response_names):
-            raise _CatalogMatchError("the catalog surname and given name do not agree with the source")
+            raise _CatalogMatchError("The catalog surname and given name do not agree with the source")
     return compatible
 
 
