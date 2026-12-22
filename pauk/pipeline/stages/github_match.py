@@ -435,9 +435,7 @@ class GitHubMatchStage(EnrichmentStage):
         answers = review.github_decisions(self.prepared.db)
         answered_ids = {member for members in answers if any(value.casefold() in known_logins for value in members)
                         for member in members if member.casefold() not in known_logins}
-        # Older rows and author-supplied links can use different casing from GitHub.
         owner_logins = sorted(known_logins)
-        # Keep person IDs case-sensitive even when matching logins without regard to case.
         owners = self.prepared.db["persons"].find(
             {"$or": [{field: {"$in": owner_logins}} for field in (
                 "github", "github_accounts", "github_match.matches.login", "github_match.withdrawn_logins",

@@ -1251,7 +1251,6 @@ class GitHubReviewTest(unittest.TestCase):
         owner.github_accounts = ["primary", "Coder42"]
         PreparedStore(self.db, "original").write_models("persons", [owner])
 
-        # mongomock accepts collation but ignores it when comparing strings.
         find = self.db.persons.find
 
         def find_owners(query, *args, **kwargs):

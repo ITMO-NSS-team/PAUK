@@ -209,7 +209,7 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
             raise VersionConflict("The account edit changed during undo") from None
         if (edit.get("fields") or {}).keys() - {"github", "github_accounts"} or appended:
             raise HTTPException(status.HTTP_409_CONFLICT,
-                                "нельзя безопасно отменить смешанную правку после объединения авторов") from None
+                                "Нельзя безопасно отменить смешанную правку после объединения авторов.") from None
         before = read_node(graph, label, target_id)
         return target_id, before, github_after_alias_undo(db, target_id, before, edit)
     if label == "Person" and before.get("merged_ids") and back.keys() & {"github", "github_accounts"}:

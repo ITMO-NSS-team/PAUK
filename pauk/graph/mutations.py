@@ -365,7 +365,7 @@ def normalize_fields(
         elif current is not None and "github" in fields and fields["github"] != current.get("github"):
             first = fields["github"]
             if first is not None and not isinstance(first, str):
-                raise MutationError("github: укажите логин")
+                raise MutationError("Enter a GitHub login")
             old = current.get("github")
             rest = [login for login in distinct_github_logins(*(current.get("github_accounts") or []))
                     if not isinstance(old, str) or login.casefold() != old.casefold()]

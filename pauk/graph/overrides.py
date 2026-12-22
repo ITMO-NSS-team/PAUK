@@ -931,7 +931,7 @@ def refresh_merged_person(client, db: Database, survivor: str) -> None:
         except (DriverError, Neo4jError, PyMongoError):
             if attempt:
                 raise
-            logger.warning("retrying decision projection for merged person %s", survivor)
+            logger.warning("Retrying decision projection for merged person %s", survivor)
 
 
 def github_after_alias_undo(db: Database, survivor: str, current: dict, edit: dict) -> dict:
@@ -1216,7 +1216,6 @@ def apply_overrides(
                 if published_accounts is None:
                     published_accounts = _published_github_accounts(client, published_people) if published_people else {}
                 if current.get("merged_ids"):
-                    # Only import each alias snapshot once. Later withdrawals supersede it.
                     seen = set(override.get("github_source_ids") or ())
                     ids = [override_id("Person", alias) for alias in current["merged_ids"] if alias not in seen]
                     if ids:
@@ -1225,7 +1224,6 @@ def apply_overrides(
                                             survivor_published=target_id in published_ids, merged_edits=merged_edits)
             if (label == "Person" and "github" in fields and "github_accounts" not in fields
                     and (fields["github"] is None or isinstance(fields["github"], str))):
-                # Old edits only knew the primary. Keep new secondary accounts live.
                 original = (override.get("auto_value") or {}).get("github", source.get("github"))
                 fields.update(normalize_fields(label, {"github": fields["github"]},
                                                current={**source, "github": original}))
