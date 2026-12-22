@@ -2091,7 +2091,8 @@ class CodeLinksStage(EnrichmentStage):
         refresh_arxiv_text = run_main and not has_primary and bool(result.superseded_ids)
         for source in pub.arxiv_sources:
             missing_links = result.missing_evidence and source.state.status == ProcessingStatus.COMPLETED
-            reread = missing_links or (refresh_arxiv_text and source.state.status in {
+            missing_text = result.missing_evidence and not has_primary and not pub.has_full_text
+            reread = missing_links or ((refresh_arxiv_text or missing_text) and source.state.status in {
                 ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY,
             })
             if not reread and not self.needs_attempt(source.state):
