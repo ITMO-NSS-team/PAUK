@@ -91,7 +91,12 @@ def record_change(undo, write) -> None:
 
 @contextmanager
 def node_undo_lock(db: Database, label: str, node_id: str) -> Iterator[str | None]:
-    """Lock PDF withdrawals and pin the decision version used to choose the lock."""
+    """Serialize person and PDF withdrawals with publication and pin the decision version."""
+    if label == "Person":
+        with held(db, GRAPH, best_effort_release=True):
+            row = db[COLLECTION].find_one({"_id": override_id(label, node_id)}, {"write_id": 1})
+            yield (row or {}).get("write_id") or ""
+        return
     if label != "Publication":
         yield None
         return

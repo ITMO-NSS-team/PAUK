@@ -265,6 +265,16 @@ class RunTest(unittest.TestCase):
             admin_cli.run(parse("merge", "Person", "A2", "A1"), self.config, None)
         self.assertIn(("Person", "A2"), self.graph.nodes)
 
+    def test_person_merge_updates_undo_source(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first"])
+        self.graph.add("Person", "A2", github="second", github_accounts=["second"])
+        admin_cli.run(parse("node", "set", "Person", "A1", "--set", 'github_accounts=["manual"]'),
+                      self.config, db)
+        admin_cli.run(parse("merge", "Person", "A2", "A1", "--yes"), self.config, db)
+        self.assertEqual(decisions.source_of_truth(db, "Person", "A1")["github_accounts"], ["first", "second"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["manual"])
+
     def test_merging_proceeds_when_confirmed(self):
         self.graph.add("Person", "A2", name_en="I. Petrov")
         with patch("builtins.input", return_value="y"):

@@ -52,6 +52,7 @@ from pauk.graph.overrides import (
     deactivate_override,
     deactivate_relationship_override,
     github_after_alias_undo,
+    github_after_survivor_undo,
     override_id,
     relationship_override_id,
     restore_implementation_deletion,
@@ -124,8 +125,8 @@ async def undo(request: Request, user: Editor, db: Db, graph: Graph,
         if kind == "rel" and triple in (IMPLEMENTATION_RELATIONSHIP, MENTION_RELATIONSHIP):
             with held(db, GRAPH):
                 return await _undo(request, user, db, graph)
-        if kind == "node" and form.get("label") == "Publication" and "target_id" in form:
-            with decisions.node_undo_lock(db, "Publication", str(form["target_id"])) as version:
+        if kind == "node" and form.get("label") in ("Publication", "Person") and "target_id" in form:
+            with decisions.node_undo_lock(db, str(form["label"]), str(form["target_id"])) as version:
                 return await _undo(request, user, db, graph, expected_write_id=version)
     except Busy:
         raise HTTPException(status.HTTP_409_CONFLICT, "Граф занят. Повторите отмену позже.") from None
@@ -211,6 +212,8 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
                                 "нельзя безопасно отменить смешанную правку после объединения авторов") from None
         before = read_node(graph, label, target_id)
         return target_id, before, github_after_alias_undo(db, target_id, before, edit)
+    if label == "Person" and before.get("merged_ids") and back.keys() & {"github", "github_accounts"}:
+        back.update(github_after_survivor_undo(db, before, back))
     if label == "Publication" and back.keys() & {"code_url", "has_code"}:
         back = restored_publication_fields(graph, db, before, back)
     for name in appended.keys() - back.keys():

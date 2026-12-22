@@ -483,7 +483,12 @@ def _resume_split(client, db: Database, plan: dict) -> dict[str, int | str]:
         ],
     }))
     for document_id in document_ids:
-        summary = apply_overrides(client, db, document_id=document_id)
+        restored = None
+        if document_id == document_ids[0]:
+            restored = plan.get("canonical_props")
+        elif document_id == document_ids[1]:
+            restored = plan["duplicate_props"]
+        summary = apply_overrides(client, db, document_id=document_id, restored_person=restored)
         if summary["overrides_missing"]:
             raise MutationError(f"override {document_id} could not be restored; the split remains pending")
     result = {"duplicate": duplicate_id, "canonical": canonical_id,
@@ -666,6 +671,8 @@ def split_person(client, db: Database, members: list[str]) -> dict[str, int | st
     plan = {
         "_id": checkpoint_id, "duplicate": duplicate_id, "canonical": canonical_id,
         "duplicate_props": duplicate_props, "patch": patch, "complete": complete,
+        "canonical_props": ({key: canonical_props.get(key) for key in ("github", "github_accounts")}
+                            | {"merged_ids": patch["merged_ids"]}) if canonical_props is not None else None,
         "duplicate_edges": _edge_checkpoint(duplicate_edges),
         "canonical_edges": _edge_checkpoint(canonical_edges),
         "prepared_updates": prepared_updates, "prepared_before": list(live.values()),

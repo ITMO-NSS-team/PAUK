@@ -1538,6 +1538,9 @@ class FieldNormalizationTest(unittest.TestCase):
         apply_overrides(self.graph, self.db)
         undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A1")
         self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second", "manualA2"])
+        undo = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A2")
+        self.assertEqual(self.client.post(undo["action"], data=undo["fields"]).status_code, 303)
         node = self.graph.nodes["Person", "A1"]
         self.assertEqual(node["github_accounts"], ["first", "second", "third", "fourth"])
 

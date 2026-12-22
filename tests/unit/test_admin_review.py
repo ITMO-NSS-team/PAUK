@@ -397,6 +397,49 @@ class FoldNowTest(unittest.TestCase):
         self.assertTrue(self.db[COLLECTION].find_one(key)["active"])
         self.assertIn("manualA2", self.graph.nodes["Person", "A1"]["github_accounts"])
 
+    def test_undo_survivor_preserves_folded_edit_immediately(self):
+        self._edit_and_fold("A1", "A2")
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "manualA2"])
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def _split_accounts(self):
+        PreparedStore(self.db, "sample").write_models("persons", [
+            Person(id="A1", is_itmo=True, github="first", github_accounts=["first", "second"]),
+            Person(id="A2", is_itmo=True, github="third", github_accounts=["third", "fourth"]),
+        ])
+        result = self.client.post("/review/split-back", data={"csrf": self.csrf(), "kind": review.PAIR,
+                                                               "members": "A1,A2"})
+        self.assertIn("done=apart", result.headers["location"])
+
+    def test_split_returns_manual_account_to_its_own_node(self):
+        self._edit_and_fold("A2")
+        self._split_accounts()
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second"])
+        self.assertEqual(self.graph.nodes["Person", "A2"]["github_accounts"], ["manualA2"])
+
+    def test_split_resets_survivor_undo_snapshot(self):
+        self._edit_and_fold("A1")
+        self._split_accounts()
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second"])
+
+    def test_publication_lock_prevents_concurrent_alias_undo(self):
+        self._edit_and_fold("A2")
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A2")
+        with locks.held(self.db, GRAPH):
+            result = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(result.status_code, 409)
+        self.assertTrue(self.db[COLLECTION].find_one({"_id": "node:Person:A2"})["active"])
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def test_merge_is_recorded_before_retrying_failed_projection(self):
+        for key in ("A1", "A2"):
+            self.graph.add("Person", key, name_raw="Ivan Smirnov")
+        with patch("pauk.graph.overrides.apply_overrides", side_effect=[ServiceUnavailable("down"), {}]) as apply:
+            self.assertIn("done=merged", self.answer().headers["location"])
+            self.assertEqual(apply.call_count, 2)
+        self.assertTrue(review.applied(self.db, review.PAIR, ["A1", "A2"]))
+
     def test_two_nodes_are_folded_at_once(self):
         self.graph.add("Person", "A1", name_raw="Ivan Smirnov")
         self.graph.add("Person", "A2", name_raw="Ivan Smirnov")

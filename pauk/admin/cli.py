@@ -57,6 +57,7 @@ from pauk.graph.overrides import (
     persist_decision,
     record_override,
     record_relationship_override,
+    refresh_merged_person,
     relationship_override_id,
     restore_implementation_deletion,
     restore_mention_deletion,
@@ -419,7 +420,7 @@ def _dispatch(args, client, db, actor: str) -> None:
     elif args.admin_command == "overrides":
         _run_overrides(args, client, db)
     else:
-        _run_merge(args, client)
+        _run_merge(args, client, db)
 
 
 def _run_node(args, client, db, actor: str) -> None:
@@ -691,7 +692,7 @@ def _run_relationship_locked(args, client, db, actor: str) -> None:
                 "" if db is not None and not args.once else " (not recorded as an override)")
 
 
-def _run_merge(args, client) -> None:
+def _run_merge(args, client, db) -> None:
     # Not reversible: only a pair answered in the review queue can be split back apart.
     if not args.yes:
         answer = input(
@@ -700,5 +701,13 @@ def _run_merge(args, client) -> None:
             "puts them back. [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             raise SystemExit("cancelled")
-    removed = merge_nodes(client, args.label, args.duplicate_id, args.canonical_id)
+    if args.label == "Person" and db is not None:
+        try:
+            with held(db, GRAPH):
+                removed = merge_nodes(client, args.label, args.duplicate_id, args.canonical_id)
+                refresh_merged_person(client, db, args.canonical_id)
+        except Busy as error:
+            raise SystemExit(str(error)) from None
+    else:
+        removed = merge_nodes(client, args.label, args.duplicate_id, args.canonical_id)
     logger.info("merged %d node(s) into %s", removed, args.canonical_id)

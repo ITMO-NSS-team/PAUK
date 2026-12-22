@@ -35,7 +35,7 @@ from pauk.graph.mutations import (
     person_facts,
     read_node,
 )
-from pauk.graph.overrides import apply_overrides, override_id
+from pauk.graph.overrides import refresh_merged_person
 from pauk.graph.unmerge import NothingToRebuild, rebuildable, split_person
 from pauk.graph.version_link import reconcile_version_pair
 from pauk.graph.version_repair import apply_pending_version_repair_locked
@@ -377,8 +377,8 @@ def _fold_held(graph, db, members: list[str], actor: str) -> str:
         # The answer stands; the next dedup folds the pair with the rest.
         logger.warning("could not fold %s into %s now: %s", duplicate, canonical, error)
         return "waiting"
-    apply_overrides(graph, db, document_id=override_id("Person", canonical))
     review.mark_applied(db, review.PAIR, members)
+    refresh_merged_person(graph, db, canonical)
     logger.info("%s folded %s into %s from the review queue", actor, duplicate, canonical)
     return "merged"
 
@@ -553,7 +553,11 @@ async def split_back(request: Request, user: Editor, db: Db, graph: MaybeGraph,
     if not applied:
         return back("Это решение ничего не сливало, разделять нечего.")
     try:
-        split_person(graph, db, members)
+        with held(db, GRAPH):
+            split_person(graph, db, members)
+            review.record_undo(db, kind, members, actor=user.actor)
+    except Busy:
+        return back("Граф занят. Повторите разделение позже.")
     except NothingToRebuild as error:
         logger.warning("%s could not split %s: %s", user.actor, members, error)
         return back("Вернуть запись нечем: подготовленных строк для неё не осталось "
@@ -564,8 +568,6 @@ async def split_back(request: Request, user: Editor, db: Db, graph: MaybeGraph,
     except MutationError as error:
         logger.warning("%s could not split %s: %s", user.actor, members, error)
         return back("Разделить не удалось, подробности в журнале сервиса.")
-    # A verdict, not a withdrawal: "same" would fold the pair again.
-    review.record_undo(db, kind, members, actor=user.actor)
     logger.info("%s split %s back apart", user.actor, members)
     return back(done="apart")
 
