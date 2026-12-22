@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import requests
 from neo4j import GraphDatabase, Query
 
-from pauk.ops.engine import Engine, size
+from pauk.ops.engine import ARCHIVE_PORTS, Engine, size
 
 SERVICES = {
     "mongo": ("MongoDB", "Исходные данные и очередь задач", "database"),
@@ -169,14 +169,11 @@ def observed(engine: Engine):
             created="—",
             snapshot="Метаданные релиза ещё не импортированы",
         )
-    archived = []
-    for release in releases:
-        if release["id"] not in (live, preview):
-            ports = [
-                port for port in range(8522, 8530)
-                if not engine.site_state_error and engine.store.get(f"archive-{port}") == release["id"]
-            ]
-            archived.append({**release, **({"port": ports[0]} if ports else {})})
+    archive_slots = None if engine.site_state_error else [
+        dict(port=port, releaseId=release_id)
+        for port in ARCHIVE_PORTS
+        if (release_id := engine.store.get(f"archive-{port}"))
+    ]
     return dict(
         services=services,
         checks=checks,
@@ -186,7 +183,8 @@ def observed(engine: Engine):
         backups=engine.backups(),
         live=by_id.get(live) or installed,
         preview=by_id.get(preview),
-        archive=archived,
+        archive=[release for release in releases if release["id"] not in (live, preview)],
+        archiveSlots=archive_slots,
         publicRelease=engine.store.get("publicRelease"),
         pagesEnabled=bool(engine.config.pages_script and engine.config.pages_script.is_file()),
         schedule=engine.store.get("schedule", {"enabled": False, "time": "03:00", "keep": 3}),

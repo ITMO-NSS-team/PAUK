@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 GRAPH_RENEW_SECONDS = LEASE_MINUTES * 60 / 3
 
 FILES = ("mongo.archive.gz", "neo4j.dump", "system.dump")
+ARCHIVE_PORTS = range(8522, 8530)
 ACTIONS = {
     "create-backup": ("Создание дампа", "Дампы"),
     "verify-backup": ("Проверка дампа", "Дампы"),
@@ -540,7 +541,7 @@ class Engine:
                 return
         values = {}
         slots = [("main", "live"), ("preview", "preview")]
-        slots.extend((f"archive-{port}", f"archive-{port}") for port in range(8522, 8530))
+        slots.extend((f"archive-{port}", f"archive-{port}") for port in ARCHIVE_PORTS)
         errors = []
         for slot, key in slots:
             try:
@@ -766,16 +767,26 @@ class Engine:
         elif action == "discard-preview":
             self.switch_slot("preview", "preview", None)
         elif action == "start-archive":
-            port = int(args.get("port", 0))
-            if port not in range(8522, 8530):
+            requested_port = args.get("port")
+            port = ARCHIVE_PORTS.start if requested_port is None else int(requested_port)
+            if port not in ARCHIVE_PORTS:
                 raise ValueError("Недопустимый порт")
             if self.store.get(f"archive-{port}"):
                 raise ValueError("Порт уже занят")
             self.switch_slot(f"archive-{port}", f"archive-{port}", item, port)
         elif action == "stop-archive":
-            for port in range(8522, 8530):
-                if self.store.get(f"archive-{port}") == item:
-                    self.switch_slot(f"archive-{port}", f"archive-{port}", None)
+            port = args.get("archive_port")
+            if port is None:
+                ports = [port for port in ARCHIVE_PORTS if self.store.get(f"archive-{port}") == item]
+                if len(ports) != 1:
+                    raise ValueError("Specify the archive release port")
+                port = ports[0]
+            if port not in ARCHIVE_PORTS:
+                raise ValueError("Invalid archive port")
+            slot = f"archive-{port}"
+            if self.store.get(slot) != item:
+                raise ValueError("The selected release is no longer on this port")
+            self.switch_slot(slot, slot, None)
         elif action == "publish-pages":
             script = self.config.pages_script
             if not script or not script.is_file():
