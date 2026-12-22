@@ -19,7 +19,7 @@ from pauk.graph.alias_review import record_alias_conflict
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
-from pauk.graph.overrides import DELETE, record_relationship_override
+from pauk.graph.overrides import COLLECTION, DELETE, apply_overrides, record_relationship_override
 from pauk.graph.version_link import run_version_pair
 from pauk.jobs import locks, store
 from pauk.jobs.models import GRAPH, JobKind, JobState
@@ -348,6 +348,97 @@ class FoldNowTest(unittest.TestCase):
         return self.client.post("/review/answer", data={
             "csrf": self.csrf(), "kind": review.PAIR,
             "members": ",".join(members), "verdict": verdict})
+
+    def _edit_and_fold(self, *edited):
+        self.client.app.dependency_overrides[deps.graph_for] = lambda: self.graph
+        for key, accounts in (("A1", ["first", "second"]), ("A2", ["third", "fourth"])):
+            self.graph.add("Person", key, name_raw="Ivan Smirnov", github=accounts[0], github_accounts=accounts)
+            if key in edited:
+                form = RenderedForms(self.client.get(f"/nodes/Person/{key}").text).with_button("Сохранить")
+                form["fields"]["github_accounts"] = f'["manual{key}"]'
+                self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        self.assertIn("done=merged", self.answer().headers["location"])
+
+    def _undo_accounts(self, key):
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=key)
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+        return self.graph.nodes["Person", "A1"]["github_accounts"]
+
+    def test_immediate_undo_on_survivor_includes_merged_accounts(self):
+        self._edit_and_fold("A1")
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "third", "fourth"])
+
+    def test_immediate_undo_on_folded_person_restores_the_survivor(self):
+        self._edit_and_fold("A2")
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def test_undo_on_folded_person_keeps_active_survivor_edit(self):
+        self._edit_and_fold("A1", "A2")
+        self.assertEqual(self._undo_accounts("A2"), ["manualA1"])
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "third", "fourth"])
+
+    def test_folded_edit_survives_republication_and_undo_respects_withdrawals(self):
+        self._edit_and_fold("A2")
+        node = self.graph.nodes["Person", "A1"]
+        node["github_accounts"] = ["first", "second", "third", "manualA2"]
+        apply_overrides(self.graph, self.db, published_people=[
+            {"id": "A2", "github": "third", "github_match": {"withdrawn_logins": ["FOURTH"]}},
+        ])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second", "manualA2"])
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third"])
+
+    def test_mixed_alias_edit_cannot_be_partially_undone(self):
+        self._edit_and_fold("A2")
+        key = {"_id": "node:Person:A2"}
+        self.db[COLLECTION].update_one(key, {"$set": {"fields.email": "manual@example.org"}})
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A2")
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(self.db[COLLECTION].find_one(key)["active"])
+        self.assertIn("manualA2", self.graph.nodes["Person", "A1"]["github_accounts"])
+
+    def test_undo_survivor_preserves_folded_edit_immediately(self):
+        self._edit_and_fold("A1", "A2")
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "manualA2"])
+        apply_overrides(self.graph, self.db)
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def _split_accounts(self):
+        PreparedStore(self.db, "sample").write_models("persons", [
+            Person(id="A1", is_itmo=True, github="first", github_accounts=["first", "second"]),
+            Person(id="A2", is_itmo=True, github="third", github_accounts=["third", "fourth"]),
+        ])
+        result = self.client.post("/review/split-back", data={"csrf": self.csrf(), "kind": review.PAIR,
+                                                               "members": "A1,A2"})
+        self.assertIn("done=apart", result.headers["location"])
+
+    def test_split_returns_manual_account_to_its_own_node(self):
+        self._edit_and_fold("A2")
+        self._split_accounts()
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second"])
+        self.assertEqual(self.graph.nodes["Person", "A2"]["github_accounts"], ["manualA2"])
+
+    def test_split_resets_survivor_undo_snapshot(self):
+        self._edit_and_fold("A1")
+        self._split_accounts()
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second"])
+
+    def test_publication_lock_prevents_concurrent_alias_undo(self):
+        self._edit_and_fold("A2")
+        form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id="A2")
+        with locks.held(self.db, GRAPH):
+            result = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(result.status_code, 409)
+        self.assertTrue(self.db[COLLECTION].find_one({"_id": "node:Person:A2"})["active"])
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def test_merge_is_recorded_before_retrying_failed_projection(self):
+        for key in ("A1", "A2"):
+            self.graph.add("Person", key, name_raw="Ivan Smirnov")
+        with patch("pauk.graph.overrides.apply_overrides", side_effect=[ServiceUnavailable("down"), {}]) as apply:
+            self.assertIn("done=merged", self.answer().headers["location"])
+            self.assertEqual(apply.call_count, 2)
+        self.assertTrue(review.applied(self.db, review.PAIR, ["A1", "A2"]))
 
     def test_two_nodes_are_folded_at_once(self):
         self.graph.add("Person", "A1", name_raw="Ivan Smirnov")

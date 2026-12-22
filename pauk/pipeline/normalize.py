@@ -7,7 +7,7 @@ from hashlib import sha1
 from xml.etree import ElementTree
 
 from pauk.models import Funding, Person
-from pauk.models.person import MembershipOwnerSources
+from pauk.models.person import MembershipOwnerSources, distinct_github_logins
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.pipeline.membership import (
     apply_membership,
@@ -245,6 +245,9 @@ def _merge_person(base: Person, extra: Person) -> Person:
         for match in retract_matches(extra):
             if match not in matches:
                 matches.append(match)
+    base.github_accounts = distinct_github_logins(
+        base.github, *base.github_accounts, extra.github, *extra.github_accounts
+    )
     base.is_itmo = base.is_itmo or extra.is_itmo
     base.schema_version = max(base.schema_version, extra.schema_version)
     if base.id != extra.id:
@@ -260,6 +263,7 @@ def _merge_person(base: Person, extra: Person) -> Person:
             "is_itmo",
             "processing",
             "github_match",
+            "github_accounts",
             "membership_owner_sources",
             "membership_status",
             "membership_policy",

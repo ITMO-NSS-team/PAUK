@@ -76,6 +76,11 @@ class GraphMembershipTest(unittest.TestCase):
         incoming = assessed("unsupported") | {"membership_evidence": "not json"}
         self.assertTrue(_person_membership_update({"is_itmo": True}, incoming, "A1")["is_itmo"])
 
+    def test_fold_coalesces_account_spellings(self):
+        canonical = {"github": "Coder", "github_accounts": ["Coder"]}
+        canonical.update(_merge_duplicate_properties("Person", canonical, {"github_accounts": ["coder"]}))
+        self.assertEqual(canonical["github_accounts"], ["Coder"])
+
     def test_fold_preserves_each_original_owner(self):
         update = _merge_duplicate_properties("Person", assessed("supported", "A1"), assessed("supported", "A2"))
         self.assertEqual({item["source_person_id"] for item in json.loads(update["membership_evidence"])}, {"A1", "A2"})

@@ -142,6 +142,7 @@ def _load_locked(config: Settings, mongo_db: Database, group: str,
             publications_with_replaced_pdf_urls = pdf_source_result["replaced_publications"]
             # Manual decisions take precedence over published source values.
             counts = apply_overrides(client, mongo_db, published_pdf_urls=published_pdf_urls,
+                                     published_people=rows_by_file["persons.jsonl"],
                                      publications_with_replaced_pdf_urls=publications_with_replaced_pdf_urls)
         retire_alias_conflicts(mongo_db, f"publish:{group}")
         retire_alias_conflicts(mongo_db, "dedup-graph")

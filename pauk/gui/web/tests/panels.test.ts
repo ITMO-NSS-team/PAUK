@@ -619,6 +619,25 @@ describe("mountPanel", () => {
     expect(panel.textContent).toContain("Sample University");
   });
 
+  it("links every GitHub account in the private author's card", async () => {
+    const data = await loadSampleGraphData();
+    const details = indexDetailsByKey([
+      { key: "A1", github: "gwohlgen", github_accounts: ["gwohlgen", "cicling2018-dhdata"] },
+    ]);
+    const store = new Store<AppState>({
+      ...initialState(),
+      selection: { kind: "node", key: "A1" },
+    });
+
+    mountPanel(store, data, NO_PUB_DETAILS, details, NO_REPO_DETAILS);
+
+    const links = [...panel.querySelectorAll<HTMLAnchorElement>("a[href^='https://github.com/']")];
+    expect(links.map((link) => link.href)).toEqual([
+      "https://github.com/gwohlgen",
+      "https://github.com/cicling2018-dhdata",
+    ]);
+  });
+
   it("does not show GitHub/ORCID/degree rows for an author without those fields", async () => {
     const data = await loadSampleGraphData();
     const authorDetails = indexDetailsByKey(await loadSampleAuthorDetails());

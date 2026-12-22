@@ -24,8 +24,10 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
+from pauk.models.person import distinct_github_logins
 from pauk.storage import version_repair
 
+from .extract import person_github_accounts
 from .implementation_code import implementation_code_properties, removed_code_urls, repository_code_urls
 from .implementation_edits import updated_implementation_fields
 from .mutations import (
@@ -831,6 +833,119 @@ def tombstoned_ids(db: Database, label: str) -> set[str]:
     }
 
 
+def _published_github_accounts(client, people: list[dict]) -> dict[str, tuple[set[str], set[str]]]:
+    """Track confirmed and explicitly withdrawn logins for each published survivor."""
+    aliases = client.fetch_merged_id_map("Person")
+    accounts: dict[str, tuple[set[str], set[str]]] = {}
+    for row in people:
+        logins = person_github_accounts(row)
+        withdrawn = (row.get("github_match") or {}).get("withdrawn_logins") or ()
+        if logins or withdrawn:
+            confirmed, removed = accounts.setdefault(aliases.get(row["id"], row["id"]), (set(), set()))
+            confirmed.update(login.casefold() for login in logins)
+            removed.update(login.casefold() for login in withdrawn)
+    return accounts
+
+
+def _github_source(current: dict, override: dict, fields: dict,
+                   published: tuple[set[str], set[str]] | None, *, survivor_published: bool,
+                   merged_edits: list[dict]) -> dict:
+    """Recover a folded node's source snapshot across partial publications."""
+    earlier = {**(override.get("auto_value") or {}), **(override.get("source_value") or {})}
+    known = distinct_github_logins(earlier.get("github"), *(earlier.get("github_accounts") or []))
+    manual = distinct_github_logins(fields.get("github"), *(fields.get("github_accounts") or []))
+    for edit in merged_edits:
+        before = {**(edit.get("auto_value") or {}), **(edit.get("source_value") or {})}
+        changes = edit.get("fields") or {}
+        known = distinct_github_logins(*known, before.get("github"), *(before.get("github_accounts") or []))
+        manual = distinct_github_logins(*manual, changes.get("github"), *(changes.get("github_accounts") or []))
+    confirmed, withdrawn = published if published is not None else (set(), set())
+    manual_only = {login.casefold() for login in manual} - {login.casefold() for login in known}
+    excluded = (manual_only | withdrawn) - confirmed
+    observed = distinct_github_logins(current.get("github"), *(current.get("github_accounts") or []))
+    if survivor_published:
+        accounts = distinct_github_logins(*observed, *known)
+    else:
+        accounts = distinct_github_logins(*known, *observed)
+    accounts = [login for login in accounts if login.casefold() not in excluded]
+    return {**current, "github": accounts[0] if accounts else None, "github_accounts": accounts}
+
+
+def _apply_folded_accounts(client, db: Database, edit: dict, survivor: str,
+                           published: dict[str, dict], removed: set[str], *, source_only: bool) -> bool:
+    """Replace only the alias contribution and keep its undo snapshot current."""
+    current = read_node(client, "Person", survivor)
+    previous = {**(edit.get("auto_value") or {}), **(edit.get("source_value") or {})}
+    original = person_github_accounts(previous)
+    incoming = person_github_accounts(published.get(edit["target_id"], {}))
+    accounts = [login for login in distinct_github_logins(*original, *incoming)
+                if login.casefold() not in removed]
+    source = {"github": accounts[0] if accounts else None, "github_accounts": accounts}
+    if any(previous.get(key) != value for key, value in source.items()):
+        db[COLLECTION].update_one(
+            {"_id": edit["_id"], "write_id": edit.get("write_id"), "active": True},
+            {"$set": {f"source_value.{key}": value for key, value in source.items()}},
+        )
+    if source_only or not db[COLLECTION].find_one({
+        "_id": edit["_id"], "write_id": edit.get("write_id"), "active": True,
+    }, {"_id": 1}):
+        return False
+    desired = _project_alias_accounts(current, edit, source, published.get(survivor, {}), removed)
+    if desired == current.get("github_accounts") and current.get("github") == (desired[0] if desired else None):
+        return False
+    update_node(client, "Person", survivor, {"github": desired[0] if desired else None,
+                                            "github_accounts": desired}, from_snapshot=True)
+    return True
+
+
+def _project_alias_accounts(current: dict, edit: dict, source: dict, survivor_source: dict,
+                            removed: set[str]) -> list[str]:
+    fields = edit["fields"]
+    if "github_accounts" not in fields:
+        fields = normalize_fields("Person", {"github": fields["github"]}, current=source)
+    hidden = {login.casefold() for login in person_github_accounts(source)} | removed
+    hidden.difference_update(login.casefold() for login in person_github_accounts(survivor_source))
+    retained = [login for login in person_github_accounts(current) if login.casefold() not in hidden]
+    return distinct_github_logins(*retained, *person_github_accounts(fields))
+
+
+def github_after_survivor_undo(db: Database, current: dict, restored: dict) -> dict:
+    """Apply remaining folded edits to the restored source before the single graph write."""
+    ids = [override_id("Person", alias) for alias in current["merged_ids"]]
+    result = {}
+    for edit in db[COLLECTION].find({"_id": {"$in": ids}, "active": True, "op": SET}):
+        if not (edit.get("fields") or {}).keys() & {"github", "github_accounts"}:
+            continue
+        source = {**(edit.get("auto_value") or {}), **(edit.get("source_value") or {})}
+        accounts = _project_alias_accounts(result or restored, edit, source, {}, set())
+        result = {"github": accounts[0] if accounts else None, "github_accounts": accounts}
+    return result
+
+
+def refresh_merged_person(client, db: Database, survivor: str) -> None:
+    """Retry the idempotent projection, never the committed merge."""
+    for attempt in range(2):
+        try:
+            apply_overrides(client, db, document_id=override_id("Person", survivor))
+            return
+        except (DriverError, Neo4jError, PyMongoError):
+            if attempt:
+                raise
+            logger.warning("Retrying decision projection for merged person %s", survivor)
+
+
+def github_after_alias_undo(db: Database, survivor: str, current: dict, edit: dict) -> dict:
+    """Remove only the folded account edit, preserving the survivor's active choice."""
+    active = db[COLLECTION].find_one({"_id": override_id("Person", survivor), "active": True, "op": SET})
+    fields = (active or {}).get("fields") or {}
+    source = _github_source(current, edit, edit["fields"], None, survivor_published=True, merged_edits=[])
+    if "github_accounts" in fields:
+        return {"github": fields.get("github"), "github_accounts": fields["github_accounts"]}
+    if "github" in fields:
+        return normalize_fields("Person", {"github": fields["github"]}, current=source)
+    return {key: source[key] for key in ("github", "github_accounts")}
+
+
 def _is_pdf_append(override: dict) -> bool:
     return (override.get("kind") == "node" and override.get("label") == "Publication"
             and override.get("op") in (SET, CREATE)
@@ -964,6 +1079,8 @@ def _include_folded_pdfs(overrides: list[dict], aliases: dict[str, str]) -> list
 def apply_overrides(
     client, db: Database, *, published_pdf_urls: dict[str, list[str]] | None = None,
     publications_with_replaced_pdf_urls: set[str] | None = None,
+    published_people: list[dict] | None = None,
+    restored_person: dict | None = None,
     document_id: str | None = None,
 ) -> dict[str, int]:
     """Reapply every active manual decision to the graph.
@@ -980,13 +1097,39 @@ def apply_overrides(
         publications_with_replaced_pdf_urls: Publications whose lists were overwritten by a prepared row.
             Omit to treat all supplied source lists as replacements.
         document_id: Apply only this decision; omitted for a full publish.
+        restored_person: Independent source fields while both split nodes are live under the old alias.
+        published_people: Prepared rows used to distinguish fresh logins from manual edits.
 
     Returns:
         Counts: how many overrides were applied, how many were already in
         place, and how many targets no longer exist.
     """
     applied = unchanged = missing = 0
+    published_accounts = None
+    people = {row["id"]: row for row in published_people or ()}
+    published_ids = people.keys()
     overrides = active_overrides(db, document_id=document_id)
+    account_edits = [item for item in overrides if item.get("label") == "Person" and item["op"] == SET
+                     and (item.get("fields") or {}).keys() & {"github", "github_accounts"}]
+    if account_edits and restored_person is None:
+        person_aliases = client.fetch_merged_id_map("Person")
+        folded = {item["_id"]: item for item in account_edits if item["target_id"] in person_aliases}
+        if folded:
+            published_accounts = _published_github_accounts(client, published_people) if published_people else {}
+            edited_ids = {item["target_id"] for item in account_edits}
+            for edit in folded.values():
+                survivor = person_aliases[edit["target_id"]]
+                confirmed, withdrawn = published_accounts.get(survivor, (set(), set()))
+                try:
+                    changed = _apply_folded_accounts(
+                        client, db, edit, survivor, people, withdrawn - confirmed, source_only=survivor in edited_ids,
+                    )
+                except NotFound:
+                    missing += 1
+                    continue
+                applied += changed
+                unchanged += not changed
+            overrides = [item for item in overrides if item["_id"] not in folded]
     implementations = [item for item in overrides if _is_implementation(item)]
     aliases = client.fetch_merged_id_map("Publication") if implementations or any(map(_is_pdf_append, overrides)) else {}
     repository_aliases = client.fetch_merged_id_map("Repository") if implementations else {}
@@ -1064,6 +1207,26 @@ def apply_overrides(
                         fields.update(normalize_fields(label, {name: value}))
                     except MutationError:
                         fields.update(normalize_fields(label, {name: value}, from_snapshot=True))
+            source = current
+            merged_edits = []
+            edits_accounts = label == "Person" and bool(fields.keys() & {"github", "github_accounts"})
+            if edits_accounts and restored_person is not None:
+                source = restored_person
+            elif edits_accounts:
+                if published_accounts is None:
+                    published_accounts = _published_github_accounts(client, published_people) if published_people else {}
+                if current.get("merged_ids"):
+                    seen = set(override.get("github_source_ids") or ())
+                    ids = [override_id("Person", alias) for alias in current["merged_ids"] if alias not in seen]
+                    if ids:
+                        merged_edits = list(db[COLLECTION].find({"_id": {"$in": ids}, "active": True, "op": SET}))
+                    source = _github_source(current, override, fields, published_accounts.get(target_id),
+                                            survivor_published=target_id in published_ids, merged_edits=merged_edits)
+            if (label == "Person" and "github" in fields and "github_accounts" not in fields
+                    and (fields["github"] is None or isinstance(fields["github"], str))):
+                original = (override.get("auto_value") or {}).get("github", source.get("github"))
+                fields.update(normalize_fields(label, {"github": fields["github"]},
+                                               current={**source, "github": original}))
             append_fields = override.get("append_fields") or {}
             if target_id != recorded_id:
                 # Only reviewed PDF additions follow a folded publication.
@@ -1103,11 +1266,19 @@ def apply_overrides(
                 and not field_values_equal(name, current.get(name), desired[name])
                 and not field_values_equal(name, current.get(name), fields[name])
             )
+            if edits_accounts and (restored_person is not None or current.get("merged_ids") or target_id in (published_accounts or {})
+                                   or source_updates.keys() & {"github", "github_accounts"}):
+                for name in ("github", "github_accounts"):
+                    source_updates[name] = source.get(name)
             stated = override.get("source_value") or {}
             changed_sources = {
                 f"source_value.{name}": value for name, value in source_updates.items()
                 if name not in stated or stated[name] != value
             }
+            if edits_accounts and restored_person is not None:
+                changed_sources["github_source_ids"] = restored_person.get("merged_ids") or []
+            elif merged_edits:
+                changed_sources["github_source_ids"] = sorted(seen | {edit["target_id"] for edit in merged_edits})
             if changed_sources:
                 db[COLLECTION].update_one(
                     {"_id": override["_id"], "write_id": override.get("write_id"), "active": True},
