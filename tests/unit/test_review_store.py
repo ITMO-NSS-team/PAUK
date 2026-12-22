@@ -73,6 +73,17 @@ class RecordHeldTest(unittest.TestCase):
                                                    "person_b": "A8"}])
         self.assertEqual(review.count(self.db), 1)
 
+    def test_auto_merge_retires_only_unanswered_pairs_that_actually_folded(self):
+        review.record_held(self.db, [held_pair(), held_pair("A1", "A3"), held_pair("A1", "A4")])
+        review.record_verdict(self.db, review.PAIR, ["A1", "A4"], review.SAME)
+        review.record_held(self.db, [{"status": "merged", "merged_into": "A1"}],
+                           aliases={"A2": "A1", "A4": "A1"})
+        pending = review.questions(self.db, answered=False)
+        self.assertEqual([row["members"] for row in pending], [["A1", "A3"]])
+        answered = review.questions(self.db, answered=True)
+        self.assertEqual(answered[0]["verdict"], review.SAME)
+        self.assertNotIn("auto_resolved_at", answered[0])
+
     def test_a_pair_held_twice_is_one_document(self):
         # The whole reason the key is derived rather than generated: every
         # run re-examines the same pairs and refuses them again.

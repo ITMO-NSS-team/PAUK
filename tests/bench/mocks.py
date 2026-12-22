@@ -126,8 +126,11 @@ class MockCrossrefClient:
     def get_work(self, doi: str) -> dict:
         clean = doi.removeprefix("https://doi.org/").removeprefix("http://dx.doi.org/")
         if clean not in self.works:
-            raise _http_404(f"https://api.crossref.org/works/{clean}")
+            raise HttpRequestError("GET", f"https://api.crossref.org/works/{clean}", status_code=404)
         return self.works[clean]
+
+    def close(self) -> None:
+        pass
 
 
 class MockOrcidClient:
@@ -521,7 +524,7 @@ class RecordingNeo4jClient:
                 "id": person_id,
                 **{field: props.get(field) for field in (
                     "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
-                    "github", "google_scholar", "merged_ids")},
+                    "github", "google_scholar", "merged_ids", "membership_policy")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
                     tgt_id for (src_primary, rel_type, _tgt, src_id, tgt_id) in self.edges

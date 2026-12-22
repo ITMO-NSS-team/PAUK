@@ -1,6 +1,7 @@
 import re
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 from urllib.parse import unquote
 
 import mongomock
@@ -11,6 +12,8 @@ from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.jobs import locks, store
 from pauk.jobs.models import GRAPH, JobKind, JobState, now
+from pauk.jobs.worker import STEPS, Worker
+from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
 from tests.unit.test_admin_nodes import FakePanelGraph
@@ -86,6 +89,32 @@ class JobsPageTest(unittest.TestCase):
         job = store.enqueue(self.db, JobKind.DEDUP, {})
         store.fail(self.db, job.id, "ServiceUnavailable: нет связи")
         self.assertIn("нет связи", self.client.get("/jobs").text)
+
+    def test_worker_shows_person_resolution_limit_in_job_result(self):
+        def dedup(*_args):
+            raise PersonResolutionLimitExceeded("__graph__", pending=24738, cached=253, limit=20000)
+
+        for kind, title in (
+            (JobKind.PIPELINE, "Пайплайн остановлен на этапе дедупликации авторов."),
+            (JobKind.DEDUP, "Дедупликация авторов остановлена."),
+        ):
+            with self.subTest(kind=kind):
+                payload = {"group": "2026"} if kind == JobKind.PIPELINE else {}
+                job = store.enqueue(self.db, kind, payload)
+                with patch.dict(STEPS, {kind: dedup}), self.assertLogs("pauk.jobs.worker", level="ERROR") as logs:
+                    Worker(Settings(), self.db, name="worker-1").run_once()
+                saved = store.read(self.db, job.id)
+                self.assertEqual(saved.state, JobState.FAILED)
+                self.assertEqual(saved.error, (
+                    f"{title}\n"
+                    "Пар без ответа в кэше: 24 738\n"
+                    "Лимит пар: 20 000\n"
+                    "Ответов из кэша: 253\n"
+                    "Запросы к LLM не отправлялись."
+                ))
+                self.assertIn(saved.error, self.client.get("/jobs").text)
+                self.assertIn("__graph__", logs.output[0])
+                self.assertIn("PAUK_PERSON_RESOLUTION_MAX_PAIRS=20000", logs.output[0])
 
     def test_a_run_under_way_is_shown_apart(self):
         # Above the history and not in date order: a run in progress is

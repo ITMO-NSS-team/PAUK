@@ -16,10 +16,11 @@ def openalex_orcid_references(db, *, group: str | None = None) -> dict[str, str 
     """Return the latest raw ORCID reference for every fetched OpenAlex author."""
     orcids: dict[str, str | None] = {}
     aliases = {}
-    query = {"source": "openalex_authors"}
+    query = {"source": "openalex_authors", "payload.id": {"$type": "string"}}
     if group is not None:
         query["group"] = group
-    cursor = db.raw.find(query).sort("fetched_at", 1)
+    fields = {"_id": False, "payload.id": True, "payload.orcid": True, "request": True}
+    cursor = db.raw.find(query, fields).sort("fetched_at", 1)
     for envelope in cursor:
         payload = envelope.get("payload")
         if not isinstance(payload, dict):
