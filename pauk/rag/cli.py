@@ -243,8 +243,6 @@ def run(args, config: Settings) -> None:
 
         if args.all_models:
             targets = built(config)
-            # Only a flag the user actually passed narrows the list: the
-            # parser's default must not pretend to be an explicit choice.
             if args.profile:
                 targets = [target for target in targets if target.profile.name == args.profile]
             if args.model:

@@ -41,14 +41,12 @@ LINK_RELEVANCE_CONCURRENCY = 8
 SEMANTIC_SCHOLAR_RPS = 1
 ARXIV_RPS = 1 / 15
 
-
 def _path_setting(name: str, default: Path) -> Path:
     configured = os.getenv(name)
     if not configured:
         return default
     path = Path(configured)
     return path if path.is_absolute() else ROOT_DIR / path
-
 
 @dataclass(frozen=True)
 class Settings:
@@ -110,9 +108,6 @@ class Settings:
     neo4j_uri: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
     neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
-    # The default of `pauk rag --model`: an alias or name from pauk/rag/models.py
-    # (bge, arctic, qwen3); each model keeps its own vectors. Qwen3 with the
-    # extracted keywords won the 2026-10-15 validation on all three kinds.
     rag_embedding_model: str = os.getenv("PAUK_RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B")
     search_embedding_model: str = os.getenv("PAUK_SEARCH_EMBEDDING_MODEL", "BAAI/bge-m3")
     mongo_uri: str = os.getenv("MONGO_URI", "mongodb://localhost:27017")
@@ -195,6 +190,5 @@ class Settings:
     @property
     def osa_dir(self) -> Path:
         return self.data_dir / "osa"
-
 
 settings = Settings()

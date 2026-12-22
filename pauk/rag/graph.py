@@ -107,10 +107,6 @@ class Graph:
         """, ids=ids)
 
     def ensure_indexes(self, label: str, profile: Profile, model: str, dimensions: int, analyzer: str) -> None:
-        # IF NOT EXISTS would keep an index that is present but unusable:
-        # FAILED or stuck, a vector index of another dimensionality, a
-        # fulltext index with a wrong analyzer. Drop those first so the
-        # CREATE below rebuilds them from the stored properties.
         names = (profile.vector_index(label, model), profile.text_index(label))
         for row in self.read("SHOW INDEXES YIELD name, state, type, options WHERE name IN $names "
                              "RETURN name, state, type, options", names=list(names)):

@@ -31,7 +31,6 @@ from .readme import load_readme
 
 logger = logging.getLogger(__name__)
 
-
 @dataclass(frozen=True)
 class Target:
     """One built profile: the unit `status` reports and `sync` rebuilds."""
@@ -46,7 +45,6 @@ class Target:
     def key(self) -> str:
         return f"{self.profile.name}@{self.model.alias}"
 
-
 def built(config: Settings) -> list[Target]:
     """Profiles with a manifest under `data/rag/profiles`; nothing is built without one."""
     found = []
@@ -55,7 +53,6 @@ def built(config: Settings) -> list[Target]:
         if target is not None:
             found.append(target)
     return found
-
 
 def production(config: Settings, profile: str = "full", model: str | None = None) -> Target:
     """The single profile the deployment keeps up to date; fails when it was never built."""
@@ -68,7 +65,6 @@ def production(config: Settings, profile: str = "full", model: str | None = None
     if target is None:
         raise SystemExit(f"cannot read manifest {path}")
     return target
-
 
 def _read_manifest(path: Path) -> Target | None:
     try:
@@ -86,7 +82,6 @@ def _read_manifest(path: Path) -> Target | None:
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         logger.warning("manifest %s is unreadable: %s", path, exc)
         return None
-
 
 def status(config: Settings, targets: list[Target], graph: Graph | None = None) -> dict[str, Any]:
     """Per label: how many nodes are new, changed, cleared, and how many READMEs are missing.
@@ -113,7 +108,6 @@ def status(config: Settings, targets: list[Target], graph: Graph | None = None) 
         "missing_indexes": len({name for entry in report.values() for name in entry["missing_indexes"]}),
     }
 
-
 def _target_status(config: Settings, graph: Graph, target: Target,
                    indexes: dict[str, dict[str, Any]]) -> dict[str, Any]:
     labels = {}
@@ -138,7 +132,6 @@ def _target_status(config: Settings, graph: Graph, target: Target,
         "missing_indexes": missing_indexes,
     }
 
-
 def _label_status(config: Settings, target: Target, label: str, rows: list[dict[str, Any]]) -> dict[str, int]:
     """Mirror `index._build_label` so that its next run agrees with this count."""
     counts = {"nodes": len(rows), "fresh": 0, "new": 0, "changed": 0, "cleared": 0,
@@ -152,10 +145,6 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
             else:
                 cached = load_readme(config, row["id"])
             if cached is None and row.get("has_readme"):
-                # An already indexed node must not be rebuilt without its README:
-                # the cache is behind, not the graph. A node that was never
-                # indexed is new regardless — it waits for the README to be
-                # fetched, not to disappear from the index.
                 counts["readme_missing"] += 1
                 if row.get("hash") is None:
                     counts["new"] += 1
@@ -180,7 +169,6 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
             counts["fresh"] += 1
     counts["stale"] = counts["new"] + counts["changed"] + counts["cleared"]
     return counts
-
 
 def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
          builder: Callable[..., dict[str, Any]] = build, fetch_readmes: bool = False,
@@ -208,9 +196,6 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
         for target in targets:
             entry = before["targets"][target.key]
             if entry["missing_readme"] and fetch_readmes:
-                # The flag is an explicit request: a failed fetch must not read
-                # as success even when the stale count misses the node - with
-                # the README gone its hash is not compared at all.
                 raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no cached "
                                  f"README after fetching; run `pauk rag readmes` and retry")
             if entry["stale"] == 0 and not force:
@@ -241,10 +226,8 @@ def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
         if own_graph:
             graph.close()
 
-
 def _count(report: dict[str, Any], key: str, field: str) -> int:
     return sum(counts[field] for counts in report["targets"][key]["labels"].values())
-
 
 def _restore_indexes(graph: Graph, target: Target) -> None:
     """Recreate the target's indexes from stored properties; the vectors are already there.
@@ -267,7 +250,6 @@ def _restore_indexes(graph: Graph, target: Target) -> None:
     for label in target.profile.labels():
         graph.ensure_indexes(label, target.profile, target.model.alias, dimensions, target.analyzer)
     graph.await_indexes()
-
 
 def _fetch_readmes(config: Settings, target: Target, graph: Graph) -> None:
     from .readme import fetch

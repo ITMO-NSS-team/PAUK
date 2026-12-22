@@ -26,7 +26,6 @@ class _Config:
         self.data_dir = data_dir
         self.rag_embedding_model = "BAAI/bge-m3"
 
-
 class _Embedder:
     dimensions = 3
 
@@ -36,7 +35,6 @@ class _Embedder:
     def encode(self, texts, progress=False, query=False):
         self.calls.append(list(texts))
         return np.array([[1.0, 0.0, 0.0]] * len(texts), dtype=np.float32)
-
 
 class _IndexGraph:
     """Records writes; serves nodes as Neo4j would, including stored hashes."""
@@ -61,7 +59,6 @@ class _IndexGraph:
 
     def await_indexes(self):
         pass
-
 
 class ProfileTest(unittest.TestCase):
     def test_compose_joins_fields_in_order_and_skips_empty_ones(self):
@@ -95,7 +92,6 @@ class ProfileTest(unittest.TestCase):
         row = {"name": "osgud", "readme": "# Osgud\n![badge](http://x/y.svg)"}
         self.assertEqual(PRESETS["full"].compose("Repository", row), "osgud")
 
-
 class _SentenceModel:
     def __init__(self):
         self.texts: list[str] = []
@@ -103,7 +99,6 @@ class _SentenceModel:
     def encode(self, texts, **kwargs):
         self.texts.extend(texts)
         return np.ones((len(texts), 3), dtype=np.float32)
-
 
 class EmbedderTest(unittest.TestCase):
     def test_instruction_goes_before_the_question_only(self):
@@ -114,7 +109,6 @@ class EmbedderTest(unittest.TestCase):
         self.assertTrue(model.texts[0].startswith("Instruct: "))
         self.assertTrue(model.texts[0].endswith("Query:Кто занимается льдом?"))
         self.assertEqual(model.texts[1], "Sea ice. Forecasting")
-
 
 class ReadmeCleaningTest(unittest.TestCase):
     def test_keeps_prose_and_drops_code_badges_and_links(self):
@@ -134,7 +128,6 @@ $ tool --run
         for noise in ("pip install", "indented_code", "--run", "https://", "Build", "<img"):
             self.assertNotIn(noise, cleaned)
 
-
 class FusionTest(unittest.TestCase):
     def test_min_max_and_weighted_fusion(self):
         self.assertEqual(min_max([("a", 3.0), ("b", 1.0)]), {"a": 1.0, "b": 0.0})
@@ -149,7 +142,6 @@ class FusionTest(unittest.TestCase):
 
     def test_lucene_operators_are_escaped(self):
         self.assertEqual(escape_lucene("RT-DETR (v2)?"), r"RT\-DETR \(v2\)\?")
-
 
 class IndexBuildTest(unittest.TestCase):
     def setUp(self):
@@ -227,9 +219,6 @@ class IndexBuildTest(unittest.TestCase):
         self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
 
     def test_index_stops_when_the_readme_cache_is_missing(self):
-        # A fresh environment against the same Neo4j: has_readme holds, the
-        # local cache does not. Indexing would shrink the text of every
-        # affected repository and rewrite their embeddings.
         profile = Profile("p", (), ("name", "readme"))
         for force in (False, True):
             graph = _IndexGraph({"Repository": [{"id": "R1", "name": "ice", "description": None, "implemented": [],
@@ -245,7 +234,6 @@ class IndexBuildTest(unittest.TestCase):
         index.build(self.config, Profile("p", (), ("name",)), embedder=_Embedder(), graph=graph)
         self.assertEqual(graph.stored["Repository"][0]["text"], "ice")
 
-
 class _ExpertsGraph:
     def read(self, query, **params):
         if "AUTHORED]->(pub" in query:
@@ -258,7 +246,6 @@ class _ExpertsGraph:
             return [{"id": i, "name_ru": names[i], "is_itmo": i != "ext", "departments": [], "orcid": None,
                      "openalex_id": None} for i in params["ids"]]
         raise AssertionError(query)
-
 
 class ExpertsTest(unittest.TestCase):
     def test_people_ranked_by_squared_relevance_of_their_items(self):
@@ -275,18 +262,15 @@ class ExpertsTest(unittest.TestCase):
         self.assertNotIn("ext", [p["id"] for p in rag.experts(hits)])
         self.assertIn("ext", [p["id"] for p in rag.experts(hits, only_itmo=False)])
 
-
     def test_equal_scores_are_ranked_by_id(self):
         class _BothOnW1(_ExpertsGraph):
             def read(self, query, **params):
                 rows = super().read(query, **params)
-                # `b` before `a`: without the id tie-break the order would follow the read.
                 return [{"item": "W1", "person": p} for p in ("b", "a")] if "AUTHORED" in query else rows
 
         rag = Rag(_Config(Path(".")), graph=_BothOnW1(), embedder=_Embedder())
         hits = {"Publication": [Hit("W1", "Publication", 0.9)], "Repository": []}
         self.assertEqual([p["id"] for p in rag.experts(hits)], ["a", "b"])
-
 
 class _FailingLlm:
     model = "m"
@@ -294,7 +278,6 @@ class _FailingLlm:
 
     def chat_json(self, *args, **kwargs):
         return None
-
 
 class _CountingLlm:
     model = "m"
@@ -307,7 +290,6 @@ class _CountingLlm:
         self.calls += 1
         return {"query": "RT-DETR object detection"}
 
-
 class _AnswerLlm:
     model = "m"
     last_error = None
@@ -318,7 +300,6 @@ class _AnswerLlm:
     def chat_json(self, message, **kwargs):
         self.payload = json.loads(message)
         return {"answer": "Ответ [1]."}
-
 
 class _AskGraph(_ExpertsGraph):
     terms = None
@@ -334,7 +315,6 @@ class _AskGraph(_ExpertsGraph):
         if "RETURN p.id AS id, p.title AS title" in query or "RETURN r.id AS id, r.name AS name" in query:
             return []  # details for display; not under test here
         return super().read(query, **params)
-
 
 class AskTest(unittest.TestCase):
     def test_equal_scores_are_ranked_by_id(self):
@@ -436,8 +416,6 @@ class AskTest(unittest.TestCase):
             def vector_search(self, label, index_name, vector, k):
                 if label == "Publication":
                     return [("W1", 0.9), ("W2", 0.5)]
-                # R1 ranks 12th: it puts person `c` into the experts, but the
-                # answer window holds only the first 8 per label.
                 return [(f"R{n}", 0.48 + n * 0.01) for n in range(1, 13)]
 
         rag = Rag(config, graph=_DeepGraph(), embedder=_Embedder(), llm=_AnswerLlm())
@@ -450,11 +428,6 @@ class AskTest(unittest.TestCase):
         self.assertTrue(all(e["sources"] for e in payload["experts"]))
 
     def test_the_evidence_check_sees_the_answer_window_not_the_full_list(self):
-        # top_n=3: the context holds the first three publications, but the
-        # evidence check used to scan the first ANSWER_SOURCES of the full
-        # list - an expert whose only work ranks fifth got no source in the
-        # prompt and was dropped from it, though the narrower window never
-        # had that work anyway.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = _Config(Path(tmp.name))
@@ -465,8 +438,6 @@ class AskTest(unittest.TestCase):
         class _NarrowGraph(_AskGraph):
             def vector_search(self, label, index, vector, k):
                 if label == "Publication":
-                    # W5 ranks fifth: inside the first eight of the full
-                    # list, outside the three-item window.
                     return [("W1", 0.9), ("W2", 0.88), ("W3", 0.86), ("W6", 0.84), ("W5", 0.82)]
                 return []
 
@@ -482,7 +453,6 @@ class AskTest(unittest.TestCase):
         person = next(p for p in rag.llm.payload["experts"] if p["name"] == "В")
         self.assertEqual(person["sources"], [sources["W5"]])
         self.assertTrue(all(e["sources"] for e in rag.llm.payload["experts"]))
-
 
 class MetricsTest(unittest.TestCase):
     def setUp(self):
@@ -570,8 +540,6 @@ class MetricsTest(unittest.TestCase):
 
     def test_stale_grades_outside_the_pool_do_not_count(self):
         self._pool()
-        # `gone` was judged in an earlier pool and is not in this one: it must
-        # not inflate the recall denominator or the ideal nDCG.
         (self.run / "judgments.json").write_text(json.dumps(
             {"q0": {"persons:x": 2, "persons:gone": 2},
              "q1": {"persons:x": 2}, "q2": {"persons:x": 2}}), encoding="utf-8")
@@ -728,7 +696,6 @@ class MetricsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluation.parse_variant(bad)
 
-
 class CliTest(unittest.TestCase):
     def test_default_variants_follow_the_configured_model(self):
         self.assertEqual(rag_cli.default_variants(_Config(Path("."))),
@@ -759,8 +726,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual([(t.profile.name, t.model.alias) for t in given], [("p", "qwen3"), ("p", "bge")])
 
     def test_sync_all_models_without_a_profile_keeps_everything(self):
-        # The parser's default ("full") must not act as an explicit choice:
-        # a bare --all-models covers every built combination.
         targets = [SimpleNamespace(profile=SimpleNamespace(name=name), model=SimpleNamespace(alias=alias))
                    for name, alias in (("p", "qwen3"), ("q", "bge"))]
         args = SimpleNamespace(rag_command="sync", profile=None, model=None, all_models=True,
@@ -777,7 +742,6 @@ class CliTest(unittest.TestCase):
                 mock.patch("pauk.rag.sync.sync", return_value={}):
             rag_cli.run(args, _Config(Path(".")))
         production.assert_called_once()
-
 
 if __name__ == "__main__":
     unittest.main()

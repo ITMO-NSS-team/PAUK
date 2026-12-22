@@ -17,12 +17,10 @@ PUBLICATION = {"id": "W1", "title": "Sea ice", "abstract": "Forecasting of sea i
                "fields": ["Earth Science"], "journal": "J", "full_text": "", "type": "article"}
 MODEL_NAME = MODELS["qwen3"].name
 
-
 class _Config:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.rag_embedding_model = "qwen3"
-
 
 HEALTHY_INDEXES = [
     {"name": "rag_vec_p_qwen3_publication", "state": "ONLINE", "type": "VECTOR",
@@ -34,7 +32,6 @@ HEALTHY_INDEXES = [
     {"name": "rag_text_p_repository", "state": "ONLINE", "type": "FULLTEXT",
      "options": {"indexConfig": {"fulltext.analyzer": "english"}}},
 ]
-
 
 class _Graph:
     def __init__(self, rows: dict[str, list[dict]], *, indexes: list[dict] | None = None,
@@ -63,8 +60,6 @@ class _Graph:
         return self.dimensions
 
     def ensure_indexes(self, label: str, profile: Profile, model: str, dimensions: int, analyzer: str) -> None:
-        # Drop and create, as the real Graph does: the fresh rows fully
-        # replace whatever was there, state and configuration both.
         self.ensured.append((label, profile.name, model, dimensions, analyzer))
         fresh = [
             {"name": profile.vector_index(label, model), "state": "ONLINE", "type": "VECTOR",
@@ -87,13 +82,11 @@ class _Graph:
     def close(self) -> None:
         self.closed = True
 
-
 def _manifest(config: _Config, profile: Profile, model: str = "qwen3", **extra) -> None:
     path = config.data_dir / "rag" / "profiles" / f"{profile.name}@{model}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"profile": profile.to_dict(), "model": model, "built_at": "2026-12-08",
                                 "labels": {}, **extra}), encoding="utf-8")
-
 
 class StatusTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -136,8 +129,6 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(report["missing_readme"], 1)
 
     def test_an_empty_cached_readme_counts_as_cached(self):
-        # `pauk rag readmes` does not refetch an existing file, even an empty
-        # one: index and sync must agree that it is a cache, not a gap.
         self.config.rag_embedding_model = "qwen3"
         profile = Profile("p", (), ("name", "readme"))
         _manifest(self.config, profile)
@@ -175,8 +166,6 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(report["missing_indexes"], 2)
 
     def test_online_index_with_wrong_config_is_reported(self):
-        # Neo4j keeps a vector index ONLINE over another dimensionality; it
-        # silently finds nothing, so the state alone would call it healthy.
         row = dict(PUBLICATION)
         row["hash"] = text_hash(MODEL_NAME, self.profile.compose("Publication", row))
         graph = _Graph({"Publication": [row]}, indexes=[
@@ -201,7 +190,6 @@ class StatusTest(unittest.TestCase):
     def test_no_manifest_means_nothing_built(self):
         empty = _Config(Path(self.tmp.name) / "empty")
         self.assertEqual(sync.built(empty), [])
-
 
 class SyncTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -420,14 +408,12 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(result["stale_before"], 1)
         self.assertEqual(result["stale_after"], 0)
 
-
 class ProductionTest(unittest.TestCase):
     def test_unbuilt_production_profile_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = _Config(Path(tmp))
             with self.assertRaises(SystemExit):
                 sync.production(config, "full", "qwen3")
-
 
 if __name__ == "__main__":
     unittest.main()
