@@ -54,10 +54,25 @@ def full_name(row: dict, lang: str) -> str:
     return (row.get(f"name_{lang}") or parts[0] or "").strip()
 
 
+def _author_label(row: dict, lang: str) -> str:
+    surname = (row.get(f"surname_{lang}") or "").strip()
+    if not surname:
+        return ""
+    initials = []
+    for field in ("first_name", "second_name"):
+        part = (row.get(f"{field}_{lang}") or "").strip(" .")
+        if part:
+            initials.append(f"{part[0].upper()}.")
+    return " ".join([surname, *initials])
+
+
 def author_labels(row: dict) -> tuple[str, str]:
-    """Full Russian and English labels for map nodes."""
-    label_ru = full_name(row, "ru")
-    label_en = full_name(row, "en")
+    """Use parsed names first. Word order in an unparsed name is unknown."""
+    label_ru = _author_label(row, "ru")
+    label_en = _author_label(row, "en")
+    if not label_ru and not label_en:
+        label_ru = full_name(row, "ru")
+        label_en = full_name(row, "en")
     return label_ru or label_en, label_en or label_ru
 
 
@@ -116,7 +131,7 @@ class AuthorNodeBuilder:
             `(summary, detail)` - `summary` goes into `graph-data.json`,
             `detail` into `authors-detail.json`. These are the private rows;
             `public.py::to_public` derives the published ones from them. The
-            map and cards use the full available names.
+            map uses initials and cards keep the full available names.
         """
         # set() because a data mismatch could count a publication twice.
         pubs_count = {per: len(set(self.authorship.author_pubs.get(per, []))) for per in self.assignment.static_depts}

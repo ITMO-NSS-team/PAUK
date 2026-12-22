@@ -34,10 +34,15 @@ class DenseRankTest(unittest.TestCase):
 
 
 class AuthorLabelTest(unittest.TestCase):
-    def test_full_names_in_both_languages(self):
+    def test_short_labels_in_both_languages(self):
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович",
                "surname_en": "Ivanov", "first_name_en": "Ivan"}
-        self.assertEqual(author_labels(row), ("Иванов Иван Иванович", "Ivanov Ivan"))
+        self.assertEqual(author_labels(row), ("Иванов И. И.", "Ivanov I."))
+
+    def test_structured_fields_override_raw_and_flat_names(self):
+        row = {"surname_en": "Morozov", "first_name_en": "Alexey", "second_name_en": "A.",
+               "name_raw": "A. Morozov", "name_en": "Alexey Morozov"}
+        self.assertEqual(author_labels(row), ("Morozov A. A.", "Morozov A. A."))
 
     def test_unparsed_name_is_preserved_in_both_languages(self):
         self.assertEqual(author_labels({"name_en": "Morozov Alexey"}), ("Morozov Alexey", "Morozov Alexey"))

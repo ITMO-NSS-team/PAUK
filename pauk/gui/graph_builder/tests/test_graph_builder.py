@@ -112,18 +112,18 @@ class BuildGraphDataIntegrationTest(unittest.TestCase):
         self.assertCountEqual(summary["all_edges"], [{"s": "A1", "t": "P1"}, {"s": "E1", "t": "P1"}])
         self.assertEqual({a["key"] for a in detail["authors"]}, {"A1", "E1"})
 
-    def test_private_summary_uses_full_name(self):
+    def test_private_summary_uses_initials(self):
         summary, _detail = GraphDataBuilder(self._sample_db(), seed=1).build()
-        self.assertEqual(summary["authors"][0]["label"], "Иванов Иван")
+        self.assertEqual(summary["authors"][0]["label"], "Иванов И.")
 
-    def test_summary_label_en_falls_back_to_name_en_when_split_en_name_parts_are_missing(self):
+    def test_summary_prefers_structured_russian_label_when_english_parts_are_missing(self):
         db = self._sample_db()
         db["persons"][0]["surname_en"] = None
         db["persons"][0]["first_name_en"] = None
         db["persons"][0]["second_name_en"] = None
         db["persons"][0]["name_en"] = "Ivan Ivanov"
         summary, _detail = GraphDataBuilder(db, seed=1).build()
-        self.assertEqual(summary["authors"][0]["label_en"], "Ivan Ivanov")
+        self.assertEqual(summary["authors"][0]["label_en"], "Иванов И.")
 
     def test_author_detail_is_the_same_regardless_of_output_folder(self):
         # The full name is still available - via detail, not summary.

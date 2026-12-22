@@ -96,10 +96,11 @@ class PublicBuildTest(unittest.TestCase):
                 data = {k: v for k, v in data.items() if k not in ("departments", "repo_groups")}
             self.assertEqual(_keys(data) & forbidden, set(), name)
 
-    def test_map_labels_match_full_names_in_details(self):
+    def test_map_labels_use_initials_but_details_keep_full_names(self):
         labels = {(a["label"], a["label_en"]) for a in self.graph["authors"]}
         details = {a["key"]: (a["name_ru"], a["name_en"]) for a in self.files["authors-detail.json"]}
-        self.assertEqual(labels, set(details.values()))
+        self.assertEqual(labels, {("Иванов И.", "Ivanov I."), ("Петров П. П.", "Petrov P. P."),
+                                  ("Кочемазов Степан Евгеньевич", "Kochemazov Stepan Evgenievich")})
         self.assertEqual(
             set(details.values()),
             {
@@ -127,9 +128,9 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class PublicTextTest(unittest.TestCase):
-    def test_english_label_falls_back_to_full_russian_name(self):
+    def test_english_label_falls_back_to_russian_initials(self):
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович"}
-        self.assertEqual(author_labels(row), ("Иванов Иван Иванович", "Иванов Иван Иванович"))
+        self.assertEqual(author_labels(row), ("Иванов И. И.", "Иванов И. И."))
 
     def test_abstracts_lose_emails_and_scraped_author_blocks(self):
         self.assertEqual(public_abstract("Data. Contact: a.b@itmo.ru for details"), "Data. Contact:  for details")

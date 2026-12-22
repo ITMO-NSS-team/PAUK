@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../src/contracts/graph";
 import { indexDetailsByKey } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
 import { mountTabs } from "../src/features/tabs";
@@ -126,6 +126,24 @@ describe("authorsTab", () => {
 
     const author = [...data.authors].sort((a, b) => b.pubs_count - a.pubs_count)[0];
     expect(store.get().selection).toEqual({ kind: "node", key: author?.key });
+  });
+
+  it("finds full names after details load while showing only initials", async () => {
+    const data = await loadSampleGraphData();
+    const author = data.authors.find((a) => a.label === "Иванов И.И.");
+    if (!author) throw new Error("expected Иванов in the fixture");
+    const store = new Store<AppState>(initialState());
+    const container = document.createElement("div");
+    const details = new Map<string, AuthorDetail>();
+    authorsTab.mount(container, store, data, NO_PUB_DETAILS, NO_REPO_DETAILS, details);
+    const input = container.querySelector<HTMLInputElement>(".tab-search");
+    if (!input) throw new Error("missing search input");
+    input.value = "Ivanov Ivan";
+    input.dispatchEvent(new Event("input"));
+    expect(listItems(container)).toHaveLength(0);
+    details.set(author.key, { key: author.key, name_en: "Ivanov Ivan" });
+    store.notify();
+    expect(listItems(container).map((el) => el.textContent)).toEqual(["Иванов И.И.4"]);
   });
 
   it("the search field filters the list by substring of the label, case-insensitively", async () => {

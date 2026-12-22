@@ -28,9 +28,10 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
 - `authors-detail.json`, `repos-detail.json`, `pubs-detail.json`: extended
   fields that the site loads lazily after the map.
 
-Both folders contain all four files. Both maps and the sandbox use full author
-names in labels and cards. Missing translations fall back to the available
-name. Alternate spellings stay private. `public.py::to_public` assigns
+Both folders contain all four files. Maps, Quick Search and the sandbox show
+surnames with spaced initials from the structured Person fields. If neither
+language has a surname, the display name is kept in its original order.
+Cards and search terms retain full names. Alternate spellings stay private. `public.py::to_public` assigns
 sequential author keys. The public cards omit the
 Service section. The exporter remaps edges, whitelists fields and strips
 emails and scraped author blocks from abstracts. The source snapshot and

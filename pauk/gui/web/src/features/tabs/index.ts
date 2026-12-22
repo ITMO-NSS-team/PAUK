@@ -1,4 +1,4 @@
-import type { GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
 import { t, type Lang, type LocaleKey } from "../../core/i18n";
 import type { AppState, Store, TabId } from "../../core/state";
 import { authorsTab } from "./authors";
@@ -25,6 +25,7 @@ export function mountTabs(
   data: GraphData,
   pubDetails: Map<string, PubDetail>,
   repoDetails: Map<string, RepoDetail>,
+  authorDetails?: Map<string, AuthorDetail>,
 ): () => void {
   const buttons = tabButtonsEl.querySelectorAll<HTMLButtonElement>("button[data-tab]");
 
@@ -37,7 +38,14 @@ export function mountTabs(
 
     activeUnmount?.();
     activeTab = tabId;
-    activeUnmount = TAB_MODULES[tabId].mount(tabContentEl, store, data, pubDetails, repoDetails);
+    activeUnmount = TAB_MODULES[tabId].mount(
+      tabContentEl,
+      store,
+      data,
+      pubDetails,
+      repoDetails,
+      authorDetails,
+    );
 
     for (const button of buttons) {
       button.classList.toggle("tab-button--active", Number(button.dataset.tab) === tabId);

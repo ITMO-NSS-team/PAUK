@@ -5,7 +5,7 @@ CSS is still in the JSON anyone can download. Every row is cut down to a
 whitelist, so a field added to the builder later stays private until someone
 adds it here on purpose.
 
-- Author labels and cards show full names.
+- Author labels use initials. Cards show full names.
 - Author keys are renumbered (`a0`, `a1`, ...). The real ones are OpenAlex ids,
   which lead to the full name in one lookup, or `manual_person_<surname>_<name>`,
   which spell it out. Sequential keys mean a shared public link to an author

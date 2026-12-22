@@ -1,4 +1,4 @@
-import type { GraphData, PubDetail } from "../../contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail } from "../../contracts/graph";
 import { TAB_LIST_CONFIG } from "../../core/config";
 import { t } from "../../core/i18n";
 import { renderList, renderListItem } from "../../core/render";
@@ -16,12 +16,25 @@ interface NodeListTabConfig<T extends NodeLike> {
   visible?(item: T, state: AppState, data: GraphData): boolean;
   compare(a: T, b: T): number;
   label(item: T, state: AppState, pubDetails: Map<string, PubDetail>): string;
+  searchTerms?(item: T, detail?: AuthorDetail): string;
   meta(item: T, state: AppState): string | undefined;
 }
 
 export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<T>): TabModule {
   return {
-    mount(container, store, data, pubDetails) {
+    mount(container, store, data, pubDetails, _repoDetails, authorDetails) {
+      const terms = new Map<string, string>();
+      let detailCount = 0;
+      function matches(item: T, state: AppState, query: string): boolean {
+        if (!config.searchTerms)
+          return config.label(item, state, pubDetails).toLowerCase().includes(query);
+        let text = terms.get(item.key);
+        if (text === undefined) {
+          text = config.searchTerms(item, authorDetails?.get(item.key));
+          terms.set(item.key, text);
+        }
+        return text.includes(query);
+      }
       const sorted = [...config.items(data)].sort(config.compare);
 
       container.replaceChildren();
@@ -91,9 +104,11 @@ export function createNodeListTab<T extends NodeLike>(config: NodeListTabConfig<
         const shown = config.visible
           ? sorted.filter((item) => config.visible?.(item, state, data))
           : sorted;
-        const visible = q
-          ? shown.filter((item) => config.label(item, state, pubDetails).toLowerCase().includes(q))
-          : shown;
+        if (authorDetails && detailCount !== authorDetails.size) {
+          terms.clear();
+          detailCount = authorDetails.size;
+        }
+        const visible = q ? shown.filter((item) => matches(item, state, q)) : shown;
 
         if (visible.length === 0) {
           const empty = document.createElement("div");

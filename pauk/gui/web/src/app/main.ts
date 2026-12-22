@@ -164,6 +164,7 @@ function renderApp(data: GraphData): void {
     data,
     pubDetailsByKey,
     repoDetailsByKey,
+    authorDetailsByKey,
   );
   mountFilters(store);
   mountGlobalSearch(store, data, pubDetailsByKey, repoDetailsByKey, authorDetailsByKey);

@@ -1,4 +1,10 @@
-import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
+import type {
+  AuthorDetail,
+  AuthorNode,
+  GraphData,
+  PubDetail,
+  RepoDetail,
+} from "../../contracts/graph";
 import type { SearchHit } from "../../contracts/search";
 import { githubShortPath, nodeLabel } from "../../core/data";
 import { localize, t, type Lang } from "../../core/i18n";
@@ -35,14 +41,7 @@ export function buildSearchIndex(
     kind: "author",
     label: localize(author.label, author.label_en, lang),
     sub: `${deptName(author.dept)} · ${author.pubs_count} ${t("search.pubsCountShort", lang)}`,
-    terms: spellings([
-      author.label,
-      author.label_en,
-      authorDetails.get(author.key)?.name_ru,
-      authorDetails.get(author.key)?.name_en,
-      ...(authorDetails.get(author.key)?.name_variants?.openalex ?? []),
-      ...(authorDetails.get(author.key)?.name_variants?.orcid ?? []),
-    ]),
+    terms: authorSearchTerms(author, authorDetails.get(author.key)),
   }));
 
   const repoHits: SearchHit[] = data.repos.map((repo) => {
@@ -93,4 +92,15 @@ function spellings(names: (string | undefined)[]): string {
     .filter((name): name is string => Boolean(name))
     .join("\n")
     .toLowerCase();
+}
+
+export function authorSearchTerms(author: AuthorNode, detail?: AuthorDetail): string {
+  return spellings([
+    author.label,
+    author.label_en,
+    detail?.name_ru,
+    detail?.name_en,
+    ...(detail?.name_variants?.openalex ?? []),
+    ...(detail?.name_variants?.orcid ?? []),
+  ]);
 }

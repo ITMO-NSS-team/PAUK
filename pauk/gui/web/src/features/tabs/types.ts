@@ -1,4 +1,4 @@
-import type { GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
+import type { AuthorDetail, GraphData, PubDetail, RepoDetail } from "../../contracts/graph";
 import type { AppState, Store } from "../../core/state";
 
 export interface TabModule {
@@ -8,5 +8,6 @@ export interface TabModule {
     data: GraphData,
     pubDetails: Map<string, PubDetail>,
     repoDetails: Map<string, RepoDetail>,
+    authorDetails?: Map<string, AuthorDetail>,
   ): () => void;
 }
