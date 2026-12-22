@@ -150,7 +150,6 @@ class PersonsParallelTest(unittest.TestCase):
         def progress(label, _done, _total):
             if label != "Authors: OpenAlex" or observed:
                 return
-            # Only inspect the window boundaries while the first batch waits.
             rows = {p.id: p for p in self.prepared.get_models("persons", ["P1", "P201"], Person)}
             if "openalex_author" in rows["P201"].processing:
                 self.assertNotIn("openalex_author", rows["P1"].processing)

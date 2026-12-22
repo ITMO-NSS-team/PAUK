@@ -197,7 +197,7 @@ class ArxivVersionsStageTest(unittest.TestCase):
                     PreparedStore(self.db, "other").upsert_models("publications", papers)
                     self.db.publications.update_one({"_id": "W3"}, {"$pull": {"groups": "sample"}})
                     if failure:
-                        raise ValueError("lookup failed")
+                        raise ValueError("Lookup failed")
                     return [_record("2201.06114") for _ in dois]
 
                 self.client.papers_by_doi.side_effect = lookup

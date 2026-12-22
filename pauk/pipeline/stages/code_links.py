@@ -1826,8 +1826,6 @@ class CodeLinksStage(EnrichmentStage):
                 )
             fresh = _merge_url_spellings(fresh)
             if replace:
-                # A preprint may add evidence later in this run. Keep the
-                # existing verdict when the first pass found identical evidence.
                 unchanged = {
                     normalize_repo_url(url): {occ.model_dump_json() for occ in occurrences}
                     for url, occurrences in fresh.items()
