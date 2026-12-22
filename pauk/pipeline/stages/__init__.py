@@ -15,7 +15,7 @@ from .social_graph import SocialGraphStage
 # names follow it, link_relevance follows code_links, emails precedes
 # github_match, and github_match follows the repositories harvest.
 ALL_STAGES = (
-    PersonsStage, DepartmentsStage, ArxivVersionsStage, CodeLinksStage, LinkRelevanceStage,
+    PersonsStage, DepartmentsStage, CodeLinksStage, ArxivVersionsStage, LinkRelevanceStage,
     EmailsStage, RepositoriesStage, RepoPeopleStage, DedupStage, GitHubMatchStage,
     AuthorNamesStage,
 )

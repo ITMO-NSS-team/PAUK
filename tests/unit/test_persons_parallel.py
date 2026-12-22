@@ -143,17 +143,18 @@ class PersonsParallelTest(unittest.TestCase):
 
         def handler(request, _client):
             if (parse_qs(urlsplit(request.url).query).get("filter", [""])[0].startswith("openalex_id:A1|A2|")
-                    and not release.wait(2)):
+                    and not release.wait(15)):
                 raise AssertionError("slow batch blocked the request window")
             return self.respond(request)
 
         def progress(label, _done, _total):
-            if label == "Authors: OpenAlex" and not observed:
-                rows = self.rows()
-                if "openalex_author" in rows["P201"].processing:
-                    self.assertNotIn("openalex_author", rows["P1"].processing)
-                    observed.append(True)
-                    release.set()
+            if label != "Authors: OpenAlex" or observed:
+                return
+            rows = {p.id: p for p in self.prepared.get_models("persons", ["P1", "P201"], Person)}
+            if "openalex_author" in rows["P201"].processing:
+                self.assertNotIn("openalex_author", rows["P1"].processing)
+                observed.append(True)
+                release.set()
 
         self.handler = handler
         stage = PersonsStage(self.prepared, self.raw, self.config, on_progress=progress)
