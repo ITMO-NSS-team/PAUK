@@ -1,3 +1,4 @@
+import os
 import stat
 import tempfile
 import unittest
@@ -5,6 +6,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pauk.ops.site_files import prepare_site_copy
+from tests.symlinks import requires_symlinks
+
+# Windows chmod only toggles the read-only attribute.
+DIRECTORY_MODE = 0o777 if os.name == "nt" else 0o755
+FILE_MODE = 0o666 if os.name == "nt" else 0o644
 
 
 class SiteCopyTests(unittest.TestCase):
@@ -25,18 +31,20 @@ class SiteCopyTests(unittest.TestCase):
         self.assertEqual((self.destination / "assets" / "app.js").read_text(), "complete")
         self.assertFalse((self.destination / "old").exists())
         for path, expected in [
-            (self.destination, 0o755),
-            (self.destination / "assets", 0o755),
-            (self.destination / "assets" / "app.js", 0o644),
+            (self.destination, DIRECTORY_MODE),
+            (self.destination / "assets", DIRECTORY_MODE),
+            (self.destination / "assets" / "app.js", FILE_MODE),
         ]:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected)
 
     def test_complete_copy_is_reused_and_permissions_repaired(self):
         prepare_site_copy(self.source, self.destination)
-        (self.destination / "assets" / "app.js").chmod(0o600)
+        asset = self.destination / "assets" / "app.js"
+        asset.chmod(0o400 if os.name == "nt" else 0o600)
+        self.assertNotEqual(stat.S_IMODE(asset.stat().st_mode), FILE_MODE)
         with patch("pauk.ops.site_files.shutil.copytree", side_effect=AssertionError("copied again")):
             prepare_site_copy(self.source, self.destination)
-        self.assertEqual(stat.S_IMODE((self.destination / "assets" / "app.js").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(asset.stat().st_mode), FILE_MODE)
 
     def test_copy_failure_preserves_existing_copy_and_retry_succeeds(self):
         self.destination.mkdir(parents=True)
@@ -94,12 +102,14 @@ class SiteCopyTests(unittest.TestCase):
         prepare_site_copy(self.source, self.destination)
         self.assertEqual((self.destination / "assets" / "app.js").read_text(), "complete")
 
+    @requires_symlinks
     def test_symbolic_links_are_rejected(self):
         (self.source / "link").symlink_to(self.source / "assets", target_is_directory=True)
         with self.assertRaises(ValueError):
             prepare_site_copy(self.source, self.destination)
         self.assertFalse(self.destination.exists())
 
+    @requires_symlinks
     def test_destination_symbolic_link_is_rejected(self):
         self.destination.parent.mkdir(parents=True)
         self.destination.symlink_to(self.source, target_is_directory=True)

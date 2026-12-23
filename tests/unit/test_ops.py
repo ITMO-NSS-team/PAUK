@@ -3,9 +3,11 @@
 import gzip
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -19,6 +21,7 @@ from pauk.ops.engine import FILES, Engine, checksum, compress_assets, directory,
 from pauk.ops.status import published_ports
 from pauk.ops.store import Store
 from pauk.settings import Settings
+from tests.symlinks import requires_atomic_replace, requires_symlinks
 
 
 class OperationsFixture:
@@ -82,6 +85,14 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         self.assertEqual((root / "graph-data.json").read_bytes(), content)
         self.assertFalse((root / "image.png.gz").exists())
 
+    def test_failed_transaction_rolls_back_and_closes(self) -> None:
+        with self.assertRaisesRegex(ValueError, "abort"), self.store.connect() as db:
+            db.execute("INSERT INTO settings VALUES (?,?)", ("test", "1"))
+            raise ValueError("abort")
+        self.assertIsNone(self.store.get("test"))
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+
     def test_queue_admission_is_atomic(self):
         def enqueue(_):
             try:
@@ -115,8 +126,11 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         for value in ("../private", "/etc/passwd", "--help", "a/b"):
             with self.assertRaises(ValueError):
                 directory(self.config.dumps, value)
+
+    @requires_symlinks
+    def test_backup_symlink_cannot_escape_root(self) -> None:
         self.config.dumps.mkdir(parents=True)
-        (self.config.dumps / "link").symlink_to(self.root)
+        (self.config.dumps / "link").symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(ValueError):
             directory(self.config.dumps, "link")
 
@@ -350,7 +364,6 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         empty = self.config.dumps / "notes"
         empty.mkdir()
         (empty / "README.md").write_text("notes")
-        (self.config.dumps / "external").symlink_to(old)
         rows = {row["id"]: row for row in self.engine.backups()}
         self.assertEqual(set(rows), {"backup1", "before-compose", "collections"})
         self.assertTrue(rows["backup1"]["managed"])
@@ -360,6 +373,14 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         self.assertFalse((old / "manifest.json").exists())
         with self.assertRaisesRegex(ValueError, "Последнюю копию"):
             self.engine.execute("delete-backup", {"id": "backup1"})
+
+    @requires_symlinks
+    def test_legacy_archives_ignore_symlinks(self) -> None:
+        old = self.config.dumps / "before-compose"
+        old.mkdir(parents=True)
+        (old / "mongo.archive.gz").write_bytes(b"mongo")
+        (self.config.dumps / "external").symlink_to(old, target_is_directory=True)
+        self.assertEqual([row["id"] for row in self.engine.backups()], ["before-compose"])
 
     def test_host_ports_use_observed_publishers_and_collapse_ranges(self):
         publishers = [{"PublishedPort": port} for port in [8520, 8521, 8522, 8522, 8506, 0]]
@@ -373,6 +394,7 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
             self.engine.execute("delete-backup", {"id": "backup1"})
         self.assertTrue(path.is_dir())
 
+    @requires_atomic_replace
     def test_failed_http_check_rolls_live_release_back(self):
         self.release("old")
         self.release("new")
@@ -386,6 +408,7 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         self.assertEqual((self.config.site / "main/index.html").read_text(), "old")
         self.assertEqual(self.store.get("live"), "old")
 
+    @requires_atomic_replace
     def test_first_publication_preserves_existing_site(self):
         self.release("new")
         main = self.config.site / "main"
@@ -399,6 +422,7 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         self.assertEqual((main / "index.html").read_text(), "existing")
         self.assertTrue(self.store.get("live").startswith("imported-"))
 
+    @requires_symlinks
     def test_precreated_empty_slot_is_initialized_without_deleting_content(self):
         self.release("new")
         slot = self.config.site / "preview"
@@ -490,13 +514,22 @@ class OperationsApiTest(OperationsFixture, unittest.TestCase):
         )
         self.assertTrue(Store(self.config.state).get("schedule")["enabled"])
 
+    @patch.dict("sys.modules", {"fcntl": None})
+    def test_runner_cannot_start_without_posix_lock(self) -> None:
+        with patch.object(self.app.state.ops, "start") as start, self.assertRaisesRegex(
+            RuntimeError, "POSIX file locking"
+        ), TestClient(self.app):
+            self.fail("runner started without a lock")
+        start.assert_not_called()
+
     def test_state_and_settings_remain_available_without_mongo(self):
         database = MagicMock()
         database.client.admin.command.side_effect = ConnectionError("Mongo is down")
         database.__getitem__.return_value.find_one.side_effect = ConnectionError("Mongo is down")
         app = build(Settings(), database, self.config)
+        api = TestClient(app)
         with (
-            TestClient(app) as client,
+            (closing(api) if os.name == "nt" else api) as client,
             patch.object(app.state.ops, "inspect", side_effect=ConnectionError("Docker is down")),
             patch.object(app.state.ops, "http_check", side_effect=ConnectionError("Site is down")),
             patch("pauk.ops.status.GraphDatabase.driver", side_effect=ConnectionError("Neo4j is down")),

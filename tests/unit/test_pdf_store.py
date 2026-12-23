@@ -8,6 +8,7 @@ import mongomock
 
 from pauk.storage import PdfStore
 from pauk.storage.pdf import PdfCacheMismatch, pdf_inputs_key
+from tests.symlinks import requires_symlinks
 
 
 class PdfStoreTest(unittest.TestCase):
@@ -84,6 +85,7 @@ class PdfStoreTest(unittest.TestCase):
         self.db.pdfs.insert_one({"_id": "W1", "filename": "../outside.pdf"})
         self.assertFalse(PdfStore(self.db, self.pdf_dir).exists("W1"))
 
+    @requires_symlinks
     def test_cache_symlink_must_not_escape_the_pdf_directory(self):
         self.pdf_dir.mkdir(parents=True)
         outside = self.pdf_dir.parent / "outside.pdf"
@@ -112,6 +114,7 @@ class PdfStoreTest(unittest.TestCase):
         self.assertEqual(store.read(key), b"refreshed cache")
         self.assertEqual(legacy.read_bytes(), b"legacy arxiv cache")
 
+    @requires_symlinks
     def test_source_subdirectory_and_file_symlinks_cannot_escape_the_cache(self):
         key = "https://arxiv.org/pdf/2401.12345"
         filename = f"{sha256(key.encode()).hexdigest()}.pdf"

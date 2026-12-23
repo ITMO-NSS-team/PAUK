@@ -13,7 +13,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
 from pauk.cli import _build_parser, _cmd_reports
@@ -102,7 +102,8 @@ class ReportsSettingsTest(unittest.TestCase):
 
     def test_reports_dir_comes_from_the_environment_relative_to_the_repository(self):
         self.assertIsNone(self.reload({}).out_dir)
-        self.assertEqual(self.reload({"PAUK_REPORTS_DIR": "/essdata/reports"}).out_dir, Path("/essdata/reports"))
+        absolute = ROOT_DIR.parent / "essdata" / "reports"
+        self.assertEqual(self.reload({"PAUK_REPORTS_DIR": str(absolute)}).out_dir, absolute)
         self.assertEqual(self.reload({"PAUK_REPORTS_DIR": "data/x"}).out_dir, ROOT_DIR / "data" / "x")
 
 
@@ -204,6 +205,30 @@ class OsaRunnerTest(FakeOsaTestCase):
             self.assertFalse(self.run_osa(ReportsSettings(run_timeout=1)))
         self.assertIn("timed out", logs.output[0])
 
+    def test_failed_windows_tree_stop_still_terminates_the_root(self) -> None:
+        for error in (OSError(), subprocess.TimeoutExpired("taskkill", 5), subprocess.CalledProcessError(1, "taskkill")):
+            proc = Mock(pid=1234)
+            proc.poll.return_value = None
+            with (self.subTest(error=error),
+                  patch.dict(os.environ, {"SYSTEMROOT": str(self.osa_dir)}),
+                  patch.object(subprocess, "run", side_effect=error) as run,
+                  self.assertLogs("pauk.reports.osa", "WARNING")):
+                osa._terminate_windows(proc)
+                self.assertEqual(run.call_args.args[0][1:], ["/T", "/F", "/PID", "1234"])
+                self.assertGreater(run.call_args.kwargs["timeout"], 0)
+                proc.kill.assert_called_once_with()
+                proc.wait.assert_called_once()
+
+    def test_failed_windows_tree_stop_warns_even_if_the_root_exited(self) -> None:
+        proc = Mock(pid=1234)
+        proc.poll.side_effect = [None, 0]
+        with (patch.dict(os.environ, {"SYSTEMROOT": str(self.osa_dir)}),
+              patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "taskkill")),
+              self.assertLogs("pauk.reports.osa", "WARNING") as logs):
+            osa._terminate_windows(proc)
+        self.assertIn("children may still be running", logs.output[0])
+        proc.kill.assert_not_called()
+
     def test_a_run_ignoring_sigterm_is_killed_with_its_children_after_the_grace(self):
         self.mode = "stubborn"
         started = time.monotonic()
@@ -211,6 +236,21 @@ class OsaRunnerTest(FakeOsaTestCase):
             self.assertFalse(self.run_osa(ReportsSettings(run_timeout=1, stop_grace=1)))
         self.assertLess(time.monotonic() - started, 10)
         child = int(self.child_pid_file.read_text())
+        if os.name == "nt":
+            # os.kill(pid, 0) terminates the process on Windows.
+            import _winapi
+
+            try:
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, child)
+            except OSError as exc:
+                if exc.winerror != 87:  # ERROR_INVALID_PARAMETER: PID no longer exists.
+                    raise
+            else:
+                try:
+                    self.assertEqual(_winapi.WaitForSingleObject(handle, 5000), _winapi.WAIT_OBJECT_0)
+                finally:
+                    _winapi.CloseHandle(handle)
+            return
         for _ in range(50):
             try:
                 os.kill(child, 0)
@@ -227,8 +267,11 @@ class OsaRunnerTest(FakeOsaTestCase):
         stopper = threading.Thread(target=runner.stop)
 
         def stop_during_start(*args, **kwargs):
-            stopper.start()
-            time.sleep(0.3)
+            if stopper.ident is None:
+                if os.name == "nt":
+                    self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
+                stopper.start()
+                time.sleep(0.3)
             return popen(*args, **kwargs)
 
         started = time.monotonic()

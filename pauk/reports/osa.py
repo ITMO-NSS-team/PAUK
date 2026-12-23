@@ -52,6 +52,27 @@ def git_config_env(config: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _terminate_windows(proc: subprocess.Popen) -> None:
+    """Stop the Windows process tree, falling back to the root if taskkill fails."""
+    if proc.poll() is not None:
+        return
+    try:
+        taskkill = Path(os.environ["SYSTEMROOT"]) / "System32" / "taskkill.exe"
+        subprocess.run(
+            [taskkill, "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=True, timeout=5,
+        )
+        proc.wait(timeout=5)
+    except (KeyError, OSError, subprocess.SubprocessError) as error:
+        logger.warning("reports: failed to stop process tree %s, children may still be running: %s", proc.pid, error)
+        if proc.poll() is not None:
+            return
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            logger.exception("reports: failed to stop OSA process %s", proc.pid)
+
+
 class OsaRunner:
     """Runs OSA for one repository; the PDF lands at its target whole or not at all."""
 
@@ -109,10 +130,13 @@ class OsaRunner:
             self._terminate(proc)
 
     def _terminate(self, proc: subprocess.Popen) -> None:
-        """SIGTERM the run's process group, SIGKILL whatever is left after `stop_grace`.
+        """Stop the run's process tree, allowing a SIGTERM grace period on POSIX.
 
         The whole group, so the git and Python children of uvx go too.
         """
+        if os.name == "nt":
+            _terminate_windows(proc)
+            return
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
         try:
@@ -152,7 +176,8 @@ class OsaRunner:
                     # Own process group: a stop kills the whole tree, Ctrl+C reaches only pauk.
                     proc = subprocess.Popen(
                         self.command(url, osa_language), cwd=work, env=self.env, stdout=log,
-                        stderr=subprocess.STDOUT, start_new_session=True,
+                        stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                     )
                     self._running.add(proc)
                 try:

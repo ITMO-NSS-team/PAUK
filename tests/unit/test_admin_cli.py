@@ -233,11 +233,22 @@ class RunTest(unittest.TestCase):
                 db = mongomock.MongoClient()["pauk_test"]
                 self.graph.add("Person", "A1", name_en="Ivan Petrov")
                 with (patch("getpass.getuser", side_effect=error),
-                      patch("os.getuid", return_value=1004)):
+                      patch("os.getuid", return_value=1004, create=True)):
                     admin_cli.run(parse("node", "set", "Person", "A1", "--set", "name_ru=Иванов"),
                                   self.config, db)
                 (decision,) = active_overrides(db)
                 self.assertEqual(decision["actor"], "user:uid-1004")
+
+    def test_missing_username_and_uid_require_an_explicit_actor(self) -> None:
+        args = parse("node", "set", "Person", "A1", "--set", "name_ru=Иванов")
+        for error in (KeyError, OSError, ImportError):
+            with (self.subTest(error=error),
+                  patch("getpass.getuser", side_effect=error),
+                  patch("os.getuid", None, create=True),
+                  patch.object(admin_cli, "audited_client") as client):
+                with self.assertRaisesRegex(SystemExit, "--actor"):
+                    admin_cli.run(args, self.config, None)
+                client.assert_not_called()
 
     def test_an_explicit_actor_wins(self):
         db = mongomock.MongoClient()["pauk_test"]

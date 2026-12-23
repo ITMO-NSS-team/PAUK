@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -85,8 +86,7 @@ def observed(engine: Engine):
         ]
     for name, path in (("Локальный диск", engine.config.home), ("essdata · общее", engine.config.essdata)):
         try:
-            stat = os.statvfs(path)
-            total, used = stat.f_blocks * stat.f_frsize, (stat.f_blocks - stat.f_bfree) * stat.f_frsize
+            total, used, _ = shutil.disk_usage(path)
             storage.append(dict(name=name, used=size(used), total=size(total), percent=round(used / total * 100)))
         except OSError:
             storage.append(dict(name=name, used="—", total="—", percent=None))

@@ -65,13 +65,13 @@ class ConfigureLoggingTest(unittest.TestCase):
         root.setLevel(self.saved[1])
 
     def test_writes_a_file_named_after_the_service_when_a_log_dir_is_set(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PAUK_LOG_DIR": tmp, "PAUK_SERVICE": "worker"}):
-                configure_logging()
-            logging.getLogger("pauk.jobs.worker").info("worker started")
-            for handler in logging.getLogger().handlers:
-                handler.flush()
-            text = (Path(tmp) / "worker.log").read_text(encoding="utf-8")
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.dict(os.environ, {"PAUK_LOG_DIR": tmp, "PAUK_SERVICE": "worker"}):
+            configure_logging()
+        logging.getLogger("pauk.jobs.worker").info("worker started")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        text = (Path(tmp) / "worker.log").read_text(encoding="utf-8")
         self.assertIn("  worker  INFO   worker        worker started", text)
 
     def test_no_file_without_a_log_dir(self):

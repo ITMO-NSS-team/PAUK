@@ -1,10 +1,11 @@
 """Expose the socket while urllib3 reads proxy and origin headers."""
 
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import cache
-from socket import SHUT_RDWR, socket
+from socket import SHUT_RDWR, close, socket
 
 from requests import Session
 from requests.adapters import HTTPAdapter
@@ -21,6 +22,12 @@ def shutdown_socket(transport: SocketTransport) -> None:
     """Interrupt a read on the socket underlying a direct or proxied TLS connection."""
     sock = transport.socket if isinstance(transport, SSLTransport) else transport
     sock.shutdown(SHUT_RDWR)
+    if sys.platform == "win32":
+        # Winsock select can keep waiting after shutdown. HTTP readers hold
+        # makefile references that defer socket.close() until the read ends.
+        handle = sock.detach()
+        if handle != -1:
+            close(handle)
 
 
 class _WatchedConnection:

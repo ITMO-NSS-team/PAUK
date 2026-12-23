@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -210,7 +210,7 @@ class Engine:
                     self.wait_databases()
 
     def backup(self, name: str, *, stopped=False) -> str:
-        backup_id = datetime.now(ZoneInfo("UTC")).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:6]
+        backup_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:6]
         path = directory(self.config.dumps, backup_id)
         path.mkdir(parents=True, mode=0o700)
         path.chmod(0o700)
@@ -481,7 +481,7 @@ class Engine:
                         components.add("MongoDB")
                 result.append(dict(
                     id=path.name, name=path.name,
-                    created=datetime.fromtimestamp(max(file.stat().st_mtime for file in assets), ZoneInfo("UTC")).isoformat(),
+                    created=datetime.fromtimestamp(max(file.stat().st_mtime for file in assets), UTC).isoformat(),
                     size=size(sum(file.stat().st_size for file in assets)),
                     verified=False, restored=False, managed=False, components=sorted(components),
                 ))
@@ -523,7 +523,7 @@ class Engine:
         destination.parent.mkdir(parents=True, exist_ok=True)
         prepare_site_copy(source / "site", destination)
         temporary = self.config.site / f".slot-{uuid4().hex}"
-        temporary.symlink_to(Path("releases") / release_id)
+        temporary.symlink_to(Path("releases") / release_id, target_is_directory=True)
         temporary.replace(target)
 
     def reconcile_site(self):
@@ -641,7 +641,7 @@ class Engine:
         return generated, snapshot.name
 
     def build_site(self, fresh=True):
-        release_id = datetime.now(ZoneInfo("UTC")).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:6]
+        release_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:6]
         data, snapshot = self.prepare_data(release_id, fresh)
         path = directory(self.config.releases, release_id)
         path.mkdir(parents=True)
