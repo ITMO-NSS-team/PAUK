@@ -251,8 +251,8 @@ def record_held(db: Database, report: list[dict], source: str = STAGE,
                 *, aliases: dict[str, str] | None = None, snapshot: list[dict] | None = None) -> int:
     """Store what a run refused to decide, as questions.
 
-    Only held rows create questions. Automatic separations retire an older
-    unanswered pair, without pretending that a human answered it.
+    Only held rows create questions. Automatic separations and completed
+    merges retire older unanswered pairs without recording a human verdict.
 
     An answer already given is never touched. The evidence and the time it
     was last seen are refreshed, because a pair the rules keep re-examining
@@ -278,14 +278,20 @@ def record_held(db: Database, report: list[dict], source: str = STAGE,
     version_by_id = {row["_id"]: row for row in version_rows or []}
     # Look up the existing queue once, not once per automatically rejected
     # candidate. Large runs can contain millions of rejected pairs.
+    merged = {row["merged_into"] for row in report if row.get("status") == "merged" and row.get("merged_into")}
     pending: dict[str, list[str]] = {}
-    if any(row.get("status") == "separate" for row in report):
-        aliases = aliases or {}
+    if merged or any(row.get("status") == "separate" for row in report):
         for question in db[COLLECTION].find(
             {"kind": PAIR, "verdict": {"$exists": False}}, {"_id": 1, "members": 1}
         ):
             members = {aliases.get(member, member) for member in question["members"]}
-            if len(members) == 2:
+            if len(members) == 1 and members <= merged:
+                resolution = {"status": "merged", "merged_into": next(iter(members))}
+                db[COLLECTION].update_one(
+                    {"_id": question["_id"], "verdict": {"$exists": False}, "auto_resolved_at": {"$exists": False}},
+                    {"$set": {"auto_resolved_at": moment, "auto_resolution": resolution,
+                              "seen_at": moment, "source": source}})
+            elif len(members) == 2:
                 pending.setdefault(question_id(PAIR, list(members)), []).append(question["_id"])
     for row in report:
         if row.get("status") != "separate":

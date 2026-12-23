@@ -38,6 +38,7 @@ PDF_HOST_RPS = {
 }
 PERSONS_CONCURRENCY = 8
 LINK_RELEVANCE_CONCURRENCY = 8
+PERSON_RESOLUTION_MAX_PAIRS = 20_000
 SEMANTIC_SCHOLAR_RPS = 1
 ARXIV_RPS = 1 / 15
 
@@ -89,6 +90,7 @@ class Settings:
         os.getenv("PAUK_PERSON_RESOLUTION_CONCURRENCY", "8")
     )
     person_resolution_batch_size: int = int(os.getenv("PAUK_PERSON_RESOLUTION_BATCH_SIZE", "1"))
+    person_resolution_max_pairs: int = int(os.getenv("PAUK_PERSON_RESOLUTION_MAX_PAIRS") or PERSON_RESOLUTION_MAX_PAIRS)
     author_names_concurrency: int = int(os.getenv("PAUK_AUTHOR_NAMES_CONCURRENCY", "8"))
     person_resolution_separate_below: float = float(
         os.getenv("PAUK_PERSON_RESOLUTION_SEPARATE_BELOW", str(SEPARATE_BELOW))
@@ -97,9 +99,21 @@ class Settings:
         os.getenv("PAUK_PERSON_RESOLUTION_MERGE_FROM", str(MERGE_FROM))
     )
     openrouter_proxy_url: str = os.getenv("OPENROUTER_PROXY_URL", "")
+    mcp_token: str = os.getenv("PAUK_MCP_TOKEN", "")
+    mcp_neo4j_uri: str = os.getenv("PAUK_MCP_NEO4J_URI", "")
+    mcp_neo4j_user: str = os.getenv("PAUK_MCP_NEO4J_USER", "")
+    mcp_neo4j_password: str = os.getenv("PAUK_MCP_NEO4J_PASSWORD", "")
+    mcp_neo4j_database: str = os.getenv("PAUK_MCP_NEO4J_DATABASE", "")
+    mcp_dataset_policy: str = os.getenv("PAUK_MCP_DATASET_POLICY", "")
+    mcp_port: int = int(os.getenv("PAUK_MCP_PORT", "8091"))
+    mcp_submissions_enabled: bool = os.getenv("PAUK_MCP_SUBMISSIONS_ENABLED", "").lower() in ("1", "true", "yes")
+    mcp_mongo_uri: str = os.getenv("PAUK_MCP_MONGO_URI", "")
+    mcp_mongo_db: str = os.getenv("PAUK_MCP_MONGO_DB", "")
     neo4j_uri: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
     neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
+    rag_embedding_model: str = os.getenv("PAUK_RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B")
+    search_embedding_model: str = os.getenv("PAUK_SEARCH_EMBEDDING_MODEL", "BAAI/bge-m3")
     mongo_uri: str = os.getenv("MONGO_URI", "mongodb://localhost:27017")
     mongo_db: str = os.getenv("MONGO_DB", "pauk")
     request_timeout: int = int(os.getenv("PAUK_REQUEST_TIMEOUT", "30"))
@@ -129,7 +143,7 @@ class Settings:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0 or (name != "pdf_max_retry_wait" and value == 0):
                 raise ValueError(f"invalid {name}")
-        for name in ("persons_concurrency", "link_relevance_concurrency"):
+        for name in ("persons_concurrency", "link_relevance_concurrency", "person_resolution_max_pairs"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -172,6 +186,10 @@ class Settings:
     @property
     def gui_dir(self) -> Path:
         return self.data_dir / "gui"
+
+    @property
+    def search_dir(self) -> Path:
+        return self.data_dir / "search"
 
     @property
     def osa_dir(self) -> Path:

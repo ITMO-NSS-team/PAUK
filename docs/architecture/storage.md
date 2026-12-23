@@ -59,19 +59,19 @@ is the job of the dedup stages (`enrich dedup`, `pauk dedup graph`).
 Append-only, collection `raw`. V2 documents add `provider`, `record_type`,
 `record_key` and `schema_version` to `{source, group, fetched_at, request,
 payload}`. `append(...)` is an `insert_one` with no
-upsert, so fetch history is never overwritten. `read(source)` is
-`find({"source": source, "group": self.group})` sorted by `fetched_at`.
+upsert, so fetch history is never overwritten. `read(source)` reads the
+group's history in `fetched_at` order. Its optional `request` filter matches
+fields of the saved request.
 
 `append()` returns the exact timestamp persisted in `fetched_at`. ORCID
 membership uses that timestamp for `observed_at`, so replaying the same
 stored response cannot falsely look older than its prepared facts.
 
-`ensure_indexes()` creates two compound indexes on `raw`: `{source, group,
-fetched_at}` for the normal read, and `{source, fetched_at}` for cross-group
-scans that also sort responses by time. Cross-group scans (for example
-`pauk/graph/dedup.py::collect_raw_orcids`, "which ORCID does author A1 have
-across all groups, latest fetch wins") are a plain `find({"source": ...})`
-without a group filter.
+`raw` has compound indexes for group and cross-group reads ordered by
+`fetched_at` and a partial index for Crossref DOIs.
+`person_identity.py::openalex_orcid_references` reads only author IDs and
+ORCIDs across all groups, resolving OpenAlex redirects in fetch order.
+Normalization and both dedup passes share this lookup.
 
 ## `prepared.py::PreparedStore`
 
@@ -86,6 +86,8 @@ keyed by `publication_id`.
   dicts or validated pydantic models.
 - **`get_rows`/`get_models`**: the same by specific ids (`$in`), with no group
   filter.
+- **`publication_dois`/`authors_outside_group`**: Crossref reads DOI references
+  across groups and looks up missing coauthors by indexed publication ID.
 - **`write_rows`/`write_models`**: set the **complete** state of the group for
   an entity. Each given row is an `update_one(upsert=True)` with `$set` of all
   fields and `$addToSet: {groups: self.group}`. Then any row the group held
@@ -290,6 +292,15 @@ URL-keyed `sources/<sha256(identity)>.pdf` caches remain readable.
 `cache_identity()` identifies the resolved physical file so aliases do not
 cause duplicate parsing. `PdfStore.read()` closes the file before returning the
 bytes to the parser.
+
+Extracted text over 1 MiB is stored separately through
+`publication_text.py::PublicationTextStore`. The two Mongo GridFS collections,
+`publication_text.files` and `publication_text.chunks`, keep the full retained
+text (up to 64 MiB) out of publication documents and their revisions. Keep
+both collections in snapshots alongside the publications that refer to them.
+When splitting publication versions, the repair copies staged GridFS data
+into the destination database before saving each publication. It reuses
+matching text by SHA-256 so a resumed repair keeps the same reference.
 
 ## LLM logs: `llm_log.py::LlmLogStore`
 

@@ -263,6 +263,7 @@ def export_papers(
         legacy_changed = legacy_pdf_source_check(store.db, publication_id, primary_inputs)
         for key, inputs_key in candidates.items():
             try:
+                inputs_key = pdfs.compatible_inputs_key(key, primary_inputs[key], inputs_key)
                 path = pdfs.verified_cache_path(key, inputs_key=inputs_key, legacy_changed=legacy_changed)
             except (OSError, PdfCacheMismatch):
                 continue

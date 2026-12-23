@@ -91,7 +91,11 @@ from pauk.pipeline.normalize import (
     _merge_person,
     _short_id,
 )
-from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
+from pauk.pipeline.person_identity import (
+    missing_external_profile,
+    person_openalex_ids,
+    trusted_person_orcid,
+)
 from pauk.pipeline.publication_identity import (
     normalize_publication_doi,
     publication_details_with_versions,
@@ -101,6 +105,7 @@ from pauk.pipeline.work_authorships import WorkAuthorships
 from pauk.storage import review
 from pauk.storage.atomic import AtomicWriter
 from pauk.storage.identity_refs import repoint_person_references
+from pauk.storage.person_identity import openalex_orcid_references
 from pauk.storage.person_merge_sources import preserve as preserve_person_sources
 from pauk.storage.review import DIFFERENT, SAME
 from pauk.urls import deduplicate_repo_urls, normalize_repo_url, repository_merge_groups
@@ -112,7 +117,7 @@ from .author_names import (
     catalog_path,
 )
 from .base import EnrichmentStage
-from .code_links import ARCHIVED_DEPOSIT_REASON
+from .code_links import ARCHIVED_DEPOSIT_REASON, merged_pdf_request_key
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +350,7 @@ def plan_person_merges(
     decisions: dict[frozenset[str], str] | None = None,
     publication_details: Mapping[str, Mapping[str, Any]] | None = None,
     confirmed_versions: Iterable[Iterable[str]] = (),
+    unchecked_ids: set[str] | None = None,
 ) -> tuple[list[tuple[Person, list[Person]]], list[dict]]:
     """Decide which persons are one author and which pairs need human eyes.
 
@@ -582,6 +588,7 @@ def plan_person_merges(
         trusted_orcid,
         staff_ids,
         decisions,
+        unchecked_ids,
     )
     report.extend(group_report)
     return groups, report
@@ -594,6 +601,7 @@ def _finalize_person_merge_groups(
     trusted_orcid: dict[str, str | None],
     staff_ids: dict[str, str] | None = None,
     decisions: dict[frozenset[str], str] | None = None,
+    unchecked_ids: set[str] | None = None,
 ) -> tuple[list[tuple[Person, list[Person]]], list[dict]]:
     """Split a conflicted component instead of discarding every valid fold.
 
@@ -631,6 +639,21 @@ def _finalize_person_merge_groups(
             None,
         )
 
+    report: list[dict] = []
+    if unchecked_ids:
+        verified = []
+        for first, second in merge_pairs:
+            pair = frozenset((first, second))
+            if unchecked_ids.isdisjoint(pair) or decisions.get(pair) == SAME:
+                verified.append((first, second))
+                continue
+            report.append({
+                "status": "held", "route": "missing_openalex_profile",
+                "person_a": first, "name_a": by_id[first].name_raw,
+                "person_b": second, "name_b": by_id[second].name_raw,
+                "held_because": ["external author identity not checked against OpenAlex"],
+            })
+        merge_pairs = verified
     direct_pairs = {frozenset(pair) for pair in merge_pairs}
     for members in _grouped(merge_pairs):
         manual_conflicts = [
@@ -684,7 +707,6 @@ def _finalize_person_merge_groups(
 
     groups: list[tuple[Person, list[Person]]] = []
     representative: dict[str, str] = {}
-    report: list[dict] = []
     for members in accepted:
         member_set = set(members)
         ranked = sorted(
@@ -1178,6 +1200,19 @@ def _arxiv_source_rank(source: ArxivSource) -> tuple[int, int, float]:
     return _ARXIV_SOURCE_STATUS_RANK[state.status], state.attempts, timestamp
 
 
+def _merge_publication_pdfs(base: Publication, extra: Publication) -> None:
+    """Keep PDF approvals for inherited links even when the survivor keeps its own text."""
+    if not (base.full_text or base.full_text_ref):
+        base.full_text, base.full_text_ref = extra.full_text, extra.full_text_ref
+    current = base.processing.get("code_links")
+    donor = extra.processing.get("code_links")
+    if current is None or donor is None or not donor.request_key:
+        return
+    merged = merged_pdf_request_key(current.request_key, donor.request_key)
+    if merged != current.request_key:
+        base.processing["code_links"] = ProcessingState(attempts=current.attempts, request_key=merged)
+
+
 def _merge_publication(
     base: Publication, extra: Publication, extra_authors: Iterable[VersionAuthor] = ()
 ) -> Publication:
@@ -1204,8 +1239,7 @@ def _merge_publication(
         if current is None or _arxiv_source_rank(source) > _arxiv_source_rank(current):
             arxiv_sources[source.url] = source
     base.arxiv_sources = list(arxiv_sources.values())
-    if base.full_text is None:
-        base.full_text = extra.full_text
+    _merge_publication_pdfs(base, extra)
     base.versions = _merge_versions(base.versions, extra.versions, [_version_of(extra, extra_authors)])
     base.merged_ids = _union(base.merged_ids, extra.merged_ids)
     base.department_ids = _union(base.department_ids, extra.department_ids)
@@ -1526,6 +1560,7 @@ class DedupStage(EnrichmentStage):
             if existing is None:
                 merged_links[row.publication_id] = row
                 continue
+            existing.revoked_pdf_ids = _union(existing.revoked_pdf_ids, row.revoked_pdf_ids)
             known = {link.repository_citation: link for link in existing.links}
             for link in row.links:
                 key = link.repository_citation
@@ -1676,7 +1711,9 @@ class DedupStage(EnrichmentStage):
 
             _, deleted = version_relationship_overrides(self.prepared.db, publication_aliases)
             confirmed_versions.difference_update(deleted)
-        trusted_orcids = self._trusted_orcids(people)
+        raw_orcids = openalex_orcid_references(self.prepared.db)
+        trusted_orcids = self._trusted_orcids(people, raw_orcids)
+        unchecked_ids = {p.id for p in people if missing_external_profile(p, raw_orcids)}
         staff_ids = self._staff_ids(people)
         answers = review.decisions(self.prepared.db, folded_ids(people))
         if report_progress is not None:
@@ -1695,6 +1732,7 @@ class DedupStage(EnrichmentStage):
                 publication_details=publication_details,
                 confirmed_versions=confirmed_versions,
                 staff_ids=staff_ids,
+                unchecked_ids=unchecked_ids,
                 decisions=answers,
                 models=ResolutionModels(self.config, self.prepared.db, self.prepared.group),
                 policy=ResolverPolicy(
@@ -1715,6 +1753,7 @@ class DedupStage(EnrichmentStage):
                 publication_details=publication_details,
                 confirmed_versions=confirmed_versions,
                 staff_ids=staff_ids,
+                unchecked_ids=unchecked_ids,
                 decisions=answers,
             )
 
@@ -1784,7 +1823,9 @@ class DedupStage(EnrichmentStage):
                            source=review.STAGE)
         return staff_identities(catalog, people, chosen)
 
-    def _trusted_orcids(self, people: list[Person]) -> dict[str, str | None]:
+    def _trusted_orcids(
+        self, people: list[Person], raw_orcids: dict[str, str | None] | None = None,
+    ) -> dict[str, str | None]:
         """ORCID per person id, preferring the raw OpenAlex author record.
 
         The prepared orcid field is not authoritative: the crossref backfill
@@ -1795,10 +1836,8 @@ class DedupStage(EnrichmentStage):
         """
         from pauk.graph.person_resolution import _normalize_orcid
 
-        raw_orcids = {
-            identifier: _normalize_orcid(orcid) or None
-            for identifier, orcid in raw_author_orcids(self.raw.read("openalex_authors")).items()
-        }
+        if raw_orcids is None:
+            raw_orcids = openalex_orcid_references(self.prepared.db)
         return {person.id: _normalize_orcid(trusted_person_orcid(person, raw_orcids)) or None for person in people}
 
     def _person_scope(self, people: list[Person]) -> set[str] | None:

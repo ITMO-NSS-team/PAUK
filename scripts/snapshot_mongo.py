@@ -24,12 +24,14 @@ from pymongo import MongoClient
 
 from pauk.settings import settings
 from pauk.storage.mongo import get_mongo_client
+from pauk.storage.publication_text import TEXT_BUCKET
 
 # What the harvest writes, plus what the stand reads: without publications,
 # departments and organizations a rehearsal creates every author fresh.
 DEFAULT = ("publications", "persons", "departments", "organizations",
            "repositories", "repo_links", "github_profiles", "identity_keys",
-           "pdfs", "review_pairs", "graph_overrides", "migration_state")
+           "pdfs", "review_pairs", "graph_overrides", "migration_state",
+           f"{TEXT_BUCKET}.files", f"{TEXT_BUCKET}.chunks")
 
 
 def dump(db, name: str, out: Path, compress: bool) -> dict:

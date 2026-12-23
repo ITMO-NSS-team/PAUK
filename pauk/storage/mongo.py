@@ -6,6 +6,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 
 from pauk.settings import Settings
+from pauk.storage import link_suggestions
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +76,15 @@ def ensure_indexes(db: Database) -> None:
     db.revisions.create_index([("entity_type", 1), ("entity_id", 1), ("version", 1)])
     db.person_merge_sources.create_index([("person_id", 1), ("saved_at", -1)])
     db.raw.create_index([("source", 1), ("group", 1), ("fetched_at", 1)])
+    db.raw.create_index([("request.doi", 1), ("fetched_at", 1)],
+                        partialFilterExpression={"source": "crossref"})
     db.raw.create_index([("source", 1), ("fetched_at", 1)])
     db.raw.create_index([("source", 1), ("payload.id", 1), ("fetched_at", 1)])
     db.raw.create_index([("provider", 1), ("record_key", 1), ("fetched_at", 1)])
     db.publications.create_index([("source_keys", 1)])
     db.publications.create_index([("identifiers.normalized_key", 1)])
     db.persons.create_index([("identifiers.normalized_key", 1)])
+    db.persons.create_index([("authored.publication_id", 1)])
     db.identity_keys.create_index([("entity", 1), ("entity_id", 1)])
     # The panel's change feed reads the audit two ways: the history of one
     # entity, and everything one person did.
@@ -110,3 +114,4 @@ def ensure_indexes(db: Database) -> None:
     # Without these, every tab count walks the collection that grows fastest.
     db.review_pairs.create_index([("kind", 1), ("verdict", 1)])
     db.review_pairs.create_index([("evidence.held_because", 1), ("verdict", 1)])
+    link_suggestions.ensure_indexes(db)
