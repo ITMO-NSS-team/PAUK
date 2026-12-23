@@ -10,6 +10,7 @@ import mongomock
 import pymupdf as fitz
 
 from pauk.ingest.aggregate import build_publication
+from pauk.jobs.worker import Cancelled
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
@@ -522,6 +523,35 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.assertIn("Preprint text", self._work().full_text or "")
         s2.return_value.papers_by_doi.assert_called_once()
         http.return_value.get_bytes_with_url.assert_called_once()
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_fallback_keeps_progress_and_cancel_callbacks(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", doi="10.1/paper")])
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        check_cancel = mock.Mock()
+        runs = []
+        original_run = CodeLinksStage.run
+
+        def run(stage, **kwargs):
+            self.assertIs(stage.check_cancel, check_cancel)
+            runs.append(kwargs.get("for_preprint_discovery", False))
+            return original_run(stage, **kwargs)
+
+        def report(label, done, total):
+            if label.startswith(CodeLinksStage.progress_label) and done == 1:
+                self.assertEqual((label, done, total), (f"{CodeLinksStage.progress_label} 0/1", 1, 2))
+                raise Cancelled("cancel during fallback")
+
+        with (
+            mock.patch.object(CodeLinksStage, "run", run),
+            self.assertRaisesRegex(Cancelled, "cancel during fallback"),
+        ):
+            self._enrich_all(on_stage=report, check_cancel=check_cancel)
+        self.assertEqual(runs, [True, False])
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.NOT_STARTED)
+        http.return_value.get_bytes_with_url.assert_not_called()
 
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     @mock.patch(STAGE_CLIENT)

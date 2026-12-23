@@ -15,6 +15,7 @@ from pauk.jobs.locks import Busy
 from pauk.logging import configure_logging
 from pauk.pipeline.collect import Collector
 from pauk.pipeline.enrich import Enricher
+from pauk.pipeline.progress_record import ProgressRecord
 from pauk.pipeline.runner import PipelineRunner
 from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
@@ -230,9 +231,11 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args) -> None:
     with _mongo_db() as db:
         group = _group(args)
-        _log_result("run", group, PipelineRunner(settings, group, db).run(
-            _selector(args), source=args.source,
-        ))
+        with ProgressRecord(db, "run", group) as progress:
+            result = PipelineRunner(settings, group, db).run(
+                _selector(args), on_stage=progress, source=args.source, check_cancel=progress.check_cancel,
+            )
+        _log_result("run", group, result)
 
 
 def _cmd_collect(args) -> None:
@@ -267,10 +270,12 @@ def _cmd_enrich(args, parser: argparse.ArgumentParser) -> None:
     with _mongo_db() as db:
         group = validate_group(args.group)
         selection = _selection_from_input(args.input, args.entity) if args.input else None
-        result = Enricher(PreparedStore(db, group), RawStore(db, group), settings).run(
-            args.stage, selection, args.force
-        )
-        _log_result(f"enrich {args.stage}", group, result)
+        command = f"enrich {args.stage}"
+        with ProgressRecord(db, command, group) as progress:
+            result = Enricher(PreparedStore(db, group), RawStore(db, group), settings).run(
+                args.stage, selection, args.force, on_stage=progress, check_cancel=progress.check_cancel,
+            )
+        _log_result(command, group, result)
 
 
 def _cmd_publish(args) -> None:

@@ -42,7 +42,20 @@ class Enricher:
 
     def run(self, stage_name: str | None = None,
             selection: PreparedSelection | None = None,
-            force: bool = False, on_stage: OnStage | None = None) -> dict[str, int]:
+            force: bool = False, on_stage: OnStage | None = None, *,
+            check_cancel: Callable[[], None] | None = None) -> dict[str, int]:
+        """Run the requested enrichment stages.
+
+        Without check_cancel, on_stage remains synchronous to preserve existing
+        callback-based cancellation. Mandatory boundary reports may occur less
+        than one second apart.
+
+        When both on_stage and check_cancel are provided, repositories and dedup
+        throttle intermediate reports within each stage to once per second and
+        defer the latest pending report until the interval has elapsed.
+        In this mode, on_stage may be called from a background thread and must
+        be thread-safe.
+        """
         if stage_name not in (None, "all") and stage_name not in self.stages:
             available = ", ".join(self.stages)
             raise ValueError(f"unknown enrichment stage {stage_name!r}; choose one of: {available}, all")
@@ -56,7 +69,7 @@ class Enricher:
                     on_stage(stage_class.name, done, len(classes))
                 on_progress = _inside(on_stage, done, len(classes))
                 stage = stage_class(self.prepared, self.raw, self.config, selection, force,
-                                    on_progress=on_progress)
+                                    on_progress=on_progress, check_cancel=check_cancel)
                 if isinstance(stage, CodeLinksStage) and full_run:
                     code_links = stage
                     counts = stage.run(for_preprint_discovery=True)
@@ -67,7 +80,7 @@ class Enricher:
                         fallback = CodeLinksStage(
                             self.prepared, self.raw, self.config,
                             PreparedSelection("publications", frozenset(retry_ids)),
-                            on_progress=on_progress,
+                            on_progress=on_progress, check_cancel=check_cancel,
                         )
                         fallback_result = fallback.run(
                             previous_download_errors=code_links.download_errors,

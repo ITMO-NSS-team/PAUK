@@ -52,8 +52,13 @@ def _collect(config: Settings, db: Database, payload, stop: Stop,
     check_providers(config)
     selector = (WorkSelector(payload.work_id) if payload.work_id
                 else PeriodSelector(payload.date_from, payload.date_to))
+
+    def check_cancel() -> None:
+        if stop():
+            raise Cancelled("остановлено во время обогащения")
+
     return PipelineRunner(config, payload.group, db).run(
-        selector, on_stage=report, source=payload.source,
+        selector, on_stage=report, source=payload.source, check_cancel=check_cancel,
     )
 
 
