@@ -21,10 +21,12 @@ Depending on the search strategy, the question may be of type:
   → Construct Cypher query (when required)
   → Orchestrate graph queries and semantic retrieval
 ```
+[Ask a question (implements LLM-based Cypher generation)](#live_question)<br>
 
 Different Text-to-Cypher approaches implemented in this workflow, **in reverse chronological order**:
 
-[LLM-based Cypher generation](#llm-generation-baseline)
+[LLM-based Cypher generation](#llm-generation-baseline)<br>
+
 
 [Cypher template combination](#old_cypher-templates)
 
@@ -305,6 +307,22 @@ macro score is 0.677.
 
 
 ### Running the baseline
+For a live question, use 
+```bash
+uv run --extra rag --extra search pauk search t2c-ask "Who works on microscopy?"
+```
+The runner in `ask.py` needs:
+- OpenRouter, 
+- Neo4j, 
+- local name indexes for named entities
+- full Qwen3 RAG profile for semantic questions. <br>
+
+It uses the current year and skips validation files, judges and answer generation.
+`rag` and `mixed` types both use `full@qwen3:hybrid:en+kw` RAG profile,
+`--top-k` defaults to 50 per kind. If the best dense match for a kind is
+below the model threshold, the entire kind is dropped before ranking authors.
+Counts in mixed answers are therefore limited to the retrieved candidates.
+See the [CLI docs](cli.md#llm-based-cypher-generation) for run files.
 
 #### Prerequisites
 

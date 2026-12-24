@@ -373,12 +373,37 @@ relative to `<data_dir>/search`. By default they select the latest completed
 run under `<data_dir>/search/batch`. See
 [Cypher template combination](search.md#old_cypher-templates).
 
+<>
 ### LLM-based Cypher generation
 
 ```
+pauk search "<multi-word question>" [--top-k N]
+pauk search t2c-ask "<question>" [--top-k N]
 pauk search t2c-run --run <name> [--ids <id>[,<id>...]] [--no-pool] [--replan] [--timeout <seconds>]
 pauk search t2c-metrics --run <name>
 ```
+
+`t2c-ask` runs one live question, e.g.
+```bash
+uv run --extra rag --extra search pauk search "Who works on microscopy?"
+```
+For a one-word question, use
+```bash
+uv run --extra rag --extra search pauk search t2c-ask "Robotics"
+```
+Each run writes
+`question.json`, `plan.json`, `answer.json` and `run.json` under
+`<data_dir>/search/runs/<timestamp>/`. Semantic steps save `retrieval.json`
+and Cypher steps save `params.json`. On failure, see `run.json` and any
+completed stages. The existing `search ask` uses the template pipeline.
+
+`run.json` records elapsed seconds inside `ask()` up to the final summary write,
+stage timings in seconds, and planner attempts, prompt ID and reported token
+usage across attempts. Empty usage means no counts were reported. Stage times
+exclude some overhead such as artifact writes. `planner_raw.json` holds the
+planner replies. `hits.json` contains ranked hits before weak-label filtering.
+When ranking people, `experts.json` includes scores and supporting publication
+and repository IDs. No final text answer is generated.
 
 `t2c-run` runs the validation bank and saves artifacts under
 `<data_dir>/search/validation/runs/<name>`. `--ids` selects specific

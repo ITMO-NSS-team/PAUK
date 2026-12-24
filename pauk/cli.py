@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,13 +20,13 @@ from pauk.pipeline.runner import PipelineRunner
 from pauk.pipeline.selectors import IdSelector, IdsFileSelector, PeriodSelector, WorkSelector
 from pauk.pipeline.stages import ALL_STAGES, OPTIONAL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
+from pauk.rag import cli as rag_cli
 from pauk.search import cli as search_cli
 from pauk.settings import settings
 from pauk.sources import OpenAlexClient
 from pauk.sources.llm import CliUnusableError, SubscriptionLimitError, check_providers
 from pauk.storage import PreparedStore, RawStore, ensure_indexes, get_mongo_client
 from pauk.storage.naming import group_name, validate_group
-from pauk.rag import cli as rag_cli
 
 logger = logging.getLogger("pauk.cli")
 
@@ -426,6 +427,11 @@ def _interrupt_on_termination() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    offset = 1 if argv[:1] == ["--verbose"] else 0
+    match argv[offset:]:
+        case ["search", question, *_] if not question.startswith("-") and (" " in question or question.endswith("?")):
+            argv.insert(offset + 1, "t2c-ask")
     args = parser.parse_args(argv)
     configure_logging(args.verbose)
     if args.command in _LLM_COMMANDS or (
