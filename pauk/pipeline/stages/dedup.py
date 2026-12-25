@@ -1351,14 +1351,15 @@ class DedupStage(EnrichmentStage):
                     continue
                 for author in record.authors:
                     person = known_persons.get(author.person_id)
-                    if person is not None and author.source_author_id:
+                    if person is None:
+                        continue
+                    if author.source_author_id and not author.source_author_id.startswith("name_"):
                         identities.append((f"openalex:{author.source_author_id}", person.id))
-                    if person is not None:
-                        identities.extend(
-                            (identifier.normalized_key, person.id)
-                            for identifier in author.identifiers
-                            if identifier.scheme == "openalex"
-                        )
+                    identities.extend(
+                        (identifier.normalized_key, person.id)
+                        for identifier in author.identifiers
+                        if identifier.scheme == "openalex" and not identifier.value.startswith("name_")
+                    )
         for identity in self.prepared.db.identity_keys.find({"entity_id": {"$in": list(known_persons)}}):
             key = identity.get("_id", "")
             if key.startswith("person:openalex:"):

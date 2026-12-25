@@ -273,8 +273,51 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
 
 
 class VersionLedgerIdentityTest(IdentityRegressionTest):
+    def _write_same_name_authors(self, source_author_id):
+        persons = []
+        publications = []
+        for index in (1, 2):
+            person = Person(id=f"per_{index}", name_raw="Alex Example", is_itmo=False)
+            work_id = f"W{index}"
+            record = PublicationSourceRecord(
+                source="openalex",
+                source_id=work_id,
+                authors=[{
+                    "person_id": person.id,
+                    "source_author_id": source_author_id,
+                    "name": person.name_raw,
+                    "position": 1,
+                }],
+            )
+            publication = Publication(
+                id=f"pub_{index}",
+                title=f"Paper {index}",
+                schema_version=2,
+                source_records=[record],
+                versions=[PublicationVersion(openalex_id=work_id)],
+            )
+            persons.append(person)
+            publications.append(publication)
+        self.prepared.write_models("persons", persons)
+        self.prepared.write_models("publications", publications)
+
+    def test_shared_name_key_preserves_each_source_record_author(self):
+        self._write_same_name_authors("name_a4f0289bfeb8")
+        self.stage().run()
+        authors = {
+            version.openalex_id: [author.person_id for author in version.authors]
+            for publication in self.prepared.read_models("publications", Publication)
+            for version in publication.versions
+        }
+        self.assertEqual(authors, {"W1": ["per_1"], "W2": ["per_2"]})
+
+    def test_shared_openalex_author_id_still_conflicts(self):
+        self._write_same_name_authors("A12345")
+        with self.assertRaisesRegex(MergeAliasConflict, "openalex:A12345"):
+            self.stage().run()
+
     def test_external_authors_keep_internal_ids_after_ledger_refresh_and_resume(self):
-        for identity_source in ("field", "identifiers", "source_record", "identity_key"):
+        for identity_source in ("field", "identifiers", "source_record", "identity_key", "orcid_fallback"):
             with self.subTest(identity_source=identity_source):
                 person = Person(
                     id="per_1",
@@ -296,13 +339,14 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
                     person.openalex_id = "A1"
                 elif identity_source == "identifiers":
                     person.identifiers = [ExternalIdentifier(scheme="openalex", value="A1")]
-                elif identity_source == "source_record":
+                elif identity_source in ("source_record", "orcid_fallback"):
+                    source_id = "orcid_0000-0002-1825-0097" if identity_source == "orcid_fallback" else "A1"
                     publication.source_records = [
                         PublicationSourceRecord(
                             source="openalex",
                             source_id="W1",
                             authors=[
-                                {"person_id": "per_1", "source_author_id": "A1", "position": 1},
+                                {"person_id": "per_1", "source_author_id": source_id, "position": 1},
                             ],
                         )
                     ]
@@ -321,12 +365,17 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
                     ],
                 )
                 self.prepared.write_models("publications", [publication])
+                first_author = {"display_name": "First Author"}
+                if identity_source == "orcid_fallback":
+                    first_author["orcid"] = "https://orcid.org/0000-0002-1825-0097"
+                else:
+                    first_author["id"] = "https://openalex.org/A1"
                 self.raw.append(
                     "openalex_works",
                     {
                         "id": "https://openalex.org/W1",
                         "authorships": [
-                            {"author": {"id": "https://openalex.org/A1", "display_name": "First Author"}},
+                            {"author": first_author},
                             {"author": {"id": "https://openalex.org/A2", "display_name": "Second Author"}},
                             {"author": {"id": "https://openalex.org/A3", "display_name": "Omitted Author"}},
                         ],
