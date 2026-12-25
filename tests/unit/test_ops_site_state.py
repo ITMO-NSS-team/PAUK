@@ -10,6 +10,7 @@ from pauk.ops.config import Config
 from pauk.ops.engine import Engine, write_json
 from pauk.ops.status import observed
 from pauk.ops.store import Store
+from tests.symlinks import requires_atomic_replace, requires_symlinks
 
 
 class SiteStateTest(unittest.TestCase):
@@ -27,6 +28,7 @@ class SiteStateTest(unittest.TestCase):
             write_json(release / "release.json", {"id": name})
         self.engine.http_check = Mock()
 
+    @requires_atomic_replace
     def test_publish_rolls_back_when_state_write_fails(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -44,6 +46,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual((self.engine.config.site / "main").readlink(), Path("releases/old"))
         self.assertEqual(self.store.get("live"), "old")
 
+    @requires_atomic_replace
     def test_publication_repairs_partial_copy_before_switching(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -63,6 +66,7 @@ class SiteStateTest(unittest.TestCase):
         self.engine.publish("new")
         self.assertEqual(self.store.get("live"), "new")
 
+    @requires_atomic_replace
     def test_failed_copy_keeps_published_site_and_state(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -73,6 +77,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual(self.store.get("live"), "old")
         self.engine.http_check.assert_called_once_with(8520)
 
+    @requires_atomic_replace
     def test_publish_restores_state_even_if_write_committed_before_error(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -88,6 +93,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual((self.engine.config.site / "main").readlink(), Path("releases/old"))
         self.assertEqual(self.store.get("live"), "old")
 
+    @requires_symlinks
     def test_restart_reconciles_all_slots_without_http(self):
         self.store.set("live", "old")
         self.store.set("preview", "old")
@@ -106,6 +112,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual(self.store.get("archive-8523"), "old")
         self.engine.http_check.assert_not_called()
 
+    @requires_symlinks
     def test_corrupt_reference_is_reported_and_not_recorded(self):
         self.engine.config.site.mkdir(parents=True)
         (self.engine.config.site / "main").symlink_to("releases/missing")
@@ -116,6 +123,7 @@ class SiteStateTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.engine.execute("publish", {"id": "new"})
 
+    @requires_symlinks
     def test_invalid_metadata_does_not_crash_recovery(self):
         self.engine.mount_slot("main", "old")
         (self.engine.config.releases / "old/release.json").write_text("null")
@@ -124,6 +132,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertIsNone(self.store.get("live"))
         self.assertEqual([release["id"] for release in self.engine.releases()], ["new"])
 
+    @requires_symlinks
     def test_broken_slot_keeps_diagnostics_and_backups_available(self):
         self.engine.config.site.mkdir(parents=True)
         (self.engine.config.site / "main").symlink_to("releases/missing")
@@ -141,6 +150,7 @@ class SiteStateTest(unittest.TestCase):
             self.engine.execute("create-backup", {"name": "manual"})
         backup.assert_called_once_with("manual")
 
+    @requires_symlinks
     def test_archive_start_and_stop_rollback_on_save_error(self):
         with patch.object(self.store, "set", side_effect=OSError("disk full")), self.assertRaises(OSError):
             self.engine.execute("start-archive", {"id": "new", "port": 8522})
@@ -151,6 +161,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual((self.engine.config.site / "archive-8522").readlink(), Path("releases/new"))
         self.assertEqual(self.store.get("archive-8522"), "new")
 
+    @requires_symlinks
     def test_preview_cleanup_rolls_back_on_save_error(self):
         self.engine.mount_slot("preview", "new")
         self.store.set("preview", "new")
@@ -171,6 +182,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertIsNone(self.store.get("live"))
         self.assertIsNone(self.engine.site_state_error)
 
+    @requires_atomic_replace
     def test_failed_rollback_blocks_site_actions(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -192,6 +204,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual(self.store.get("live"), "old")
         self.assertIsNone(self.engine.site_state_error)
 
+    @requires_atomic_replace
     def test_interrupted_switch_returns_previous_release_on_restart(self):
         for slot, key, port in (("main", "live", 8520), ("preview", "preview", None),
                                 ("archive-8522", "archive-8522", 8522)):
@@ -209,6 +222,7 @@ class SiteStateTest(unittest.TestCase):
                 self.assertEqual(self.store.get(key), "old")
                 self.assertIsNone(self.store.get("slot-switch"))
 
+    @requires_atomic_replace
     def test_failed_recovery_remains_pending_across_restarts(self):
         self.engine.mount_slot("main", "old")
         self.store.set("live", "old")
@@ -225,6 +239,7 @@ class SiteStateTest(unittest.TestCase):
         self.assertIsNone(self.store.get("slot-switch"))
         self.assertEqual(self.store.get("live"), "old")
 
+    @requires_symlinks
     def test_committed_switch_survives_restart(self):
         self.engine.publish("new")
         fresh = Engine(self.engine.config, Store(self.engine.config.state), None)

@@ -68,7 +68,7 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def handle(self):
-        with suppress(ConnectionResetError):
+        with suppress(ConnectionResetError, ConnectionAbortedError):
             super().handle()
 
     def do_GET(self):
@@ -212,6 +212,8 @@ class LocalPdfTest(unittest.TestCase):
         cls.thread.join()
 
     def setUp(self):
+        # The fixture only listens on IPv4. Avoid waiting for an IPv6 refusal on localhost.
+        self.enterContext(patch("urllib3.util.connection.HAS_IPV6", False))
         self.enterContext(patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}))
         self.enterContext(patch("pauk.sources.base.RATE_LIMITER", HostRateLimiter()))
         self.enterContext(patch("pauk.sources.pdf.PDF_RATE_LIMITER", HostRateLimiter()))

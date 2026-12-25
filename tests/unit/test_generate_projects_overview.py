@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 from pauk.cache.tests.fixtures import write_complete_snapshot
 from scripts.generate_projects_overview import (
@@ -676,24 +676,27 @@ class OverviewCliTest(unittest.TestCase):
             with self.subTest(mode=oct(mode)):
                 target.write_text(f"{START_MARKER}\nOld\n{END_MARKER}\n", encoding="utf-8")
                 target.chmod(mode)
+                original_mode = stat.S_IMODE(target.stat().st_mode)
 
-                def replace_with_checked_mode(source, destination, expected_mode=mode):
+                def replace_with_checked_mode(source, destination, expected_mode=original_mode):
                     self.assertEqual(stat.S_IMODE(Path(source).stat().st_mode), expected_mode)
                     replace(source, destination)
 
                 with patch("pauk.storage.atomic.os.replace", side_effect=replace_with_checked_mode) as replacement:
                     self.run_main(["--cache", str(self.cache), "--template", str(target)])
                 replacement.assert_called_once()
-                self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), original_mode)
 
     def test_template_preserves_permissions_when_fchmod_is_unavailable(self):
         target = self.root / "page.md"
         target.write_text(f"{START_MARKER}\nOld\n{END_MARKER}\n", encoding="utf-8")
         target.chmod(0o644)
-        fake_os = SimpleNamespace(fstat=os.fstat, chmod=os.chmod)
+        original_mode = stat.S_IMODE(target.stat().st_mode)
+        fake_os = SimpleNamespace(fstat=os.fstat, chmod=Mock(wraps=os.chmod))
         with patch("scripts.generate_projects_overview.os", fake_os):
             self.run_main(["--cache", str(self.cache), "--template", str(target)])
-        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+        fake_os.chmod.assert_called_once_with(ANY, original_mode)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), original_mode)
         self.assertIn("[Study]", target.read_text(encoding="utf-8"))
 
     def test_cli_uses_configured_itmo_organization_catalog(self):
@@ -729,7 +732,12 @@ class OverviewCliTest(unittest.TestCase):
             self.assert_failure(["--cache", str(self.cache), flag, str(self.cache)])
         self.assertEqual(self.cache.read_bytes(), before)
         alias = self.root / "alias.md"
-        alias.symlink_to(self.cache)
+        try:
+            alias.symlink_to(self.cache)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            alias.hardlink_to(self.cache)
         self.assert_failure(["--cache", str(self.cache), "--output", str(alias)])
         self.assertEqual(self.cache.read_bytes(), before)
 

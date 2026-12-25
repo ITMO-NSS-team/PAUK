@@ -247,8 +247,11 @@ def _default_actor() -> str:
     """Identify the OS user, including container UIDs without a passwd entry."""
     try:
         return f"user:{getpass.getuser()}"
-    except (KeyError, OSError):
-        return f"user:uid-{os.getuid()}"
+    except (KeyError, OSError, ImportError):
+        getuid = getattr(os, "getuid", None)
+        if getuid is None:
+            raise SystemExit("Cannot identify the OS user. Specify --actor.") from None
+        return f"user:uid-{getuid()}"
 
 
 def run(args, config: Settings, db: Database | None) -> None:

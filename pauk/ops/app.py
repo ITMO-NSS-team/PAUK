@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -60,6 +59,11 @@ def build(config=None, db=None, ops_config: Config | None = None):
     @asynccontextmanager
     async def lifespan(application):
         try:
+            try:
+                import fcntl
+            except ImportError as error:
+                raise RuntimeError("The OPS runner requires POSIX file locking") from error
+
             with (settings.state / "runner.lock").open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 engine.start()
