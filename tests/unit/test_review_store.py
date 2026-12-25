@@ -283,10 +283,6 @@ class QueueTest(unittest.TestCase):
         self.assertFalse({row["_id"] for row in first} & {row["_id"] for row in second})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PressingTest(unittest.TestCase):
     """The default view hides piles where the refusal is right.
 
@@ -1150,3 +1146,7 @@ class MarkingWhatARunFoldedTest(unittest.TestCase):
         first = self.applied_at()
         self.assertEqual(review.mark_applied_merges(self.db, {"A2": "A1"}), 0)
         self.assertEqual(self.applied_at(), first)
+
+
+if __name__ == "__main__":
+    unittest.main()

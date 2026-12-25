@@ -512,9 +512,6 @@ class StorableTest(unittest.TestCase):
         self.assertEqual(_storable({1: "a"}), {"1": "a"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class FixedActorTest(unittest.TestCase):
     """An actor pinned to the client, for callers that span contexts."""
 
@@ -594,3 +591,7 @@ class SinkFailureDoesNotUndoTheChangeTest(unittest.TestCase):
                           side_effect=[{}, {"p1": {"a": 1}}]):
             client.upsert_nodes_batch("Person", [("p1", {"a": 1})])
         self.assertEqual(len(sink.entries), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

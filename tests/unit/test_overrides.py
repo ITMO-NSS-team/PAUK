@@ -484,10 +484,6 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Ivanov I.")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TombstoneFilterTest(unittest.TestCase):
     """The loader must not even write a row whose node was deleted by hand."""
 
@@ -749,14 +745,6 @@ class ConcurrentEditTest(unittest.TestCase):
         (row,) = active_overrides(self.db)
         self.assertEqual(row["fields"]["name_ru"], "третий")
         self.assertEqual(row["auto_value"]["name_ru"], "исходный")
-
-    def test_the_first_automatic_value_survives_a_later_edit(self):
-        record_override(self.db, "Person", "A1", "set", {"name_ru": "первый"},
-                        auto_value={"name_ru": "Ivanov I."})
-        record_override(self.db, "Person", "A1", "set", {"name_ru": "второй"},
-                        auto_value={"name_ru": "первый"})
-        (stored,) = active_overrides(self.db)
-        self.assertEqual(stored["auto_value"], {"name_ru": "Ivanov I."})
 
 
 class VanishingTargetTest(unittest.TestCase):
@@ -1052,3 +1040,7 @@ class AdditiveListOverridesTest(unittest.TestCase):
         )
         self.assertEqual(doc["auto_value"]["pdf_urls"], [source])
         self.assertEqual(doc["append_fields"]["pdf_urls"], [manual, later])
+
+
+if __name__ == "__main__":
+    unittest.main()

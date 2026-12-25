@@ -10,7 +10,7 @@ from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import _finalize_person_merge_groups, plan_person_merges
 
 
-class DedupReviewRegressionTest(unittest.TestCase):
+class DedupNameConflictTest(unittest.TestCase):
     def test_shared_context_does_not_override_full_name_conflicts(self):
         for names in (
             ("Anton A. Muravev", "Ekaterina A. Muraveva"),

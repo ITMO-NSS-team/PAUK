@@ -32,7 +32,7 @@ from tests.bench.mocks import RecordingNeo4jClient
 from tests.unit.test_mutations import FakeGraph
 
 
-class ResolverFollowupTest(unittest.TestCase):
+class ResolverAuditTest(unittest.TestCase):
     def test_fuzzy_surname_candidate_with_conflicting_initials_needs_no_llm(self):
         people = [
             Person(id="a", name_raw="A. S. Ivanov", is_itmo=True),

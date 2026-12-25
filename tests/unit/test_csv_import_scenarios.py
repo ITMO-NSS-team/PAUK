@@ -14,7 +14,7 @@ from neo4j.exceptions import ResultNotSingleError
 from pauk.graph.client import Neo4jClient
 from pauk.graph.csv_loader import load_csv_dir, load_nodes_from_csv
 from pauk.graph.validation import RepositoryNameError
-from tests.unit.test_issue286_csv_names import MemoryGraph
+from tests.unit.test_csv_repository_names import MemoryGraph
 
 
 class StrictPropertyGraph(MemoryGraph):

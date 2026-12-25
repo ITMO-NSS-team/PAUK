@@ -29,7 +29,7 @@ from scripts.reassess_membership import apply_plan, write_plan
 from tests.unit.test_admin_nodes import FakePanelGraph
 
 
-class MembershipFinalQATest(unittest.TestCase):
+class MembershipReassessmentPublishTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient().membership_final_qa
         self.before = datetime(2026, 10, 1, tzinfo=UTC)

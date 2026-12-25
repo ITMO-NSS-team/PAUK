@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from pauk.graph.csv_loader import load_csv_dir, load_relationships_from_csv
-from tests.unit.test_issue286_csv_names import MemoryGraph
+from tests.unit.test_csv_repository_names import MemoryGraph
 
 
 class CsvAuthorshipValidationTest(unittest.TestCase):

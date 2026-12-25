@@ -1182,10 +1182,6 @@ class RelevancePropertySynchronizationTest(unittest.TestCase):
         self.assertEqual(edge["llm_confidence"], 0.9)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergesSurviveAPublishTest(unittest.TestCase):
     """A fold the rows never learned about must outlive a republish.
 
@@ -1312,3 +1308,7 @@ class PublishProgressTest(unittest.TestCase):
     def test_a_publish_nobody_is_watching_still_works(self):
         self.publish()
         self.assertEqual(len([key for key in self.graph.nodes if key[0] == "Person"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

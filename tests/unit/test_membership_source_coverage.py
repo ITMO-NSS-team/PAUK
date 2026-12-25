@@ -17,7 +17,7 @@ from pauk.storage import PreparedStore
 from tests.unit.test_admin_nodes import FakePanelGraph
 
 
-class MembershipReviewRegressions(unittest.TestCase):
+class MembershipSourceCoverageTest(unittest.TestCase):
     def negative_person(self):
         person = Person(
             id="A1", is_itmo=False, name_raw="Alex Sample", emails=["a@example.test"],

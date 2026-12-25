@@ -403,7 +403,7 @@ def test_variant_split_merges_transitively_including_cyrillic(bench):
     assert {"E. Smirnova", "Екатерина Смирнова"} <= set(canonical.name_variants)
 
 
-def test_same_name_without_distinguishing_marks_merges_by_default(bench):
+def test_same_name_with_a_shared_coauthor_merges_in_legacy_mode(bench):
     assert bench.person_id("A5000000056") == bench.person_id("A5000000057")
     canonical = bench.person("A5000000056")
     assert {a.publication_id for a in canonical.authored} == {

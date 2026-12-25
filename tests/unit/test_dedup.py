@@ -1404,10 +1404,6 @@ class LoaderPersonMergeTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BlockingTest(unittest.TestCase):
     def pairs(self, people):
         return {frozenset((first.id, second.id)) for first, second in _paired_persons(people, None)}
@@ -2078,3 +2074,7 @@ class StaffCatalogQuestionTest(unittest.TestCase):
         result, people = self.run_stage([survivor, person("A4", "Kuznetsov Andrei", ["W2"])])
         self.assertEqual(result["dedup_merged"], 1)
         self.assertEqual(people, {"A1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

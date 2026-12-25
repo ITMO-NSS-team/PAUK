@@ -679,10 +679,6 @@ class MergeTest(unittest.TestCase):
             merge_nodes(self.graph, "Person", "missing", "A1")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StoredShapeTest(unittest.TestCase):
     """Neo4j has no nested-map property; the loader keeps four fields as JSON text."""
 
@@ -782,3 +778,7 @@ class MergeChainTest(unittest.TestCase):
         self.graph.add("Person", "C")
         merge_nodes(self.graph, "Person", "B", "C")
         self.assertNotIn("C", self.graph.nodes[("Person", "C")]["merged_ids"])
+
+
+if __name__ == "__main__":
+    unittest.main()
