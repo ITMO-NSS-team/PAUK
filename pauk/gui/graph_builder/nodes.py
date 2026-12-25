@@ -116,11 +116,14 @@ def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[s
 
 def _repository_label(row: dict) -> str:
     """Keep unenriched repositories identifiable without guessing from opaque IDs."""
-    name = (row.get("name") or "").strip()
-    if name:
-        return name
+    name = row.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    raw_url = row.get("url")
+    if not isinstance(raw_url, str):
+        return row["id"]
     try:
-        url = urlsplit((row.get("url") or "").strip())
+        url = urlsplit(raw_url.strip())
     except ValueError:
         return row["id"]
     parts = url.path.strip("/").split("/")

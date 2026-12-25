@@ -18,10 +18,11 @@ from pymongo.database import Database
 from pauk.jobs.locks import held
 from pauk.jobs.models import GITHUB_MATCH, GRAPH
 from pauk.storage.prepared import PreparedStore
+from pauk.urls import RepositoryLookup
 
 from .client import chunked
 from .extract import GRAPH_OWNED_RELATIONSHIPS
-from .jsonl_loader import _repository_write_levels, load_prepared_rows
+from .jsonl_loader import _repository_write_levels, _resolved_mention_claims, load_prepared_rows
 from .load import (
     ENTITY_FILES,
     FILE_LABELS,
@@ -30,7 +31,7 @@ from .load import (
     _published_implements_claims,
 )
 from .mutations import RELATIONSHIPS
-from .overrides import DELETE, LINK, tombstoned_ids, tombstoned_relationships
+from .overrides import DELETE, claimed_relationships, tombstoned_ids, tombstoned_relationships
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,18 @@ class _WouldWrite:
 
         return self._retain_edges(("Repository", "IMPLEMENTS", "Publication"), keep)
 
+    def fetch_mention_occurrences_batch(self, label: str, pairs: list[tuple[str, str]]) -> dict:
+        """Preview compares endpoint pairs only."""
+        return {}
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Apply withdrawals to the automatic code claims tracked by the preview."""
+        pairs = [(repository_id, row["publication_id"])
+                 for row in publications for repository_id in row.get("withdrawn_repository_ids", ())]
+        if pairs:
+            self.delete_relationships_batch("Repository", "Publication", "IMPLEMENTS", pairs)
+        return 0
+
     def sync_mentions_links_batch(self, publications) -> int:
         wanted = {publication: (set(repositories), set(candidates))
                   for publication, repositories, candidates in publications}
@@ -184,16 +197,9 @@ def _rows_by_label(rows_by_file: dict[str, list[dict]]) -> dict[str, set[str]]:
 def _claimed(mongo_db: Database) -> tuple[dict[str, set[str]], set[tuple[str, str, str, str, str]]]:
     """What a person added by hand and said they wanted kept."""
     nodes: dict[str, set[str]] = defaultdict(set)
-    edges: set[tuple[str, str, str, str, str]] = set()
-    for row in mongo_db["graph_overrides"].find({"active": True}):
-        if row.get("kind") == "rel":
-            if row.get("op") == LINK:
-                edges.add((row["src_label"], row["rel_type"], row["tgt_label"],
-                           row["src_id"], row["target_id"]))
-        elif row.get("op") != DELETE:
-            # Any decision about a record is a reason to keep it, not only "create".
-            nodes[row["label"]].add(row["target_id"])
-    return nodes, edges
+    for row in mongo_db["graph_overrides"].find({"active": True, "kind": {"$ne": "rel"}, "op": {"$ne": DELETE}}):
+        nodes[row["label"]].add(row["target_id"])
+    return nodes, claimed_relationships(mongo_db)
 
 
 def _through_folds(edges: set[tuple[str, str]], source_map: dict[str, str],
@@ -229,15 +235,21 @@ def plan(client, mongo_db: Database) -> Plan:
 
     pending_publications = load_prepared_rows(
         would, rows_by_file, dropped_edges, dropped_nodes["LinkCandidate"],
-        repository_references=references, accepted_implements=accepted,
+        # The preview spans all groups. The loader only uses ID lookups and live decisions here.
+        prepared=PreparedStore(mongo_db, group=""), repository_references=references, accepted_implements=accepted,
         repository_write_levels=write_levels,
     )
     known = _rows_by_label(rows_by_file)
     claimed_nodes, claimed_edges = _claimed(mongo_db)
+    if any(rel == "MENTIONS_LINK" for _, rel, *_ in claimed_edges):
+        claimed_edges.update(_resolved_mention_claims(
+            claimed_edges, RepositoryLookup.from_rows(references), {row["id"]: row for row in references},
+        ))
     # A fold moves edges onto the survivor, and no row asks for them there.
     aliases = {label: client.fetch_merged_id_map(label)
                for label in ("Person", "Publication", "Repository")}
 
+    repository_urls = {row["id"]: row["url"] for row in references}
     result = Plan(folding=len(would.folding))
     protected_nodes: dict[str, set[str]] = defaultdict(set)
     publication_aliases = would.aliases["Publication"]
@@ -252,6 +264,10 @@ def plan(client, mongo_db: Database) -> Plan:
                                       aliases.get(tgt_label, {}) if match_prop == "id" else {})
         claimed_pairs = {(src_id, tgt_id) for src, rel, tgt, src_id, tgt_id in claimed_edges
                          if (src, rel, tgt) == triple}
+        if triple == ("Publication", "MENTIONS_LINK", "Repository"):
+            claimed_pairs = {(pub, repository_urls.get(target, target))
+                             for pub, key in claimed_pairs
+                             for target in {key, would.aliases["Repository"].get(key, key)}}
         by_hand = stale & _through_folds(claimed_pairs, aliases.get(src_label, {}),
                                         aliases.get(tgt_label, {}) if match_prop == "id" else {})
         result.kept_by_hand += len(by_hand)
@@ -263,7 +279,8 @@ def plan(client, mongo_db: Database) -> Plan:
                 if (src_id, target) in stale and not pending:
                     continue
                 tgt_id = repository_ids_by_url.get(target) if match_prop == "url" else target
-                if ((*triple, src_id, target) in dropped_edges or src_id in dropped_nodes[src_label]
+                if ((*triple, src_id, target) in dropped_edges or (*triple, src_id, tgt_id) in dropped_edges
+                        or src_id in dropped_nodes[src_label]
                         or tgt_id in dropped_nodes[tgt_label]):
                     continue
                 stale.discard((src_id, target))

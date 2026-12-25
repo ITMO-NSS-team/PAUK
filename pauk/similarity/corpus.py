@@ -61,7 +61,7 @@ def _fetch(client: GitHubClient, cache: Path, url: str, *, refresh: bool, has_re
     if (readme is None or readme.status in {"unavailable", "invalid"}
             or (has_readme and readme.status == "missing")):
         try:
-            readme = client.get_readme(*parts.groups(), allow_blob=True)
+            readme = client.get_readme_result(*parts.groups(), allow_blob=True)
         except (HttpRequestError, ValueError) as exc:
             code = exc.status_code if isinstance(exc, HttpRequestError) else None
             return None, f"http_{code}" if code else "fetch_error"

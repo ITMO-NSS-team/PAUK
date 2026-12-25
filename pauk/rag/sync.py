@@ -22,17 +22,14 @@ from typing import Any
 
 from pauk.settings import Settings
 
-from .graph import Graph
-from .index import build, is_research, manifest_path, text_hash
+from .graph import Graph, index_usable
+from .index import ANALYZER, README_FIELDS, build, is_research, manifest_path, text_hash
 from .models import Model
 from .models import get as get_model
 from .profiles import Profile
 from .readme import load_readme
 
 logger = logging.getLogger(__name__)
-
-README_FIELDS = {"readme", "readme_raw"}
-
 
 @dataclass(frozen=True)
 class Target:
@@ -41,11 +38,12 @@ class Target:
     profile: Profile
     model: Model
     built_at: str | None = None
+    analyzer: str = ANALYZER
+    dimensions: int | None = None
 
     @property
     def key(self) -> str:
         return f"{self.profile.name}@{self.model.alias}"
-
 
 def built(config: Settings) -> list[Target]:
     """Profiles with a manifest under `data/rag/profiles`; nothing is built without one."""
@@ -55,7 +53,6 @@ def built(config: Settings) -> list[Target]:
         if target is not None:
             found.append(target)
     return found
-
 
 def production(config: Settings, profile: str = "full", model: str | None = None) -> Target:
     """The single profile the deployment keeps up to date; fails when it was never built."""
@@ -69,7 +66,6 @@ def production(config: Settings, profile: str = "full", model: str | None = None
         raise SystemExit(f"cannot read manifest {path}")
     return target
 
-
 def _read_manifest(path: Path) -> Target | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -81,22 +77,27 @@ def _read_manifest(path: Path) -> Target | None:
             skip_non_research=bool(raw.get("skip_non_research", True)),
             description=raw.get("description") or "",
         )
-        return Target(profile, get_model(data["model"]), data.get("built_at"))
+        return Target(profile, get_model(data["model"]), data.get("built_at"),
+                      data.get("analyzer") or ANALYZER, data.get("dimensions"))
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         logger.warning("manifest %s is unreadable: %s", path, exc)
         return None
 
-
 def status(config: Settings, targets: list[Target], graph: Graph | None = None) -> dict[str, Any]:
     """Per label: how many nodes are new, changed, cleared, and how many READMEs are missing.
 
+    Also checks that every required index exists, is ONLINE and configured as
+    this build expects: a node can keep its text, vector and hash while the
+    index built over them is gone, and an ONLINE vector index of another
+    dimensionality silently answers nothing.
     No embedding model is touched, so this is cheap enough to run before every
     rebuild and in a deployment check.
     """
     own_graph = graph is None
     graph = graph or Graph(config)
     try:
-        report = {target.key: _target_status(config, graph, target) for target in targets}
+        indexes = {row["name"]: row for row in graph.rag_indexes()}
+        report = {target.key: _target_status(config, graph, target, indexes) for target in targets}
     finally:
         if own_graph:
             graph.close()
@@ -104,14 +105,23 @@ def status(config: Settings, targets: list[Target], graph: Graph | None = None) 
         "targets": report,
         "stale": sum(entry["stale"] for entry in report.values()),
         "missing_readme": sum(entry["missing_readme"] for entry in report.values()),
+        "missing_indexes": len({name for entry in report.values() for name in entry["missing_indexes"]}),
     }
 
-
-def _target_status(config: Settings, graph: Graph, target: Target) -> dict[str, Any]:
+def _target_status(config: Settings, graph: Graph, target: Target,
+                   indexes: dict[str, dict[str, Any]]) -> dict[str, Any]:
     labels = {}
     for label in target.profile.labels():
         rows = graph.nodes(label, target.profile, target.model.alias)
         labels[label] = _label_status(config, target, label, rows)
+    missing_indexes = []
+    for label in target.profile.labels():
+        dimensions = target.dimensions if target.dimensions is not None \
+            else graph.vector_dimensions(label, target.profile, target.model.alias)
+        for kind, name in (("vector", target.profile.vector_index(label, target.model.alias)),
+                           ("text", target.profile.text_index(label))):
+            if not index_usable(indexes.get(name), kind, dimensions, target.analyzer):
+                missing_indexes.append(name)
     return {
         "profile": target.profile.name,
         "model": target.model.alias,
@@ -119,8 +129,8 @@ def _target_status(config: Settings, graph: Graph, target: Target) -> dict[str, 
         "labels": labels,
         "stale": sum(counts["stale"] for counts in labels.values()),
         "missing_readme": sum(counts["readme_missing"] for counts in labels.values()),
+        "missing_indexes": missing_indexes,
     }
-
 
 def _label_status(config: Settings, target: Target, label: str, rows: list[dict[str, Any]]) -> dict[str, int]:
     """Mirror `index._build_label` so that its next run agrees with this count."""
@@ -129,11 +139,15 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
     uses_readme = label == "Repository" and README_FIELDS & set(target.profile.repository)
     for row in rows:
         if label == "Repository" and uses_readme:
-            cached = load_readme(config, row["id"])
+            if not row.get("has_readme"):
+                row["readme"] = ""  # mirror `index._build_label`: the graph's truth wins
+                cached = None
+            else:
+                cached = load_readme(config, row["id"])
             if cached is None and row.get("has_readme"):
-                # Rebuilding now would drop the README from the text and quietly
-                # make the document worse: the cache is behind, not the graph.
                 counts["readme_missing"] += 1
+                if row.get("hash") is None:
+                    counts["new"] += 1
                 continue
             row["readme"] = cached or ""
         if label == "Publication" and target.profile.skip_non_research and not is_research(row):
@@ -156,44 +170,86 @@ def _label_status(config: Settings, target: Target, label: str, rows: list[dict[
     counts["stale"] = counts["new"] + counts["changed"] + counts["cleared"]
     return counts
 
-
 def sync(config: Settings, targets: list[Target], *, graph: Graph | None = None,
          builder: Callable[..., dict[str, Any]] = build, fetch_readmes: bool = False,
          force: bool = False) -> dict[str, Any]:
     """Rebuild only what is behind; a fresh profile never loads the model.
 
-    With `fetch_readmes` missing READMEs are downloaded first. Without it a
-    profile that needs one stops instead of embedding a shortened text: a silent
-    downgrade of the index is worse than a failed sync.
+    With `fetch_readmes` missing READMEs are downloaded first, even when the
+    profile is otherwise fresh: the fetched text can itself make a node stale.
+    A profile that still needs a README stops instead of embedding a shortened
+    text - with or without the flag: a silent downgrade of the index is worse
+    than a failed sync. An explicit `--fetch-readmes` that could not fetch
+    stops even a fresh profile: the fetch was asked for, so its failure is a
+    failed sync, not a warning.
     """
-    before = status(config, targets, graph=graph)
-    results = {}
-    for target in targets:
-        entry = before["targets"][target.key]
-        if entry["stale"] == 0 and not force:
+    own_graph = graph is None
+    graph = graph or Graph(config)
+    try:
+        before = status(config, targets, graph=graph)
+        if fetch_readmes:
+            for target in targets:
+                if before["targets"][target.key]["missing_readme"]:
+                    _fetch_readmes(config, target, graph)
+            before = status(config, targets, graph=graph)
+        results = {}
+        for target in targets:
+            entry = before["targets"][target.key]
+            if entry["missing_readme"] and fetch_readmes:
+                raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no cached "
+                                 f"README after fetching; run `pauk rag readmes` and retry")
+            if entry["stale"] == 0 and not force:
+                if entry["missing_indexes"]:
+                    logger.info("%s: restoring %d missing indexes: %s",
+                                target.key, len(entry["missing_indexes"]), ", ".join(entry["missing_indexes"]))
+                    _restore_indexes(graph, target)
+                    results[target.key] = {"status": "indexes restored", "stale": 0,
+                                           "indexes": entry["missing_indexes"]}
+                    continue
+                if entry["missing_readme"]:
+                    logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
+                                   target.key, entry["missing_readme"])
+                results[target.key] = {"status": "up to date", "stale": 0}
+                continue
             if entry["missing_readme"]:
-                logger.warning("%s: %d repositories have has_readme but no cached README; run `pauk rag readmes`",
-                               target.key, entry["missing_readme"])
-            results[target.key] = {"status": "up to date", "stale": 0}
-            continue
-        if entry["missing_readme"]:
-            if not fetch_readmes:
+                hint = "run `pauk rag readmes` or pass --fetch-readmes"
                 raise SystemExit(f"{target.key}: {entry['missing_readme']} repositories have has_readme but no "
-                                 f"cached README, and rebuilding would drop it from their text; "
-                                 f"run `pauk rag readmes` or pass --fetch-readmes")
-            _fetch_readmes(config, target, graph)
-        logger.info("%s: rebuilding %d changed, %d new, %d cleared",
-                    target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
-                    _count(before, target.key, "cleared"))
-        manifest = builder(config, target.profile, model=target.model.alias, force=force)
-        results[target.key] = {"status": "rebuilt", "stale": entry["stale"], "labels": manifest.get("labels")}
-    after = status(config, targets, graph=graph)
-    return {"targets": results, "stale_before": before["stale"], "stale_after": after["stale"]}
-
+                                 f"cached README, and rebuilding would drop it from their text; {hint}")
+            logger.info("%s: rebuilding %d changed, %d new, %d cleared",
+                        target.key, _count(before, target.key, "changed"), _count(before, target.key, "new"),
+                        _count(before, target.key, "cleared"))
+            manifest = builder(config, target.profile, model=target.model.alias, force=force)
+            results[target.key] = {"status": "rebuilt", "stale": entry["stale"], "labels": manifest.get("labels")}
+        after = status(config, targets, graph=graph)
+        return {"targets": results, "stale_before": before["stale"], "stale_after": after["stale"]}
+    finally:
+        if own_graph:
+            graph.close()
 
 def _count(report: dict[str, Any], key: str, field: str) -> int:
     return sum(counts[field] for counts in report["targets"][key]["labels"].values())
 
+def _restore_indexes(graph: Graph, target: Target) -> None:
+    """Recreate the target's indexes from stored properties; the vectors are already there.
+
+    `ensure_indexes` drops a present index that cannot serve queries, so a
+    FAILED one is rebuilt too. Without a dimensionality to build for the
+    vector index cannot be recreated: fail loudly instead of loading the model
+    - a full `pauk rag index` is the honest way out.
+    """
+    dimensions = target.dimensions
+    if dimensions is None:
+        for label in target.profile.labels():
+            dimensions = graph.vector_dimensions(label, target.profile, target.model.alias)
+            if dimensions is not None:
+                break
+    if dimensions is None:
+        raise SystemExit(f"{target.key}: the manifest has no dimensions and no stored vector is left "
+                         f"to measure them from; rebuild with `pauk rag index --profile "
+                         f"{target.profile.name} --model {target.model.alias}`")
+    for label in target.profile.labels():
+        graph.ensure_indexes(label, target.profile, target.model.alias, dimensions, target.analyzer)
+    graph.await_indexes()
 
 def _fetch_readmes(config: Settings, target: Target, graph: Graph) -> None:
     from .readme import fetch

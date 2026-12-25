@@ -111,7 +111,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
         client = Mock()
         with self.assertRaisesRegex(ValueError, "missing tables.*publications"):
             build_map(self.snapshot, self.out, client=client, readme_cache=self.cache)
-        client.get_readme.assert_not_called()
+        client.get_readme_result.assert_not_called()
         self.assertFalse(self.cache.exists())
         self.assertFalse(self.out.exists())
 

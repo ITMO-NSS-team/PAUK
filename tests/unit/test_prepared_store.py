@@ -4,6 +4,7 @@ from unittest import mock
 import mongomock
 
 from pauk.models import GitHubMatchResult, Person, Publication
+from pauk.models.publication import ArxivSource
 from pauk.pipeline.github_matches import apply_matches, withdraw_matches
 from pauk.storage import PreparedStore
 from pauk.storage.prepared import (
@@ -160,6 +161,16 @@ class PreparedStoreTest(unittest.TestCase):
         store.write_models("publications", [row])
         [row] = list(store.read_models("publications", Publication))
         self.assertIsNone(row.journal)
+
+    def test_clearing_supplemental_sources_removes_stale_arxiv_urls(self):
+        store = PreparedStore(self.db, "sample")
+        pub = Publication(id="W1", title="Paper", arxiv_sources=[ArxivSource(url="https://arxiv.org/pdf/2401.01234")])
+        store.write_models("publications", [pub])
+        pub.arxiv_sources.clear()
+        store.upsert_models("publications", [pub])
+        self.assertEqual(next(store.read_models("publications", Publication)).arxiv_sources, [])
+        store.write_models("publications", [pub])
+        self.assertEqual(self.db.publications.find_one("W1")["_version"], 2)
 
     def test_writing_changed_content_bumps_version_and_archives_old_snapshot(self):
         store = PreparedStore(self.db, "sample")

@@ -26,7 +26,7 @@ Source API (OpenAlex today)
 MongoDB: raw                                 RawStore, append-only
   |  pauk normalize                          adapter -> identity resolver -> aggregate builder
 MongoDB: publications/persons/...            PreparedStore, 7 collections
-  |  pauk enrich [stage]                     persons -> departments -> arxiv_versions -> code_links ->
+  |  pauk enrich [stage]                     persons -> departments -> code_links -> arxiv_versions (+ read new PDFs) ->
   |                                          link_relevance -> emails -> repositories -> repo_people ->
   |                                          dedup -> github_match -> author_names
 MongoDB: publications/persons/...            the same collections, enriched

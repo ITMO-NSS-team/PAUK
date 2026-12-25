@@ -12,6 +12,8 @@ class RepoNodeLabelTest(unittest.TestCase):
     def test_missing_names_use_url_then_key_without_changing_other_fields(self):
         cases = [
             (None, "https://github.com/ITMO-NSS-team/FEDOT.MAS", "FEDOT.MAS"),
+            (True, "https://github.com/team/legacy", "legacy"),
+            (None, True, "opaque_id_with_underscores"),
             ("", "https://github.com/ITMO-NSS-team/AutoJudge/", "AutoJudge"),
             ("  ", "https://github.com/team/long_repo.git?ref=main#readme", "long_repo"),
             (None, "https://gitlab.com/group/subgroup/repo", "repo"),

@@ -234,8 +234,14 @@ class GitHubClient(HttpClient):
                 results.append(HttpRequestError("POST", self.GRAPHQL_URL, cause_type="Missing GraphQL result"))
         return results, global_error
 
-    def prefetch_repositories(self, pairs: Iterable[tuple[str, str]]) -> None:
-        """Fetch metadata and common README paths for repositories in scope."""
+    def prefetch_repositories(self, pairs: Iterable[tuple[str, str]], *,
+                              on_batch: Callable[[int, int], None] | None = None) -> None:
+        """Fetch metadata and common README paths for repositories in scope.
+
+        on_batch receives the number of processed slots and the total number
+        of unique uncached pairs after each attempted GraphQL batch. Errors
+        count as processed slots; batches skipped by a global error do not.
+        """
         if not self._has_token:
             return
         unique_pairs = dict.fromkeys((owner.lower(), name.lower()) for owner, name in pairs)
@@ -254,11 +260,14 @@ class GitHubClient(HttpClient):
                 f" owner {{ __typename login url }} {readme_fields} }}"
                 for owner, name in chunk
             )
+            already_blocked = self._graphql_blocked is not None
             try:
                 nodes = self._graphql_nodes(fields)
             except HttpRequestError as error:
                 blocked = self._graphql_blocked is not None
                 self._prefetched_repositories.update(dict.fromkeys(pending[start:] if blocked else chunk, error))
+                if on_batch is not None and not already_blocked:
+                    on_batch(start + len(chunk), len(pending))
                 if blocked:
                     break
                 continue
@@ -276,6 +285,8 @@ class GitHubClient(HttpClient):
                     has_readme = any(file.get("id") for key, file in node.items()
                                      if key.startswith("readme") and isinstance(file, dict))
                     self._prefetched_repositories[pair] = (payload, has_readme)
+            if on_batch is not None:
+                on_batch(start + len(chunk), len(pending))
 
     @staticmethod
     def _repository_payload(node: dict) -> dict:
@@ -309,7 +320,14 @@ class GitHubClient(HttpClient):
         """Fetch the current address of a known repository."""
         return self.get_json(f"{self.API_URL}/repositories/{github_id}")
 
-    def get_readme(self, owner: str, name: str, *, allow_blob: bool = False) -> Readme:
+    def get_readme(self, owner: str, name: str) -> str | None:
+        """Return decoded text for search and RAG, preserving an empty README."""
+        result = self.get_readme_result(owner, name)
+        if result.status not in {"available", "empty"}:
+            return None
+        return result.body.decode("utf-8", errors="replace")
+
+    def get_readme_result(self, owner: str, name: str, *, allow_blob: bool = False) -> Readme:
         """Read the Contents response. Only corpus backfill requests the optional blob."""
         root = f"{self.API_URL}/repos/{owner}/{name}"
         try:
@@ -343,7 +361,7 @@ class GitHubClient(HttpClient):
         prefetched = self._prefetched_repositories.get((owner.lower(), name.lower()))
         if isinstance(prefetched, tuple) and prefetched[1]:
             return True
-        result = self.get_readme(owner, name)
+        result = self.get_readme_result(owner, name)
         if on_result is not None:
             try:
                 on_result(result)

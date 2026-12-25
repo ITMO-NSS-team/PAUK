@@ -2,8 +2,12 @@ import type { NodeKind } from "../contracts/graph";
 
 export type Lang = "ru" | "en";
 
-export function localize(ru: string, en: string | undefined, lang: Lang): string {
-  return lang === "en" && en ? en : ru;
+/** Uses the other language when the preferred variant is absent or invalid. */
+export function localize(ru: unknown, en: unknown, lang: Lang): string {
+  const preferred = lang === "en" ? en : ru;
+  const fallback = lang === "en" ? ru : en;
+  if (typeof preferred === "string" && preferred.trim()) return preferred;
+  return typeof fallback === "string" && fallback.trim() ? fallback : "";
 }
 
 export type LocaleKey =

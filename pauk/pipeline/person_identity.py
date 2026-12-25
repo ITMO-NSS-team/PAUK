@@ -1,9 +1,10 @@
 """Validated OpenAlex author identities shared by enrichment and deduplication."""
 
 import re
-from collections.abc import Iterable
 
 from pauk.models import Person
+from pauk.models.processing import ProcessingStatus
+from pauk.pipeline.membership import has_only_external_works
 
 _AUTHOR_ID = re.compile(r"(?:https?://openalex\.org/)?(A\d+)/?", re.IGNORECASE)
 
@@ -24,7 +25,11 @@ def person_openalex_ids(person: Person) -> set[str]:
             values.extend((identifier.value, identifier.url))
         if isinstance(key, str) and key.startswith("openalex:") and scheme in (None, "openalex"):
             values.append(key.removeprefix("openalex:"))
-    return {identifier for value in values if (identifier := openalex_author_id(value))}
+    ids = {identifier for value in values if (identifier := openalex_author_id(value))}
+    if not ids and not person.openalex_id and not any(item.scheme == "openalex" for item in person.identifiers):
+        legacy = person_openalex_id(person)
+        return {legacy} if legacy else set()
+    return ids
 
 
 def person_openalex_id(person: Person) -> str | None:
@@ -32,31 +37,17 @@ def person_openalex_id(person: Person) -> str | None:
     return person.openalex_author_id()
 
 
-def raw_author_orcids(envelopes: Iterable[dict]) -> dict[str, str | None]:
-    """Index time-ordered responses by returned and requested IDs, following redirects."""
-    values: dict[str, str | None] = {}
-    aliases: dict[str, str] = {}
-    for envelope in envelopes:
-        payload = envelope.get("payload") or {}
-        returned = openalex_author_id(payload.get("id"))
-        requested = openalex_author_id((envelope.get("request") or {}).get("author_id"))
-        for identifier in (returned, requested):
-            if identifier:
-                values[identifier] = payload.get("orcid") or None
-        if requested:
-            if returned and returned != requested:
-                aliases[requested] = returned
-            else:
-                aliases.pop(requested, None)
-    resolved: dict[str, str | None] = {}
-    for identifier in values:
-        target = identifier
-        seen: set[str] = set()
-        while target in aliases and target not in seen:
-            seen.add(target)
-            target = aliases[target]
-        resolved[identifier] = None if target in seen else values[target]
-    return resolved
+def missing_openalex_profile(person: Person, raw_orcids: dict[str, str | None]) -> bool:
+    """An explicit empty ORCID is a checked profile. A missing response is not."""
+    state = person.processing.get("openalex_author")
+    if state and state.status == ProcessingStatus.FAILED:
+        return True
+    identities = person_openalex_ids(person)
+    return not identities or not identities.issubset(raw_orcids)
+
+
+def missing_external_profile(person: Person, raw_orcids: dict[str, str | None]) -> bool:
+    return has_only_external_works(person) and missing_openalex_profile(person, raw_orcids)
 
 
 def trusted_person_orcid(person: Person, raw_orcids: dict[str, str | None]) -> str | None:

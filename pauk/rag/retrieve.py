@@ -42,6 +42,7 @@ DENSE_WEIGHT = 0.7
 # Reciprocal rank fusion constant (Cormack et al., 2009): ranks, not scores,
 # so no scaling is needed; the alternative fusion for `fusion="rrf"`.
 RRF_K = 60
+ANSWER_SOURCES = 8
 
 PERSONS_OF_PUBLICATIONS = """
 UNWIND $ids AS id
@@ -77,7 +78,6 @@ RETURN r.id AS id, r.name AS name, r.url AS url, r.description AS description, r
        [(c:Person)-[:CONTRIBUTED_TO]->(r) | coalesce(c.name_ru, c.name_en, c.name_raw)] AS contributors
 """
 
-
 @dataclass
 class Hit:
     id: str
@@ -87,11 +87,9 @@ class Hit:
     bm25: float | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
-
 def person_label(row: dict[str, Any]) -> str:
     variants = row.get("name_variants") or []
     return row.get("name_ru") or row.get("name_en") or row.get("name_raw") or (variants[0] if variants else row["id"])
-
 
 def person_url(row: dict[str, Any]) -> str | None:
     if row.get("orcid"):
@@ -100,13 +98,11 @@ def person_url(row: dict[str, Any]) -> str | None:
         return f"https://openalex.org/{row['openalex_id']}"
     return None
 
-
 def publication_url(row: dict[str, Any]) -> str | None:
     doi = row.get("doi")
     if doi:
         return doi if doi.startswith("http") else f"https://doi.org/{doi}"
     return row.get("openalex_url")
-
 
 def min_max(scored: list[tuple[str, float]]) -> dict[str, float]:
     if not scored:
@@ -116,7 +112,6 @@ def min_max(scored: list[tuple[str, float]]) -> dict[str, float]:
     if high - low < 1e-9:
         return {doc_id: 1.0 for doc_id, _ in scored}
     return {doc_id: (score - low) / (high - low) for doc_id, score in scored}
-
 
 def fuse(dense: list[tuple[str, float]], bm25: list[tuple[str, float]], fusion: str) -> dict[str, float]:
     if fusion == "rrf":
@@ -130,7 +125,6 @@ def fuse(dense: list[tuple[str, float]], bm25: list[tuple[str, float]], fusion: 
     d, b = min_max(dense), min_max(bm25)
     return {doc_id: DENSE_WEIGHT * d.get(doc_id, 0.0) + (1 - DENSE_WEIGHT) * b.get(doc_id, 0.0)
             for doc_id in d.keys() | b.keys()}
-
 
 class Rag:
     def __init__(self, config: Settings, *, graph: Graph | None = None, embedder: Embedder | None = None,
@@ -241,7 +235,7 @@ class Rag:
             else:
                 scores = fuse(dense, bm25, fusion)
             raw_dense, raw_bm25 = dict(dense), dict(bm25)
-            ranked = sorted(scores.items(), key=lambda item: -item[1])[:k]
+            ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:k]
             out[label] = [Hit(doc_id, label, score, raw_dense.get(doc_id), raw_bm25.get(doc_id))
                           for doc_id, score in ranked]
         return out
@@ -272,7 +266,7 @@ class Rag:
         details = {row["id"]: row for row in self.graph.read(PERSON_DETAILS, ids=list(score))}
         order = {label: {h.id: i for i, h in enumerate(items)} for label, items in hits.items()}
         people = []
-        for person_id, value in sorted(score.items(), key=lambda item: -item[1]):
+        for person_id, value in sorted(score.items(), key=lambda item: (-item[1], item[0])):
             row = details.get(person_id)
             if row is None or (only_itmo and not row["is_itmo"]):
                 continue
@@ -285,6 +279,30 @@ class Rag:
             if len(people) == top_n:
                 break
         return people
+
+    def _evidence_hits(self, hits: dict[str, list[Hit]], people: list[dict[str, Any]],
+                       sources: int = ANSWER_SOURCES) -> list[Hit]:
+        """One confirming work per shown expert whose works the answer window omits.
+
+        `experts` ranks people over the full retrieval depth, while `answer`
+        reads only the first `sources` per label: without this a person can be
+        recommended with no work the model could cite.
+        """
+        cited = {hit.id for label in LABELS for hit in hits.get(label, [])[:sources]}
+        evidence: list[Hit] = []
+        for person in people:
+            works = set(person["publications"]) | set(person["repositories"])
+            if works & cited:
+                continue
+            best, best_rank = None, None
+            for label in LABELS:
+                for rank, hit in enumerate(hits.get(label, [])):
+                    if hit.id in works and (best_rank is None or rank < best_rank):
+                        best, best_rank = hit, rank
+            if best is not None:
+                evidence.append(best)
+                cited.add(best.id)
+        return evidence
 
     def weak_labels(self, hits: dict[str, list[Hit]], model: str) -> dict[str, float]:
         """Labels whose best raw dense score falls below the model's `min_score`, with that score."""
@@ -324,20 +342,35 @@ class Rag:
     # --- generation ---------------------------------------------------------------
 
     def answer(self, question: str, hits: dict[str, list[Hit]], people: list[dict[str, Any]], *,
-               sources: int = 8) -> dict[str, Any]:
-        """The LLM's reply, citing only the numbered sources it was given."""
+               sources: int = ANSWER_SOURCES, evidence: list[Hit] = ()) -> dict[str, Any]:
+        """The LLM's reply, citing only the numbered sources it was given.
+
+        `evidence` are works appended after the top `sources`: one confirming
+        work per shown expert whose works the window omits, so no expert is
+        recommended without a source the model could cite.
+        """
+
+        def item(n: int, hit: Hit) -> dict[str, Any]:
+            return {"n": n, "kind": "публикация" if hit.label == "Publication" else "репозиторий",
+                    "title": hit.details.get("title"), "year": hit.details.get("year"),
+                    "url": hit.details.get("url"),
+                    "authors": (hit.details.get("authors") or hit.details.get("contributors") or [])[:8],
+                    "text": (hit.details.get("text") or "")[:1200]}
+
         numbered, context = [], []
         for label in LABELS:
             for hit in hits.get(label, [])[:sources]:
                 numbered.append(hit)
-                kind = "публикация" if label == "Publication" else "репозиторий"
-                context.append({"n": len(numbered), "kind": kind, "title": hit.details.get("title"),
-                                "year": hit.details.get("year"), "url": hit.details.get("url"),
-                                "authors": (hit.details.get("authors") or hit.details.get("contributors") or [])[:8],
-                                "text": (hit.details.get("text") or "")[:1200]})
+                context.append(item(len(numbered), hit))
+        for hit in evidence:
+            if hit.id in {h.id for h in numbered}:
+                continue
+            numbered.append(hit)
+            context.append(item(len(numbered), hit))
         experts = [{"name": p["label"], "departments": p["departments"],
                     "sources": [n for n, h in enumerate(numbered, 1) if h.id in p["publications"] + p["repositories"]]}
                    for p in people]
+        experts = [e for e in experts if e["sources"]]
         payload = {"question": question, "sources": context, "experts": experts}
         raw = self.llm.chat_json(json.dumps(payload, ensure_ascii=False), system_prompt=ANSWER_SYSTEM,
                                  max_tokens=ANSWER_MAX_TOKENS)
@@ -398,13 +431,17 @@ class Rag:
         people = self.experts(hits, top_n=top_n, only_itmo=only_itmo)
         timings["experts"] = round(time.perf_counter() - start - timings["retrieve"], 3)
         shown = {label: items[:top_n] for label, items in hits.items()}
+        evidence = self._evidence_hits(hits, people, sources=min(top_n, ANSWER_SOURCES)) if with_answer else []
         self.describe(shown, profile, model)
+        if evidence:
+            self.describe({label: [hit for hit in evidence if hit.label == label] for label in LABELS},
+                          profile, model)
         answer = None
         if not any(shown.values()):
             notes.append("По теме вопроса в графе ничего не найдено.")
         elif with_answer:
             mark = time.perf_counter()
-            answer = self.answer(question, shown, people)
+            answer = self.answer(question, shown, people, evidence=evidence)
             timings["answer"] = round(time.perf_counter() - mark, 3)
         return {
             "question": question,
@@ -420,7 +457,6 @@ class Rag:
             "notes": notes,
             "timings": timings,
         }
-
 
 ANSWER_SYSTEM = """Ты отвечаешь на вопрос о науке в Университете ИТМО по найденным источникам.
 Тебе даны источники с номерами (публикации и репозитории) и список экспертов с номерами их источников.

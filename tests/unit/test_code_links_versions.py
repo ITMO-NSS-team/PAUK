@@ -5,6 +5,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import mongomock
+from mongomock.gridfs import enable_gridfs_integration
 
 from pauk.ingest.aggregate import build_publication
 from pauk.models import (
@@ -20,6 +21,7 @@ from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.pdf import pdf_inputs_key
+from pauk.storage.publication_text import PublicationTextStore
 from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
 
@@ -215,6 +217,26 @@ class CodeLinksVersionsTest(unittest.TestCase):
                 publication = next(self.prepared.read_models("publications", Publication))
                 self.assertEqual(publication.processing["code_links"].status, "failed")
                 self.assertEqual(publication.full_text, "Previously complete text")
+
+    def test_partial_read_keeps_gridfs_text_even_with_a_blank_preview(self):
+        enable_gridfs_integration()
+        texts = PublicationTextStore(self.db)
+        pub = Publication(id="W1", title="Paper", merged_ids=["W2"])
+        original = "    Text from the complete set of PDFs"
+        with (
+            patch("pauk.storage.publication_text.INLINE_TEXT_BYTES", 16),
+            patch("pauk.storage.publication_text.PREVIEW_TEXT_BYTES", 4),
+        ):
+            texts.save(pub, original)
+        self.assertEqual(pub.full_text, "    ")
+        self.prepared.write_models("publications", [pub])
+        (self.config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Partial text"))
+        (self.config.pdf_dir / "W2.pdf").write_bytes(b"broken")
+        self.run_stage()
+        saved = next(self.prepared.read_models("publications", Publication))
+        self.assertEqual(saved.processing["code_links"].status, "failed")
+        self.assertEqual(saved.full_text_ref, pub.full_text_ref)
+        self.assertEqual(texts.read(saved), original)
 
     def test_corrupt_preprint_is_replaced_even_when_another_version_is_readable(self):
         preprint = "archive:preprint"

@@ -140,14 +140,14 @@ class GitHubReadmeTests(unittest.TestCase):
     def test_only_explicit_backfill_fetches_missing_inline_bytes(self):
         inline = dict(contents(), content="", encoding="none")
         self.client.get_json.side_effect = [inline, contents()]
-        result = self.client.get_readme("lab", "repo", allow_blob=True)
+        result = self.client.get_readme_result("lab", "repo", allow_blob=True)
         self.assertEqual(result.body, b"Converts documents to text.")
         self.assertEqual(self.client.get_json.call_args.args[0], "https://api.github.com/repos/lab/repo/git/blobs/" + inline["sha"])
 
     def test_blob_metadata_mismatch_does_not_label_other_bytes_with_requested_sha(self):
         inline = dict(contents(), content="", encoding="none")
         self.client.get_json.side_effect = [inline, dict(contents(), sha="b" * 40)]
-        self.assertEqual(self.client.get_readme("lab", "repo", allow_blob=True).status, "invalid")
+        self.assertEqual(self.client.get_readme_result("lab", "repo", allow_blob=True).status, "invalid")
 
 
 class DocumentTests(unittest.TestCase):
@@ -215,7 +215,7 @@ class CorpusTests(unittest.TestCase):
                     collect(snapshot, out, cache, client)
                 self.assertEqual(before, {p.relative_to(root): p.read_bytes() if p.is_file() else None
                                           for p in root.rglob("*")})
-            client.get_readme.assert_not_called()
+            client.get_readme_result.assert_not_called()
 
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -238,12 +238,12 @@ class CorpusTests(unittest.TestCase):
         self.snapshot_rows([row])
         body = b"Use `<!--` for comments.\r\n\r\nThis tool analyzes generated graphs."
         recovered = Readme(status="available", path="README.md", body=body)
-        self.client.get_readme.side_effect = [Readme(status="missing"), recovered]
+        self.client.get_readme_result.side_effect = [Readme(status="missing"), recovered]
         self.assertEqual(self.build()["missing"], 1)
         for flag in (False, None):
             self.snapshot_rows([{**row, "has_readme": flag}])
             self.assertEqual(self.build()["missing"], 1)
-        self.client.get_readme.assert_called_once()
+        self.client.get_readme_result.assert_called_once()
         self.snapshot_rows([{**row, "has_readme": True}])
         self.assertEqual(self.build()["prepared"], 1)
         self.assertEqual(cached_readme(self.cache, "https://github.com/org/graphs"), recovered)
@@ -251,37 +251,37 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(record["fragments"][-1], {"source": "readme", "line": 3,
                                                   "text": "This tool analyzes generated graphs."})
         self.assertEqual(self.build()["available"], 1)
-        self.assertEqual(self.client.get_readme.call_count, 2)
+        self.assertEqual(self.client.get_readme_result.call_count, 2)
 
     def test_disputed_missing_readme_can_be_retried_after_http_failure_or_another_404(self):
         url = "https://github.com/org/graphs"
         self.snapshot_rows([{"id": "graphs", "url": url, "has_readme": True, "description": "Analyze graphs"}])
         store_readme(self.cache, url, Readme(status="missing"))
-        self.client.get_readme.side_effect = [HttpRequestError("GET", url, status_code=503),
+        self.client.get_readme_result.side_effect = [HttpRequestError("GET", url, status_code=503),
                                               Readme(status="missing"), Readme(status="empty")]
         first = self.build()
         self.assertEqual((first["http_503"], first["prepared"]), (1, 1))
         self.assertEqual(self.build()["missing"], 1)
         self.assertEqual(self.build()["empty"], 1)
         self.assertEqual(self.build()["empty"], 1)
-        self.assertEqual(self.client.get_readme.call_count, 3)
+        self.assertEqual(self.client.get_readme_result.call_count, 3)
 
     def test_inconsistent_cached_status_and_body_are_refetched(self):
         url = "https://github.com/org/graphs"
         self.snapshot_rows([{"id": "graphs", "url": url}])
-        self.client.get_readme.return_value = Readme(status="available", body=b"Analyze graphs")
+        self.client.get_readme_result.return_value = Readme(status="available", body=b"Analyze graphs")
         for entry in (Readme(status="available"), Readme(status="missing", body=b"Stale text")):
             with self.subTest(status=entry.status):
                 store_readme(self.cache, url, entry)
                 self.assertEqual(self.build()["prepared"], 1)
-                self.assertEqual(cached_readme(self.cache, url), self.client.get_readme.return_value)
+                self.assertEqual(cached_readme(self.cache, url), self.client.get_readme_result.return_value)
 
     def test_collect_keeps_description_after_commented_fence_eligible_for_index(self):
         from pauk.similarity.index import _metadata_texts, _read_corpus
 
         self.snapshot_rows([{"id": "graphs", "url": "https://github.com/org/graphs"}])
         body = b"<!--\n```\n-->\nThis tool analyzes generated graphs."
-        self.client.get_readme.return_value = Readme(status="available", path="README.md", body=body)
+        self.client.get_readme_result.return_value = Readme(status="available", path="README.md", body=body)
         self.assertEqual(self.build()["prepared"], 1)
         manifest = json.loads((self.out / "manifest.json").read_bytes())
         row = manifest["repositories"][0]
@@ -297,12 +297,12 @@ class CorpusTests(unittest.TestCase):
     def test_cli_old_snapshot_uses_body_despite_stale_flag_and_round_trips_bytes(self):
         self.snapshot_rows([{"id": "../opaque", "url": "https://github.com/Org/App.git", "has_readme": False}])
         body = b"Detects ice concentration.\r\n"
-        self.client.get_readme.return_value = Readme(status="available", path="README.md", body=body)
+        self.client.get_readme_result.return_value = Readme(status="available", path="README.md", body=body)
         parser = _build_parser()
         args = parser.parse_args(["similarity", "collect", "--snapshot", str(self.snapshot), "--out", str(self.out)])
         with patch("pauk.cli.settings", Settings(data_dir=self.root)), patch("pauk.sources.github.GitHubClient", return_value=self.client):
             _dispatch(args, parser)
-        self.client.get_readme.assert_called_once_with("org", "app", allow_blob=True)
+        self.client.get_readme_result.assert_called_once_with("org", "app", allow_blob=True)
         manifest = json.loads((self.out / "manifest.json").read_bytes())
         self.assertEqual(manifest["cleaner_version"], CLEANER_VERSION)
         record = manifest["repositories"][0]
@@ -311,38 +311,38 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(record["text_sha256"], sha256(record["text"].encode()).hexdigest())
         self.assertEqual(record["fragments"][0]["line"], 1)
         self.build()
-        self.client.get_readme.assert_called_once()
+        self.client.get_readme_result.assert_called_once()
 
     def test_interrupted_run_resumes_and_refresh_preserves_previous_version(self):
         self.snapshot_rows([{"id": i, "url": f"https://github.com/org/{i}"} for i in "ab"])
         missing = Readme(status="missing")
-        self.client.get_readme.side_effect = [missing, KeyboardInterrupt()]
+        self.client.get_readme_result.side_effect = [missing, KeyboardInterrupt()]
         with self.assertRaises(KeyboardInterrupt):
             self.build()
         self.assertFalse((self.out / "manifest.json").exists())
-        self.client.get_readme.side_effect = [missing]
+        self.client.get_readme_result.side_effect = [missing]
         version = self.build()["version"]
         saved = self.out / "versions" / f"{version}.json"
         first = saved.read_bytes()
-        self.client.get_readme.side_effect = [missing, Readme(status="available", body=b"Extracts text from PDFs")]
+        self.client.get_readme_result.side_effect = [missing, Readme(status="available", body=b"Extracts text from PDFs")]
         self.assertNotEqual(version, self.build(refresh=True)["version"])
         self.assertEqual(saved.read_bytes(), first)
 
     def test_repeat_collection_repairs_corrupt_content_addressed_blob(self):
         self.snapshot_rows([{"id": "graphs", "url": "https://github.com/org/graphs"}])
         body = b"This tool analyzes generated graphs."
-        self.client.get_readme.return_value = Readme(status="available", path="README.md", body=body)
+        self.client.get_readme_result.return_value = Readme(status="available", path="README.md", body=body)
         first = self.build()
         path = self.out / "blobs" / sha256(body).hexdigest()
         path.write_bytes(b"corrupt cached content")
         self.assertEqual(self.build(), first)
         self.assertEqual(path.read_bytes(), body)
-        self.client.get_readme.assert_called_once()
+        self.client.get_readme_result.assert_called_once()
 
     def test_transient_failure_retried_and_missing_url_uses_description(self):
         self.snapshot_rows([{"id": "a", "url": "https://github.com/org/a"},
                             {"id": "b", "description": "Converts printed text"}])
-        self.client.get_readme.side_effect = [HttpRequestError("GET", "url", status_code=503), Readme(status="empty")]
+        self.client.get_readme_result.side_effect = [HttpRequestError("GET", "url", status_code=503), Readme(status="empty")]
         first = self.build()
         self.assertEqual((first["prepared"], first["http_503"], first["unsupported_url"]), (1, 1, 1))
         self.assertEqual(self.build()["empty"], 1)
@@ -353,4 +353,4 @@ class CorpusTests(unittest.TestCase):
             self.snapshot_rows([a, b])
             with self.assertRaises(ValueError):
                 self.build()
-        self.client.get_readme.assert_not_called()
+        self.client.get_readme_result.assert_not_called()

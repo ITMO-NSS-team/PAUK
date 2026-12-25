@@ -20,8 +20,14 @@ from pauk.graph.person_resolution_model import LogisticModel, load_logistic_mode
 from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.models import Authorship, ExternalIdentifier, Person
+from pauk.pipeline.membership import POLICY_VERSION
 from pauk.pipeline.normalize import _merge_person
-from pauk.pipeline.person_identity import person_openalex_ids, raw_author_orcids, trusted_person_orcid
+from pauk.pipeline.person_identity import (
+    missing_external_profile,
+    missing_openalex_profile,
+    person_openalex_ids,
+    trusted_person_orcid,
+)
 from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.publication_identity import publication_details_with_versions
@@ -41,6 +47,7 @@ from pauk.pipeline.stages.dedup import (
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, review
 from pauk.storage.atomic import AtomicWriter
+from pauk.storage.person_identity import openalex_orcid_references
 from pauk.urls import normalize_repo_url, repository_merge_groups
 
 from .alias_review import record_alias_conflict, retire_alias_conflicts
@@ -166,8 +173,7 @@ def collect_raw_orcids(mongo_db: Database) -> dict[str, str | None]:
     The latest record for each author wins. Graph ORCIDs may originate from an
     ambiguous Crossref surname match and are not authoritative here.
     """
-    cursor = mongo_db.raw.find({"source": "openalex_authors"}).sort("fetched_at", 1)
-    return {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_author_orcids(cursor).items()}
+    return openalex_orcid_references(mongo_db)
 
 
 def _person_identifiers(value) -> list[ExternalIdentifier]:
@@ -349,6 +355,7 @@ def dedup_graph_persons(
             openalex_id=row.get("openalex_id"),
             identifiers=_person_identifiers(row.get("identifiers")),
             is_itmo=bool(row.get("is_itmo")),
+            membership_policy=row.get("membership_policy"),
             name_raw=row.get("name_raw"),
             name_variants=list(row.get("name_variants") or []),
             other_names=list(row.get("other_names") or []),
@@ -367,19 +374,31 @@ def dedup_graph_persons(
         )
         for row in person_rows
     ]
+    unchecked_ids = set()
     if mongo_db is not None:
         by_reference: dict[str, list[Person]] = defaultdict(list)
         for person in people:
             for reference in (person.id, *person.merged_ids):
                 by_reference[reference].append(person)
         prepared = PreparedStore(mongo_db, "__graph__")
+        prepared_references = set()
         for source in prepared.get_models("persons", by_reference, Person, include_merged=True):
+            unchecked = missing_external_profile(source, raw_orcids)
             for reference in (source.id, *source.merged_ids):
+                prepared_references.add(reference)
                 for person in by_reference.get(reference, []):
+                    if unchecked:
+                        unchecked_ids.add(person.id)
                     person.identifiers.extend(
                         ExternalIdentifier(scheme="openalex", value=identifier)
                         for identifier in person_openalex_ids(source)
                     )
+        # Published external authors can outlive their prepared rows.
+        for person in people:
+            if (not person.is_itmo and person.membership_policy == POLICY_VERSION
+                    and not {person.id, *person.merged_ids} <= prepared_references
+                    and missing_openalex_profile(person, raw_orcids)):
+                unchecked_ids.add(person.id)
     raw_orcids = {identifier: _normalize_orcid(orcid) or None for identifier, orcid in raw_orcids.items()}
     trusted_orcid = {
         person.id: _normalize_orcid(trusted_person_orcid(person, raw_orcids)) or None for person in people
@@ -405,6 +424,7 @@ def dedup_graph_persons(
         people,
         trusted_orcid,
         fields_of=fields_of,
+        unchecked_ids=unchecked_ids,
         staff_ids=staff_identities(catalog, people, chosen),
         confirmed_versions=confirmed_versions,
         **options,

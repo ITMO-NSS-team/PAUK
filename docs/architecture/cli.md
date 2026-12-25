@@ -3,7 +3,8 @@
 **What it covers:** reference for the `pauk ...` commands: what each does
 and which flags it takes.
 
-**Files:** `pauk/cli.py`, `pauk/admin/cli.py` (the `admin` subcommands).
+**Files:** `pauk/cli.py`, `pauk/admin/cli.py` (the `admin` subcommands),
+`pauk/search/cli.py` (the `search` subcommands).
 
 A single argparse parser, no typer or click. The entry point is `pauk` (see
 `[project.scripts]` in `pyproject.toml`) or `uv run python -m pauk.cli`.
@@ -82,6 +83,53 @@ marked complete must be recomputed.
 lines skipped) and builds `PreparedSelection(entity, ids)`;
 `EnrichmentStage.selected()` skips everything outside that set. The file can
 live anywhere and come from anywhere (hand-written, exported by a query).
+
+### Observe progress without a terminal
+
+`run` and `enrich` record progress in the `cli_progress` MongoDB
+collection even when stdout and stderr are redirected to a file. Each
+invocation has its own `run_id` and document with `_id = "run:" + run_id`.
+The `group` field identifies the group, so concurrent runs can be inspected
+independently.
+
+While a command such as `pauk enrich --group sample dedup >run.log 2>&1`
+is running, open another terminal in the repository root with the same
+`MONGO_URI` and `MONGO_DB` settings (or the same `.env` file).
+
+List every run of the group without a recorded terminal outcome:
+
+```sh
+uv run python -c "import sys; from pprint import pprint; from pauk.settings import settings; from pauk.storage import get_mongo_client; client = get_mongo_client(settings); pprint(list(client[settings.mongo_db]['cli_progress'].find({'group': sys.argv[1], 'finished_at': None}).sort('run_id', 1))); client.close()" sample
+```
+
+Find the latest completed run by recorded finishing time:
+
+```sh
+uv run python -c 'import sys; from pprint import pprint; from pauk.settings import settings; from pauk.storage import get_mongo_client; client = get_mongo_client(settings); pprint(client[settings.mongo_db]["cli_progress"].find_one({"group": sys.argv[1], "finished_at": {"$ne": None}, "outcome": {"$in": ["done", "failed"]}}, sort=[("finished_at", -1), ("run_id", -1)])); client.close()' sample
+```
+
+Inspect one run using its `run_id` from the returned documents:
+
+```sh
+uv run python -c "import sys; from pprint import pprint; from pauk.settings import settings; from pauk.storage import get_mongo_client; client = get_mongo_client(settings); pprint(client[settings.mongo_db]['cli_progress'].find_one({'_id': 'run:' + sys.argv[1]})); client.close()" RUN_ID
+```
+
+Replace `sample` with the actual group name and `RUN_ID` with the actual
+run identifier. The record shows the stage, progress label, row counts
+when known, and the start and update times. `finished_at` together with
+`outcome` (`done` or `failed`) confirms a recorded completion. Null
+terminal fields mean the outcome is unconfirmed: the run may still be
+active, or its final write may have failed. Progress recording is best
+effort, so missing or unfinalized records cannot establish whether a
+process is alive. Clock changes may affect the displayed timestamps and
+the ordering of completed runs by finishing time.
+
+Existing group-keyed records retain their original contents. To inspect a
+record produced by an older version, use its group key:
+
+```sh
+uv run python -c "import sys; from pprint import pprint; from pauk.settings import settings; from pauk.storage import get_mongo_client; client = get_mongo_client(settings); pprint(client[settings.mongo_db]['cli_progress'].find_one({'_id': sys.argv[1]})); client.close()" sample
+```
 
 ## `publish graph`
 
@@ -571,3 +619,60 @@ and also includes their weight in ForceAtlas2. Both flags require
 toggle each reason independently, using OR for mixed edges. Semantic
 visibility starts off; toggling it never moves points. To compare the signal
 itself, use `--similarity-edges` and the same snapshot/seed as the baseline.
+
+## `search`
+
+```
+pauk search fetch-readmes [--force]
+pauk search build-index
+```
+
+`fetch-readmes` caches repository READMEs from GitHub under
+`<data_dir>/search`. `--force` fetches already cached files again.
+`build-index` reads Neo4j and writes local search indexes under the same
+directory.
+
+### Cypher template combination
+
+```
+pauk search ask <question> [--mode <mode>] [--ranking <ranking>] [--top N] [--no-llm-parse] [--no-llm-answer]
+pauk search batch <questions> [--out <dir>] [--force] [--mode <mode>] [--ranking <ranking>] [--top N] [--no-llm-parse] [--no-llm-answer]
+pauk search pool [--run <dir>] [--k N]
+pauk search metrics [--run <dir>] [--judge <name>]
+```
+
+`ask` prints one answer as JSON. `batch` takes a TXT file with one question
+per line or a CSV with a `question` column. It writes each run to its own
+directory under `<data_dir>/search/batch` or `--out` and reports its
+`run_dir`. A rerun reuses eligible results with matching options unless
+`--force` is set.
+
+For `ask` and `batch`, `--mode` selects `bm25`, `dense` or `hybrid`
+(default), and `--ranking` selects `graph` (default) or `authorship`.
+`--top` limits each ranked section (default 10). `--no-llm-parse` uses the
+whole question as the search topic. `--no-llm-answer` skips text generation
+and keeps the structured output.
+
+`pool` writes `pool.json` from the top `--k` results per search variant
+(default 10). `metrics` scores the pool against its `judgments.json`.
+`--judge <name>` uses `judgments_<name>.json` and reports agreement with the
+main judgments. Both commands accept an absolute `--run` path or a path
+relative to `<data_dir>/search`. By default they select the latest completed
+run under `<data_dir>/search/batch`. See
+[Cypher template combination](search.md#old_cypher-templates).
+
+### LLM-based Cypher generation
+
+```
+pauk search t2c-run --run <name> [--ids <id>[,<id>...]] [--no-pool] [--replan] [--timeout <seconds>]
+pauk search t2c-metrics --run <name>
+```
+
+`t2c-run` runs the validation bank and saves artifacts under
+`<data_dir>/search/validation/runs/<name>`. `--ids` selects specific
+questions, `--no-pool` skips retrieval pool construction, `--replan`
+regenerates saved plans, and `--timeout` sets the Cypher transaction
+timeout (default 30 seconds). `t2c-metrics` scores the saved run against
+the labelled bank using the same `--run` name. See
+[LLM-based Cypher generation](search.md#llm-generation-baseline) for setup
+and validation data.

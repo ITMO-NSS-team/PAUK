@@ -92,16 +92,16 @@ def fetch(config: Settings, repositories: list[dict], *, force: bool = False,
             stats["failed"] += 1
             continue
         try:
-            readme = client.get_readme(*parsed)
+            text = client.get_readme(*parsed)
         except HttpRequestError as exc:
             logger.warning("README of %s: %s", row.get("url"), exc)
             stats["failed"] += 1
             continue
-        if readme.status not in {"available", "empty"}:
+        if text is None:
             stats["missing"] += 1
             continue
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(readme.body.decode("utf-8", errors="replace"), encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)
         stats["fetched"] += 1
     return stats

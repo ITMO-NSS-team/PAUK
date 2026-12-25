@@ -32,6 +32,8 @@ export async function loadGraphData(url: string): Promise<GraphData> {
 
   const data = (await response.json()) as GraphData;
   if (import.meta.env.DEV) assertGraphData(data);
+  // Older caches can contain non-string repository labels.
+  for (const repo of data.repos) repo.label = nodeLabel(repo, "ru");
   return data;
 }
 
@@ -267,10 +269,10 @@ export function nodeLabel(
   lang: Lang,
   pubDetails?: Map<string, PubDetail>,
 ): string {
-  if (node.kind === "repo") return node.label.trim() || node.key;
-  if (!("label" in node)) return pubDetails?.get(node.key)?.label ?? node.key;
+  if (node.kind === "repo") return localize(node.label, undefined, lang).trim() || node.key;
+  if (!("label" in node)) return localize(pubDetails?.get(node.key)?.label, undefined, lang) || node.key;
   const labelEn = "label_en" in node ? node.label_en : undefined;
-  return localize(node.label, labelEn, lang);
+  return localize(node.label, labelEn, lang) || node.key;
 }
 
 export interface GrantInfo {

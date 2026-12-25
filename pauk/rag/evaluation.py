@@ -41,6 +41,9 @@ K = 10
 # The model of a variant written without `@model`; see parse_variant.
 VARIANT_DEFAULT_MODEL = "bge"
 KINDS = ("persons", "publications", "repositories")
+# Question ids carry their group: `q152t2`. Only `t3` (semantic) is evaluated here.
+QUESTION_GROUP = re.compile(r"q\d+t(?P<group>\d+)")
+SEMANTIC_GROUP = "3"
 GRADES = (0, 1, 2)
 SNIPPET_CHARS = 700
 # How much of a paper's full text and of a README the judge reads (the judging prompt).
@@ -60,20 +63,30 @@ RETURN r.id AS id, r.name AS name, r.url AS url, r.description AS description, r
        [(r)-[:IMPLEMENTS]->(p:Publication) | p.title] AS implemented
 """
 
+def read_questions(path: Path, groups: tuple[str, ...] = (SEMANTIC_GROUP,)) -> list[dict[str, str]]:
+    """Rows of a CSV with a `question` column; other columns travel along as `meta`.
 
-def read_questions(path: Path) -> list[dict[str, str]]:
-    """Rows of a CSV with a `question` column; other columns travel along as `meta`."""
+    The shared question bank also holds graph (`q…t1`) and mixed (`q…t2`)
+    questions, routed elsewhere; by default only the semantic group (`q…t3`)
+    is this module's to retrieve and grade. The mixed pipeline pools its
+    questions here too and asks for its group by `groups`. The group is read
+    from the id, not from `type`: `no_answer` occurs in every group. Rows
+    without such an id (an off-topic set for `calibrate`, older files) are
+    all kept.
+    """
     with path.open(encoding="utf-8-sig", newline="") as fh:
         rows = [{k: (v or "").strip() for k, v in row.items() if k} for row in csv.DictReader(fh)]
     if rows and "question" not in rows[0]:
         raise ValueError(f"{path} has no 'question' column")
     seen, out = set(), []
     for row in rows:
+        group = QUESTION_GROUP.fullmatch(row.get("id", ""))
+        if group and group["group"] not in groups:
+            continue
         if row.get("question") and row["question"] not in seen:
             seen.add(row["question"])
             out.append(row)
     return out
-
 
 def targets(meta: dict[str, str]) -> tuple[str, ...]:
     """Kinds judged for a question (`targets` column); all kinds when it is empty.
@@ -87,7 +100,6 @@ def targets(meta: dict[str, str]) -> tuple[str, ...]:
     if unknown:
         raise ValueError(f"unknown targets {sorted(unknown)} for {meta.get('question')!r}; known: {KINDS}")
     return tuple(kind for kind in KINDS if kind in wanted) or KINDS
-
 
 def parse_variant(text: str) -> dict[str, Any]:
     """`profile[@model]:mode[:options]`, options joined by `+`: `rrf` (fusion), `en` (BM25 on the
@@ -107,30 +119,34 @@ def parse_variant(text: str) -> dict[str, Any]:
     return {"profile": profile, "model": model or VARIANT_DEFAULT_MODEL, "mode": parts[1], "fusion": "rrf" if "rrf" in options else "minmax",
             "bm25_keywords": "en" in options, "dense_keywords": "kw" in options}
 
-
 def _shuffled(question: str, ids: list[str]) -> list[str]:
     """A fixed order that hides which variant ranked an item where."""
     return sorted(ids, key=lambda i: hashlib.sha1(f"{question}\0{i}".encode()).hexdigest())
-
 
 def _snippet(text: str | None) -> str:
     text = (text or "").strip()
     return text[:SNIPPET_CHARS] + ("…" if len(text) > SNIPPET_CHARS else "")
 
-
 # --- pool -------------------------------------------------------------------------
 
-def build_pool(run_dir: Path, rag: Rag, questions_path: Path, variants: list[str], k: int = K) -> dict[str, Any]:
+def build_pool(run_dir: Path, rag: Rag, questions_path: Path, variants: list[str], k: int = K, *,
+               groups: tuple[str, ...] = (SEMANTIC_GROUP,), keywords_path: Path | None = None) -> dict[str, Any]:
+    """Every variant's top-k for every question, pooled for judging; see `read_questions` for `groups`.
+
+    `keywords_path` holds the hand-kept keywords by question id (default:
+    data/rag/keywords.json); a pipeline keeping its own bank passes its file.
+    """
     specs = {name: parse_variant(name) for name in variants}
-    questions = read_questions(questions_path)
+    questions = read_questions(questions_path, groups)
+    keywords = load_keywords(keywords_path or default_keywords_path(rag))
     # Variants of one model run back to back, so each model is loaded once.
     retrieved: dict[tuple[str, str], dict[str, list[Hit]]] = {}
     for name in sorted(specs, key=lambda n: specs[n]["model"] or rag.model):
         spec = specs[name]
         for meta in questions:
             question = meta["question"]
-            bm25_query = rag.extract_keywords(question) if spec["bm25_keywords"] and spec["mode"] != "dense" else None
-            dense_query = rag.extract_keywords(question) if spec["dense_keywords"] and spec["mode"] != "bm25" else None
+            bm25_query = _keywords(rag, meta, keywords)["text"] if spec["bm25_keywords"] and spec["mode"] != "dense" else None
+            dense_query = _keywords(rag, meta, keywords)["text"] if spec["dense_keywords"] and spec["mode"] != "bm25" else None
             # Deeper than k: the people are aggregated from these items.
             retrieved[name, question] = rag.retrieve(question, profile=spec["profile"], model=spec["model"],
                                                      mode=spec["mode"], fusion=spec["fusion"],
@@ -190,17 +206,39 @@ def build_pool(run_dir: Path, rag: Rag, questions_path: Path, variants: list[str
         for p in persons.values():
             p["evidence"] = [titles.get(i) or i for i in p["evidence"][:5]]
             p["code"] = [names.get(i) or i for i in p["code"][:5]]
-        entries.append({"question": question, "meta": meta, "rankings": rankings, "items": items, "extra": extra,
+        # Judgments are keyed by the question's id; the text stays in `meta`.
+        entries.append({"question": meta.get("id") or question, "meta": meta, "rankings": rankings, "items": items,
+                        "extra": extra,
                         "order": {kind: _shuffled(question, list(items[kind])) for kind in KINDS},
-                        "keywords": _keywords_used(rag, question, specs)})
+                        "keywords": _keywords_used(rag, meta, keywords, specs)})
     pool = {"k": k, "variants": specs, "kinds": list(KINDS), "questions": entries}
     add_person_context(rag.graph, pool)
     run_dir.mkdir(parents=True, exist_ok=True)
     _write_json(run_dir / "pool.json", pool)
     return pool
 
+def default_keywords_path(rag: Rag) -> Path:
+    return rag.config.data_dir / "rag" / "keywords.json"
 
-def _keywords_used(rag: Rag, question: str, specs: dict[str, dict[str, Any]]) -> dict[str, str] | None:
+def load_keywords(path: Path) -> dict[str, dict[str, str]]:
+    """Hand-kept keywords by question id (`{"text", "llm", "prompt_id"}`).
+
+    The file may also hold `Rag.extract_keywords`' own cache, keyed by model,
+    prompt and text; those entries are skipped, as are empty ones (not yet
+    marked up), so such questions fall back to extraction.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return {key: value for key, value in raw.items() if isinstance(value, dict) and value.get("text")}
+
+def _keywords(rag: Rag, meta: dict[str, str], keywords: dict[str, dict[str, str]]) -> dict[str, str]:
+    """Keywords for the question: the hand-kept ones by its `id`, else extracted as before."""
+    found = keywords.get(meta.get("id", ""))
+    if found:
+        return found
+    return {"text": rag.extract_keywords(meta["question"]), "llm": rag.llm.model, "prompt_id": KEYWORDS_PROMPT_ID}
+
+def _keywords_used(rag: Rag, meta: dict[str, str], keywords: dict[str, dict[str, str]],
+                   specs: dict[str, dict[str, Any]]) -> dict[str, str] | None:
     """The keywords the variants searched with, and what made them, so the pool stands without the cache.
 
     They come from the cache the variants just used; the judges never see
@@ -208,8 +246,7 @@ def _keywords_used(rag: Rag, question: str, specs: dict[str, dict[str, Any]]) ->
     """
     if not any(spec["bm25_keywords"] or spec["dense_keywords"] for spec in specs.values()):
         return None
-    return {"text": rag.extract_keywords(question), "llm": rag.llm.model, "prompt_id": KEYWORDS_PROMPT_ID}
-
+    return _keywords(rag, meta, keywords)
 
 def _item_details(rag: Rag, rankings: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, dict[str, Any]]]:
     pub_ids = sorted({i for r in rankings.values() for i in r["publications"]})
@@ -236,13 +273,11 @@ def _item_details(rag: Rag, rankings: dict[str, dict[str, list[str]]]) -> dict[s
         }
     return {"publications": publications, "repositories": repositories}
 
-
 PERSON_WORKS = """
 UNWIND $rows AS row
 MATCH (:Person {id: row.person})-[:AUTHORED]->(p:Publication) WHERE p.title IN row.titles
 RETURN row.person AS person, p.id AS id, p.title AS title, p.year AS year, p.abstract AS abstract
 """
-
 
 def add_person_context(graph: Any, pool: dict[str, Any]) -> int:
     """Give each person the ids of their shown works, and the works an abstract, for the judging page.
@@ -268,13 +303,11 @@ def add_person_context(graph: Any, pool: dict[str, Any]) -> int:
         added += len(works)
     return added
 
-
 def load_pool(run_dir: Path) -> dict[str, Any]:
     path = run_dir / "pool.json"
     if not path.is_file():
         raise FileNotFoundError(path)
     return json.loads(path.read_text(encoding="utf-8"))
-
 
 # --- judgments --------------------------------------------------------------------
 
@@ -290,11 +323,9 @@ def judgments_path(run_dir: Path, judge: str | None) -> Path:
         raise ValueError("judge name: lowercase letters, digits and _")
     return run_dir / f"judgments_{judge}.json"
 
-
 def load_judgments(run_dir: Path, judge: str | None = None) -> dict[str, dict[str, int]]:
     path = judgments_path(run_dir, judge)
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-
 
 def save_judgment(run_dir: Path, question: str, kind: str, item_id: str, grade: int | None,
                   judge: str | None = None) -> None:
@@ -314,12 +345,11 @@ def save_judgment(run_dir: Path, question: str, kind: str, item_id: str, grade: 
         grades[f"{kind}:{item_id}"] = grade
     _write_json(judgments_path(run_dir, judge), judgments)
 
-
 def seed_judgments(run_dir: Path, source: Path, judge: str | None = None) -> int:
     """Copy grades from an earlier run for the same questions and items, without overwriting.
 
-    Keys are `<kind>:<node id>` per question text, so grades made in the
-    prototype (`data/search/.../judgments*.json`) carry over as they are.
+    Keys are `<kind>:<node id>` per question id (the `id` column), so the
+    source must be keyed by ids too.
     """
     pool = load_pool(run_dir)
     earlier = json.loads(source.read_text(encoding="utf-8"))
@@ -334,7 +364,6 @@ def seed_judgments(run_dir: Path, source: Path, judge: str | None = None) -> int
                 added += 1
     _write_json(judgments_path(run_dir, judge), judgments)
     return added
-
 
 # The judging prompt, as written for the study (2026-10-16): one item per
 # request, so grades cannot depend on neighbours. The paragraph on people and
@@ -353,7 +382,6 @@ JUDGE_SYSTEM = """Судья получает: вопрос, правило ре
 Верни JSON: {"grade": 0, 1 или 2}"""
 JUDGE_PROMPT_ID = hashlib.sha1(JUDGE_SYSTEM.encode()).hexdigest()[:8]
 
-
 def judge_system(depth: int | None) -> str:
     """The prompt with the pool depth stated, as the methodology reads; None gives the text the tails were judged with."""
     if depth is None:
@@ -363,7 +391,6 @@ def judge_system(depth: int | None) -> str:
 JUDGE_MAX_TOKENS = 50
 JUDGED_KINDS = ("publications", "repositories")
 
-
 def judge_message(entry: dict[str, Any], kind: str, item: dict[str, Any]) -> str:
     """The user message for one item: the question, its rule and the fields the prompt names."""
     if kind == "publications":
@@ -372,9 +399,10 @@ def judge_message(entry: dict[str, Any], kind: str, item: dict[str, Any]) -> str
     else:
         element = {"тип": "репозиторий", "название": item.get("title"), "описание": item.get("description") or "",
                    "README (начало)": item.get("readme_full") or ""}
-    return json.dumps({"вопрос": entry["question"], "правило релевантности": entry["meta"].get("expected", ""),
+    # `question` is the id in newer pools; the text is in `meta`.
+    return json.dumps({"вопрос": entry["meta"].get("question") or entry["question"],
+                       "правило релевантности": entry["meta"].get("expected", ""),
                        "элемент": element}, ensure_ascii=False, indent=1)
-
 
 def judge_pool(run_dir: Path, make_llm: Any, judge: str, workers: int = 8,
                state_depth: bool = True, reasoning_effort: str | None = None,
@@ -478,7 +506,6 @@ def judge_pool(run_dir: Path, make_llm: Any, judge: str, workers: int = 8,
     _write_json(config_path, config)
     return {"graded": done, "failed": failed, **tokens}
 
-
 def person_grades(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) -> dict[str, int]:
     """A person's grade is the highest grade among the works they were found by; 0 when none is relevant.
 
@@ -499,7 +526,6 @@ def person_grades(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) ->
             grades[f"persons:{person_id}"] = max(known)
             counts[f"grade_{max(known)}"] += 1
     return dict(counts)
-
 
 def tails(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
     """For every question, kind and variant: the rank of the last item graded 1 or 2.
@@ -524,7 +550,6 @@ def tails(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) -> list[di
                              "unjudged": sum(f"{kind}:{i}" not in grades for i in ranked)})
     return rows
 
-
 def progress(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
     out = []
     for entry in pool["questions"]:
@@ -533,12 +558,10 @@ def progress(pool: dict[str, Any], judgments: dict[str, dict[str, int]]) -> list
         out.append({"question": entry["question"], "judged": len(judged), "total": len(keys)})
     return out
 
-
 # --- metrics ----------------------------------------------------------------------
 
 def _dcg(gains: list[int]) -> float:
     return sum((2 ** g - 1) / math.log2(rank + 2) for rank, g in enumerate(gains))
-
 
 def score_ranking(ranked: list[str], grades: dict[str, int], cutoffs: tuple[int, ...]) -> dict[str, float]:
     """P@k, R@k and nDCG@k for each cutoff, MRR and judged@k at the largest one.
@@ -562,7 +585,6 @@ def score_ranking(ranked: list[str], grades: dict[str, int], cutoffs: tuple[int,
     out[f"judged@{k}"] = sum(item in grades for item in ranked[:k]) / k
     return out
 
-
 def cutoffs_for(pool: dict[str, Any], cutoffs: tuple[int, ...] | None) -> tuple[int, ...]:
     """The requested cutoffs, sorted; default (5, pool k). None may exceed the pool's k."""
     k = pool["k"]
@@ -571,7 +593,6 @@ def cutoffs_for(pool: dict[str, Any], cutoffs: tuple[int, ...] | None) -> tuple[
         raise ValueError(f"cutoffs {chosen} must lie in 1..{k}: the pool holds each variant's top {k}; "
                          f"rebuild it with `pauk rag pool --k N` (and judge the new items) for deeper cutoffs")
     return chosen
-
 
 def per_question(pool: dict[str, Any], judgments: dict[str, dict[str, int]],
                  cutoffs: tuple[int, ...] | None = None) -> dict[tuple[str, str], dict[str, dict]]:
@@ -590,13 +611,12 @@ def per_question(pool: dict[str, Any], judgments: dict[str, dict[str, int]],
             if kind not in targets(entry["meta"]):
                 continue
             grades = {key.split(":", 1)[1]: g for key, g in judgments.get(entry["question"], {}).items()
-                      if key.startswith(f"{kind}:")}
+                      if key.startswith(f"{kind}:") and key.split(":", 1)[1] in entry["items"].get(kind, {})}
             if not any(g >= 1 for g in grades.values()):
                 continue
             for variant, ranking in entry["rankings"].items():
                 out.setdefault((kind, variant), {})[entry["question"]] = score_ranking(ranking[kind], grades, cutoffs)
     return out
-
 
 def compute_metrics(run_dir: Path, judge: str | None = None, baseline: str | None = None,
                     cutoffs: tuple[int, ...] | None = None) -> list[dict[str, Any]]:
@@ -623,7 +643,6 @@ def compute_metrics(run_dir: Path, judge: str | None = None, baseline: str | Non
             writer.writerows(rows)
     return rows
 
-
 def sign_test(baseline: dict[str, dict], variant: dict[str, dict], metric: str) -> dict[str, Any]:
     """Wins and losses of a variant against the baseline, per question, and the two-sided p.
 
@@ -639,14 +658,12 @@ def sign_test(baseline: dict[str, dict], variant: dict[str, dict], metric: str) 
     return {"delta": round(sum(diffs) / len(diffs), 3) if diffs else 0.0,
             "wins": wins, "losses": losses, "p": round(min(1.0, 2 * tail), 4)}
 
-
 # --- answerability ------------------------------------------------------------------
 
 # Questions of this type ask about topics the graph does not cover. Ranking
 # metrics skip them (nothing is relevant, so nDCG is undefined); what they
 # test is whether the system answers empty - see `abstention`.
 NO_ANSWER_TYPE = "no_answer"
-
 
 def calibrate(rag: Rag, questions_path: Path, variant: str, quantile: float = 0.95) -> dict[str, Any]:
     """A `min_score` for the variant's model, from questions on topics the graph does not cover.
@@ -657,12 +674,13 @@ def calibrate(rag: Rag, questions_path: Path, variant: str, quantile: float = 0.
     honest estimate.
     """
     spec = parse_variant(variant)
+    keywords = load_keywords(default_keywords_path(rag)) if spec["bm25_keywords"] or spec["dense_keywords"] else {}
     scores = []
     for meta in read_questions(questions_path):
         question = meta["question"]
         label = "Repository" if targets(meta) == ("repositories",) else "Publication"
-        bm25_query = rag.extract_keywords(question) if spec["bm25_keywords"] and spec["mode"] != "dense" else None
-        dense_query = rag.extract_keywords(question) if spec["dense_keywords"] and spec["mode"] != "bm25" else None
+        bm25_query = _keywords(rag, meta, keywords)["text"] if spec["bm25_keywords"] and spec["mode"] != "dense" else None
+        dense_query = _keywords(rag, meta, keywords)["text"] if spec["dense_keywords"] and spec["mode"] != "bm25" else None
         hits = rag.retrieve(question, profile=spec["profile"], model=spec["model"], mode=spec["mode"],
                             fusion=spec["fusion"], bm25_query=bm25_query, dense_query=dense_query,
                             labels=(label,)).get(label, [])
@@ -675,28 +693,26 @@ def calibrate(rag: Rag, questions_path: Path, variant: str, quantile: float = 0.
             "min_score": round(threshold, 4), "range": [round(values[0], 4), round(values[-1], 4)],
             "above": sorted((s for s in scores if s["top_dense"] >= threshold), key=lambda s: -s["top_dense"])}
 
-
 def abstention(pool: dict[str, Any]) -> list[dict[str, Any]]:
     """Empty answers per variant: on unanswerable questions (right) and on the others (wrong).
 
-    A question is answered empty when the best raw match of the label it
-    targets falls below the model's `min_score`, as `Rag.ask` does. AUC and
+    A question is answered empty when the best raw match of every searched
+    label falls below the model's `min_score`, as `Rag.ask` decides it. AUC and
     the threshold maximising right minus wrong are given for every variant
     with dense scores, so a model without `min_score` can be calibrated.
     """
     rows = []
     for name, spec in pool["variants"].items():
+        threshold = get_model(spec["model"]).min_score
         scored = []
         for entry in pool["questions"]:
-            label = "Repository" if targets(entry["meta"]) == ("repositories",) else "Publication"
-            top = entry["rankings"][name].get("top_dense", {}).get(label)
-            if top is not None:
-                scored.append((entry["meta"].get("type") == NO_ANSWER_TYPE, top))
+            tops = [top for top in entry["rankings"][name].get("top_dense", {}).values() if top is not None]
+            if tops:
+                scored.append((entry["meta"].get("type") == NO_ANSWER_TYPE, max(tops)))
         unanswerable = [top for no_answer, top in scored if no_answer]
         answerable = [top for no_answer, top in scored if not no_answer]
         if not unanswerable or not answerable:
             continue
-        threshold = get_model(spec["model"]).min_score
         row = {"variant": name, "unanswerable": len(unanswerable), "answerable": len(answerable),
                "auc": _auc(answerable, unanswerable), "min_score": threshold}
         if threshold is not None:
@@ -707,13 +723,11 @@ def abstention(pool: dict[str, Any]) -> list[dict[str, Any]]:
         rows.append(row)
     return rows
 
-
 def _auc(pos: list[float], neg: list[float]) -> float | None:
     if not pos or not neg:
         return None
     wins = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg)
     return round(wins / (len(pos) * len(neg)), 3)
-
 
 def _best_threshold(pos: list[float], neg: list[float]) -> dict[str, Any]:
     """The cut (answer if score >= cut) maximising TPR - FPR (Youden's J)."""
@@ -726,7 +740,6 @@ def _best_threshold(pos: list[float], neg: list[float]) -> dict[str, Any]:
         if best is None or tpr - fpr > best[0]:
             best = (tpr - fpr, cut, tpr, fpr)
     return {"threshold": round(best[1], 4), "answered": round(best[2], 3), "false_answers": round(best[3], 3)}
-
 
 def agreement(run_dir: Path, judge: str, other: str | None = None,
                resamples: int = 1000) -> list[dict[str, Any]]:
@@ -758,7 +771,6 @@ def agreement(run_dir: Path, judge: str, other: str | None = None,
         rows.append(row)
     return rows
 
-
 def agreement_by_question(run_dir: Path, judge: str, other: str | None = None) -> list[dict[str, Any]]:
     """The same agreement per question, to see which questions the judges read differently.
 
@@ -775,7 +787,6 @@ def agreement_by_question(run_dir: Path, judge: str, other: str | None = None) -
                          "weighted_kappa": round(kappa(pairs, weighted=True), 3)})
     return rows
 
-
 def kappa(pairs: list[tuple[int, int]], weighted: bool) -> float:
     n = len(pairs)
     span = max(GRADES) - min(GRADES)
@@ -787,7 +798,6 @@ def kappa(pairs: list[tuple[int, int]], weighted: bool) -> float:
     left, right = Counter(x for x, _ in pairs), Counter(y for _, y in pairs)
     expected = sum(left[x] * right[y] * disagreement(x, y) for x in GRADES for y in GRADES) / n ** 2
     return 1.0 if expected == 0 else 1 - observed / expected
-
 
 def _write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
