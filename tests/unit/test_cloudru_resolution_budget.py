@@ -12,7 +12,12 @@ from pauk.graph.person_resolution import (
     ResearcherContext,
     SecondStageContext,
 )
-from pauk.pipeline.person_resolution import CACHE_COLLECTION, LOG_COLLECTION, ResolutionModels
+from pauk.pipeline.person_resolution import (
+    CACHE_COLLECTION,
+    LOG_COLLECTION,
+    PersonResolutionLimitExceeded,
+    ResolutionModels,
+)
 from pauk.settings import Settings
 
 
@@ -130,6 +135,21 @@ class CloudRuResolutionBudgetTest(TestCase):
         self.assertEqual(len(self.calls), 2)
         saved = self.db[CACHE_COLLECTION].find_one({})
         self.assertEqual(saved["raw_response"]["choices"][0]["finish_reason"], "stop")
+
+    def test_truncated_cached_pair_counts_towards_limit_before_batching(self):
+        config = replace(self.config, person_resolution_max_pairs=1, person_resolution_batch_size=2)
+        with patch("requests.Session.post", side_effect=self.respond):
+            ResolutionModels(self.config, self.db, "test").single_many(self.items([1]))
+            update = self.db[CACHE_COLLECTION].update_one(
+                {}, {"$set": {"raw_response.choices.0.finish_reason": "length"}}
+            )
+            self.assertEqual(update.modified_count, 1)
+            self.calls.clear()
+            models = ResolutionModels(config, self.db, "test")
+            with self.assertRaises(PersonResolutionLimitExceeded) as error:
+                models.single_many(self.items([1, 2]))
+        self.assertEqual((error.exception.pending, error.exception.cached), (2, 0))
+        self.assertEqual(self.calls, [])
 
     def test_complete_cache_survives_budget_change_and_legacy_missing_raw_response(self):
         for missing_raw in (False, True):

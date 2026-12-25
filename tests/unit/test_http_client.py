@@ -377,6 +377,77 @@ class GitHubBatchTest(unittest.TestCase):
             self.assertEqual(self.client.get_repository("org", "old")["html_url"], "https://github.com/org/renamed")
             self.assertEqual(request.call_count, 3)
 
+    def test_repository_batch_progress_counts_unique_uncached_pairs_only(self):
+        cached = {"data": {"item0": self.repository()}}
+        first = {"data": {f"item{i}": self.repository() for i in range(25)}}
+        last = {"data": {"item0": self.repository()}}
+        pairs = [("ORG", "CACHED"), *(("Org", f"Repo{i}") for i in range(26)), ("ORG", "REPO0")]
+        report = mock.Mock()
+        with mock.patch.object(self.client, "request_json", side_effect=[cached, first, last]) as request:
+            self.client.prefetch_repositories([("org", "cached")])
+            self.client.prefetch_repositories(pairs, on_batch=report)
+            self.client.prefetch_repositories([("ORG", "repo0"), ("org", "cached")], on_batch=report)
+            self.client.prefetch_repositories([], on_batch=report)
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(self.client.get_repository("Org", "cached")["id"], 3_000_000_000)
+        self.assertEqual(report.call_args_list, [mock.call(25, 26), mock.call(26, 26)])
+        queries = [call.kwargs["json"]["query"] for call in request.call_args_list]
+        self.assertEqual([query.count("repository(owner:") for query in queries], [1, 25, 1])
+        self.assertNotIn('name: "cached"', queries[1])
+        self.assertIn('name: "repo25"', queries[2])
+        no_token = GitHubClient(timeout=5)
+        with mock.patch.object(no_token, "request_json") as no_request:
+            no_token.prefetch_repositories([("org", "repo")], on_batch=report)
+        no_request.assert_not_called()
+        self.assertEqual(report.call_count, 2)
+
+    def test_repository_batch_progress_includes_failed_attempts_and_keeps_rest_fallback(self):
+        report = mock.Mock()
+        pairs = [("org", f"repo{i}") for i in range(27)]
+        failure = HttpRequestError("POST", self.client.GRAPHQL_URL, status_code=502)
+        partial = {"data": {"item0": self.repository() | {"readme0": {}}, "item1": None},
+                   "errors": [{"path": ["item1"], "type": "NOT_FOUND"}]}
+        with mock.patch.object(self.client, "request_json", side_effect=[
+            failure, partial, {}, {"html_url": "https://github.com/org/renamed"},
+        ]) as request:
+            self.client.prefetch_repositories(pairs, on_batch=report)
+            with self.assertRaises(HttpRequestError) as caught:
+                self.client.get_repository(*pairs[0])
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertTrue(self.client.has_readme(*pairs[25]))
+            self.assertEqual(request.call_args.args[1], "https://api.github.com/repos/org/repo25/readme")
+            self.assertEqual(self.client.get_repository(*pairs[26])["html_url"], "https://github.com/org/renamed")
+            self.assertEqual(request.call_count, 4)
+        self.assertEqual(report.call_args_list, [mock.call(25, 27), mock.call(27, 27)])
+
+    def test_blocked_graphql_never_counts_unrequested_repository_packages(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                client = GitHubClient(timeout=5, token="test")
+                report = mock.Mock()
+                pairs = [("org", f"repo{i}") for i in range(52)]
+                error = HttpRequestError("POST", client.GRAPHQL_URL, status_code=429)
+
+                def failed_request(*args, partial=partial, error=error, client=client, **kwargs):
+                    if partial:
+                        kwargs["on_response"](_Resp(200, url=client.GRAPHQL_URL, payload={
+                            "data": {"item0": self.repository()},
+                            "errors": [{"type": "RATE_LIMITED"}],
+                        }))
+                    raise error
+
+                with mock.patch.object(client, "request_json", side_effect=failed_request) as request:
+                    client.prefetch_repositories(pairs, on_batch=report)
+                    client.prefetch_repositories([("org", "extra")], on_batch=report)
+                    request.assert_called_once()
+                    with self.assertRaises(HttpRequestError):
+                        client.get_repository("org", "repo51")
+                    with self.assertRaises(HttpRequestError):
+                        client.get_repository("org", "extra")
+                    if partial:
+                        self.assertEqual(client.get_repository("org", "repo0")["id"], 3_000_000_000)
+                self.assertEqual(report.call_args_list, [mock.call(25, 52)])
+
     def test_profile_batches_normalize_case_and_keep_results_on_partial_failure(self):
         unavailable = {"path": ["item1", "name"], "type": "INTERNAL"}
         user = self.user() | {"userEmail": "alice@example.org"}

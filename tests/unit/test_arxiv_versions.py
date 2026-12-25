@@ -10,9 +10,11 @@ import mongomock
 import pymupdf as fitz
 
 from pauk.ingest.aggregate import build_publication
+from pauk.jobs.worker import Cancelled
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, PublicationSourceRecord, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.models.publication import ArxivSource
+from pauk.pipeline.enrich import Enricher
 from pauk.pipeline.normalize import OpenAlexNormalizer
 from pauk.pipeline.stages import ALL_STAGES
 from pauk.pipeline.stages.arxiv_versions import (
@@ -35,6 +37,7 @@ from pauk.sources.semantic_scholar import (
     arxiv_id,
 )
 from pauk.storage import PdfStore, PreparedStore, RawStore
+from pauk.storage.pdf import pdf_inputs_key
 from tests.unit.test_http_rate_limit import _attach
 from tests.unit.test_rate_limit import _Clock
 
@@ -177,9 +180,38 @@ class ArxivVersionsStageTest(unittest.TestCase):
                 self.assertEqual(limit.max_concurrent, 1)
                 self.assertIs(client.rate_limiter, limiter)
 
-    def test_the_stage_runs_before_code_links(self):
+    def test_code_links_runs_before_discovery(self):
         names = [stage.name for stage in ALL_STAGES]
-        self.assertLess(names.index("arxiv_versions"), names.index("code_links"))
+        self.assertLess(names.index("code_links"), names.index("arxiv_versions"))
+
+    def test_batch_response_cannot_overwrite_changes_or_restore_group_membership(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                self.db.publications.delete_many({})
+                papers = [Publication(id=f"W{i}", title="old", doi=f"10.1/{i}") for i in range(4)]
+                self.prepared.write_models("publications", papers)
+
+                def lookup(dois, papers=papers, failure=failure):
+                    papers[0].doi = "10.1/new"
+                    papers[1].full_text = "New text"
+                    papers[2].pdf_urls = ["https://publisher.example/new.pdf"]
+                    PreparedStore(self.db, "other").upsert_models("publications", papers)
+                    self.db.publications.update_one({"_id": "W3"}, {"$pull": {"groups": "sample"}})
+                    if failure:
+                        raise ValueError("Lookup failed")
+                    return [_record("2201.06114") for _ in dois]
+
+                self.client.papers_by_doi.side_effect = lookup
+                rows = self._run()
+                self.assertNotIn("W3", rows)
+                self.assertEqual(rows["W0"].doi, "10.1/new")
+                self.assertEqual(rows["W1"].full_text, "New text")
+                for key in ("W0", "W1"):
+                    self.assertNotIn("arxiv_versions", rows[key].processing)
+                    self.assertFalse(rows[key].arxiv_sources)
+                self.assertEqual(rows["W2"].pdf_urls[0], "https://publisher.example/new.pdf")
+                self.assertEqual(bool(rows["W2"].arxiv_sources), not failure)
+                self.assertIn("arxiv_versions", rows["W2"].processing)
 
     def test_an_arxiv_link_is_appended_after_the_existing_ones(self):
         self.prepared.write_models("publications", [Publication(
@@ -355,6 +387,344 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
         self.prepared = PreparedStore(self.db, "sample")
         self.raw = RawStore(self.db, "sample")
 
+    def _enrich_all(self, **kwargs):
+        stages = tuple(stage for stage in ALL_STAGES if stage in (CodeLinksStage, ArxivVersionsStage))
+        with mock.patch("pauk.pipeline.enrich.ALL_STAGES", stages):
+            return Enricher(self.prepared, self.raw, self.config).run("all", **kwargs)
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_full_enrichment_only_discovers_preprints_after_reading_known_pdfs(self, s2, http):
+        publisher = "https://publisher.example/paper.pdf"
+        denied = "https://publisher.example/denied.pdf"
+        unavailable = "https://publisher.example/unavailable.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Readable", doi="10.1/readable", pdf_urls=[publisher]),
+            Publication(id="W2", title="Publisher refused", doi="10.1/fallback", pdf_urls=[denied]),
+            Publication(id="W3", title="No preprint", doi="10.1/missing", pdf_urls=[unavailable]),
+            Publication(id="W4", title="Outside selection", doi="10.1/unselected"),
+        ])
+
+        def publisher_pdf(url, **kwargs):
+            if url in {denied, unavailable}:
+                raise HttpRequestError("GET", url, status_code=403)
+            return _pdf("Publisher text without repository links")
+
+        def lookup(dois):
+            publisher_row = next(self.prepared.get_models("publications", ["W1"], Publication))
+            self.assertIn("Publisher text", publisher_row.full_text or "")
+            return [_record("2201.06114") if doi == "10.1/fallback" else None for doi in dois]
+
+        http.return_value.get_bytes.side_effect = publisher_pdf
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Code: https://github.com/org/fallback"), arxiv)
+        s2.return_value.papers_by_doi.side_effect = lookup
+        selection = PreparedSelection("publications", frozenset({"W1", "W2", "W3"}))
+
+        result = self._enrich_all(selection=selection, force=True)
+
+        s2.return_value.papers_by_doi.assert_called_once()
+        self.assertCountEqual(s2.return_value.papers_by_doi.call_args.args[0], ["10.1/fallback", "10.1/missing"])
+        self.assertCountEqual([call.args[0] for call in http.return_value.get_bytes.call_args_list],
+                              [publisher, denied, unavailable])
+        http.return_value.get_bytes_with_url.assert_called_once()
+        self.assertEqual(http.return_value.get_bytes_with_url.call_args.args[0], arxiv)
+        rows = {pub.id: pub for pub in self.prepared.read_models("publications", Publication)}
+        self.assertEqual(rows["W1"].arxiv_sources, [])
+        self.assertEqual(rows["W2"].arxiv_sources[0].state.status, ProcessingStatus.COMPLETED)
+        self.assertIn("https://github.com/org/fallback", rows["W2"].full_text or "")
+        self.assertEqual(rows["W2"].processing["code_links"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(rows["W3"].processing["code_links"].status, ProcessingStatus.FAILED)
+        self.assertNotIn("code_links", rows["W4"].processing)
+        self.assertEqual(result["publications"], 3)
+        self.assertEqual(result["repo_links"], 3)
+        self.assertEqual(result["arxiv_looked_up"], 2)
+
+        self._enrich_all(selection=selection)
+
+        self.assertCountEqual([call.args[0] for call in http.return_value.get_bytes.call_args_list],
+                              [publisher, denied, unavailable, unavailable])
+        http.return_value.get_bytes_with_url.assert_called_once()
+        s2.return_value.papers_by_doi.assert_called_once()
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_forced_preprint_fallback_does_not_repeat_a_failed_publisher_with_old_text(self, s2, http):
+        publisher = "https://publisher.example/new.pdf"
+        previous = "https://publisher.example/old.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        doi = "10.1/paper"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi=doi, pdf_urls=[publisher], full_text="Old publisher text"),
+        ])
+        PdfStore(self.db, self.config.pdf_dir).save(
+            "W1", _pdf("Old publisher text"), inputs_key=pdf_inputs_key([previous], doi),
+        )
+        http.return_value.get_bytes.side_effect = HttpRequestError("GET", publisher, status_code=403)
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Readable preprint"), arxiv)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+
+        self._enrich_all(force=True)
+
+        self._assert_downloads(http, mock.call.get_bytes(publisher), mock.call.get_bytes_with_url(arxiv))
+        s2.return_value.papers_by_doi.assert_called_once_with([doi])
+        self.assertIn("Readable preprint", self._work().full_text or "")
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_write_failure_defers_downloads_until_next_run(self, s2, http):
+        url = "https://publisher.example/paper.pdf"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi="10.1/paper", pdf_urls=[url]),
+        ])
+        http.return_value.get_bytes.return_value = _pdf("Publisher text")
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        with mock.patch.object(PdfStore, "save", side_effect=OSError("disk full")) as save:
+            self._enrich_all()
+        self.assertEqual(save.call_count, 2)
+        self._assert_downloads(http, mock.call.get_bytes(url))
+        self.assertTrue(self._work().arxiv_sources)
+        self._enrich_all()
+        self.assertIn("Publisher text", self._work().full_text or "")
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_unavailable_crawler_is_probed_once_across_both_passes(self, s2, http):
+        self.config = replace(self.config, pdf_crawler_url="https://crawler.example")
+        url = "https://publisher.example/paper.pdf"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi="10.1/paper", pdf_urls=[url]),
+        ])
+        http.return_value.get_bytes.side_effect = HttpRequestError("GET", url, status_code=403)
+        http.return_value.get_bytes_with_url.side_effect = HttpRequestError("GET", url, status_code=403)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        self._enrich_all()
+        self.assertEqual([call.args[0] for call in http.return_value.get_bytes.call_args_list],
+                         [url, "https://crawler.example/health"])
+        http.return_value.get_bytes_with_url.assert_called_once()
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_next_full_run_reads_a_preprint_saved_before_interruption(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", doi="10.1/paper")])
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Preprint text"), arxiv)
+
+        def stop_after_discovery(label, done, total):
+            if label.startswith(ArxivVersionsStage.progress_label):
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._enrich_all(on_stage=stop_after_discovery)
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.NOT_STARTED)
+        http.return_value.get_bytes_with_url.assert_not_called()
+
+        self._enrich_all()
+
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.COMPLETED_EMPTY)
+        self.assertIn("Preprint text", self._work().full_text or "")
+        s2.return_value.papers_by_doi.assert_called_once()
+        http.return_value.get_bytes_with_url.assert_called_once()
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_fallback_keeps_progress_and_cancel_callbacks(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [Publication(id="W1", title="Paper", doi="10.1/paper")])
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+        check_cancel = mock.Mock()
+        runs = []
+        original_run = CodeLinksStage.run
+
+        def run(stage, **kwargs):
+            self.assertIs(stage.check_cancel, check_cancel)
+            runs.append(kwargs.get("for_preprint_discovery", False))
+            return original_run(stage, **kwargs)
+
+        def report(label, done, total):
+            if label.startswith(CodeLinksStage.progress_label) and done == 1:
+                self.assertEqual((label, done, total), (f"{CodeLinksStage.progress_label} 0/1", 1, 2))
+                raise Cancelled("cancel during fallback")
+
+        with (
+            mock.patch.object(CodeLinksStage, "run", run),
+            self.assertRaisesRegex(Cancelled, "cancel during fallback"),
+        ):
+            self._enrich_all(on_stage=report, check_cancel=check_cancel)
+        self.assertEqual(runs, [True, False])
+        self.assertEqual(self._source_state(arxiv).status, ProcessingStatus.NOT_STARTED)
+        http.return_value.get_bytes_with_url.assert_not_called()
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_discovery_reuses_textless_primary_cache_for_legacy_publications(self, s2, http):
+        publisher = "https://publisher.example/scan.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Scan", doi="10.1/scan", pdf_urls=[publisher]),
+        ])
+        http.return_value.get_bytes.return_value = _pdf("")
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Readable preprint"), arxiv)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+
+        self._enrich_all()
+
+        self._assert_downloads(http, mock.call.get_bytes(publisher), mock.call.get_bytes_with_url(arxiv))
+        self.assertIn("Readable preprint", self._work().full_text or "")
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    def test_old_publication_cache_key_with_supplemental_urls_stays_readable(self, http):
+        publisher = "https://publisher.example/paper.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        publication = Publication(
+            id="W1", title="Paper", doi="10.1/paper", pdf_urls=[publisher, arxiv],
+            arxiv_sources=[ArxivSource(url=arxiv, state=ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY))],
+        )
+        self.prepared.write_models("publications", [publication])
+        PdfStore(self.db, self.config.pdf_dir).save(
+            "W1", _pdf("Publisher text"), inputs_key=pdf_inputs_key(publication.pdf_urls, publication.doi),
+        )
+
+        self._extract()
+
+        http.assert_not_called()
+        self.assertIn("Publisher text", self._work().full_text or "")
+
+    def test_export_accepts_primary_and_legacy_cache_keys(self):
+        from scripts import export_link_labels as export
+
+        url = "https://publisher.example/paper.pdf"
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        pub = Publication(id="W1", title="Paper", doi="10.1/paper", pdf_urls=[url, arxiv],
+                          arxiv_sources=[ArxivSource(url=arxiv)])
+        self.prepared.write_models("publications", [pub])
+        store = PdfStore(self.db, self.config.pdf_dir)
+        for urls in ([url], [url, arxiv]):
+            with self.subTest(urls=urls), mock.patch.object(export, "settings", self.config):
+                store.save(pub.id, _pdf("Paper"), inputs_key=pdf_inputs_key(urls, pub.doi))
+                row, = export.export_papers(self.prepared, None, 1, False)
+                self.assertEqual(row["local_pdf"], str(store.cache_path(pub.id)))
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_full_enrichment_seeds_a_native_arxiv_pdf_before_extraction(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        for text in ("", "Readable primary text"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                self.db.pdfs.drop()
+                self.prepared.write_models("publications", [
+                    Publication(id="W1", title="Preprint", doi="10.48550/arXiv.2201.06114"),
+                ])
+                http.reset_mock()
+                http.return_value.get_bytes_with_url.return_value = (_pdf(text), arxiv)
+                config = replace(self.config, data_dir=Path(directory))
+                stages = (CodeLinksStage, ArxivVersionsStage)
+                with mock.patch("pauk.pipeline.enrich.ALL_STAGES", stages):
+                    result = Enricher(self.prepared, self.raw, config).run()
+
+                self._assert_downloads(http, mock.call.get_bytes_with_url(arxiv))
+                s2.return_value.papers_by_doi.assert_not_called()
+                self.assertEqual(self._work().pdf_urls, [arxiv])
+                self.assertEqual(self._work().arxiv_sources, [])
+                self.assertEqual(self._work().full_text or "", text + "\n" if text else "")
+                self.assertEqual(result["arxiv_found"], 1)
+
+    def test_native_seed_refreshes_changed_rows_and_drops_removed_members(self):
+        papers = [Publication(id=key, title="Old", doi="10.48550/arXiv.2201.06114")
+                  for key in ("W1", "W2", "W3")]
+        self.prepared.write_models("publications", papers)
+        self.db.publications.update_one({"_id": "W1"}, {"$set": {
+            "title": "New", "full_text": "Fresh text", "pdf_urls": ["https://example.org/new.pdf"],
+        }})
+        self.db.publications.update_one({"_id": "W2"}, {"$set": {"groups": ["another"]}})
+        self.db.publications.update_one({"_id": "W3"}, {"$set": {"title": "Updated"}})
+        stage = ArxivVersionsStage(self.prepared, self.raw, self.config)
+        self.assertEqual(stage.seed_native_pdfs(papers), {"W3"})
+        self.assertEqual([paper.id for paper in papers], ["W1", "W3"])
+        self.assertEqual(papers[0].full_text, "Fresh text")
+        self.assertEqual(papers[0].pdf_urls, ["https://example.org/new.pdf"])
+        self.assertEqual(papers[1].title, "Updated")
+        self.assertEqual(papers[1].pdf_urls, ["https://arxiv.org/pdf/2201.06114"])
+        self.assertEqual(self.db.publications.find_one({"_id": "W2"})["groups"], ["another"])
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_forced_discovery_preserves_an_unchanged_abstract_verdict(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        url = "https://github.com/org/project"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi="10.1/paper", abstract=f"Code: {url}"),
+        ])
+        self._extract()
+        row = next(self.prepared.read_models("repo_links", RepoLink))
+        row.links[0].classification_status = ClassificationStatus.CLASSIFIED
+        row.links[0].is_relevant = True
+        row.links[0].llm_confidence = 0.9
+        self.prepared.upsert_models("repo_links", [row])
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Readable preprint"), arxiv)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+
+        self._enrich_all(force=True)
+
+        self.assertIn("Readable preprint", self._work().full_text or "")
+        self.assertEqual(self._links()[url], row.links[0])
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_stale_text_discovery_preserves_an_unchanged_abstract_verdict(self, s2, http):
+        arxiv = "https://arxiv.org/pdf/2201.06114"
+        url = "https://github.com/org/project"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Paper", doi="10.1/paper", abstract=f"Code: {url}"),
+        ])
+        self._extract()
+        row = next(self.prepared.read_models("repo_links", RepoLink))
+        row.links[0].classification_status = ClassificationStatus.CLASSIFIED
+        row.links[0].is_relevant = True
+        row.links[0].llm_confidence = 0.9
+        self.prepared.upsert_models("repo_links", [row])
+        http.return_value.get_bytes_with_url.return_value = (_pdf("Readable preprint"), arxiv)
+        s2.return_value.papers_by_doi.return_value = [_record("2201.06114")]
+
+        pub = self._work()
+        pub.full_text = "Old text"
+        pub.full_text_ref = "stale-gridfs-id"
+        pub.pdf_urls = ["https://publisher.example/new.pdf"]
+        self.prepared.upsert_models("publications", [pub])
+        PdfStore(self.db, self.config.pdf_dir).save(
+            pub.id, _pdf("Old text"), inputs_key=pdf_inputs_key(["https://publisher.example/old.pdf"], pub.doi),
+        )
+        http.return_value.get_bytes.side_effect = HttpRequestError("GET", pub.pdf_urls[0], status_code=403)
+        self._enrich_all(force=True)
+
+        self.assertIn("Readable preprint", self._work().full_text or "")
+        self.assertEqual(self._links()[url], row.links[0])
+
+    @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
+    @mock.patch(STAGE_CLIENT)
+    def test_forced_discovery_removes_stale_legacy_evidence_without_a_preprint(self, s2, http):
+        publisher = "https://publisher.example/scan.pdf"
+        stale_abstract = "https://github.com/org/stale-abstract"
+        stale_pdf = "https://github.com/org/stale-pdf"
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="Scan", doi="10.1/scan", pdf_urls=[publisher]),
+        ])
+        self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
+            CodeLink(url=stale_abstract, occurrences=[LinkOccurrence(context=f"Previous code: {stale_abstract}")],
+                     is_relevant=True),
+            CodeLink(url=stale_pdf, occurrences=[LinkOccurrence(context=f"Previous code: {stale_pdf}", page_number=1)],
+                     is_relevant=True),
+        ])])
+        http.return_value.get_bytes.return_value = _pdf("")
+        s2.return_value.papers_by_doi.return_value = [None]
+
+        self._enrich_all(force=True)
+
+        self.assertEqual(self._links(), {})
+        s2.return_value.papers_by_doi.assert_called_once_with(["10.1/scan"])
+        self._assert_downloads(http, mock.call.get_bytes(publisher))
+
     @mock.patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_valid_cached_preprint_does_not_fetch_a_pdf(self, http: mock.Mock) -> None:
         """Read cached PDF text without making an HTTP PDF request."""
@@ -425,6 +795,19 @@ class ArxivThenCodeLinksTest(unittest.TestCase):
 
     def _work(self) -> Publication:
         return next(pub for pub in self.prepared.read_models("publications", Publication) if pub.id == "W1")
+
+    def test_missing_text_rereads_completed_empty_preprint_in_one_pass(self):
+        url = "https://arxiv.org/pdf/2401.01234"
+        self.prepared.write_models("publications", [Publication(
+            id="W1", title="Journal", arxiv_sources=[ArxivSource(
+                url=url, state=ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY),
+            )],
+        )])
+        PdfStore(self.db, self.config.pdf_dir).save_source(url, _pdf("Readable preprint"))
+        with mock.patch("pauk.pipeline.stages.code_links.HttpClient") as http:
+            self._extract()
+            self.assertIn("Readable preprint", self._work().full_text or "")
+            http.assert_not_called()
 
     def test_missing_evidence_rereads_completed_arxiv_source_from_cache(self):
         url = "https://arxiv.org/pdf/2401.01234"

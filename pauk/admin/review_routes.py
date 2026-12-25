@@ -83,6 +83,7 @@ RULES = {
 }
 
 WORDS = {
+    "external author identity not checked against OpenAlex": "не удалось проверить профиль внешнего автора в OpenAlex",
     "only one person is ITMO-affiliated": "только один из двоих в ИТМО",
     "no shared coauthors": "нет общих соавторов",
     "single-token display name": "имя из одного слова",

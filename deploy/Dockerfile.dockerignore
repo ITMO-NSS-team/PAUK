@@ -1,10 +1,19 @@
 .git
 .venv
 .env*
+tmp
+*.archive.gz
+one-work.txt
+sample-ids.txt
+deploy/similarity-review.Dockerfile*
 **/__pycache__
 **/node_modules
 pauk/gui/web/dist
 pauk/gui/web/dist-public
+scratch/
+video_temp/
+**/*.dump
+**/*.archive.gz
 
 data/*
 !data/static

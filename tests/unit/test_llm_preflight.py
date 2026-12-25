@@ -201,17 +201,26 @@ class FullCollectionPreflightTest(unittest.TestCase):
         probe.assert_called_once_with(settings.cloudru_model)
         mongo.assert_called_once()
         collect.assert_called_once()
+        progress = collect.call_args.args[1]
+        self.assertIsInstance(progress, cli.ProgressRecord)
+        self.assertEqual(collect.call_args.kwargs["check_cancel"], progress.check_cancel)
 
     def test_worker_checks_cloud_models_once_through_runner(self):
         settings = configured(cloudru_api_key="cloud-test")
         payload = SimpleNamespace(work_id="W1", group="new-run", source="openalex")
         with (
             patch.object(CloudRuClient, "get_json", return_value={"data": [{"id": settings.cloudru_model}]}) as models,
-            patch.object(PipelineRunner, "_run", return_value={"raw_works": 1}),
+            patch.object(PipelineRunner, "_run", return_value={"raw_works": 1}) as collect,
             patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
-            result = worker._collect(settings, mongomock.MongoClient().db, payload, lambda: False, MagicMock())
+            stop = MagicMock(return_value=False)
+            result = worker._collect(settings, mongomock.MongoClient().db, payload, stop, MagicMock())
+            check_cancel = collect.call_args.kwargs["check_cancel"]
+            check_cancel()
+            stop.return_value = True
+            with self.assertRaises(worker.Cancelled):
+                check_cancel()
         self.assertEqual(result, {"raw_works": 1})
         models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models", retries=0)
         probe.assert_called_once_with(settings.cloudru_model)
@@ -245,8 +254,10 @@ class FullCollectionPreflightTest(unittest.TestCase):
             patch.object(CloudRuClient, "_probe_model") as probe,
             patch("requests.Session.send", side_effect=AssertionError("Unexpected network request")),
         ):
-            self.assertEqual(runner.run(WorkSelector("W1")), {"raw_works": 1})
+            check_cancel = MagicMock()
+            self.assertEqual(runner.run(WorkSelector("W1"), check_cancel=check_cancel), {"raw_works": 1})
         collect.assert_called_once()
+        self.assertIs(collect.call_args.kwargs["check_cancel"], check_cancel)
         models.assert_called_once_with(f"{settings.cloudru_base_url.rstrip('/')}/models", retries=0)
         probe.assert_called_once_with(settings.cloudru_model)
 

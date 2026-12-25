@@ -193,6 +193,7 @@ or its URL when ownership is unknown: a W2 download must never replace W1's
 cache or evidence. Native `10.48550/arXiv.<id>` DOIs also supply a direct
 `arxiv.org/pdf/<id>` candidate independently of the optional crawler.
 
+A full run tries known PDFs and the crawler before preprint discovery.
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
 processed separately, even if a primary PDF was read. They are tried before
 falling back to the crawler and use the same download queue, with arXiv paced

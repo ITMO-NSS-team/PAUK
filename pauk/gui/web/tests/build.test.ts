@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { GraphData, PubDetail } from "../src/contracts/graph";
 import { MAP_CONFIG, NO_DEPT_COLOR } from "../src/core/config";
 import { darkTheme } from "../src/core/themes/dark";
+import { DEFAULT_REPO_SIGNALS } from "../src/core/repoEdges";
 import { indexDetailsByKey } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
 import { mountUrlSync } from "../src/features/urlSync";
@@ -215,6 +216,80 @@ function fakeRenderer(graph: Graph): {
 }
 
 describe("populateGraph on fixture data", () => {
+  it("filters repository reasons with OR and keeps coordinates and isolated nodes", async () => {
+    const source = await loadSampleGraphData();
+    const [a, b] = source.repos;
+    if (!a || !b) throw new Error("fixture needs two repositories");
+    const pairData: GraphData = {
+      ...source,
+      repo_edges: [{ s: a.key, t: b.key, w: 1, via: ["pub", "semantic"], semantic_score: 0.7 }],
+    };
+    const graph = new Graph();
+    populateGraph(graph, pairData, "ru", 2, NO_FILTER, NO_PUB_DETAILS);
+    expect(graph.hasEdge(a.key, b.key)).toBe(true);
+    expect(graph.getEdgeAttribute(graph.edge(a.key, b.key), "type")).toBe("repo");
+    const positions = source.repos.map((r) => [
+      r.key,
+      graph.getNodeAttribute(r.key, "x"),
+      graph.getNodeAttribute(r.key, "y"),
+    ]);
+    populateGraph(
+      graph,
+      pairData,
+      "ru",
+      2,
+      { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, pub: false } },
+      NO_PUB_DETAILS,
+    );
+    expect(graph.hasEdge(a.key, b.key)).toBe(false);
+    expect(
+      source.repos.map((r) => [
+        r.key,
+        graph.getNodeAttribute(r.key, "x"),
+        graph.getNodeAttribute(r.key, "y"),
+      ]),
+    ).toEqual(positions);
+    pairData.repo_edges = [{ s: a.key, t: b.key, w: 1, via: ["semantic"], semantic_score: 0.7 }];
+    populateGraph(
+      graph,
+      pairData,
+      "ru",
+      2,
+      { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, semantic: true } },
+      NO_PUB_DETAILS,
+    );
+    expect(graph.getEdgeAttribute(graph.edge(a.key, b.key), "type")).toBe("semantic");
+  });
+
+  it("clears a selected edge hidden by filters and labels only the selected edge", async () => {
+    const data = structuredClone(await loadSampleGraphData());
+    const [a, b] = data.repos;
+    if (!a || !b) throw new Error("fixture needs two repositories");
+    data.repo_edges = [{ s: a.key, t: b.key, w: 1, via: ["semantic"], semantic_score: 0.7 }];
+    const filters = { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, semantic: true } };
+    const graph = new Graph();
+    populateGraph(graph, data, "ru", 2, filters, NO_PUB_DETAILS);
+    const store = new Store<AppState>(
+      initialState({ tab: 2, filters, selection: { kind: "edge", s: a.key, t: b.key, w: 1 } }),
+    );
+    const { renderer, getReducer } = fakeRenderer(graph);
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    const key = graph.edge(a.key, b.key);
+    const attributes = { ...EDGE_BASE, ...graph.getEdgeAttributes(key) };
+    expect(getReducer("edgeReducer")(key, attributes)).toMatchObject({
+      forceLabel: true,
+      label: expect.stringContaining("cosine 0.700"),
+    });
+    store.set({ selection: null });
+    expect(getReducer("edgeReducer")(key, attributes)).toMatchObject({
+      forceLabel: false,
+      label: "",
+    });
+    store.set({ selection: { kind: "edge", s: a.key, t: b.key, w: 1 } });
+    store.set({ filters: { ...filters, repoSignals: DEFAULT_REPO_SIGNALS } });
+    expect(store.get().selection).toBeNull();
+  });
+
   it("builds the repository tab with a legacy non-string stored name", async () => {
     const data = structuredClone(await loadSampleGraphData());
     const repository = data.repos[0];

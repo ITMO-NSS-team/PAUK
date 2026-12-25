@@ -28,6 +28,14 @@ repositories) are shared: `graph/dedup.py` imports them from
 
 ## Persons
 
+Both passes send proposed automatic matches to review if an external author
+has no OpenAlex ID, no saved profile or a failed refresh. A successful lookup
+with no ORCID counts as checked. Both passes read the same latest author
+profiles across groups. Graph dedup also holds published external authors
+with missing profiles if their prepared records are no longer available.
+If a later run merges the pair, its unanswered question leaves the queue.
+Manual matches still go through the component conflict checks.
+
 The rule-based planner (`plan_person_merges`, the fallback when the resolver
 below is disabled) uses four sources of evidence for a match:
 
@@ -219,6 +227,15 @@ responses explicitly marked as truncated are ignored; complete cached answers
 remain reusable when the budget changes.
 Cloud.ru dedup allows at least 180 seconds per pair for reasoning; a larger
 `PAUK_REQUEST_TIMEOUT` is respected. Batch timeouts scale with batch size.
+
+`PAUK_PERSON_RESOLUTION_MAX_PAIRS` limits uncached pairs per dedup run
+(default 20,000), regardless of batch size. Above the limit, prepared and
+graph dedup stop before sending any pairs to the model. The job error reports
+the count and limit. Earlier publication and repository merges in MongoDB
+persist. Cache-only runs and unavailable providers bypass the pair limit.
+Missing HTTP credentials still raise a configuration error for uncached
+work outside cache-only mode.
+
 `PAUK_PERSON_RESOLUTION_BATCH_SIZE` (default 1) sends that many uncached pairs
 in one request `{"pairs": [...]}` and expects `{"results": [...]}`. A pair
 missing from the reply, repeated or invalid is asked again alone; a failed

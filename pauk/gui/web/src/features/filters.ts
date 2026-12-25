@@ -4,6 +4,7 @@ import { isolatedAuthors, noDeptId } from "../map/build";
 import { requireElement } from "../core/dom";
 import { t, type Lang } from "../core/i18n";
 import type { AppState, Store } from "../core/state";
+import { DEFAULT_REPO_SIGNALS, REPO_EDGE_SIGNALS, repoEdgeVisible } from "../core/repoEdges";
 
 type Filters = AppState["filters"];
 
@@ -238,6 +239,24 @@ export function mountFilters(store: Store<AppState>): () => void {
           onChange: (checked) => setFilter({ showIsolatedAuthors: checked }),
         }),
       );
+    } else if (state.tab === 2) {
+      for (const reason of REPO_EDGE_SIGNALS) {
+        rows.push(
+          checkboxRow({
+            key: "repoSignals",
+            label: t(`filter.repo.${reason}`, lang),
+            hint: reason === "semantic" ? t("filter.repoHint", lang) : undefined,
+            checked: (f) => (f.repoSignals ?? DEFAULT_REPO_SIGNALS)[reason],
+            onChange: (checked) =>
+              setFilter({
+                repoSignals: {
+                  ...(store.get().filters.repoSignals ?? DEFAULT_REPO_SIGNALS),
+                  [reason]: checked,
+                },
+              }),
+          }),
+        );
+      }
     } else if (state.tab === 3) {
       rows.push(
         rangeRow({
@@ -319,8 +338,8 @@ export function mountFilters(store: Store<AppState>): () => void {
 }
 
 /**
- * Reveals a selected author/publication hidden by node filters on
- * node-selection/navigation transitions, not on explicit filter changes. Must
+ * Reveals a selected author, publication or repository edge on
+ * selection/navigation transitions, not on explicit filter changes. Must
  * subscribe before map/build.ts::mountReactiveGraph, which drops selections
  * missing from the graph.
  */
@@ -337,6 +356,20 @@ export function mountHiddenAuthorReveal(store: Store<AppState>, data: GraphData)
     if (!navigated) return;
     const notice = document.getElementById("filter-notice");
     if (notice) notice.hidden = true;
+    if (state.tab === 2 && selection?.kind === "edge") {
+      // Shared links contain the endpoints, but not the sender's filter settings.
+      const edge = data.repo_edges.find((e) => e.s === selection.s && e.t === selection.t);
+      const signals = filters.repoSignals ?? DEFAULT_REPO_SIGNALS;
+      const reason = edge?.via?.[0];
+      if (edge && reason && !repoEdgeVisible(edge, signals)) {
+        store.set({ filters: { ...filters, repoSignals: { ...signals, [reason]: true } } });
+        if (notice) {
+          notice.textContent = `${t("filter.revealed", state.lang)} ${t(`filter.repo.${reason}`, state.lang)}`;
+          notice.hidden = false;
+        }
+      }
+      return;
+    }
     if (selection?.kind !== "node") return;
     const author = authors.get(selection.key);
     const pub = pubs.get(selection.key);

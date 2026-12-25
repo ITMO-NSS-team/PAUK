@@ -7,6 +7,7 @@ fields that pauk/gui/web loads lazily after the map.
 from __future__ import annotations
 
 import json
+from urllib.parse import unquote, urlsplit
 
 from .authorship import Authorship
 from .departments import DepartmentAssignment, DepartmentTable
@@ -111,6 +112,26 @@ def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[s
         "openalex": dedup(row.get("name_variants") or []),
         "orcid": dedup(row.get("other_names") or []),
     }
+
+
+def _repository_label(row: dict) -> str:
+    """Keep unenriched repositories identifiable without guessing from opaque IDs."""
+    name = row.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    raw_url = row.get("url")
+    if not isinstance(raw_url, str):
+        return row["id"]
+    try:
+        url = urlsplit(raw_url.strip())
+    except ValueError:
+        return row["id"]
+    parts = url.path.strip("/").split("/")
+    if url.scheme in {"http", "https"} and url.netloc and len(parts) >= 2:
+        name = unquote(parts[-1].removesuffix(".git")).strip()
+        if name:
+            return name
+    return row["id"]
 
 
 class AuthorNodeBuilder:
@@ -241,7 +262,7 @@ class RepoNodeBuilder:
                     "dept": self.table.g(self.assignment.repo_dept[rid]),
                     # Colour group on the repositories tab, see departments.py::repo_groups.
                     "group": self.group_of[rid],
-                    "label": row["name"] or "",
+                    "label": _repository_label(row),
                     "stars": row["stars_num"] or 0,
                     "rank": rank_r[rid],
                     "gx": x,

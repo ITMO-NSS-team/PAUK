@@ -29,7 +29,7 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.models import Authorship, Person
-from pauk.pipeline.person_resolution import LOG_COLLECTION, ResolutionModels, _Request
+from pauk.pipeline.person_resolution import LOG_COLLECTION, PersonResolutionLimitExceeded, ResolutionModels, _Request
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.settings import Settings
@@ -374,7 +374,8 @@ class SingleResolutionTest(unittest.TestCase):
     def test_single_response_is_cached_across_pair_renumbering(self):
         models = ResolutionModels(
             Settings(
-                openrouter_api_key="test-key", person_resolution_provider="openrouter", person_resolution_batch_size=1
+                openrouter_api_key="test-key", person_resolution_provider="openrouter",
+                person_resolution_batch_size=1, person_resolution_concurrency=1,
             ),
             mongomock.MongoClient().db,
             "test",
@@ -390,9 +391,10 @@ class SingleResolutionTest(unittest.TestCase):
             return {"id": json.loads(prompt)["id"], "decision": "review", "confidence": 0.8, "reason": "namesakes"}
 
         with patch("pauk.sources.OpenRouterClient.chat_json", respond):
-            first = models.single_many([(context, evidence())])
+            first = models.single_many([(context, evidence()), (replace(context, pair_id=8), evidence())])
             second = models.single_many([(replace(context, pair_id=99), evidence())])
         self.assertEqual(len(requests), 1)
+        self.assertEqual(first[7], first[8])
         self.assertEqual(first[7], second[99])
         self.assertEqual(first[7].decision, Decision.REVIEW)
 
@@ -575,6 +577,39 @@ class PairPackingTest(unittest.TestCase):
 
         self.assertEqual(self.calls, [])
         self.assertTrue(all(verdict.decision is Decision.MERGE for verdict in verdicts.values()))
+
+    def test_without_a_provider_cache_misses_do_not_need_individual_reads(self):
+        config = replace(self.models(1).config, person_resolution_provider="claude:haiku", person_resolution_max_pairs=1)
+        with patch("pauk.sources.llm.shutil.which", return_value=None):
+            models = ResolutionModels(config, self.db, "test")
+        with patch.object(models._cache, "find_one", wraps=models._cache.find_one) as lookup:
+            verdicts = self.run_models(models, [1, 2])
+        lookup.assert_not_called()
+        self.assertEqual(verdicts, {1: None, 2: None})
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_cached_answer_counts_towards_limit(self):
+        models = self.models(1)
+        self.run_models(models, [1])
+        models._cache.update_one({}, {"$set": {"parsed.decision": "invalid"}})
+        self.calls.clear()
+        limited = ResolutionModels(replace(models.config, person_resolution_max_pairs=1), self.db, "test")
+        with self.assertRaises(PersonResolutionLimitExceeded):
+            self.run_models(limited, [1, 2])
+        self.assertEqual(self.calls, [])
+
+    def test_batch_counts_uncached_pairs_instead_of_requests(self):
+        self.run_models(self.models(2), [1, 2])
+        self.calls.clear()
+        models = ResolutionModels(replace(self.models(2).config, person_resolution_max_pairs=1), self.db, "test")
+
+        with self.assertRaises(PersonResolutionLimitExceeded):
+            self.run_models(models, [1, 2, 3, 4])
+        self.assertEqual(self.calls, [])
+
+        verdicts = self.run_models(models, [1, 2, 3])
+        self.assertEqual([[pair["id"] for pair in body["pairs"]] for _, body in self.calls], [[3]])
+        self.assertEqual(set(verdicts), {1, 2, 3})
 
     def test_batch_size_one_keeps_the_cache_key(self):
         models = self.models(1)

@@ -229,9 +229,13 @@ uv run pauk normalize --group testrun
 uv run pauk enrich --group testrun
 ```
 
-Stages, in execution order: `persons -> departments -> arxiv_versions ->
-code_links -> link_relevance -> emails -> repositories -> repo_people ->
+Stages, in execution order: `persons -> departments -> code_links ->
+arxiv_versions -> link_relevance -> emails -> repositories -> repo_people ->
 dedup -> github_match -> author_names` (plus the optional `social_graph`).
+In a full run, `code_links` first reads known PDFs. Then `arxiv_versions` looks
+for preprints for papers still missing text. A second `code_links` pass reads
+newly discovered PDFs before `link_relevance`.
+
 One stage: `uv run pauk enrich <stage> --group testrun`.
 
 `departments`, `code_links`, `link_relevance`, `emails`, `github_match` and

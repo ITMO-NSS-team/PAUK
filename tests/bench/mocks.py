@@ -6,6 +6,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import suppress
+from hashlib import sha1
 
 import requests
 
@@ -26,6 +29,7 @@ from pauk.pipeline.stages.author_names import (
     to_cyrillic,
 )
 from pauk.sources.base import HttpRequestError
+from pauk.sources.github import Readme
 
 
 def _http_404(url: str) -> requests.HTTPError:
@@ -99,8 +103,18 @@ class MockGitHubClient:
             raise _http_404(f"https://api.github.com/repos/{owner}/{name}")
         return payload
 
-    def has_readme(self, owner: str, name: str) -> bool:
-        return True
+    def has_readme(self, owner: str, name: str, *, on_result: Callable[[Readme], None] | None = None) -> bool:
+        key = (owner.lower(), name.lower())
+        payload = self.repos.get(self.renamed.get(key, key))
+        result = Readme(status="missing")
+        if payload is not None:
+            body = f"# {name}\n\n{payload.get('description') or 'Repository example.'}\n".encode()
+            digest = sha1(b"blob " + str(len(body)).encode() + b"\0" + body, usedforsecurity=False).hexdigest()
+            result = Readme(status="available", path="README.md", sha=digest, body=body)
+        if on_result is not None:
+            with suppress(OSError):
+                on_result(result)
+        return result.status != "missing"
 
     # Empty answers, because the universe models no contributors: these are
     # here for the bench's first promise, "no network".
@@ -126,8 +140,11 @@ class MockCrossrefClient:
     def get_work(self, doi: str) -> dict:
         clean = doi.removeprefix("https://doi.org/").removeprefix("http://dx.doi.org/")
         if clean not in self.works:
-            raise _http_404(f"https://api.crossref.org/works/{clean}")
+            raise HttpRequestError("GET", f"https://api.crossref.org/works/{clean}", status_code=404)
         return self.works[clean]
+
+    def close(self) -> None:
+        pass
 
 
 class MockOrcidClient:
@@ -521,7 +538,7 @@ class RecordingNeo4jClient:
                 "id": person_id,
                 **{field: props.get(field) for field in (
                     "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
-                    "github", "google_scholar", "merged_ids")},
+                    "github", "google_scholar", "merged_ids", "membership_policy")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
                     tgt_id for (src_primary, rel_type, _tgt, src_id, tgt_id) in self.edges
