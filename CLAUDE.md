@@ -34,7 +34,7 @@ uv run --with pytest pytest tests/bench -q
 
 # tests/integration/ — нужен Docker; без него аккуратно пропускается.
 # В CI это второй шаг, с настоящим Neo4j:
-uv run --with pytest --with mongomock --with 'testcontainers[neo4j]' pytest tests/integration -q
+uv run --extra mcp --with pytest --with mongomock --with 'testcontainers[neo4j]' pytest tests/integration -q
 
 uv run ruff check <изменённые файлы>                        # линтер, конфиг в pyproject.toml
 uv run ruff format <изменённые файлы>                       # форматтер
@@ -46,6 +46,10 @@ npm test && npm run typecheck && npm run lint               # vitest, tsc, eslin
 npm run build                                               # dist/ для деплоя
 npm run dev:public / npm run build:public                   # то же на маскированных data/gui/public/ → dist-public/
 ```
+
+Общие имитации графа, HTTP и данные для тестов — в `tests/support/`.
+Подготовка окружения для unit-тестов — в `tests/unit/admin_case.py`,
+`stage_case.py` и `unmerge_case.py`.
 
 Точка входа CLI — `pauk` (`pauk/cli.py::main`, argparse, без typer/click):
 

@@ -22,6 +22,7 @@ from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from tests.support.pdf import make_pdf_bytes
+from tests.unit.stage_case import StageStoreTestCase
 
 
 def _make_pdf_with_duplicate_link_labels(uri: str, mixed_case: bool = False) -> bytes:
@@ -778,14 +779,12 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
                 download.assert_not_called()
 
 
-class CodeLinkDurabilityTest(unittest.TestCase):
+class CodeLinkDurabilityTest(StageStoreTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config = Settings(data_dir=Path(tmp.name), pdf_crawler_url="")
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
 
     def test_approved_arxiv_pdf_requires_matching_work_and_revision(self) -> None:
         from pauk.graph.overrides import SET, record_override

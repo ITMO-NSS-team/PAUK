@@ -6,9 +6,19 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.settings import Settings
+from pauk.storage import PreparedStore, RawStore
+
+
+class StageStoreTestCase(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient()["pauk_test"]
+        self.prepared = PreparedStore(self.db, "sample")
+        self.raw = RawStore(self.db, "sample")
 
 
 class StageTestCase(unittest.TestCase):
+    """Stages using temporary files and isolated PDF and LLM settings."""
+
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

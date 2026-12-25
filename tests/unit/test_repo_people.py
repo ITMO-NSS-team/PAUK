@@ -10,6 +10,7 @@ from pauk.pipeline.stages.repo_people import RepoPeopleStage, _is_person
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.sources.base import HttpRequestError
 from pauk.storage import PreparedStore, RawStore
+from tests.unit.stage_case import StageStoreTestCase
 
 
 class HarvestAccountsTest(unittest.TestCase):
@@ -181,7 +182,7 @@ class AccountTypeSpellingTest(unittest.TestCase):
         self.assertEqual(repo.contributors, ["alice"])
 
 
-class OwnerProfileIsFetchedTest(unittest.TestCase):
+class OwnerProfileIsFetchedTest(StageStoreTestCase):
     """The owner stub must not pass for a fetched profile.
 
     `repositories` writes a GitHubProfile for the owner out of the nested
@@ -197,9 +198,7 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
             "email": "alice@itmo.ru", "location": "Saint Petersburg"}
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1",
                      links=[CodeLink(url="https://github.com/alice/tool")])])
@@ -280,7 +279,7 @@ class OwnerProfileIsFetchedTest(unittest.TestCase):
         self.assertEqual(profiles["alice"].name, "Alice Ivanova")
 
 
-class RepoPeopleStageTest(unittest.TestCase):
+class RepoPeopleStageTest(StageStoreTestCase):
     """Metadata and people are two stages, so each can go stale on its own."""
 
     PAYLOAD = {
@@ -289,9 +288,7 @@ class RepoPeopleStageTest(unittest.TestCase):
     }
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
         self.prepared.write_models("repo_links", [
             RepoLink(publication_id="W1", links=[CodeLink(url="https://github.com/org/repo")]),
         ])

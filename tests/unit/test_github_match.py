@@ -29,6 +29,7 @@ from pauk.pipeline.stages.github_match import (
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
+from tests.unit.stage_case import StageStoreTestCase
 
 
 def person(pid, name, *, itmo=True, email=None, emails=(), variants=(), other=(),
@@ -501,7 +502,7 @@ class ItmoInTextTest(unittest.TestCase):
         self.assertFalse(ITMO_IN_TEXT.search("RITMO, University of Oslo"))
 
 
-class GitHubReviewTest(unittest.TestCase):
+class GitHubReviewTest(StageStoreTestCase):
     """Accounts the signals cannot settle, and what a person decides about them.
 
     An answer has to reach the rules on the next run, both ways round:
@@ -513,9 +514,7 @@ class GitHubReviewTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config = Settings(data_dir=Path(tmp.name))
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
 
     def run_stage(self, people, profiles, repositories=(), selection=None):
         self.prepared.write_models("persons", people)

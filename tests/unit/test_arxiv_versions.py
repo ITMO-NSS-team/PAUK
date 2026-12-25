@@ -39,6 +39,7 @@ from pauk.sources.semantic_scholar import (
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.pdf import pdf_inputs_key
 from tests.support.http import FakeClock, attach_transport
+from tests.unit.stage_case import StageStoreTestCase
 
 STAGE_CLIENT = "pauk.pipeline.stages.arxiv_versions.SemanticScholarClient"
 
@@ -129,11 +130,9 @@ class ArxivDownloadPaceTest(unittest.TestCase):
                     self.assertEqual(starts[1] - starts[0], max(15, duration))
 
 
-class ArxivVersionsStageTest(unittest.TestCase):
+class ArxivVersionsStageTest(StageStoreTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
         patcher = mock.patch(STAGE_CLIENT)
         self.client_cls = patcher.start()
         self.addCleanup(patcher.stop)

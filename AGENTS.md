@@ -47,8 +47,11 @@ wrong, at the cost of a wasted run or a confident wrong conclusion. Read them.
   Run locally: `uv run python -m unittest discover -s tests/unit`.
   CI's `tests/` run includes `tests/bench/`. CI also runs integration tests
   in a separate step with Docker, `pytest`, `mongomock`, and `testcontainers`:
-  `uv run --with pytest --with mongomock --with 'testcontainers[neo4j]'
+  `uv run --extra mcp --with pytest --with mongomock --with 'testcontainers[neo4j]'
   pytest tests/integration -q`.
+- Keep shared test doubles and data factories in `tests/support/`. Do not
+  import from `test_*.py`. Unit-only setup can live alongside the tests in
+  a separate module. Keep `test_*` methods out of shared base classes.
 - **Linter is `ruff`**, config in `pyproject.toml`. Before calling a change
   done: `uv run ruff check <changed files>`.
 - **Code comments in English.**

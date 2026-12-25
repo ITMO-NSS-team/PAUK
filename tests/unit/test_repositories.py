@@ -9,7 +9,7 @@ from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.repositories import RepositoriesStage
 from pauk.sources.base import HttpRequestError
 from pauk.storage import PreparedStore, RawStore
-from tests.unit.stage_case import StageTestCase
+from tests.unit.stage_case import StageStoreTestCase, StageTestCase
 
 
 class RepositoryEnrichmentTest(StageTestCase):
@@ -226,7 +226,7 @@ class OrganizationOwnerProfileTest(unittest.TestCase):
         client.get_users.assert_not_called()
 
 
-class CanonicalRekeyAliasTest(unittest.TestCase):
+class CanonicalRekeyAliasTest(StageStoreTestCase):
     """Re-keying a row to its canonical id must leave the old id behind.
 
     `merged_ids` is the alias table the graph loader re-folds edges through
@@ -236,11 +236,6 @@ class CanonicalRekeyAliasTest(unittest.TestCase):
 
     CANON = {"html_url": "https://github.com/alice/tool", "name": "tool", "id": 1,
              "owner": {"login": "alice", "type": "User"}}
-
-    def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
 
     def _run(self, rows):
         self.prepared.write_models("repositories", rows)
@@ -358,7 +353,7 @@ class ImplementsFromRelevanceTest(unittest.TestCase):
         self.assertEqual(repos[self.REPO_ID].publication_ids, ["W1"])
 
 
-class UnlinkedRepositoriesTest(unittest.TestCase):
+class UnlinkedRepositoriesTest(StageStoreTestCase):
     """Rows that arrived without a repo_links line behind them.
 
     A curated import writes the Repository straight into the collection, so a
@@ -370,11 +365,6 @@ class UnlinkedRepositoriesTest(unittest.TestCase):
         "owner": {"login": "org", "type": "Organization"}, "language": "Python",
         "topics": ["ml"], "stargazers_count": 3,
     }
-
-    def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
 
     def _client(self, github_client):
         github_client.return_value.get_repository.return_value = self.PAYLOAD
