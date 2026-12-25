@@ -15,11 +15,11 @@ class TokenIssue(ValueError):
 
 
 def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
-    """Check selected HTTP providers once; subscription CLIs have no API-key probe."""
+    """Check selected HTTP providers once and flag unsupported OSA configurations."""
     try:
         selected = {
             parse_provider(config.provider_for(stage))
-            for stage in (*LLM_STAGES, "reports")
+            for stage in LLM_STAGES
             if stage != "person_resolution" or config.person_resolution_enabled
         }
     except ValueError:
@@ -28,6 +28,19 @@ def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
             raise ValueError("Invalid LLM provider configuration")
 
         return [("LLM · конфигурация", invalid_configuration)]
+
+    checks = []
+    try:
+        reports = parse_provider(config.provider_for("reports"))
+    except ValueError:
+        reports = None
+    if reports and reports[0] in ("cloudru", "openrouter"):
+        selected.add(reports)
+    else:
+        def invalid_reports_provider() -> None:
+            raise ValueError("Set PAUK_REPORTS_PROVIDER to cloudru or openrouter for OSA reports")
+
+        checks.append(("Отчёты OSA · нужен Cloud.ru или OpenRouter", invalid_reports_provider))
 
     providers = {name for name, _ in selected}
     models = {model or config.cloudru_model for name, model in selected if name == "cloudru"}
@@ -73,7 +86,7 @@ def provider_checks(config: Settings) -> list[tuple[str, Callable[[], None]]]:
             raise TokenIssue("OpenRouter: API key was rejected")
         response.raise_for_status()
 
-    return [
+    return checks + [
         (f"{label} · соединение", call)
         for provider, label, call in (("cloudru", "Cloud.ru", cloudru), ("openrouter", "OpenRouter", openrouter))
         if provider in providers

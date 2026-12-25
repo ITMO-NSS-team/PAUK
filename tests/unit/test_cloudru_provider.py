@@ -376,7 +376,64 @@ class ProviderHealthTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid LLM"):
             checks[0][1]()
 
-    def test_cli_only_setup_has_no_http_credentials_requirement(self):
+
+class ReportsProviderHealthTest(TestCase):
+    def config(self, provider, reports):
+        return Settings(
+            llm_provider=provider, reports_provider=reports, cloudru_api_key="test-key", openrouter_api_key="or-key",
+            author_names_provider="", link_relevance_provider="", person_resolution_provider="", versions_provider="",
+        )
+
+    def test_osa_rejects_inherited_and_explicit_cli_in_ops_and_build(self):
         from pauk.ops.provider_health import provider_checks
 
-        self.assertEqual(provider_checks(Settings(llm_provider="claude:test")), [])
+        for cli in ("claude:sonnet", "codex:gpt-5"):
+            for override in ("", "  ", cli):
+                with self.subTest(cli=cli, override=override):
+                    config = self.config(cli, override)
+                    checks = provider_checks(config)
+                    self.assertEqual(len(checks), 1)
+                    label, probe = checks[0]
+                    self.assertIn("OSA", label)
+                    self.assertIn("Cloud.ru", label)
+                    self.assertIn("OpenRouter", label)
+                    with self.assertRaisesRegex(ValueError, "PAUK_REPORTS_PROVIDER"):
+                        probe()
+                    with self.assertRaisesRegex(ValueError, "HTTP provider"):
+                        ReportsBuilder(config)._preflight()
+
+    def test_invalid_reports_override_keeps_pipeline_probe_and_hides_bad_selector(self):
+        from pauk.ops.provider_health import provider_checks
+
+        for override in ("claude:private-model", "typo:private-model", "openrouter:private-model"):
+            with self.subTest(override=override):
+                config = self.config("cloudru", override)
+                checks = dict(provider_checks(config))
+                self.assertEqual(len(checks), 2)
+                with patch.object(CloudRuClient, "check_access") as access:
+                    checks.pop("Cloud.ru · соединение")()
+                access.assert_called_once_with({config.cloudru_model})
+                label, probe = checks.popitem()
+                with self.assertRaises(ValueError) as error:
+                    probe()
+                self.assertNotIn("private-model", label + str(error.exception))
+
+    def test_http_reports_override_keeps_cli_stages_off_the_network(self):
+        from pauk.ops.provider_health import provider_checks
+
+        for override, label in ((" cloudru:custom ", "Cloud.ru"), ("openrouter", "OpenRouter")):
+            with self.subTest(override=override):
+                config = self.config("claude:sonnet", override)
+                checks = provider_checks(config)
+                self.assertEqual([name for name, _ in checks], [f"{label} · соединение"])
+                with (
+                    patch("pauk.ops.provider_health.requests.get") as get,
+                    patch.object(CloudRuClient, "check_access") as access,
+                ):
+                    checks[0][1]()
+                if label == "Cloud.ru":
+                    access.assert_called_once_with({"custom"})
+                    get.assert_not_called()
+                else:
+                    access.assert_not_called()
+                    get.assert_called_once()

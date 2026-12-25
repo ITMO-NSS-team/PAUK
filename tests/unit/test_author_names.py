@@ -572,6 +572,72 @@ class AuthorNamesStageTest(unittest.TestCase):
         self.assertIn("second_name_en must preserve", logs[1]["prompt"])
         self.assertIsNone(logs[1]["error"])
 
+    def test_missing_patronymic_without_a_catalog_match_is_retried(self):
+        incomplete = {
+            "matched_candidate": None,
+            "surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": None,
+            "surname_en": "Ivanov", "first_name_en": "Ivan", "second_name_en": None,
+        }
+        complete = {**incomplete, "second_name_ru": "Петрович", "second_name_en": "Petrovich"}
+        result, rows = self.run_stage(
+            [person("A1", "Иванов Иван Петрович")], [], replies=[incomplete, complete],
+        )
+        self.assertEqual(result["names_failed"], 0)
+        self.assertEqual(rows["A1"].processing["author_names"].status, ProcessingStatus.COMPLETED)
+        self.assertEqual(rows["A1"].name_ru, "Иванов Иван Петрович")
+        self.assertEqual(rows["A1"].name_en, "Ivanov Ivan Petrovich")
+        retry = self.db.llm_logs_author_names.find_one({"context.response_attempt": 2})
+        self.assertIn("second_name_ru must preserve", retry["prompt"])
+        self.assertIn("second_name_en must preserve", retry["prompt"])
+
+    def test_repeated_omission_on_force_preserves_a_completed_split(self):
+        existing = person("A1", "Ivan Ivanov", variants=["Иванов, Иван Петрович"])
+        existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Иванов", "Иван", "Петрович"
+        existing.surname_en, existing.first_name_en, existing.second_name_en = "Ivanov", "Ivan", "Petrovich"
+        existing.name_ru, existing.name_en = "Иванов Иван Петрович", "Ivanov Ivan Petrovich"
+        existing.processing["author_names"] = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1)
+        omitted = {
+            "matched_candidate": None, "surname_ru": "Иванов", "first_name_ru": "Иван",
+            "surname_en": "Ivanov", "first_name_en": "Ivan",
+        }
+        result, rows = self.run_stage([existing], [], replies=[omitted, omitted], force=True)
+        self.assertEqual(result["names_failed"], 1)
+        self.assertEqual(self.db.llm_logs_author_names.count_documents({}), 2)
+        self.assertEqual(rows["A1"].processing["author_names"].status, ProcessingStatus.FAILED)
+        for field in ("name_ru", "name_en", "second_name_ru", "second_name_en"):
+            self.assertEqual(getattr(rows["A1"], field), getattr(existing, field))
+
+    def test_force_does_not_supply_an_old_patronymic_to_the_model_or_silently_erase_it(self):
+        existing = person("A1", "Иванов И. П.")
+        existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Иванов", "Иван", "Петрович"
+        existing.surname_en, existing.first_name_en, existing.second_name_en = "Ivanov", "Ivan", "Petrovich"
+        existing.processing["author_names"] = ProcessingState(status=ProcessingStatus.COMPLETED, attempts=1)
+        omitted = {
+            "matched_candidate": None, "surname_ru": "Иванов", "first_name_ru": "Иван",
+            "surname_en": "Ivanov", "first_name_en": "Ivan",
+        }
+        result, rows = self.run_stage([existing], [], replies=[omitted, omitted], force=True)
+        self.assertEqual(result["names_failed"], 1)
+        self.assertEqual(rows["A1"].processing["author_names"].status, ProcessingStatus.FAILED)
+        self.assertEqual(rows["A1"].second_name_ru, "Петрович")
+        self.assertEqual(rows["A1"].second_name_en, "Petrovich")
+        retry = self.db.llm_logs_author_names.find_one({"context.response_attempt": 2})
+        self.assertIn("would be erased", retry["prompt"])
+        self.assertNotIn("Петрович", retry["prompt"])
+        self.assertNotIn("Petrovich", retry["prompt"])
+
+    def test_an_old_patronymic_does_not_block_a_corrected_identity(self):
+        existing = person("A1", "Иванов Игорь")
+        existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Иванов", "Иван", "Петрович"
+        corrected = {
+            "matched_candidate": None, "surname_ru": "Иванов", "first_name_ru": "Игорь",
+            "surname_en": "Ivanov", "first_name_en": "Igor",
+        }
+        result, rows = self.run_stage([existing], [], replies=[corrected], force=True)
+        self.assertEqual(result["names_failed"], 0)
+        self.assertEqual(rows["A1"].name_ru, "Иванов Игорь")
+        self.assertIsNone(rows["A1"].second_name_ru)
+
     def test_repeated_shortening_does_not_replace_an_existing_full_split(self):
         existing = person("A1", "Alexey Mihajlovich Kashevnik")
         existing.surname_ru, existing.first_name_ru, existing.second_name_ru = "Кашевник", "Алексей", "Михайлович"
@@ -604,6 +670,51 @@ class NamePartCompletenessTest(unittest.TestCase):
                     "surname_ru": "Иванов", "first_name_ru": "И",
                     "surname_en": "Ivanov", "first_name_en": "I.",
                 }, variants=[variant])
+
+    def test_missing_patronymic_is_checked_against_one_matching_spelling(self):
+        for raw in ("Ivan Petrovich Ivanov", "Иван Петрович Иванов", "Ivanov, Ivan Petrovich"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "second_name_ru must preserve"):
+                self.validate(raw, {
+                    "surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": " ",
+                    "surname_en": "Ivanov", "first_name_en": "Ivan",
+                })
+
+    def test_less_common_patronymics_are_required_and_kept_in_both_languages(self):
+        for first_ru, first_en, middle_ru, middle_en in (
+            ("Иван", "Ivan", "Ильич", "Ilyich"),
+            ("Анна", "Anna", "Станиславна", "Stanislavna"),
+        ):
+            with self.subTest(patronymic=middle_ru):
+                raw = f"Петрович {first_ru} {middle_ru}"
+                omitted = {
+                    "surname_ru": "Петрович", "first_name_ru": first_ru,
+                    "surname_en": "Petrovich", "first_name_en": first_en,
+                }
+                with self.assertRaisesRegex(ValueError, "second_name_ru must preserve"):
+                    self.validate(raw, omitted)
+                full = self.validate(raw, {**omitted, "second_name_ru": middle_ru, "second_name_en": middle_en})
+                self.assertEqual((full["second_name_ru"], full["second_name_en"]), (middle_ru, middle_en))
+
+    def test_no_patronymic_is_required_from_ambiguous_or_unrelated_sources(self):
+        for variants in (
+            ["Ivan P. Ivanov"], ["Иванов Иван (Петрович)"], ["Иванов Игорь Петрович"],
+            ["Петров Иван Сергеевич", "Иванов Игорь Сергеевич"],
+            ["Иванов Иван Петрович", "Иванов Иван Семёнович"],
+        ):
+            with self.subTest(variants=variants):
+                result = self.validate("Ivan Ivanov", {
+                    "surname_ru": "Иванов", "first_name_ru": "Иван",
+                    "surname_en": "Ivanov", "first_name_en": "Ivan",
+                }, variants=variants, candidates=[{"surname": "Иванов", "name": "Иван", "patronymic": "Петрович"}])
+                self.assertIsNone(result.get("second_name_ru"))
+                self.assertIsNone(result.get("second_name_en"))
+
+    def test_patronymic_like_surname_is_not_a_missing_patronymic(self):
+        result = self.validate("Иван Петрович", {
+            "surname_ru": "Петрович", "first_name_ru": "Иван",
+            "surname_en": "Petrovich", "first_name_en": "Ivan",
+        })
+        self.assertIsNone(result.get("second_name_ru"))
 
     def test_same_initial_does_not_hide_a_full_given_name_or_patronymic(self):
         with self.assertRaisesRegex(ValueError, "first_name_ru must preserve.*second_name_en must preserve"):

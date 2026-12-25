@@ -31,8 +31,12 @@ of the selected staff record; unselected namesakes are not evidence for
 expanding an initial. If both languages give initials, the validator looks
 for a unique full spelling in the source alongside the same surname (or the
 same given name for a shortened surname). It excludes words already used
-by other fields and distinguishes patronymics from given names. A clear
-omission triggers a retry. The validator never fills in the name itself.
+by other fields and distinguishes patronymics from given names. If both
+patronymic fields are blank, a unique patronymic alongside the matching
+surname and given name in the same source spelling triggers a retry.
+Without a catalog match, the stage also rejects a blank pair that would
+erase a previously stored full patronymic for the same surname and given
+name. It never uses the previous split to supply a missing value to the model.
 
 An incomplete semantic response gets one retry with the exact reason for the
 rejection. If the retry is also incomplete, the row is marked `failed` and the

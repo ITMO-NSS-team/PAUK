@@ -780,10 +780,10 @@ def _guard_broken_transliteration(parsed: dict) -> dict:
 # The suffix proves nothing (Бабич, Ходасевич are surnames), but a word in the
 # patronymic slot without it is likely a second given name forced there.
 _PATRONYMIC_LIKE_RU = re.compile(
-    r"(ович|евич|ьевич|иевич|овна|евна|ьевна|иевна|инична|ична)$", re.IGNORECASE
+    r"(ович|евич|ьевич|иевич|овна|евна|ьевна|иевна|инична|ична|славна|^ильич)$", re.IGNORECASE
 )
 _PATRONYMIC_LIKE_EN = re.compile(
-    r"(ovich|evich|yevich|iyevich|ovna|evna|yevna|iyevna|inichna)$", re.IGNORECASE
+    r"(ovich|evich|yevich|iyevich|ovna|evna|yevna|iyevna|inichna|slavna|^il[y'’]?ich)$", re.IGNORECASE
 )
 
 
@@ -897,10 +897,11 @@ def _full_word(word: str) -> bool:
     return len(_fold(word)) > 2 and not _is_bare_initial(word) and word.casefold() not in _ROMANIZED_INITIALS
 
 
-def _initial_source(part: str, parsed: dict, spellings: list[str]) -> str | None:
-    """Find one full spelling for an initial without assuming name order."""
+def _full_part_from_source(part: str, parsed: dict, spellings: list[str]) -> str | None:
+    """Find a unique source spelling for an initial or an omitted patronymic."""
     values = [parsed.get(f"{part}_{lang}") for lang in ("ru", "en")]
-    if not any(_is_bare_initial(value) for value in values):
+    omitted = part == "second_name" and not any(values)
+    if not omitted and not any(_is_bare_initial(value) for value in values):
         return None
     initials = {_fold(value) for value in values if value}
     if not all(initials) or any(
@@ -925,7 +926,8 @@ def _initial_source(part: str, parsed: dict, spellings: list[str]) -> str | None
         if any(form and form <= source.keys() for form in forms for source in sources):
             required[other] = forms
     identity = "first_name" if part == "surname" else "surname"
-    if identity not in required:
+    # Without a middle initial, both other parts must match in the same spelling.
+    if identity not in required or (omitted and "first_name" not in required):
         return None
 
     used = set().union(*(form for forms in required.values() for form in forms))
@@ -968,6 +970,14 @@ def _validate_unshortened_name_parts(person: Person, parsed: dict, candidates: l
         tokens = _name_words(value or "")
         return bool(tokens) and all(_full_word(word) for word in tokens)
 
+    def would_erase_patronymic(lang: str) -> bool:
+        """A previous split can flag data loss, but cannot supply a value to the model."""
+        return (
+            full_anchor(getattr(person, f"second_name_{lang}"))
+            and _fold(getattr(person, f"surname_{lang}") or "") == _fold(parsed[f"surname_{lang}"])
+            and _fold(getattr(person, f"first_name_{lang}") or "") == _fold(parsed[f"first_name_{lang}"])
+        )
+
     spellings = [name for name in (person.name_raw, *person.name_variants) if name]
     source_tokens = [_fold(word) for spelling in spellings for word in _name_words(spelling)]
     selected_index = parsed.get("matched_candidate")
@@ -983,8 +993,14 @@ def _validate_unshortened_name_parts(person: Person, parsed: dict, candidates: l
                 and all(_plausibly_in_source(word, source_tokens) for word in _name_words(value))
             ), None)
         if not anchor:
-            anchor = _initial_source(part, parsed, spellings)
+            anchor = _full_part_from_source(part, parsed, spellings)
         if not anchor:
+            if (
+                part == "second_name" and selected_index is None
+                and not parsed.get("second_name_ru") and not parsed.get("second_name_en")
+                and any(would_erase_patronymic(lang) for lang in ("ru", "en"))
+            ):
+                issues.append("both patronymic fields would be erased; check the input again without guessing")
             continue
         for lang in ("ru", "en"):
             field = f"{part}_{lang}"
