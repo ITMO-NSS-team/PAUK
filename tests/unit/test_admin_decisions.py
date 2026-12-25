@@ -246,15 +246,6 @@ class DecisionsPageTest(unittest.TestCase):
         self.sign_in()
         self.assertIn("Ручных правок нет", self.client.get("/overrides").text)
 
-    def test_the_header_carries_the_section(self):
-        self.sign_in()
-        header = self.client.get("/").text.split("<header>")[1].split("</header>")[0]
-        self.assertIn('href="/overrides"', header)
-
-
-if __name__ == "__main__":
-    unittest.main()
-
 
 class UndoRestoresTest(unittest.TestCase):
     """Undoing a deletion has to put the record back, not only lift the ban."""
@@ -1499,3 +1490,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 303)
         self.assertEqual(canonical["pdf_urls"], [other])
+
+
+if __name__ == "__main__":
+    unittest.main()

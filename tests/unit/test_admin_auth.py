@@ -166,10 +166,6 @@ class SessionTest(unittest.TestCase):
         self.assertNotEqual(first["csrf"], second["csrf"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LoginTimingTest(unittest.TestCase):
     """A login that does not exist must not answer at a different speed.
 
@@ -311,3 +307,7 @@ class SessionTokenIsNotStoredTest(unittest.TestCase):
         for _ in range(1000):
             session_key(self.token)
         self.assertLess((time.perf_counter() - started) * 1000, 50)
+
+
+if __name__ == "__main__":
+    unittest.main()

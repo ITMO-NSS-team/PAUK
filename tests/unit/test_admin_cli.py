@@ -333,10 +333,6 @@ class RunTest(unittest.TestCase):
             admin_cli.run(parse("schema"), self.config, None)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RelationshipOverrideCliTest(unittest.TestCase):
     def setUp(self):
         self.graph = FakePanelGraph()
@@ -799,3 +795,7 @@ class AdditiveOverridesCliTest(unittest.TestCase):
             admin_cli._run_overrides(parse("overrides", "list"), None, db)
         output = "\n".join(printed)
         self.assertIn("pdf_urls+=['https://arxiv.org/pdf/2501.00001.pdf']", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

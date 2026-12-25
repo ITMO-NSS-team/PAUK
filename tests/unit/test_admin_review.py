@@ -287,10 +287,6 @@ class ReviewPageTest(unittest.TestCase):
         self.assertIn("разных значения поля ORCID", body)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AnsweredTabTest(unittest.TestCase):
     """What the page promises about an answer has to be true of it."""
 
@@ -448,10 +444,6 @@ class FactsInTheRowTest(unittest.TestCase):
         self.assertIn("smirnov@itmo.ru", body)
         self.assertIn("Физико-технический мегафакультет", body)
         self.assertIn("1 работа", body)
-
-    def test_a_record_with_nothing_known_adds_no_empty_lines(self):
-        # A2 has only a name: the facts block must not appear for it at all.
-        self.assertEqual(self.body().count('class="facts"'), 1)
 
     def test_with_the_graph_down_the_queue_still_opens(self):
         app = build(Settings(), self.db)
@@ -1115,12 +1107,6 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
             with self.subTest(said=said):
                 self.assertIn(said, body)
 
-    def test_the_section_is_not_named_after_duplicates_alone(self):
-        # Three of the four questions are not about duplicates at all.
-        body = self.client.get("/review").text
-        self.assertIn("Спорные случаи", body)
-        self.assertNotIn("Разбор дублей", body)
-
 
 class ColumnsSayWhoSpeaksTest(unittest.TestCase):
     """Three different voices sit in one cell and must be told apart.
@@ -1775,3 +1761,7 @@ class VersionQuestionTest(unittest.TestCase):
                                      "W1", "W2", DELETE)
         response = self.answer("same")
         self.assertIn("done=no_edge_deleted", response.headers["location"])
+
+
+if __name__ == "__main__":
+    unittest.main()

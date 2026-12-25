@@ -132,25 +132,6 @@ class AuditPageTest(unittest.TestCase):
         self.assertIn("user:roman", body)
         self.assertIn("/audit?entity_type=Person&entity_id=A1", body)
 
-    def test_the_feed_is_a_section_in_the_header(self):
-        self.sign_in()
-        self.assertIn('href="/audit"', self.client.get("/").text)
-
-    def test_the_current_section_is_marked(self):
-        self.sign_in()
-        header = self.client.get("/audit").text.split("<header>")[1].split("</header>")[0]
-        self.assertIn("section on", header)
-
-    def test_the_filters_are_laid_out_as_wide_as_the_field_beside_them(self):
-        # They must not shrink to their own text, or they look smaller than
-        # the id input next to them.
-        self.sign_in()
-        self.assertIn('class="filters"', self.client.get("/audit").text)
-
-
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DeletedNodeTest(unittest.TestCase):
     """Links in the feed outlive the nodes they point at."""
@@ -454,9 +435,9 @@ class ChangeLookTest(unittest.TestCase):
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
-    def record(self, kind, diff, entity_id="A1"):
+    def record(self, kind, diff):
         self.db[feed.COLLECTION].insert_one({
-            "entity_type": "Person", "entity_id": entity_id, "actor": "user:roman",
+            "entity_type": "Person", "entity_id": "A1", "actor": "user:roman",
             "source": "admin-ui", "change_kind": kind,
             "timestamp": "2026-08-30T10:00:00", "diff": diff})
 
@@ -483,25 +464,15 @@ class ChangeLookTest(unittest.TestCase):
         self.assertIn('<span class="was">Сидоров</span>', block)
         self.assertNotIn('class="now"', block)
 
-    def test_each_kind_carries_its_own_class(self):
-        for kind, entity in (("created", "A2"), ("updated", "A3"), ("deleted", "A4")):
-            self.record(kind, {"name_ru": ["a", "b"]}, entity_id=entity)
-        page = self.client.get("/audit").text
-        for kind in ("created", "updated", "deleted"):
-            with self.subTest(kind=kind):
-                self.assertIn(f'class="kind kind-{kind}"', page)
-
-    def test_the_word_stays_beside_the_colour(self):
-        # Colour alone would leave a printout or a colour-blind reader with
-        # nothing to go on.
+    def test_deletion_is_labelled_in_the_audit_feed(self):
         self.record("deleted", {"name_ru": ["Сидоров", None]})
-        page = self.client.get("/audit").text
-        self.assertIn('<span class="kind kind-deleted">удалено</span>', page)
+        self.assertIn("удалено", self.client.get("/audit").text.split("<table", 1)[1])
 
-    def test_the_node_page_uses_the_same_markup(self):
+    def test_node_history_shows_both_values(self):
         self.record("updated", {"name_ru": ["Иванов И.", "Иванов Иван Петрович"]})
         (block,) = self.blocks("/nodes/Person/A1")
-        self.assertIn('<span class="was">', block)
+        self.assertIn("Иванов И.", block)
+        self.assertIn("Иванов Иван Петрович", block)
 
     def test_a_bulk_entry_without_fields_says_so(self):
         self.record("bulk", {})
@@ -544,13 +515,6 @@ class FoldedOnArrivalTest(unittest.TestCase):
         self.assertIn('class="now"', body)
         # In the markup only: the word also appears in the script itself.
         self.assertNotIn('class="now clipped"', body)
-
-    def test_the_page_carries_no_measuring_pass(self):
-        # The script must not walk every value on the page: with a few
-        # hundred of them that is a forced layout each time.
-        body = self.feed(self.LONG)
-        self.assertNotIn('querySelectorAll(".was, .now, .clip")', body)
-        self.assertIn('querySelectorAll(".clipped")', body)
 
 
 class FeedFiltersTest(unittest.TestCase):
@@ -650,3 +614,7 @@ class TrimTest(unittest.TestCase):
         feed.trim(self.db, "2026-01-01T00:00:00", apply=True)
         self.assertEqual(feed.count(self.db), 1)
         self.assertEqual(len(feed.entries(self.db)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

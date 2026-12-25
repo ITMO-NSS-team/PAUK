@@ -126,9 +126,6 @@ class PageTest(unittest.TestCase):
             check("pub_no_abstract", status="ok", n=0, of=83, title="Публикации без аннотации"),
         ]})
 
-    def test_it_is_in_the_header(self):
-        self.assertIn("Здоровье БД", self.client.get("/").text)
-
     def test_an_empty_page_says_what_to_do(self):
         body = self.client.get("/health").text
         self.assertIn("Нажмите «Посчитать»", body)

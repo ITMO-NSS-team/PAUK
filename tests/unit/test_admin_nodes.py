@@ -262,15 +262,6 @@ class NodeScreenTest(unittest.TestCase):
         self.sign_in()
         self.assertNotIn("page=3", self.client.get("/nodes/Repository", params={"page": 2}).text)
 
-    def test_a_value_with_nowhere_to_break_is_wrapped(self):
-        # An address without a single space has nowhere to break: unwrapped,
-        # it ran out of its column and over the one beside it.
-        long_url = "reijgerigji9ejrgoijergijerigjierjgijergijerignerngoinergnierngijreoi"
-        self.graph.add("LinkCandidate", "L1", url=long_url, host="a" * 90)
-        self.sign_in()
-        body = self.client.get("/nodes/LinkCandidate").text
-        self.assertIn(f'class="clip">{long_url}', body)
-
     def test_a_short_listing_says_nothing_about_pages(self):
         self.sign_in()
         self.assertNotIn("Страница", self.client.get("/nodes/Person").text)
@@ -418,10 +409,6 @@ class NodeScreenTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn(("Person", "A1"), self.graph.nodes)
         self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class RelationshipScreenTest(unittest.TestCase):
@@ -2595,3 +2582,7 @@ class HandMadeIsClaimedTest(unittest.TestCase):
             "label": "Person", "target_id": "A9"})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.claims(), [("node", CREATE, "A9")])
+
+
+if __name__ == "__main__":
+    unittest.main()

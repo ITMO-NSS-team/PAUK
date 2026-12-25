@@ -82,10 +82,6 @@ class MongoIsUpTest(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LockedOutTest(unittest.TestCase):
     """A locked account has to say so, not pretend the password was wrong.
 
@@ -114,3 +110,7 @@ class LockedOutTest(unittest.TestCase):
         response = self.attempt()
         self.assertIn("Неверный логин или пароль", response.text)
         self.assertNotIn("Слишком много попыток", response.text)
+
+
+if __name__ == "__main__":
+    unittest.main()
