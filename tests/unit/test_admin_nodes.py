@@ -11,7 +11,6 @@ from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps, nodes
-from pauk.admin.app import build
 from pauk.admin.auth import create_user
 from pauk.graph.mutations import NODE_LIST_FIELDS, MutationError
 from pauk.graph.overrides import (
@@ -26,9 +25,8 @@ from pauk.graph.overrides import (
     tombstoned_relationships,
 )
 from pauk.gui.graph_builder.nodes import dense_rank
-from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase
+from tests.unit.admin_case import AdminGraphTestCase, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -815,7 +813,7 @@ class ConcurrentEditTest(unittest.TestCase):
         self.graph = FakePanelGraph()
         self.graph.add("Person", "A1", name_ru="Иван")
 
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         self.app = app
 

@@ -11,7 +11,6 @@ from neo4j.exceptions import ServiceUnavailable
 
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import deps
-from pauk.admin.app import build
 from pauk.admin.auth import create_user
 from pauk.admin.review_routes import PAGE, TABS, _reason_words, _shown
 from pauk.aliases import MergeAliasConflict, flatten_merges
@@ -29,6 +28,7 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
 from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
+from tests.unit.admin_case import build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -38,7 +38,7 @@ class AliasIncidentPageTest(unittest.TestCase):
         with self.assertRaises(MergeAliasConflict) as caught:
             flatten_merges([("A", "B"), ("A", "C")], label="Person")
         record_alias_conflict(self.db, caught.exception, "publish:example")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.get_session] = lambda: {
             "login": "audit", "role": "editor", "csrf": "local-test-token"}
         app.dependency_overrides[deps.graph_if_up] = lambda: None
@@ -88,7 +88,7 @@ class ReviewPageTest(unittest.TestCase):
             held_pair("A3", "A4", because="only one person is ITMO-affiliated"),
             held_group(),
         ])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def sign_in(self, login="roman"):
         self.client.post("/login", data={"login": login, "password": "hunter2"})
@@ -293,7 +293,7 @@ class AnsweredTabTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2"), held_pair("A3", "A4")])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self):
@@ -331,7 +331,7 @@ class FoldNowTest(unittest.TestCase):
         create_user(self.db, "roman", "hunter2", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.graph = FakePanelGraph()
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -386,7 +386,7 @@ class FoldNowTest(unittest.TestCase):
 
     def test_the_decision_stands_even_with_the_graph_down(self):
         # Recording is the valuable half: the rules apply it themselves.
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -429,7 +429,7 @@ class FactsInTheRowTest(unittest.TestCase):
         self.graph.add("Publication", "W1")
         self.graph.relationships[("Person", "BELONGS_TO", "Department", "A1", "D1")] = {}
         self.graph.relationships[("Person", "AUTHORED", "Publication", "A1", "W1")] = {}
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -445,7 +445,7 @@ class FactsInTheRowTest(unittest.TestCase):
         self.assertIn("1 работа", body)
 
     def test_with_the_graph_down_the_queue_still_opens(self):
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -466,7 +466,7 @@ class DisputedTabTest(unittest.TestCase):
         review.record_disputed(self.db, [{
             "status": "disputed", "person_a": "A1", "name_a": "Ivan Smirnov",
             "person_b": "A2", "name_b": "Ivan Smirnov", "rule": "same_name"}])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab="disputed"):
@@ -518,7 +518,7 @@ class SplitFromThePageTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
         review.record_held(self.db, [held_group(("A1", "A2", "A3"))])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -611,7 +611,7 @@ class GitHubQuestionTest(unittest.TestCase):
             "repos": ["https://github.com/screemix/Wikontic"],
             "held_because": ["the name matches exactly and nothing else backs it"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self):
@@ -640,7 +640,7 @@ class GitHubQuestionTest(unittest.TestCase):
         self.assertNotIn("XieN-N на GitHub", body)
 
     def test_the_graph_does_not_wipe_the_accounts_profile(self):
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: FakePanelGraph()
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -749,7 +749,7 @@ class GitHubChoiceTest(unittest.TestCase):
                            {"person": "A2", "name_raw": "Ivan Petrov", "signals": ["name_exact"]}],
             "held_because": ["the name matches exactly and nothing else backs it"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -978,7 +978,7 @@ class StaffChoiceTest(unittest.TestCase):
             "record_names": ["Кузнецов Андрей Геннадьевич", "Кузнецов Андрей Дмитриевич"],
             "held_because": ["the catalog holds several people under this name"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab="pressing"):
@@ -1049,7 +1049,7 @@ class ChoiceFormGuardTest(unittest.TestCase):
             "record_degrees": ["к.т.н.", None],
             "held_because": ["the catalog holds several people under this name"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -1097,7 +1097,7 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
              "records": ["a|b|c", "a|b|d"], "record_names": ["Кузнецов А. Б.", "Кузнецов А. Д."],
              "held_because": ["the catalog holds several people under this name"]},
         ])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_every_row_says_what_it_asks_about(self):
@@ -1124,7 +1124,7 @@ class ColumnsSayWhoSpeaksTest(unittest.TestCase):
         review.record_disputed(self.db, [{
             "status": "disputed", "person_a": "A1", "name_a": "A", "person_b": "A2",
             "name_b": "B", "rule": "same_name"}])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def cells(self, login="roman"):
         self.client.post("/login", data={"login": login, "password": "hunter2"})
@@ -1170,7 +1170,7 @@ class QuestionWithNoEvidenceTest(unittest.TestCase):
         create_user(self.db, "roman", "hunter2", role="editor")
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:roman")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def cells(self):
@@ -1204,7 +1204,7 @@ class SkippedTabTest(unittest.TestCase):
         create_user(self.db, "roman", "hunter2", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.skip(self.db, review.PAIR, ["A1", "A2"], actor="user:roman")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab):
@@ -1251,7 +1251,7 @@ class SplitBackTest(unittest.TestCase):
         load_prepared_rows(self.graph, {
             filename: list(self.prepared.read_rows(entity))
             for entity, filename in ENTITY_FILES.items()})
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.sign_in()
@@ -1326,7 +1326,7 @@ class SplitBackTest(unittest.TestCase):
         # The store must not say the pair came apart while the graph still
         # holds one node for it.
         self.fold()
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -1415,7 +1415,7 @@ class VersionQuestionTest(unittest.TestCase):
         self.graph.add("Publication", "W2")
         self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")] = {
             "bucket": "PREPRINT_PUBLISHED", "status": "held"}
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})

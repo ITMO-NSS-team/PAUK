@@ -8,7 +8,6 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps
-from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.jobs import locks, store
 from pauk.jobs.models import GRAPH, JobKind, JobState, now
@@ -18,7 +17,7 @@ from pauk.pipeline.stages import ALL_STAGES
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase
+from tests.unit.admin_case import AdminGraphTestCase, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -154,12 +153,12 @@ class JobsPageTest(AdminGraphTestCase):
         # Whether a publish is under way explains what somebody is looking
         # at; that is not a privilege.
         create_user(self.db, "petrov", "hunter2", role="viewer")
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         self.assertEqual(client.get("/jobs").status_code, 200)
 
     def test_signing_in_is_required(self):
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         self.assertEqual(client.get("/jobs", headers={"accept": "application/json"}).status_code,
                          401)
 
@@ -263,7 +262,7 @@ class SchedulingTest(unittest.TestCase):
         create_user(self.db, "chief", "hunter2", role="admin")
         create_user(self.db, "petrov", "hunter2", role="editor")
         create_user(self.db, "ivanov", "hunter2", role="viewer")
-        self.app = build(Settings(), self.db)
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
 
@@ -416,7 +415,7 @@ class CancelTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
         create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
 
@@ -511,7 +510,7 @@ class PipelineOrderTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -577,7 +576,7 @@ class MapOptionsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -622,7 +621,7 @@ class SilentJobOnThePageTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -677,7 +676,7 @@ class GiveUpTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
         create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -751,7 +750,7 @@ class RepeatTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
         create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -817,7 +816,7 @@ class PhaseBarTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        self.app = build(Settings(), self.db)
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -867,7 +866,7 @@ class PruneJobTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -899,7 +898,7 @@ class PruneJobTest(unittest.TestCase):
 
     def test_an_editor_cannot_queue_one(self):
         create_user(self.db, "petrov", "hunter2", role="editor")
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         csrf = self.db[SESSIONS].find_one(
             {"_id": session_key(client.cookies[COOKIE])})["csrf"]
@@ -918,7 +917,7 @@ class ResultTooLongTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})

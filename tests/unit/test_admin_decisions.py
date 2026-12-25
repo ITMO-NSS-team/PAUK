@@ -9,7 +9,6 @@ from pymongo.errors import AutoReconnect
 
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import decision_routes, decisions, deps, feed
-from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.aliases import flatten_merges
 from pauk.graph.audit import AuditedNeo4jClient, MongoAuditSink
@@ -32,7 +31,7 @@ from pauk.jobs.worker import Worker
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, link_suggestions, review, version_repair
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase
+from tests.unit.admin_case import AdminGraphTestCase, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -476,7 +475,7 @@ class VersionDeletionUndoTest(unittest.TestCase):
         }
         record_relationship_override(self.db, *self.edge, actor="user:roman", snapshot=self.snapshot)
         self.document_id = relationship_override_id(*self.edge)
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
@@ -774,8 +773,7 @@ class PagingTest(unittest.TestCase):
         create_user(self.db, "roman", "hunter2", role="editor")
         for n in range(decisions.PAGE + 20):
             record_override(self.db, "Person", f"A{n:03}", "delete", actor="user:roman")
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db),
-                                 follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_a_page_is_bounded(self):
@@ -1120,7 +1118,7 @@ class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
             note="предложение sug_1",
             append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00001.pdf"]},
         )
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.addCleanup(self.client.close)

@@ -10,11 +10,9 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, source
-from pauk.admin.app import build
 from pauk.admin.auth import create_user
-from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.unit.admin_case import AdminGraphTestCase
+from tests.unit.admin_case import AdminGraphTestCase, build_panel
 
 
 def archived(entity, entity_id, version, snapshot, group, when):
@@ -159,7 +157,7 @@ class HistoryOnThePageTest(AdminGraphTestCase):
 
     def test_a_viewer_sees_it_too(self):
         create_user(self.db, "guest", "hunter2", role="viewer")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "guest", "password": "hunter2"})

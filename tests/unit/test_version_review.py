@@ -8,13 +8,12 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, review_routes
-from pauk.admin.app import build
 from pauk.graph.mutations import NotFound
 from pauk.graph.version_repair import apply_pending_version_repair_locked
 from pauk.jobs import store
-from pauk.settings import Settings
 from pauk.storage import review, version_repair
 from tests.support.recording_graph import RecordingNeo4jClient
+from tests.unit.admin_case import build_panel
 
 
 def version_question(second="W2"):
@@ -288,7 +287,7 @@ class PublicationReviewCardTest(unittest.TestCase):
         for kind in (review.PUBLICATION, review.PUB_VERSION):
             review.record_verdict(db, kind, ["W1", "W2"], review.DIFFERENT)
         graph = RecordingNeo4jClient()
-        app = build(Settings(), db)
+        app = build_panel(db)
         app.dependency_overrides[deps.get_session] = lambda: {
             "login": "reader",
             "role": "viewer",

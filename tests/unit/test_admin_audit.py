@@ -5,12 +5,10 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, feed
-from pauk.admin.app import build
 from pauk.admin.auth import create_user
 from pauk.graph.overrides import CREATE, active_overrides, record_override
-from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase
+from tests.unit.admin_case import AdminGraphTestCase, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -365,7 +363,7 @@ class PagerKeepsTheFilterTest(unittest.TestCase):
                                                     f"T{index % 24:02d}:00:00",
              "diff": {"host": ["a", "b"]}}
             for index in range(feed.PAGE + 10)])
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -519,7 +517,7 @@ class FeedFiltersTest(unittest.TestCase):
 
     def test_the_page_offers_the_new_filters(self):
         create_user(self.db, "roman", "hunter2", role="editor")
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
         body = client.get("/audit", params={"since": "2026-08-22", "order": "old"}).text
         self.assertIn('name="since" value="2026-08-22"', body)

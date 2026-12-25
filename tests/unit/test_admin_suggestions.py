@@ -12,7 +12,6 @@ from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect, WriteConcernError
 
 from pauk.admin import decision_routes, decisions, deps
-from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
 from pauk.graph.jsonl_loader import load_prepared_rows
@@ -34,10 +33,10 @@ from pauk.graph.overrides import (
 )
 from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
-from pauk.settings import Settings
 from pauk.storage import link_suggestions
 from tests.support.graph import FakePanelGraph
 from tests.support.recording_graph import RecordingNeo4jClient
+from tests.unit.admin_case import build_panel
 
 
 class AdminSuggestionsTest(unittest.TestCase):
@@ -57,7 +56,7 @@ class AdminSuggestionsTest(unittest.TestCase):
         )
         self.graph.add("Repository", "r-existing", url="https://github.com/org/existing", name="existing")
 
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)

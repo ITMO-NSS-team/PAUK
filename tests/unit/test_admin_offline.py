@@ -12,9 +12,8 @@ import mongomock
 from fastapi.testclient import TestClient
 from pymongo.errors import ServerSelectionTimeoutError
 
-from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, MAX_FAILURES, create_user
-from pauk.settings import Settings
+from tests.unit.admin_case import build_panel
 
 
 class Silent:
@@ -29,7 +28,7 @@ class Silent:
 
 class MongoIsDownTest(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(build(Settings(), Silent()), follow_redirects=False)
+        self.client = TestClient(build_panel(Silent()), follow_redirects=False)
         # Somebody already signed in, which is the case that matters: their
         # cookie sends the panel to Mongo for a session on every request.
         # A visitor with no cookie is never a session to look up, and being
@@ -47,7 +46,7 @@ class MongoIsDownTest(unittest.TestCase):
         self.assertIn("MongoDB не отвечает", response.json()["detail"])
 
     def test_a_visitor_with_no_cookie_is_sent_to_the_form(self):
-        response = TestClient(build(Settings(), Silent()), follow_redirects=False).get(
+        response = TestClient(build_panel(Silent()), follow_redirects=False).get(
             "/audit", headers={"accept": "text/html"})
         self.assertEqual(response.status_code, 303)
         self.assertIn("/login", response.headers["location"])
@@ -70,7 +69,7 @@ class MongoIsUpTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def test_a_wrong_password_is_still_a_wrong_password(self):
         response = self.client.post("/login", data={"login": "roman", "password": "nope"})
@@ -93,7 +92,7 @@ class LockedOutTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def attempt(self, password="nope"):
         return self.client.post("/login", data={"login": "roman", "password": password})

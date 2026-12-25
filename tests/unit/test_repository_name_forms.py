@@ -9,10 +9,9 @@ from fastapi.testclient import TestClient
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps, nodes
-from pauk.admin.app import build
 from pauk.graph.overrides import COLLECTION, apply_overrides
-from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -20,7 +19,7 @@ class RepositoryNameFormsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient().pauk
         self.graph = FakePanelGraph()
-        app = build(Settings(neo4j_password=""), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         app.dependency_overrides[deps.get_session] = lambda: {
             "login": "editor", "role": "editor", "csrf": "test-csrf",

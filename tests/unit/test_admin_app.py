@@ -17,8 +17,10 @@ from pauk.admin import app as app_module
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key, set_active
 from pauk.admin.deps import stamp
+from pauk.graph import audit
 from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -29,7 +31,7 @@ class PanelTest(unittest.TestCase):
         create_user(self.db, "guest", "hunter2", role="viewer")
         # follow_redirects off: a redirect to /login is itself the answer
         # under test, and following it hides which status came back.
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def sign_in(self, login="roman", password="hunter2"):
         return self.client.post("/login", data={"login": login, "password": password})
@@ -211,7 +213,7 @@ class ServiceErrorsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
-        self.app = build(Settings(neo4j_password="test"), self.db)
+        self.app = build(Settings(neo4j_password="test", admin_secure_cookie=False), self.db)
         self.graph = FakePanelGraph()
         self.client = TestClient(self.app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -286,8 +288,7 @@ class GraphUnavailableTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
         # No NEO4J_PASSWORD: exactly the state a fresh checkout is in.
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db),
-                                 follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_a_missing_password_is_503_not_500(self):
@@ -312,8 +313,7 @@ class OverviewTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db),
-                                 follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_the_overview_opens_even_with_no_graph(self):
@@ -399,7 +399,7 @@ class ActorContextTest(unittest.TestCase):
         create_user(self.db, "roman", "hunter2", role="editor")
         self.graph = FakePanelGraph()
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_ru": "Иван"}
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_a_request_through_the_graph_leaves_no_error_behind(self):
@@ -438,11 +438,10 @@ class ActorContextTest(unittest.TestCase):
     def test_setting_the_actor_twice_does_not_raise(self):
         # What the block form could not do here: leave one scope and enter
         # another from a different context.
-        from pauk.graph.audit import set_actor
-        set_actor("user:one", source="admin-ui")
-        set_actor("user:two", source="admin-ui")
-        from pauk.graph import audit
-        self.assertEqual(audit._actor_var.get(), "user:two")
+        with audit.actor_context("outer"):
+            audit.set_actor("user:one", source="admin-ui")
+            audit.set_actor("user:two", source="admin-ui")
+            self.assertEqual(audit._actor_var.get(), "user:two")
 
 
 class SharedDriverTest(unittest.TestCase):
@@ -488,7 +487,7 @@ class SharedDriverTest(unittest.TestCase):
 
     def test_the_driver_is_closed_when_the_service_stops(self):
         db = mongomock.MongoClient()["pauk_test"]
-        application = build(Settings(), db)
+        application = build_panel(db)
         application.state.graph.audited(actor="user:roman", source="admin-ui")
         with TestClient(application):
             pass
@@ -496,7 +495,7 @@ class SharedDriverTest(unittest.TestCase):
 
     def test_stopping_without_ever_touching_the_graph_is_fine(self):
         db = mongomock.MongoClient()["pauk_test"]
-        with TestClient(build(Settings(), db)):
+        with TestClient(build_panel(db)):
             pass
         self.assertEqual(self.built, [])
 
@@ -511,7 +510,7 @@ class LogoutIsAFormLikeAnyOtherTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
         self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
 
