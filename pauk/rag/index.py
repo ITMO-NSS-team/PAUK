@@ -37,18 +37,16 @@ WRITE_BATCH = 200
 # (`Rag.extract_keywords`, passed to retrieve as `bm25_query`), English stemming and stop words are what matter.
 ANALYZER = "english"
 NOT_RESEARCH = {"paratext", "peer-review"}
+README_FIELDS = {"readme", "readme_raw"}
 FIGURE_LIKE = {"other", "dataset"}  # without an abstract: almost always one figure or table with its own DOI
-
 
 def is_research(row: dict[str, Any]) -> bool:
     if row.get("type") in NOT_RESEARCH:
         return False
     return bool((row.get("abstract") or "").strip()) or row.get("type") not in FIGURE_LIKE
 
-
 def text_hash(model: str, text: str) -> str:
     return hashlib.sha1(f"{model}\0{text}".encode()).hexdigest()
-
 
 class VectorCache:
     """Vectors by text hash, shared by all profiles on disk.
@@ -83,16 +81,13 @@ class VectorCache:
         np.savez(tmp, keys=np.array(keys), vectors=np.stack([self.vectors[k] for k in keys]))
         tmp.replace(self.path)
 
-
 def manifest_path(config: Settings, name: str, model: str) -> Path:
     """One manifest per profile and model: `full@qwen3.json`."""
     return config.data_dir / "rag" / "profiles" / f"{name}@{model}.json"
 
-
 def load_manifest(config: Settings, name: str, model: str) -> dict[str, Any] | None:
     path = manifest_path(config, name, model)
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
-
 
 def build(config: Settings, profile: Profile, *, force: bool = False, embedder: Embedder | None = None,
           graph: Graph | None = None, model: str | None = None) -> dict[str, Any]:
@@ -118,6 +113,7 @@ def build(config: Settings, profile: Profile, *, force: bool = False, embedder: 
         "model": spec.alias,
         "embedding_model": spec.name,
         "analyzer": ANALYZER,
+        "dimensions": embedder.dimensions,
         "built_at": datetime.now(UTC).isoformat(),
         "labels": stats,
     }
@@ -126,13 +122,20 @@ def build(config: Settings, profile: Profile, *, force: bool = False, embedder: 
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return manifest
 
-
 def _build_label(config: Settings, graph: Graph, embedder: Embedder, cache: VectorCache, profile: Profile,
                  label: str, model: Model, force: bool) -> dict[str, int]:
     rows = graph.nodes(label, profile, model.alias)
-    if label == "Repository":
+    if label == "Repository" and README_FIELDS & set(profile.repository):
+        missing = []
         for row in rows:
-            row["readme"] = readme.load_readme(config, row["id"])
+            row["readme"] = readme.load_readme(config, row["id"]) if row.get("has_readme") else ""
+            if row.get("has_readme") and row["readme"] is None:
+                missing.append(row["id"])
+        if missing:
+            raise SystemExit(
+                f"{len(missing)} repositories have has_readme but no cached README "
+                f"(first: {missing[0]}); indexing would drop README from their text; "
+                f"run `pauk rag readmes` and retry")
     todo, unchanged, cleared = [], 0, []
     skipped = 0
     for row in rows:

@@ -42,14 +42,12 @@ PERSON_RESOLUTION_MAX_PAIRS = 20_000
 SEMANTIC_SCHOLAR_RPS = 1
 ARXIV_RPS = 1 / 15
 
-
 def _path_setting(name: str, default: Path) -> Path:
     configured = os.getenv(name)
     if not configured:
         return default
     path = Path(configured)
     return path if path.is_absolute() else ROOT_DIR / path
-
 
 @dataclass(frozen=True)
 class Settings:
@@ -194,6 +192,5 @@ class Settings:
     @property
     def osa_dir(self) -> Path:
         return self.data_dir / "osa"
-
 
 settings = Settings()
