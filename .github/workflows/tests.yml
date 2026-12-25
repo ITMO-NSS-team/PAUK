@@ -15,8 +15,8 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: uv sync --extra mcp
-      - name: Run unit and bench tests
-        run: uv run --extra mcp --with pytest pytest tests/ -q
+      - name: Run unit, bench, cache and graph builder tests
+        run: uv run --extra mcp --with pytest pytest tests/ pauk/cache/tests pauk/gui/graph_builder/tests -q
       - name: Run integration tests against a real Neo4j
         run: >
           uv run --extra mcp --with pytest --with mongomock --with "testcontainers[neo4j]"

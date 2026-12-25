@@ -42,7 +42,7 @@ wrong, at the cost of a wasted run or a confident wrong conclusion. Read them.
 - **New unit and integration tests use `unittest.TestCase`, not pytest
   style** (fixtures, `@pytest.mark`, bare `assert`). Benchmark tests in
   `tests/bench/` are an exception and may use pytest fixtures and style.
-  CI runs tests through `uv run --with pytest pytest tests/ -q` (pytest as
+  CI runs tests through `uv run --extra mcp --with pytest pytest tests/ pauk/cache/tests pauk/gui/graph_builder/tests -q` (pytest as
   a runner can execute unittest tests).
   Run locally: `uv run python -m unittest discover -s tests/unit`.
   CI's `tests/` run includes `tests/bench/`. CI also runs integration tests

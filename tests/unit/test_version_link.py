@@ -20,7 +20,7 @@ from pauk.graph.overrides import (
 from pauk.graph.version_judge import VERDICTS_COLLECTION, VersionJudge, build_prompt, parse_verdict, stored_verdicts
 from pauk.graph.version_link import edge_direction, plan_version_edges, run_version_link, run_version_pair
 from pauk.gui.graph_builder.builder import write_site_data
-from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
+from pauk.gui.graph_builder.tests.fixtures import sample_db
 from pauk.settings import Settings
 from pauk.sources.llm import CloudRuClient
 from pauk.storage import review
@@ -515,7 +515,7 @@ class VersionLinkTest(unittest.TestCase):
             doi="10.1/d", authors=("A1",))
         result = self.run_link()
         self.assertEqual((result["version_auto_confirmed"], result["version_manual_pending"]), (1, 1))
-        db = BuildGraphDataIntegrationTest._sample_db()
+        db = sample_db()
         template = db["publications"][0]
         db["publications"] = [{**template, "id": pid, **props}
                               for pid, props in self.graph.nodes["Publication"].items()]

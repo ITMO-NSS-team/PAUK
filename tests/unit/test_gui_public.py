@@ -15,7 +15,7 @@ from pathlib import Path
 from pauk.cache.tests.fixtures import write_complete_snapshot as write_snapshot
 from pauk.gui.graph_builder.builder import write_site_data
 from pauk.gui.graph_builder.public import mask_free_text_name, public_abstract, public_author_labels, to_public
-from pauk.gui.graph_builder.tests.test_graph_builder import BuildGraphDataIntegrationTest
+from pauk.gui.graph_builder.tests.fixtures import sample_db
 
 PERSONAL_FIELDS = {
     "email", "orcid", "google_scholar", "github", "degree", "affiliations", "openalex_id",
@@ -35,7 +35,7 @@ PERSONAL_VALUES = {
 
 
 def _sample_db() -> dict:
-    db = BuildGraphDataIntegrationTest._sample_db()
+    db = sample_db()
     petrov = {
         "id": "A5000000002", "first_name_ru": "Пётр", "second_name_ru": "Петрович", "surname_ru": "Петров",
         "first_name_en": "Petr", "second_name_en": "Petrovich", "surname_en": "Petrov",

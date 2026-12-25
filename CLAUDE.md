@@ -23,14 +23,9 @@ uv sync                                                     # установка
 
 # Тесты (стиль unittest.TestCase, в CI запускаются через pytest как раннер)
 uv run python -m unittest discover -s tests/unit            # локально, обычный раннер unittest
-uv run --with pytest pytest tests/ -q                       # первый шаг CI (unit + bench; integration без Docker пропускается)
+uv run --extra mcp --with pytest pytest tests/ pauk/cache/tests pauk/gui/graph_builder/tests -q  # первый шаг CI
 uv run --with pytest pytest tests/unit/test_normalize.py -q # один файл
 uv run --with pytest pytest tests/unit/test_normalize.py::ClassName::test_method -q  # один тест
-
-# Часть тестов лежит рядом с кодом (pauk/cache/tests/, pauk/gui/graph_builder/tests/) —
-# ни discover -s tests/unit, ни pytest tests/ их не видят, и CI их тоже не гоняет —
-# после правок pauk/cache/ или pauk/gui/ запускать руками:
-uv run --with pytest pytest pauk -q
 
 # tests/bench/ — сквозной прогон collect → enrich → граф на синтетической
 # «вселенной» (tests/bench/universe.py) с моками API и in-memory Neo4j, без
