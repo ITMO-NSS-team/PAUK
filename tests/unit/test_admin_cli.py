@@ -24,7 +24,7 @@ from pauk.jobs import locks
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage.prepared import REVISIONS
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 def parse(*argv):
@@ -699,8 +699,6 @@ class TrimCommandTest(unittest.TestCase):
 
 class AdditiveOverridesCliTest(unittest.TestCase):
     def test_undo_url_deletion_after_an_approved_repository_moves_to_that_url(self) -> None:
-        from tests.unit.test_admin_nodes import FakePanelGraph
-
         graph = FakePanelGraph()
         db = mongomock.MongoClient()["pauk_cli_mention_move"]
         triple = ("Publication", "MENTIONS_LINK", "Repository")
@@ -713,8 +711,6 @@ class AdditiveOverridesCliTest(unittest.TestCase):
         self.assertEqual(claimed_relationships(db), {(*triple, "W1", "R1")})
 
     def test_delete_mention_by_id_cannot_overwrite_a_claim_without_removing_the_edge(self) -> None:
-        from tests.unit.test_admin_nodes import FakePanelGraph
-
         graph = FakePanelGraph()
         graph.add("Publication", "W1")
         url = "https://github.com/org/repo"
@@ -729,8 +725,6 @@ class AdditiveOverridesCliTest(unittest.TestCase):
         self.assertEqual(graph.relationships[*triple, "W1", url]["manual_evidence"], ["approved"])
 
     def test_undo_automatic_mention_after_the_repository_disappears(self) -> None:
-        from tests.unit.test_admin_nodes import FakePanelGraph
-
         graph = FakePanelGraph()
         graph.add("Publication", "W1")
         db = mongomock.MongoClient()["pauk_cli_mention_undo"]

@@ -27,10 +27,9 @@ from pauk.models import GitHubProfile, Person, Publication
 from pauk.pipeline.stages.github_match import GitHubMatchStage, hold_reason
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
+from tests.support.graph import FakePanelGraph
+from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
-from tests.unit.test_review_store import held_group, held_pair
-from tests.unit.test_version_link import SPIDER_ABSTRACT
 
 
 class AliasIncidentPageTest(unittest.TestCase):

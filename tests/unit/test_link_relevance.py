@@ -37,9 +37,9 @@ from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import OpenRouterClient, SubscriptionLimitError, llm_client
 from pauk.storage import PreparedStore, RawStore
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_code_links_pdf import _make_pdf_bytes
-from tests.unit.test_pdf_download import _LocalSession
+from tests.support.http import LocalSession
+from tests.support.pdf import make_pdf_bytes
+from tests.support.recording_graph import RecordingNeo4jClient
 
 STAGE = "link_relevance"
 URL = "https://github.com/org/"
@@ -50,7 +50,7 @@ TIMEOUT = 3
 @contextmanager
 def _local_openrouter(respond):
     def session():
-        client = _LocalSession()
+        client = LocalSession()
         client.trust_env = False
         return client
 
@@ -1222,7 +1222,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
             if rewrite == "code_links":
                 config.pdf_dir.mkdir()
-                (config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Code: " + URL + "old"))
+                (config.pdf_dir / "W1.pdf").write_bytes(make_pdf_bytes("Code: " + URL + "old"))
                 CodeLinksStage(self.prepared, raw, config, force=True).run()
             elif rewrite == STAGE:
                 answer = self.reply(lambda _: {**ANSWER, "is_authors_artifact": False})

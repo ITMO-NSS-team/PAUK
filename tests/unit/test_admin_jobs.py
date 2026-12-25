@@ -17,8 +17,8 @@ from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded
 from pauk.pipeline.stages import ALL_STAGES
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 class JobsPageTest(unittest.TestCase):

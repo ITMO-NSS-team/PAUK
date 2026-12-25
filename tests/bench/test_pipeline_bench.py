@@ -35,7 +35,6 @@ from tests.bench.mocks import (
     MockOpenRouterClient,
     MockOrcidClient,
     MockPdfHttpClient,
-    RecordingNeo4jClient,
 )
 from tests.bench.universe import (
     ARCHIVE_AUTHOR_AFFILIATION,
@@ -70,6 +69,7 @@ from tests.bench.universe import (
     build_universe,
     repo_github_id,
 )
+from tests.support.recording_graph import RecordingNeo4jClient
 
 GROUP = "bench"
 

@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import ANY, patch
 from urllib.parse import parse_qs, urlparse
 
-import fitz
+import pymupdf as fitz
 
 from pauk.models import ClassificationStatus, CodeLink, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
@@ -13,18 +13,8 @@ from pauk.pipeline.stages.code_links import CodeLinksStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PdfStore, PreparedStore, RawStore
+from tests.support.pdf import make_pdf_bytes
 from tests.unit.stage_case import StageTestCase
-
-
-def _make_pdf_bytes(pages_text: list[str]) -> bytes:
-    """A tiny real PDF, built in-memory, so tests don't need a network call or a binary fixture file."""
-    doc = fitz.open()
-    for text in pages_text:
-        doc.new_page().insert_text((72, 72), text)
-    try:
-        return doc.tobytes()
-    finally:
-        doc.close()
 
 
 def _make_pdf_with_hyperlink(visible_text: str, uri: str, page_text: str = "") -> bytes:
@@ -52,7 +42,7 @@ class CodeLinksTest(StageTestCase):
         )])
         config.pdf_dir.mkdir(parents=True, exist_ok=True)
         (config.pdf_dir / "W1.pdf").write_bytes(b"<html>old error</html>")
-        valid_pdf = _make_pdf_bytes(["https://github.com/org/repo"])
+        valid_pdf = make_pdf_bytes("https://github.com/org/repo")
         http_client.return_value.get_bytes.return_value = valid_pdf
         CodeLinksStage(prepared, RawStore(self.db, "sample"), config=config).run()
         http_client.return_value.get_bytes.assert_called_once_with(
@@ -65,7 +55,7 @@ class CodeLinksTest(StageTestCase):
         config = Settings(data_dir=self.root / "data", pdf_crawler_url="")
         config.pdf_dir.mkdir(parents=True)
         (config.pdf_dir / "W1.pdf").write_bytes(
-            _make_pdf_bytes(["Code: https://github.com/org/repo"]),
+            make_pdf_bytes("Code: https://github.com/org/repo"),
         )
         prepared = PreparedStore(self.db, "sample")
         prepared.write_models("publications", [Publication(
@@ -259,7 +249,7 @@ class CodeLinksTest(StageTestCase):
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_pdf_candidates_and_crawler_fallback(self, http_client):
-        valid_pdf = _make_pdf_bytes(["Code: https://github.com/org/repo"])
+        valid_pdf = make_pdf_bytes("Code: https://github.com/org/repo")
         for crawler, responses in [
             (False, [RuntimeError("403"), valid_pdf]),
             (False, [b"<html>error</html>", valid_pdf]),
@@ -298,10 +288,10 @@ class CodeLinksTest(StageTestCase):
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_extracts_from_pdf_and_caches_the_download(self, http_client):
-        pdf_bytes = _make_pdf_bytes([
+        pdf_bytes = make_pdf_bytes(
             "Related work, nothing here.",
             "Our implementation: https://github.com/org/repo see the code.",
-        ])
+        )
         http_client.return_value.get_bytes.return_value = pdf_bytes
         config = Settings(data_dir=self.root / "data", pdf_crawler_url="")
         prepared = PreparedStore(self.db, "sample")
@@ -329,10 +319,10 @@ class CodeLinksTest(StageTestCase):
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_keeps_same_page_mentions_and_orders_abstract_first(self, http_client):
-        http_client.return_value.get_bytes.return_value = _make_pdf_bytes([
+        http_client.return_value.get_bytes.return_value = make_pdf_bytes(
             "See https://github.com/org/repo and again https://github.com/org/repo here.",
             "Also https://github.com/org/repo on page two.",
-        ])
+        )
         config = Settings(data_dir=self.root / "data")
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
@@ -412,16 +402,16 @@ class CodeLinksTest(StageTestCase):
 
         # FAILED is retried on the next run even without --force (base.needs_attempt).
         http_client.return_value.get_bytes.side_effect = None
-        http_client.return_value.get_bytes.return_value = _make_pdf_bytes(["ok, nothing here"])
+        http_client.return_value.get_bytes.return_value = make_pdf_bytes("ok, nothing here")
         CodeLinksStage(prepared, raw, config=config).run()
         rows = {row.id: row for row in prepared.read_models("publications", Publication)}
         self.assertEqual(rows["W1"].processing["code_links"].status, ProcessingStatus.COMPLETED)
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_keeps_previous_pdf_evidence_when_a_retry_fails(self, http_client):
-        http_client.return_value.get_bytes.return_value = _make_pdf_bytes([
+        http_client.return_value.get_bytes.return_value = make_pdf_bytes(
             "Our code is available at https://github.com/org/repo",
-        ])
+        )
         config = Settings(data_dir=self.root / "data")
         prepared = PreparedStore(self.db, "sample")
         raw = RawStore(self.db, "sample")
@@ -456,7 +446,7 @@ class CodeLinksTest(StageTestCase):
 
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_code_links_falls_back_to_crawler_when_no_pdf_urls(self, http_client):
-        pdf_bytes = _make_pdf_bytes(["From the crawler: https://github.com/org/repo"])
+        pdf_bytes = make_pdf_bytes("From the crawler: https://github.com/org/repo")
 
         def get_bytes(url, retries=3, timeout=None, deadline=None, max_wait=None, state=None):
             self.assertTrue(url.startswith("http://crawler.local/api/v1/"))

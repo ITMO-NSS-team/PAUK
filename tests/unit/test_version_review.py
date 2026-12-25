@@ -14,7 +14,7 @@ from pauk.graph.version_repair import apply_pending_version_repair_locked
 from pauk.jobs import store
 from pauk.settings import Settings
 from pauk.storage import review, version_repair
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 def version_question(second="W2"):

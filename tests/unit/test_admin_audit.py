@@ -9,8 +9,8 @@ from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.graph.overrides import CREATE, active_overrides
 from pauk.settings import Settings
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 def entry(**over):

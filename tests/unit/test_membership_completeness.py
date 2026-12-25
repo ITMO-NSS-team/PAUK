@@ -21,7 +21,7 @@ from pauk.pipeline.membership import (
 )
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 OBSERVED = datetime(2026, 11, 1, tzinfo=UTC)
 

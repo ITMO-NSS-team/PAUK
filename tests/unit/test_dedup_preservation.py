@@ -17,7 +17,7 @@ from pauk.pipeline.normalize import OpenAlexNormalizer, _merge_person
 from pauk.pipeline.stages.dedup import DedupStage, _merge_publication
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class PublicationIdentityPreservationTest(unittest.TestCase):

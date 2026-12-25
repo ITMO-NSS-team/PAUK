@@ -4,8 +4,8 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import fitz
 import mongomock
+import pymupdf as fitz
 
 from pauk.models import ClassificationStatus, CodeLink, LinkOccurrence, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
@@ -21,15 +21,7 @@ from pauk.pipeline.stages.code_links import (
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PdfStore, PreparedStore, RawStore
-
-
-def _make_pdf_bytes(text: str) -> bytes:
-    doc = fitz.open()
-    doc.new_page().insert_text((72, 72), text)
-    try:
-        return doc.tobytes()
-    finally:
-        doc.close()
+from tests.support.pdf import make_pdf_bytes
 
 
 def _make_pdf_with_duplicate_link_labels(uri: str, mixed_case: bool = False) -> bytes:
@@ -131,7 +123,7 @@ class ExtractPdfTest(unittest.TestCase):
                 self.assertFalse(any(o.source == "citation" for o in found[0]["https://github.com/org/repo"]))
 
     def test_plain_digits_do_not_become_footnote_markers(self):
-        _, found = _extract_pdf(_make_pdf_bytes("Our code is available1.\n1 https://github.com/org/repo"))
+        _, found = _extract_pdf(make_pdf_bytes("Our code is available1.\n1 https://github.com/org/repo"))
         self.assertFalse(any(o.source == "citation" for o in found[0]["https://github.com/org/repo"]))
 
     def test_superscript_notes_do_not_capture_bracketed_bibliography_citations(self):
@@ -179,7 +171,7 @@ class ExtractPdfTest(unittest.TestCase):
 
     def test_no_layout_scan_on_pages_without_repository_links(self):
         with patch("pauk.pipeline.stages.code_links._pdf_footnotes") as scan:
-            _extract_pdf(_make_pdf_bytes("An article without code URLs."))
+            _extract_pdf(make_pdf_bytes("An article without code URLs."))
         scan.assert_not_called()
 
     def test_pages_without_repository_links_skip_reference_scanning(self):
@@ -290,7 +282,7 @@ class ExtractPdfTest(unittest.TestCase):
         self.assertIn("https://github.com/org/myrepo", found)
 
     def test_extract_pdf_returns_per_page_text(self):
-        pdf_bytes = _make_pdf_bytes("See https://github.com/octocat/Hello-World for the code.")
+        pdf_bytes = make_pdf_bytes("See https://github.com/octocat/Hello-World for the code.")
         pages, page_occurrences = _extract_pdf(pdf_bytes)
         self.assertEqual(len(pages), 1)
         self.assertIn("github.com/octocat/Hello-World", pages[0])
@@ -464,7 +456,7 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
         )
         prepared.write_models("publications", [publication])
         record_override(db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
-        pdf = _make_pdf_bytes("https://github.com/org/native")
+        pdf = make_pdf_bytes("https://github.com/org/native")
         with (patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url", return_value=(pdf, url)) as fetch,
               patch("pauk.pipeline.stages.code_links.download_public_pdf") as extra):
             CodeLinksStage(prepared, raw, config=config).run()
@@ -488,7 +480,7 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
             full_text="withdrawn", processing={"code_links": ProcessingState(status=ProcessingStatus.COMPLETED)},
         )])
         record_override(db, "Publication", "W123", SET, append_fields={"pdf_urls": ["https://publisher.org/work.pdf"]})
-        PdfStore(db, config.pdf_dir).save("W123", _make_pdf_bytes("https://github.com/org/withdrawn"))
+        PdfStore(db, config.pdf_dir).save("W123", make_pdf_bytes("https://github.com/org/withdrawn"))
         deactivate_override(db, "Publication", "W123")
         CodeLinksStage(prepared, raw, config=config).run()
         [row] = prepared.read_models("repo_links", RepoLink)
@@ -524,7 +516,7 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
 
         with (patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
               patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                    return_value=_make_pdf_bytes("Source: https://github.com/example/repo")) as download):
+                    return_value=make_pdf_bytes("Source: https://github.com/example/repo")) as download):
             lookup = client.return_value.fetch_merged_id_map
             lookup.return_value = {"W2": "W3"}
             CodeLinksStage(prepared, raw, config=config).run()
@@ -610,14 +602,14 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
                         has_code=True, processing=completed),
             Publication(id="W3", title="Native", pdf_urls=[native], processing=completed),
         ])
-        store.save("W1", _make_pdf_bytes("Main text"), source_url=primary)
+        store.save("W1", make_pdf_bytes("Main text"), source_url=primary)
         for key in ["W1", "W2"]:
             record_override(db, "Publication", key, SET, append_fields={"pdf_urls": [approved]})
         record_override(db, "Publication", "W3", SET, append_fields={"pdf_urls": [native]})
         deactivate_override(db, "Publication", "W2")
         raw = RawStore(db, "sample")
         with patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                   return_value=_make_pdf_bytes("Additional text")) as download, (
+                   return_value=make_pdf_bytes("Additional text")) as download, (
             patch("pauk.pipeline.stages.code_links.HttpClient")
         ) as plain_http:
             self.assertEqual(CodeLinksStage(prepared, raw, config=config).run()["publications"], 3)
@@ -690,7 +682,7 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
                 ],
             )
             pdf_store = PdfStore(db, config.pdf_dir)
-            pdf_store.save("W4_VER", _make_pdf_bytes("Cached version text"))
+            pdf_store.save("W4_VER", make_pdf_bytes("Cached version text"))
 
             record_override(
                 db,
@@ -726,8 +718,8 @@ class CodeLinksApprovedPdfOverrideTest(unittest.TestCase):
             )
             record_override(db, "Publication", "W5_DEL", DELETE, actor="user:roman")
 
-            pdf_w1 = _make_pdf_bytes("Code released at https://github.com/org/override-repo")
-            pdf_w3 = _make_pdf_bytes("Merged code at https://github.com/org/merged-repo")
+            pdf_w1 = make_pdf_bytes("Code released at https://github.com/org/override-repo")
+            pdf_w3 = make_pdf_bytes("Merged code at https://github.com/org/merged-repo")
             with patch("pauk.pipeline.stages.code_links.download_public_pdf_with_url") as download:
                 download.side_effect = lambda url, timeout: (
                     pdf_w1 if "00001" in url else pdf_w3, url
@@ -801,7 +793,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
 
         url = "https://arxiv.org/pdf/2501.12345v1"
         repo = "https://github.com/org/repo"
-        pdf = _make_pdf_bytes(repo)
+        pdf = make_pdf_bytes(repo)
         store = PdfStore(self.db, self.config.pdf_dir)
         self.prepared.write_models("publications", [Publication(id="W1", title="Paper")])
         record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
@@ -837,7 +829,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         ])
         for key, url in urls.items():
             record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
-        documents = {url: _make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
+        documents = {url: make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
         with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]):
             CodeLinksStage(self.prepared, self.raw, self.config).run()
             merged = DedupStage(self.prepared, self.raw, self.config)._dedup_publications()
@@ -867,7 +859,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                             append_fields={"pdf_urls": [f"https://publisher.org/{key}.pdf"]})
         with (
             patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
-            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=_make_pdf_bytes(repo)) as fetch,
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=make_pdf_bytes(repo)) as fetch,
         ):
             client.return_value.fetch_merged_id_map.return_value = {"W3": "W2", "W4": "W5"}
             CodeLinksStage(self.prepared, self.raw, config).run()
@@ -943,7 +935,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         for key, url in urls.items():
             record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
         repos = {key: f"https://github.com/org/{key}" for key in ("W1", "W3")}
-        documents = {urls[key]: _make_pdf_bytes(repo) for key, repo in repos.items()}
+        documents = {urls[key]: make_pdf_bytes(repo) for key, repo in repos.items()}
         with (
             patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
             patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]) as fetch,
@@ -975,7 +967,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         ])
         for key, url in urls.items():
             record_override(self.db, "Publication", key, SET, append_fields={"pdf_urls": [url]})
-        documents = {url: _make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
+        documents = {url: make_pdf_bytes(f"https://github.com/org/{key}") for key, url in urls.items()}
         with patch("pauk.pipeline.stages.code_links.download_public_pdf", side_effect=lambda url, _: documents[url]):
             CodeLinksStage(self.prepared, self.raw, self.config).run()
             self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
@@ -1010,7 +1002,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
             patch("pauk.storage.publication_text.INLINE_TEXT_BYTES", 16),
             patch("pauk.storage.publication_text.PREVIEW_TEXT_BYTES", 8),
             patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                  return_value=_make_pdf_bytes("Supplement " + repo)) as download,
+                  return_value=make_pdf_bytes("Supplement " + repo)) as download,
         ):
             CodeLinksStage(self.prepared, self.raw, self.config).run()
             self.assertEqual(DedupStage(self.prepared, self.raw, self.config)._dedup_publications(), {"W2": "W1"})
@@ -1059,8 +1051,8 @@ class CodeLinkDurabilityTest(unittest.TestCase):
             record_override(self.db, "Publication", key, SET,
                             append_fields={"pdf_urls": [f"https://publisher.org/{key}.pdf"]})
         with (
-            patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=_make_pdf_bytes("Native text")),
-            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=_make_pdf_bytes("Reviewed text")),
+            patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=make_pdf_bytes("Native text")),
+            patch("pauk.pipeline.stages.code_links.download_public_pdf", return_value=make_pdf_bytes("Reviewed text")),
         ):
             CodeLinksStage(self.prepared, self.raw, self.config).run()
             deactivate_override(self.db, "Publication", "W1")
@@ -1086,9 +1078,9 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": [extra]})
         with (
             patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes",
-                  side_effect=[TimeoutError("timeout"), _make_pdf_bytes(repo)]) as download,
+                  side_effect=[TimeoutError("timeout"), make_pdf_bytes(repo)]) as download,
             patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                  return_value=_make_pdf_bytes("Additional text")) as approved,
+                  return_value=make_pdf_bytes("Additional text")) as approved,
         ):
             CodeLinksStage(self.prepared, self.raw, self.config).run()
             [pub] = self.prepared.read_models("publications", Publication)
@@ -1119,7 +1111,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         with (
             patch("pauk.pipeline.stages.code_links.Neo4jClient") as client,
             patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                  return_value=_make_pdf_bytes("https://github.com/org/repo")),
+                  return_value=make_pdf_bytes("https://github.com/org/repo")),
         ):
             lookup = client.return_value.fetch_merged_id_map
             lookup.return_value = {"W3": "W2"}
@@ -1154,7 +1146,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
             Publication(id="W2", title="Paper", full_text="Original", processing={"code_links": state}),
         ])
         self.prepared.write_models("repo_links", [RepoLink(publication_id="W2")])
-        PdfStore(self.db, config.pdf_dir).save(key, _make_pdf_bytes("Original"), source_url=url)
+        PdfStore(self.db, config.pdf_dir).save(key, make_pdf_bytes("Original"), source_url=url)
         with patch("pauk.pipeline.stages.code_links.Neo4jClient") as client:
             lookup = client.return_value.fetch_merged_id_map
             lookup.side_effect = ServiceUnavailable("offline")
@@ -1184,7 +1176,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
             record_override(self.db, "Publication", owner, SET, append_fields={"pdf_urls": [url]})
         store = PdfStore(self.db, self.config.pdf_dir)
         for url, repo in ((old, legacy), (shared, tracked)):
-            store.save(approved_pdf_id(url), _make_pdf_bytes(f"https://github.com/org/{repo}"), source_url=url)
+            store.save(approved_pdf_id(url), make_pdf_bytes(f"https://github.com/org/{repo}"), source_url=url)
         keys = {legacy: approved_pdf_id(old), tracked: f"{approved_pdf_id(shared)},pdf-owner-{tracked}"}
         self.prepared.write_models("publications", [
             Publication(id=key, title="Paper", doi="10.1/X", journal="Journal",
@@ -1224,7 +1216,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         LinkRelevanceStage(self.prepared, self.raw, self.config).run()
         record_override(self.db, "Publication", "W1", SET, append_fields={"pdf_urls": ["https://publisher.org/a.pdf"]})
         with patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                   side_effect=[TimeoutError("timeout"), _make_pdf_bytes("No code")]):
+                   side_effect=[TimeoutError("timeout"), make_pdf_bytes("No code")]):
             for expected in (ProcessingStatus.FAILED, ProcessingStatus.COMPLETED):
                 CodeLinksStage(self.prepared, self.raw, self.config).run()
                 LinkRelevanceStage(self.prepared, self.raw, self.config).run()
@@ -1284,7 +1276,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 source="pdf_text", pdf_id="W1", page_number=1, context="Old legacy alias evidence",
             )]),
         ])])
-        pdf = _make_pdf_bytes("Fresh source code https://github.com/org/current")
+        pdf = make_pdf_bytes("Fresh source code https://github.com/org/current")
         store = PdfStore(self.db, self.config.pdf_dir)
         store.save(source_key, pdf)
         self.assertEqual(store.cache_identity("W1"), store.cache_identity(source_key))
@@ -1312,7 +1304,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         )])
         store = PdfStore(self.db, self.config.pdf_dir)
         for source_key, name in (("openalex:W1", "primary"), ("openalex:W2", "second")):
-            store.save(source_key, _make_pdf_bytes(f"Source code https://github.com/org/{name}"))
+            store.save(source_key, make_pdf_bytes(f"Source code https://github.com/org/{name}"))
         self.prepared.write_models("repo_links", [RepoLink(publication_id="pub_existing", links=[
             CodeLink(url="https://github.com/org/missing", occurrences=[LinkOccurrence(
                 source="pdf_text", pdf_id="openalex:W3", page_number=2, context="Missing source evidence",
@@ -1361,7 +1353,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 )
                 store = PdfStore(self.db, self.config.pdf_dir)
                 store.save(first_key, b"broken primary PDF")
-                current = _make_pdf_bytes("Recovered W1 code https://github.com/org/current")
+                current = make_pdf_bytes("Recovered W1 code https://github.com/org/current")
                 request = "get_bytes_with_url" if native_doi else "get_bytes"
                 response = (current, "https://arxiv.org/pdf/2401.12345") if native_doi else current
                 with patch(f"pauk.pipeline.stages.code_links.HttpClient.{request}", return_value=response) as download:
@@ -1413,7 +1405,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         )
         store = PdfStore(self.db, self.config.pdf_dir)
         store.save(first_key, b"broken W1 PDF")
-        second_pdf = _make_pdf_bytes("W2 code https://github.com/org/second")
+        second_pdf = make_pdf_bytes("W2 code https://github.com/org/second")
 
         def unavailable_owner(url, **_):
             if url == first_url:
@@ -1451,7 +1443,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 )
                 stale_link = next(link for link in links if link.url == "https://github.com/org/stale")
                 self.assertEqual(stale_link.occurrences, [old])
-        first_pdf = _make_pdf_bytes("W1 recovered https://github.com/org/first")
+        first_pdf = make_pdf_bytes("W1 recovered https://github.com/org/first")
         with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=first_pdf) as download:
             CodeLinksStage(self.prepared, self.raw, self.config).run()
         download.assert_called_once()
@@ -1496,8 +1488,8 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 )
             ],
         )
-        other_pdf = _make_pdf_bytes("Other PDF https://github.com/org/other")
-        first_pdf = _make_pdf_bytes("Recovered W1 https://github.com/org/first")
+        other_pdf = make_pdf_bytes("Other PDF https://github.com/org/other")
+        first_pdf = make_pdf_bytes("Recovered W1 https://github.com/org/first")
         store = PdfStore(self.db, self.config.pdf_dir)
         self.assertFalse(store.exists(first_key))
 
@@ -1549,7 +1541,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
         )
         store = PdfStore(self.db, self.config.pdf_dir)
         store.save(source_key, b"broken source cache")
-        pdf = _make_pdf_bytes("Other PDF https://github.com/org/other")
+        pdf = make_pdf_bytes("Other PDF https://github.com/org/other")
         with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes", return_value=pdf) as download:
             CodeLinksStage(self.prepared, self.raw, self.config).run()
         download.assert_called_once()
@@ -1609,7 +1601,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
             [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
             self.assertEqual(link.url, "https://github.com/org/stale")
             self.assertEqual(link.occurrences[0].pdf_id, url)
-            path.write_bytes(_make_pdf_bytes("Restored arXiv code https://github.com/org/current"))
+            path.write_bytes(make_pdf_bytes("Restored arXiv code https://github.com/org/current"))
             stage = CodeLinksStage(self.prepared, self.raw, self.config)
             stage.run()
         download.assert_not_called()
@@ -1628,7 +1620,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 self.prepared.write_models(
                     "publications", [Publication(id=publication_id, title="arXiv paper", doi=doi)]
                 )
-                pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
+                pdf = make_pdf_bytes("Native arXiv code https://github.com/org/native")
                 with patch("pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
                            return_value=(pdf, "https://arxiv.org/pdf/2401.12345")) as download:
                     CodeLinksStage(self.prepared, self.raw, self.config).run()
@@ -1653,7 +1645,7 @@ class CodeLinkDurabilityTest(unittest.TestCase):
                 )
             ],
         )
-        pdf = _make_pdf_bytes("Native arXiv code https://github.com/org/native")
+        pdf = make_pdf_bytes("Native arXiv code https://github.com/org/native")
         with patch(
             "pauk.pipeline.stages.code_links.HttpClient.get_bytes_with_url",
             side_effect=[

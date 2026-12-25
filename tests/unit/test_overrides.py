@@ -26,7 +26,7 @@ from pauk.graph.overrides import (
     tombstoned_ids,
     tombstoned_relationships,
 )
-from tests.unit.test_mutations import FakeGraph
+from tests.support.graph import FakeGraph
 
 
 class RecordTest(unittest.TestCase):

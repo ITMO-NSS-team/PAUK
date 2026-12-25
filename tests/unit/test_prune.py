@@ -25,7 +25,7 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 GROUP = "sample"
 

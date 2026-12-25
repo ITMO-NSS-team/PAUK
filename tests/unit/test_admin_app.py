@@ -18,8 +18,8 @@ from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key, set_active
 from pauk.admin.deps import stamp
 from pauk.settings import Settings
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 class PanelTest(unittest.TestCase):

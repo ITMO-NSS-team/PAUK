@@ -18,7 +18,7 @@ from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
 from pauk.jobs import store
 from pauk.jobs.models import JobKind
 from pauk.settings import Settings
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 def check(check_id, group="Пропуски", status="ok", n=0, of=100, pct=0.0,

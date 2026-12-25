@@ -14,7 +14,7 @@ from pauk.models import Authorship, Person, Publication
 from pauk.pipeline.membership import POLICY_VERSION, apply_membership
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 class MembershipSourceCoverageTest(unittest.TestCase):

@@ -38,8 +38,7 @@ from pauk.sources.semantic_scholar import (
 )
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.pdf import pdf_inputs_key
-from tests.unit.test_http_rate_limit import _attach
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock, attach_transport
 
 STAGE_CLIENT = "pauk.pipeline.stages.arxiv_versions.SemanticScholarClient"
 
@@ -106,7 +105,7 @@ class ArxivDownloadPaceTest(unittest.TestCase):
         for host in ARXIV_HOSTS:
             for duration in (1, 20):
                 with self.subTest(host=host, duration=duration):
-                    clock = _Clock()
+                    clock = FakeClock()
                     limiter = HostRateLimiter(clock=clock)
                     client = HttpClient(timeout=5, rate_limiter=limiter)
                     starts = []
@@ -114,14 +113,14 @@ class ArxivDownloadPaceTest(unittest.TestCase):
                     def download(
                         _request: object,
                         starts: list[float] = starts,
-                        clock: _Clock = clock,
+                        clock: FakeClock = clock,
                         duration: int = duration,
                     ) -> tuple[int, dict, dict]:
                         starts.append(clock())
                         clock.now += duration
                         return 200, {}, {}
 
-                    _attach(client, download)
+                    attach_transport(client, download)
                     self.addCleanup(client.session.close)
                     state = limiter._state(host, client.rate_limits[host])
                     with mock.patch.object(state.condition, "wait", side_effect=clock.wait):
@@ -151,7 +150,7 @@ class ArxivVersionsStageTest(unittest.TestCase):
         """Forward explicitly configured Semantic Scholar quotas independently of the environment."""
         for config, expected in ((Settings(semantic_scholar_rps=1), 1), (Settings(semantic_scholar_rps=2.5), 2.5)):
             with self.subTest(rate=expected):
-                limiter = HostRateLimiter(clock=_Clock())
+                limiter = HostRateLimiter(clock=FakeClock())
                 clients = []
 
                 def create_client(

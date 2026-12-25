@@ -28,8 +28,8 @@ from pauk.pipeline.person_resolution import ResolutionModels
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import plan_person_merges
 from pauk.settings import Settings
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_mutations import FakeGraph
+from tests.support.graph import FakeGraph
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class ResolverAuditTest(unittest.TestCase):

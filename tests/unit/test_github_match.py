@@ -28,7 +28,7 @@ from pauk.pipeline.stages.github_match import (
 )
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 def person(pid, name, *, itmo=True, email=None, emails=(), variants=(), other=(),

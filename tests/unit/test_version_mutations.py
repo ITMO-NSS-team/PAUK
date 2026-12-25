@@ -22,8 +22,8 @@ from pauk.jobs import locks
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import review, version_repair
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 VERSION = ("Publication", "IS_VERSION", "Publication")
 EDGE = (*VERSION, "W2", "W1")

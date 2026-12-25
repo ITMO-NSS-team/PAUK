@@ -13,7 +13,7 @@ from pauk.graph.load import ENTITY_FILES
 from pauk.pipeline.normalize import OpenAlexNormalizer, _clean_markup
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 ABSTRACT = (
     "We evaluate spider web classification using a neural network trained on 240 annotated images. "

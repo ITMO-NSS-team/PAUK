@@ -21,8 +21,7 @@ from pauk.sources.orcid import OrcidClient
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_identity import openalex_orcid_references
-from tests.unit.test_http_rate_limit import _attach
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock, attach_transport
 
 
 class PersonsParallelTest(unittest.TestCase):
@@ -41,7 +40,7 @@ class PersonsParallelTest(unittest.TestCase):
         self.handler = None
         self.omitted = set()
         self.with_orcid = False
-        self.clock = _Clock()
+        self.clock = FakeClock()
         self.limiter = HostRateLimiter(clock=self.clock)
         self.enterContext(mock.patch("pauk.sources.base.RATE_LIMITER", self.limiter))
         for host, rate in (("api.openalex.org", 30), ("pub.orcid.org", 12)):
@@ -57,7 +56,7 @@ class PersonsParallelTest(unittest.TestCase):
                         self.requests.append((request, threading.get_ident(), id(client.session)))
                     return self.handler(request, client) if self.handler else self.respond(request)
 
-                _attach(client, handler)
+                attach_transport(client, handler)
                 client.close = mock.Mock(wraps=client.close)
                 with self.lock:
                     self.clients.append(client)

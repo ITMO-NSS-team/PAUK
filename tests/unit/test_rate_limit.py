@@ -6,25 +6,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from unittest import mock
 
 from pauk.sources.rate_limit import HostPaused, HostRateLimiter, RateLimit
-
-
-class _Clock:
-    def __init__(self):
-        self.now = 100.0
-        self.extra_sleep = 0.0
-        self.before_wait = None
-
-    def __call__(self):
-        return self.now
-
-    def wait(self, timeout=None):
-        if timeout is None:
-            raise AssertionError("a concurrency slot leaked")
-        if self.before_wait is not None:
-            callback, self.before_wait = self.before_wait, None
-            callback()
-        self.now += timeout + self.extra_sleep
-        self.extra_sleep = 0.0
+from tests.support.http import FakeClock
 
 
 class RateLimitTest(unittest.TestCase):
@@ -52,7 +34,7 @@ class RateLimitTest(unittest.TestCase):
 
 class HostRateLimiterTest(unittest.TestCase):
     def setUp(self):
-        self.clock = _Clock()
+        self.clock = FakeClock()
         self.limiter = HostRateLimiter(clock=self.clock)
         self.limit = RateLimit(5, 1)
         self.host = "api.test"
@@ -272,7 +254,7 @@ class HostRateLimiterTest(unittest.TestCase):
 
 class HostConcurrencyTest(unittest.TestCase):
     def test_profile_and_server_updates_use_the_host_condition(self):
-        clock = _Clock()
+        clock = FakeClock()
         limiter = HostRateLimiter(clock=clock)
         original = RateLimit(10000, 5)
         with limiter.slot("api.test", original):

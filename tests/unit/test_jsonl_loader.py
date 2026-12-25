@@ -24,8 +24,8 @@ from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from pauk.urls import deduplicate_repo_urls, repository_citation
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class RepositoryNamePreflightTest(unittest.TestCase):

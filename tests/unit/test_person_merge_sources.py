@@ -5,8 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.unmerge import SPLIT_CHECKPOINTS, NothingToRebuild, rebuildable, split_person
 from pauk.ingest.contracts import IncomingAuthor
 from pauk.ingest.identity import IdentityResolver
@@ -17,10 +15,10 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_merge_sources import COLLECTION, preserve, snapshots
 from pauk.storage.prepared import trim_revisions
-from tests.unit.test_unmerge import UnmergeTest, person
+from tests.unit.unmerge_case import UnmergeTestCase, person
 
 
-class ArchivedPersonMergeTest(UnmergeTest):
+class ArchivedPersonMergeTest(UnmergeTestCase):
     def setUp(self):
         super().setUp()
         temporary = tempfile.TemporaryDirectory()
@@ -29,11 +27,6 @@ class ArchivedPersonMergeTest(UnmergeTest):
             self.prepared, RawStore(self.db, self.prepared.group),
             Settings(data_dir=Path(temporary.name), person_resolution_enabled=False),
         )
-
-    def republish(self):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
-        })
 
     def prepared_fold(self):
         self.stage._dedup_persons()

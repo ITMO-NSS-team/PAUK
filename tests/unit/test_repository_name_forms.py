@@ -12,8 +12,8 @@ from pauk.admin import deps, nodes
 from pauk.admin.app import build
 from pauk.graph.overrides import COLLECTION, apply_overrides
 from pauk.settings import Settings
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 class RepositoryNameFormsTest(unittest.TestCase):

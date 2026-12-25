@@ -14,7 +14,7 @@ from pauk.admin.app import build
 from pauk.admin.auth import create_user
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 def archived(entity, entity_id, version, snapshot, group, when):

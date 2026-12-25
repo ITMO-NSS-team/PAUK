@@ -26,7 +26,7 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_merge_sources import preserve
 from scripts.reassess_membership import apply_plan, write_plan
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
 
 
 class MembershipReassessmentPublishTest(unittest.TestCase):

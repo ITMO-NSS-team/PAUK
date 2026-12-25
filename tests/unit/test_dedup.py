@@ -38,7 +38,7 @@ from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _paired_
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 CATALOG_HEADER = "name_ru,surname,name,patronymic,degree\n"
 

@@ -16,6 +16,7 @@ from pauk.graph.audit import (
     build_audit_sink,
 )
 from pauk.settings import Settings
+from tests.support.audit import InMemorySink
 
 
 class FakeNeo4jClient:
@@ -74,14 +75,6 @@ class FakeNeo4jClient:
 
     def close(self):
         self.calls.append(("close", ()))
-
-
-class InMemorySink:
-    def __init__(self):
-        self.entries = []
-
-    def write(self, entries):
-        self.entries.extend(entries)
 
 
 def audited_client(diff_threshold: int = 50) -> tuple[AuditedNeo4jClient, FakeNeo4jClient, InMemorySink]:

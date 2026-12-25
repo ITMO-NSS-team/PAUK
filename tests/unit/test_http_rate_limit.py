@@ -1,5 +1,3 @@
-import io
-import json
 import os
 import threading
 import time
@@ -10,57 +8,18 @@ from email.utils import format_datetime
 from unittest import mock
 
 import requests
-from requests.adapters import BaseAdapter
 
 from pauk.sources.base import HttpClient, HttpRequestError
 from pauk.sources.crossref import CrossrefClient
 from pauk.sources.openalex import OpenAlexClient
 from pauk.sources.orcid import OrcidClient
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit
-from tests.unit.test_rate_limit import _Clock
-
-_SESSION_SEND = requests.Session.send
-
-
-class _Adapter(BaseAdapter):
-    def __init__(self, handler):
-        self.handler = handler
-
-    def send(self, request, **kwargs):
-        status, headers, payload = self.handler(request)
-        response = requests.Response()
-        response.status_code = status
-        response.headers.update(headers)
-        response.url = request.url
-        response.request = request
-        response._content = json.dumps(payload).encode()
-        response.raw = io.BytesIO(response._content)
-        return response
-
-    def close(self):
-        pass
-
-
-class _TransportSession(requests.Session):
-    def send(self, request, **kwargs):
-        # The benchmark suite patches Session.send; only our in-memory adapter may bypass that patch.
-        if not isinstance(self.get_adapter(request.url), _Adapter):
-            raise AssertionError("test attempted to use a real HTTP adapter")
-        return _SESSION_SEND(self, request, **kwargs)
-
-
-def _attach(client, handler):
-    session = _TransportSession()
-    session.headers.update(client.session.headers)
-    client.session.close()
-    client.session = session
-    session.mount("https://", _Adapter(handler))
-    return client
+from tests.support.http import FakeClock, JsonAdapter, attach_transport
 
 
 class HttpRateLimitTest(unittest.TestCase):
     def setUp(self):
-        self.clock = _Clock()
+        self.clock = FakeClock()
         self.limiter = HostRateLimiter(clock=self.clock)
         self.enterContext(mock.patch("pauk.sources.base.RATE_LIMITER", self.limiter))
         self.sleep = self.enterContext(mock.patch("pauk.sources.base.time.sleep", side_effect=self.clock.wait))
@@ -73,7 +32,7 @@ class HttpRateLimitTest(unittest.TestCase):
             self.enterContext(mock.patch.object(state.condition, "wait", side_effect=self.clock.wait))
 
     def attach(self, client, handler):
-        _attach(client, handler)
+        attach_transport(client, handler)
         self.addCleanup(client.session.close)
         return client
 
@@ -289,7 +248,7 @@ class HttpRateLimitTest(unittest.TestCase):
         with self.assertRaises(HttpRequestError) as caught:
             client.get_json("https://api.crossref.org/works/10.1234/a?api_key=secret", retries=0)
         self.assertNotIn("secret", str(caught.exception))
-        client.session.mount("https://", _Adapter(lambda _: (200, {}, {})))
+        client.session.mount("https://", JsonAdapter(lambda _: (200, {}, {})))
         client.get_work("10.1234/a")
 
     def test_each_redirect_has_its_own_admission(self):
@@ -378,7 +337,7 @@ class HttpRateLimitTest(unittest.TestCase):
             return 200, {}, {}
 
         client = self.attach(OpenAlexClient(5, "key"), handler)
-        client.session.mount("http://", _Adapter(handler))
+        client.session.mount("http://", JsonAdapter(handler))
         client.get_author("A1")
         self.assertNotIn("Authorization", seen[1][1].headers)
         self.assertAlmostEqual(seen[1][0] - seen[0][0], 0.1)
@@ -455,8 +414,8 @@ class HttpPauseConcurrencyTest(unittest.TestCase):
 
         first = HttpClient(5, rate_limits=limit, rate_limiter=limiter)
         second = HttpClient(5, rate_limits=limit, rate_limiter=limiter)
-        _attach(first, first_handler)
-        _attach(second, second_handler)
+        attach_transport(first, first_handler)
+        attach_transport(second, second_handler)
         self.addCleanup(first.session.close)
         self.addCleanup(second.session.close)
 

@@ -31,8 +31,8 @@ from pauk.jobs.models import GRAPH
 from pauk.jobs.worker import Worker
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, link_suggestions, review, version_repair
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 
 def source_wrote(db, label, node_id, field, before, after, after_hours=1,

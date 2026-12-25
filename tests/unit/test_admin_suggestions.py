@@ -36,8 +36,8 @@ from pauk.jobs.locks import Busy, held
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import link_suggestions
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class AdminSuggestionsTest(unittest.TestCase):

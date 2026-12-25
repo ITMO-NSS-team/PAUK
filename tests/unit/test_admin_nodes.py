@@ -13,7 +13,7 @@ from pymongo.errors import AutoReconnect
 from pauk.admin import deps, nodes
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
-from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError
+from pauk.graph.mutations import NODE_LIST_FIELDS, MutationError
 from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
@@ -27,93 +27,8 @@ from pauk.graph.overrides import (
 )
 from pauk.gui.graph_builder.nodes import dense_rank
 from pauk.settings import Settings
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_mutations import FakeGraph
-
-
-class FakePanelGraph(FakeGraph):
-    """FakeGraph plus the two reads the node screens need."""
-
-    def search_nodes(self, label, fields, searched, query, limit=50, skip=0):
-        needle = query.lower()
-        found = []
-        for (node_label, node_id), props in self.nodes.items():
-            if node_label != label:
-                continue
-            # Matched against `searched`, returned as `fields`: the two
-            # differ wherever a listing shows a column the box ignores.
-            hit = node_id == query or any(
-                needle in str(props.get(name, "")).lower() for name in searched)
-            if hit:
-                row = {"id": node_id, "exact": node_id == query}
-                row.update({name: props.get(name) for name in fields})
-                found.append(row)
-        found.sort(key=lambda row: (not row["exact"], row["id"]))
-        return found[skip:skip + limit]
-
-    def fetch_publications_for_dedup(self, ids):
-        return [{"id": work_id, **props} for (label, work_id), props in self.nodes.items()
-                if label == "Publication" and work_id in ids]
-
-    def fetch_repository_references(self):
-        return [{"id": repo_id, **props} for (label, repo_id), props in self.nodes.items()
-                if label == "Repository" and props.get("url")]
-
-    def fetch_version_edges(self, members):
-        return {(src, tgt): props.copy()
-                for (sl, rel, tl, src, tgt), props in self.relationships.items()
-                if (sl, rel, tl) == ("Publication", "IS_VERSION", "Publication")
-                and src in members and tgt in members}
-
-    def close(self):
-        """The panel closes its client per request; the real one has this."""
-
-    def list_nodes(self, label, fields, limit=50, skip=0, order=None):
-        rows = [{"id": node_id, **{name: props.get(name) for name in fields}}
-                for (node_label, node_id), props in self.nodes.items() if node_label == label]
-        if order:
-            # Largest first, missing last, as coalesce(..., -1) does. Zero is
-            # a value: `or -1` would level it with what was never collected.
-            rows.sort(key=lambda row: (
-                -(row[order] if row.get(order) is not None else -1), row["id"]))
-        else:
-            rows.sort(key=lambda row: row["id"])
-        return rows[skip:skip + limit]
-
-    def _by_match(self, label, match_value):
-        """The node an edge points at, found the way the loader finds it.
-
-        Edges are stored keyed by whatever addresses the target (a url for a Repository, a login for a
-        GitHubProfile) while the real client reports the other end's id, so the fake must return the
-        node's id as `other_id`, not the match value.
-        """
-        for (node_label, node_id), props in self.nodes.items():
-            if node_label != label:
-                continue
-            if node_id == match_value or match_value in props.values():
-                return node_id, props
-        return match_value, {}
-
-    def fetch_node_relationships(self, label, node_id):
-        found = []
-        for (src_label, rel_type, tgt_label, src_id, tgt_id), edge_props in self.relationships.items():
-            if src_label == label and src_id == node_id:
-                other_id, props = self._by_match(tgt_label, tgt_id)
-                found.append({"type": rel_type, "labels": [tgt_label], "other_id": other_id,
-                              "other_props": props, "props": dict(edge_props), "outgoing": True})
-            elif tgt_label == label:
-                # Which property the edge is stored against, the way the
-                # loader decides it. Comparing against every value of the
-                # node instead would attach an edge matched by `url` to a
-                # node that merely has the same text in its `name`.
-                match_prop = RELATIONSHIPS.get((src_label, rel_type, tgt_label), "id")
-                mine = self.nodes.get((label, node_id), {})
-                if tgt_id != (node_id if match_prop == "id" else mine.get(match_prop)):
-                    continue
-                other_props = self.nodes.get((src_label, src_id), {})
-                found.append({"type": rel_type, "labels": [src_label], "other_id": src_id,
-                              "other_props": other_props, "props": dict(edge_props), "outgoing": False})
-        return sorted(found, key=lambda row: (row["type"], row["other_id"]))
 
 
 class NodeScreenTest(unittest.TestCase):

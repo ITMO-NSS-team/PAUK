@@ -24,14 +24,8 @@ from pauk.gui.graph_builder.tests.fixtures import sample_db
 from pauk.settings import Settings
 from pauk.sources.llm import CloudRuClient
 from pauk.storage import review
-from tests.bench.mocks import RecordingNeo4jClient
-
-SPIDER_ABSTRACT = (
-    "We evaluate spider web classification using a neural network trained on 240 annotated images. "
-    "Independent validation measures capture structural features, sensitivity, and calibration across "
-    "three ecological regions. The proposed method reduces false positives without removing thin "
-    "threads and remains stable under changes in illumination."
-)
+from tests.support.recording_graph import RecordingNeo4jClient
+from tests.support.review import SPIDER_ABSTRACT
 
 
 def pub(client, pid, title, *, doi=None, journal=None, venue_type=None, type="article",
