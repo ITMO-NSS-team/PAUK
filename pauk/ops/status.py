@@ -12,6 +12,8 @@ import requests
 from neo4j import GraphDatabase, Query
 
 from pauk.ops.engine import Engine, size
+from pauk.ops.provider_health import TokenIssue, provider_checks
+from pauk.settings import settings
 
 SERVICES = {
     "mongo": ("MongoDB", "Исходные данные и очередь задач", "database"),
@@ -21,10 +23,6 @@ SERVICES = {
     "site": ("Сайт", "Карта научных связей", "globe"),
     "ops": ("OPS", "Управление эксплуатацией", "settings"),
 }
-
-
-class TokenIssue(ValueError):
-    """A credential problem distinct from network availability."""
 
 
 def published_ports(row: dict) -> str:
@@ -39,7 +37,7 @@ def published_ports(row: dict) -> str:
     return ", ".join(str(group[0]) if len(group) == 1 else f"{group[0]}-{group[-1]}" for group in ranges) or "—"
 
 
-def observed(engine: Engine):
+def observed(engine: Engine, *, llm_checks=None):
     services, checks, storage = [], [], []
     error = ""
     try:
@@ -123,28 +121,13 @@ def observed(engine: Engine):
             raise TokenIssue("GitHub-токен требует обновления.")
         response.raise_for_status()
 
-    def openrouter():
-        token = os.environ.get("OPENROUTER_API_KEY", "")
-        if not token:
-            raise TokenIssue("OpenRouter-токен отсутствует.")
-        proxy = os.environ.get("OPENROUTER_PROXY_URL", "")
-        response = requests.get(
-            "https://openrouter.ai/api/v1/auth/key",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=5,
-            proxies={"http": proxy, "https": proxy} if proxy else None,
-        )
-        if response.status_code == 401:
-            raise TokenIssue("OpenRouter-токен требует обновления.")
-        response.raise_for_status()
-
     probes = [
         ("MongoDB · подключение", lambda: engine.db.client.admin.command("ping")),
         ("Neo4j · запрос к графу", graph),
         ("Воркер · heartbeat", heartbeat),
         ("Сайт · данные карты", lambda: engine.http_check(8520, full=False)),
         ("GitHub API", github),
-        ("OpenRouter · соединение", openrouter),
+        *(provider_checks(settings) if llm_checks is None else llm_checks),
     ]
     with ThreadPoolExecutor(max_workers=5) as pool:
         checks = list(pool.map(lambda item: check(*item), probes))

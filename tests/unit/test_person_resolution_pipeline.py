@@ -33,6 +33,7 @@ from pauk.pipeline.stages.dedup import (
     _profiles_conflict,
 )
 from pauk.settings import Settings
+from pauk.sources.llm import LlmConfigurationError
 from pauk.storage import PreparedStore, RawStore, review
 
 
@@ -631,7 +632,7 @@ class DedupStageWiringTest(unittest.TestCase):
             ],
         )
 
-    def test_missing_key_routes_all_pairs_over_budget_to_review(self):
+    def test_missing_http_key_stops_before_budget_check_without_creating_review(self):
         self.prepared.write_models("persons", [
             person(key, name) for key, name in (("A1", "Ivan Petrov"), ("A2", "I. Petrov"), ("A3", "Ivan P. Petrov"))
         ])
@@ -640,11 +641,12 @@ class DedupStageWiringTest(unittest.TestCase):
         with (
             patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5),
             patch("pauk.sources.OpenRouterClient.chat_json") as chat,
+            self.assertRaisesRegex(LlmConfigurationError, "OPENROUTER_API_KEY"),
         ):
-            result = DedupStage(self.prepared, self.raw, config).run()
+            DedupStage(self.prepared, self.raw, config).run()
         chat.assert_not_called()
-        self.assertEqual(result["dedup_merged"], 0)
-        self.assertEqual(len(review.questions(self.db, answered=False)), 3)
+        self.assertEqual(self.db.persons.count_documents({}), 3)
+        self.assertEqual(review.questions(self.db), [])
 
     @patch("pauk.pipeline.person_resolution.ResolutionModels")
     def test_pipeline_uses_the_resolver_and_merges_two_positive_verdicts(self, model_factory):

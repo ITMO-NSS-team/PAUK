@@ -11,7 +11,7 @@ from pauk.settings import ROOT_DIR, _path_setting
 
 @dataclass(frozen=True)
 class ReportsSettings:
-    osa_package: str = "osa_tool==0.3.2"
+    osa_package: str = os.getenv("PAUK_OSA_PACKAGE") or "osa_tool==0.3.5"
     context_window: int = 80_000
     languages: dict[str, str] = field(default_factory=lambda: {"en": "English", "ru": "Russian"})
     # On the lab server the clones sit on NFS: fewer at once keeps the peak space

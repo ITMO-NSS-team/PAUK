@@ -25,6 +25,13 @@ reserved URI characters must be percent-encoded there. Root credentials
 remain the original values passed to the Mongo image. The server
 account uses `sudo docker`; locally use whichever Docker access is configured.
 
+LLM calls default to Cloud.ru. Set `CLOUDRU_API_KEY`; change the endpoint and
+model with `PAUK_CLOUDRU_BASE_URL` and `PAUK_CLOUDRU_MODEL`. Worker and OPS
+receive the provider settings from the same Compose block. OPS checks the
+HTTP providers selected for the stages, so a Cloud.ru-only setup does not
+require an OpenRouter key. `PAUK_LLM_PROVIDER=openrouter` selects OpenRouter;
+per-stage overrides are listed in `.env.example`.
+
 For registered ORCID access, set both `ORCID_CLIENT_ID` and `ORCID_CLIENT_SECRET`.
 
 The worker accepts the model, person resolution, concurrency and request
@@ -86,7 +93,7 @@ On the server, the configured user is `1004:1004`:
 
 ```bash
 sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compose.yml exec --user 0 worker chown -R 1004:1004 /home/pauk/.cache/uv
-sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compose.yml exec worker uvx --from osa_tool==0.3.2 osa-tool --help
+sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compose.yml exec worker uvx --from osa_tool==0.3.5 osa-tool --help
 ```
 
 Use the actual configured UID/GID on other hosts. Installing OSA explicitly

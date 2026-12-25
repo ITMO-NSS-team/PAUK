@@ -110,7 +110,7 @@ class JobsPageTest(unittest.TestCase):
                     "Пар без ответа в кэше: 24 738\n"
                     "Лимит пар: 20 000\n"
                     "Ответов из кэша: 253\n"
-                    "Запросы к LLM не отправлялись."
+                    "Пары этого этапа в LLM не отправлялись."
                 ))
                 self.assertIn(saved.error, self.client.get("/jobs").text)
                 self.assertIn("__graph__", logs.output[0])

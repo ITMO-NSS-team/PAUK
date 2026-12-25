@@ -45,11 +45,11 @@ Report = Callable[..., None]
 
 def _collect(config: Settings, db: Database, payload, stop: Stop,
              report: Report) -> dict[str, int]:
-    from pauk.pipeline.runner import PipelineRunner
+    from pauk.pipeline.runner import COLLECTION_LLM_STAGES, PipelineRunner
     from pauk.pipeline.selectors import PeriodSelector, WorkSelector
     from pauk.sources.llm import check_providers
 
-    check_providers(config)
+    check_providers(config, stages=COLLECTION_LLM_STAGES, require_keys=True)
     selector = (WorkSelector(payload.work_id) if payload.work_id
                 else PeriodSelector(payload.date_from, payload.date_to))
 
@@ -57,7 +57,7 @@ def _collect(config: Settings, db: Database, payload, stop: Stop,
         if stop():
             raise Cancelled("остановлено во время обогащения")
 
-    return PipelineRunner(config, payload.group, db).run(
+    return PipelineRunner(config, payload.group, db)._run_after_preflight(
         selector, on_stage=report, source=payload.source, check_cancel=check_cancel,
     )
 
@@ -80,7 +80,7 @@ def _dedup(config: Settings, db: Database, payload, stop: Stop,
     from pauk.graph.dedup import run_graph_dedup
     from pauk.sources.llm import check_providers
 
-    check_providers(config)
+    check_providers(config, stages=("person_resolution",), require_keys=True)
     report("склейка дублей по всему графу")
     return run_graph_dedup(config, db)
 
@@ -383,7 +383,7 @@ class Worker:
                     f"Пар без ответа в кэше: {error.pending:,}\n"
                     f"Лимит пар: {error.limit:,}\n"
                     f"Ответов из кэша: {error.cached:,}\n"
-                    "Запросы к LLM не отправлялись."
+                    "Пары этого этапа в LLM не отправлялись."
                 ).replace(",", " ")
             else:
                 message = f"{type(error).__name__}: {error}"

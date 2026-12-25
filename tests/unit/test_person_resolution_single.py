@@ -579,8 +579,9 @@ class PairPackingTest(unittest.TestCase):
         self.assertTrue(all(verdict.decision is Decision.MERGE for verdict in verdicts.values()))
 
     def test_without_a_provider_cache_misses_do_not_need_individual_reads(self):
-        config = replace(self.models(1, api_key="").config, person_resolution_max_pairs=1)
-        models = ResolutionModels(config, self.db, "test")
+        config = replace(self.models(1).config, person_resolution_provider="claude:haiku", person_resolution_max_pairs=1)
+        with patch("pauk.sources.llm.shutil.which", return_value=None):
+            models = ResolutionModels(config, self.db, "test")
         with patch.object(models._cache, "find_one", wraps=models._cache.find_one) as lookup:
             verdicts = self.run_models(models, [1, 2])
         lookup.assert_not_called()

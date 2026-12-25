@@ -102,8 +102,13 @@ def bench(tmp_path_factory) -> SimpleNamespace:
 
     # This benchmark covers the legacy deterministic fixture. The enabled
     # resolver and its review routing have dedicated unit tests with model
-    # verdicts, so the offline benchmark must not depend on an LLM API key.
-    config = Settings(data_dir=data_dir, person_resolution_enabled=False)
+    # verdicts. The mocked HTTP stages still need a configured credential;
+    # a synthetic key keeps their preflight independent of the local environment.
+    config = Settings(
+        data_dir=data_dir, person_resolution_enabled=False,
+        llm_provider="cloudru", link_relevance_provider="", author_names_provider="",
+        cloudru_api_key="bench-synthetic-key",
+    )
     db = mongomock.MongoClient()["pauk_test"]
     raw = RawStore(db, GROUP)
     prepared = PreparedStore(db, GROUP)

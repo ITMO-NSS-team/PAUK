@@ -11,7 +11,7 @@ flowchart TD
         CR["Crossref API"]
         ORC["ORCID API"]
         GH["GitHub API"]
-        LLM["OpenRouter LLM"]
+        LLM["Configured LLM provider LLM"]
         HOME["Author homepages"]
         PDFC["PDF-Crawler-Service<br/>(optional, PAUK_PDF_CRAWLER_URL)"]
         S2API["Semantic Scholar API"]

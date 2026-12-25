@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, Mapping
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
@@ -11,6 +12,7 @@ SENSITIVE_ENV_NAMES = (
     "OPENALEX_API_KEY",
     "ORCID_CLIENT_SECRET",
     "OPENROUTER_API_KEY",
+    "CLOUDRU_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "GITHUB_TOKEN",
     "SEMANTIC_SCHOLAR_API_KEY",
@@ -78,3 +80,14 @@ def redact_text(value: object, secret_values: Iterable[str] | None = None) -> st
     text = _URL_RE.sub(lambda match: redact_url(match.group(0)), text)
     text = _QUERY_VALUE_RE.sub(lambda match: f"{match.group(1)}{match.group(2)}{REDACTED}", text)
     return _BEARER_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", text)
+
+
+def redact_payload(value: Any, secrets: tuple[str, ...]) -> Any:
+    """Keep the response structure while removing credentials echoed by a provider."""
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, dict):
+        return {redact_payload(key, secrets): redact_payload(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_payload(item, secrets) for item in value]
+    return value

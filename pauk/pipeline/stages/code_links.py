@@ -60,9 +60,10 @@ from .base import EnrichmentStage
 
 logger = logging.getLogger(__name__)
 
-_LINE_WRAP = r"(?:-\n[ \t]*|(?<=_)\n[ \t]*)"
+_LINE_BREAK = r"[ \t]*\r?\n[ \t]*"
+_LINE_WRAP = r"(?:-" + _LINE_BREAK + r"|(?<=_)" + _LINE_BREAK + r")"
 _WRAP = _LINE_WRAP + "?"
-_CHAR = r"(?:-(?!\n)|[\w.])"
+_CHAR = r"(?:-(?!" + _LINE_BREAK + r")|[\w.])"
 _SEGMENT = _CHAR + r"+(?:" + _LINE_WRAP + _CHAR + r"+)*"
 GITHUB_URL = re.compile(
     r"(?<![\w.])(?:https?://)?(?:www\.)?github"
@@ -76,8 +77,8 @@ GITHUB_URL = re.compile(
     + _SEGMENT,
     re.IGNORECASE,
 )
-_EMBEDDED_WRAP = re.compile(r"-\n[ \t]*")
-_AMBIGUOUS_WRAP = re.compile(r"-\n[ \t]*|(?<=_)\n[ \t]*")
+_EMBEDDED_WRAP = re.compile(r"-" + _LINE_BREAK)
+_AMBIGUOUS_WRAP = re.compile(_LINE_WRAP)
 URL_TRAILING_PUNCT = ".,;:!?)]}>\"'-"
 GITHUB_HOST = "github.com"
 _GLUED_TAIL = re.compile(r"\.(?P<word>[A-Z][a-z]+)$|(?<!\d)\.\d+(?:\.\d+)*\.*$")
