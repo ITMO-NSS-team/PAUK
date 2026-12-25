@@ -471,7 +471,7 @@ class RepositoryCompletionTest(unittest.TestCase):
             self.assertEqual(self.stage.run(), {"repositories": 0, "github_profiles": 0})
         self.assertEqual(self.completed(), [(CANDIDATES, 0, 0)])
 
-    def elapse(self, *_):
+    def elapse(self, owner, name, *, on_result=None):
         self.clock.return_value += 2
         return True
 
@@ -1495,7 +1495,7 @@ class StageCheckpointTest(unittest.TestCase):
                     response.json.return_value = payload
                     return response
 
-                def has_readme(owner, name, clock=clock, candidates_done=candidates_done):
+                def has_readme(owner, name, *, on_result=None, clock=clock, candidates_done=candidates_done):
                     clock.now = 1.1
                     if name == "two":
                         candidates_done.set()
