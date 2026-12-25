@@ -697,8 +697,7 @@ class MockLinkRelevanceClient:
 
     Every link is judged the authors' own. The bench measures structure, and
     a live model would make counts such as IMPLEMENTS depend on its
-    judgments. Whether the judgment itself is right is settled in
-    tests/unit/test_stages.py.
+    judgments. Verdict handling is covered in test_link_relevance_verdicts.py.
     """
 
     def __init__(self, *args, **kwargs) -> None:
