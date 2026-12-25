@@ -6,10 +6,11 @@ from fastapi.testclient import TestClient
 
 from pauk.admin import deps, feed
 from pauk.admin.app import build
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
-from pauk.graph.overrides import CREATE, active_overrides
+from pauk.admin.auth import create_user
+from pauk.graph.overrides import CREATE, active_overrides, record_override
 from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -74,22 +75,14 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(feed.entity_types(self.db), ["Person", "Repository"])
 
 
-class AuditPageTest(unittest.TestCase):
+class AuditPageTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        super().setUp()
         create_user(self.db, "guest", "hunter2", role="viewer")
         self.db[feed.COLLECTION].insert_many([entry(), entry(actor="pipeline", source="publish")])
-        self.graph = FakePanelGraph()
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_ru": "Пётр"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
+        self.client = self.make_client()
 
     def test_the_feed_is_closed_without_a_session(self):
         self.assertEqual(self.client.get("/audit").status_code, 401)
@@ -133,26 +126,21 @@ class AuditPageTest(unittest.TestCase):
         self.assertIn("/audit?entity_type=Person&entity_id=A1", body)
 
 
-class DeletedNodeTest(unittest.TestCase):
+class DeletedNodeTest(AdminGraphTestCase):
     """Links in the feed outlive the nodes they point at."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        super().setUp()
         self.db[feed.COLLECTION].insert_many([
             entry(entity_type="Publication", entity_id="W9", change_kind="created",
                   timestamp="2026-08-21T15:08:48", diff={"id": [None, "W9"]}),
             entry(entity_type="Publication", entity_id="W9", change_kind="deleted",
                   timestamp="2026-08-21T15:08:57", diff={"id": ["W9", None]}),
         ])
-        self.graph = FakePanelGraph()
         self.graph.nodes[("Person", "A1")] = {"id": "A1"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def test_a_deleted_node_explains_itself_instead_of_a_bare_404(self):
         # Arriving from the feed, the question is "what happened to it",
@@ -183,30 +171,19 @@ class DeletedNodeTest(unittest.TestCase):
         self.assertEqual(self.client.get("/nodes/Person/A1").status_code, 200)
 
 
-class RestoreTest(unittest.TestCase):
+class RestoreTest(AdminGraphTestCase):
     """Bringing a deleted node back, and what happens to its tombstone."""
 
     def setUp(self):
-        from pauk.graph.overrides import record_override
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        super().setUp()
         create_user(self.db, "guest", "hunter2", role="viewer")
         self.db[feed.COLLECTION].insert_one(
             entry(entity_type="LinkCandidate", entity_id="L1", change_kind="deleted",
                   diff={"id": ["L1", None], "url": ["https://x.test", None],
                         "host": ["x.test", None]}))
         record_override(self.db, "LinkCandidate", "L1", "delete", actor="user:roman")
-        self.graph = FakePanelGraph()
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        from pauk.admin.auth import COOKIE, SESSIONS
-        return self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
 
     def test_the_node_comes_back_with_the_fields_it_had(self):
         self.sign_in()
@@ -218,7 +195,6 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(node["host"], "x.test")
 
     def test_a_deleted_publication_can_be_restored(self):
-        from pauk.graph.overrides import record_override
 
         self.db[feed.COLLECTION].insert_one(
             entry(
@@ -334,7 +310,7 @@ class RestoreTest(unittest.TestCase):
         self.assertNotIn("/restore", self.client.get("/nodes/LinkCandidate/L1").text)
 
 
-class RestoreWithoutTheFeedTest(unittest.TestCase):
+class RestoreWithoutTheFeedTest(AdminGraphTestCase):
     """The feed is history; the snapshot to restore from is the decision.
 
     The deleted-record page must not depend on the feed holding an entry for the id: wiping the audit
@@ -342,15 +318,10 @@ class RestoreWithoutTheFeedTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
         self.client.post("/nodes/Person/delete/A1", data={"csrf": self.csrf})
         self.db[feed.COLLECTION].delete_many({})
 
@@ -421,19 +392,15 @@ class PagerKeepsTheFilterTest(unittest.TestCase):
         self.assertNotIn("ничего не найдено", second)
 
 
-class ChangeLookTest(unittest.TestCase):
+class ChangeLookTest(AdminGraphTestCase):
     """How a change reads: what was, what became, and which of the three
     things happened to the record."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иванов Иван Петрович")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def record(self, kind, diff):
         self.db[feed.COLLECTION].insert_one({
@@ -481,7 +448,7 @@ class ChangeLookTest(unittest.TestCase):
         self.assertEqual(self.blocks(), [])
 
 
-class FoldedOnArrivalTest(unittest.TestCase):
+class FoldedOnArrivalTest(AdminGraphTestCase):
     """A long value comes down already folded.
 
     The server knows the length, so the browser should not have to measure every value after the page is
@@ -491,13 +458,9 @@ class FoldedOnArrivalTest(unittest.TestCase):
     LONG = "1 УДК 005.94 Роль больших языковых моделей в управлении знаниями. " * 6
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        super().setUp()
+        self.client = self.make_client()
+        self.sign_in()
 
     def feed(self, value):
         self.db[feed.COLLECTION].delete_many({})

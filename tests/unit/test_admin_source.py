@@ -14,7 +14,7 @@ from pauk.admin.app import build
 from pauk.admin.auth import create_user
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase
 
 
 def archived(entity, entity_id, version, snapshot, group, when):
@@ -119,16 +119,12 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(source.count(self.db, "Person", "A4"), 5)
 
 
-class HistoryOnThePageTest(unittest.TestCase):
+class HistoryOnThePageTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_en="Ivan Smirnov")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def body(self):
         return self.client.get("/nodes/Person/A1").text

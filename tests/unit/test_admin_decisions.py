@@ -32,6 +32,7 @@ from pauk.jobs.worker import Worker
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, link_suggestions, review, version_repair
 from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -159,25 +160,16 @@ class ConflictTest(unittest.TestCase):
         self.assertEqual(decisions.conflicts(self.db), [])
 
 
-class DecisionsPageTest(unittest.TestCase):
+class DecisionsPageTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        super().setUp()
         create_user(self.db, "guest", "hunter2", role="viewer")
         record_override(self.db, "Person", "A1", "set", {"name_ru": "Пётр"},
                         actor="user:roman", note="по письму", auto_value={"name_ru": "Иван"})
         source_wrote(self.db, "Person", "A1", "name_ru", "Иван", "И. П. Петров")
-        self.graph = FakePanelGraph()
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_ru": "Пётр"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        return self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
 
     def test_the_page_is_closed_without_a_session(self):
         self.assertEqual(self.client.get("/overrides").status_code, 401)
@@ -247,13 +239,11 @@ class DecisionsPageTest(unittest.TestCase):
         self.assertIn("Ручных правок нет", self.client.get("/overrides").text)
 
 
-class UndoRestoresTest(unittest.TestCase):
+class UndoRestoresTest(AdminGraphTestCase):
     """Undoing a deletion has to put the record back, not only lift the ban."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.nodes[("Person", "A1")] = {"id": "A1"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1"}
 
@@ -265,12 +255,8 @@ class UndoRestoresTest(unittest.TestCase):
         record_relationship_override(self.db, "Person", "AUTHORED", "Publication",
                                      "A1", "W1", actor="user:roman")
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def undo(self, target_id):
         form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=target_id)
@@ -705,21 +691,15 @@ class VersionDeletionUndoTest(unittest.TestCase):
         self.assertTrue(self.deletion_active())
 
 
-class SnapshotTest(unittest.TestCase):
+class SnapshotTest(AdminGraphTestCase):
     """A decision carries what it removed, so restoring needs no feed."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Department", "D1", name_ru="Кафедра", kind="chair")
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def delete_it(self):
         return self.client.post("/nodes/Department/delete/D1", data={"csrf": self.csrf})
@@ -835,23 +815,17 @@ class PagingTest(unittest.TestCase):
         self.assertEqual(decisions.count_conflicts(self.db), decisions.PAGE + 5)
 
 
-class UndoRestoresFieldTest(unittest.TestCase):
+class UndoRestoresFieldTest(AdminGraphTestCase):
     """Withdrawing an edit has to put the field back, not just stop applying it."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Пётр Иванов")
         record_override(self.db, "Person", "A1", "set", {"name_ru": "Пётр Иванов"},
                         actor="user:roman", auto_value={"name_ru": "Иван Петров"})
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def undo(self):
         form = RenderedForms(self.client.get("/overrides").text).with_button("отменить")
@@ -1044,7 +1018,7 @@ class PartiallyRewrittenTest(unittest.TestCase):
         self.assertEqual(back["name_en"], "SRC-A2")
 
 
-class UndoingADeletionKeepsTheEditTest(unittest.TestCase):
+class UndoingADeletionKeepsTheEditTest(AdminGraphTestCase):
     """Correcting a field, deleting the record, then taking the deletion back.
 
     One document holds both decisions. Switching it off whole would bring the record back with the
@@ -1052,15 +1026,10 @@ class UndoingADeletionKeepsTheEditTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иванов И.", name_en="I. Ivanov")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
         self.client.post("/nodes/Person/A1", data={
             "csrf": self.csrf, "name_ru": "Иванов Иван Петрович", "name_en": "I. Ivanov",
             "seen_at": self.graph.nodes[("Person", "A1")]["updated_at"]})

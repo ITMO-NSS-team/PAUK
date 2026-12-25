@@ -18,24 +18,21 @@ from pauk.pipeline.stages import ALL_STAGES
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
 from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase
 from tests.unit.admin_forms import RenderedForms
 
 
-class JobsPageTest(unittest.TestCase):
+class JobsPageTest(AdminGraphTestCase):
     """The queue and the history, read-only.
 
     The page lets a person looking at a field tell whether a publish is rewriting it.
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def finished(self, kind=JobKind.PUBLISH, payload=None, result=None, actor="user:roman"):
         job = store.enqueue(self.db, kind, payload or {"group": "2024"}, actor=actor)
@@ -172,7 +169,7 @@ class JobsPageTest(unittest.TestCase):
 BANNER = "переписывается"
 
 
-class GraphBusyBannerTest(unittest.TestCase):
+class GraphBusyBannerTest(AdminGraphTestCase):
     """The strip that warns an editor, on whatever page they are on.
 
     It warns and does not block: the edit goes through, and if the publish covers it the disagreement
@@ -180,15 +177,10 @@ class GraphBusyBannerTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def start(self, kind=JobKind.PUBLISH, payload=None):
         job = store.enqueue(self.db, kind, payload or {"group": "2024"})
