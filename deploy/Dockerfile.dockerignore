@@ -5,6 +5,10 @@
 **/node_modules
 pauk/gui/web/dist
 pauk/gui/web/dist-public
+scratch/
+video_temp/
+**/*.dump
+**/*.archive.gz
 
 data/*
 !data/static

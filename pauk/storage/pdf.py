@@ -184,6 +184,12 @@ class PdfStore:
         """Stable identity of the file a record key currently resolves to."""
         return str(self.cache_path(record_key).resolve())
 
+    def compatible_inputs_key(self, key: str, primary: str, legacy: str) -> str:
+        """Older publication caches also fingerprinted supplemental preprint URLs."""
+        if primary != legacy and self.sources_changed(key, primary) and not self.sources_changed(key, legacy):
+            return legacy
+        return primary
+
     def sources_changed(self, record_key: str, inputs_key: str, *, legacy_changed: LegacyPdfChanged | None = None) -> bool:
         """Check the provenance of previously recorded evidence without rereading the file."""
         _, resolved_key, pointer = self._location(record_key)

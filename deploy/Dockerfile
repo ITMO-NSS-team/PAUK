@@ -16,10 +16,10 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --no-cache --frozen --no-dev --no-install-project
 
 COPY . .
-RUN uv sync --frozen --no-dev \
+RUN uv sync --no-cache --frozen --no-dev \
     && mkdir -p /home/pauk && chmod 777 /home/pauk
 
 CMD ["pauk", "--help"]

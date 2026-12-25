@@ -49,8 +49,9 @@ flowchart TD
         direction TB
         S1["1. persons<br/>affiliations, ORCID, profiles"]
         S2["2. departments<br/>catalog matching"]
-        SAX["3. arxiv_versions<br/>arXiv copy of papers without text"]
-        S3["4. code_links<br/>code links from PDF / abstract"]
+        S3["3. code_links<br/>code links from known PDFs and abstracts"]
+        SAX["4. arxiv_versions<br/>find arXiv copies for papers without text"]
+        SF["code_links<br/>read newly found PDFs"]
         S4["5. link_relevance<br/>LLM classification of links"]
         S5["6. emails<br/>addresses from text and homepages"]
         S6["7. repositories<br/>GitHub metadata"]
@@ -58,7 +59,7 @@ flowchart TD
         S8["9. dedup<br/>local merge of duplicates"]
         S9["10. github_match<br/>account to author matching"]
         S10["11. author_names<br/>name parts in ru and en"]
-        S1 --> S2 --> SAX --> S3 --> S4 --> S5 --> S6 --> S7 --> S8 --> S9 --> S10
+        S1 --> S2 --> S3 --> SAX --> SF --> S4 --> S5 --> S6 --> S7 --> S8 --> S9 --> S10
     end
 
     PER <--> S1
@@ -75,6 +76,8 @@ flowchart TD
     SAX -->|"append: semantic_scholar"| RAW
     PUB <--> S3
     RL <--> S3
+    PUB <--> SF
+    RL <--> SF
     S3 -->|"GET pdf (one per 15 s)"| ARXIV
     S3 -->|"download a PDF if direct candidates gave none"| PDFC
     S3 <--> PDFS

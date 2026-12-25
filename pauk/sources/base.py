@@ -340,8 +340,6 @@ class HttpClient:
         while True:
             if self._cancel is not None and self._cancel.is_set():
                 raise CancelledError
-            if self.on_wait is not None:
-                self.on_wait()
             current_url = prepared.url if prepared is not None else url
             try:
                 host = urlsplit(current_url).hostname or ""
@@ -362,7 +360,10 @@ class HttpClient:
                     # Requests may have stripped credentials at the origin boundary.
                     limit = limit.stricter(PUBLIC_LIMITS[host])
             if prepared is None and limit is None and consume is None:
+                if self.on_wait is not None:
+                    self.on_wait()
                 return self.session.request(method, url, **kwargs)
+            # The rate limiter calls on_wait before admission and during waits.
             admission = ({"cancel": self._cancelled, "deadline": end, "max_wait": max_wait, "defer": state is not None}
                          if consume is not None else {"cancel": self._cancel})
             scoped = (self.default_rate_limiter, scoped_limit) if scoped_limit is not None else None

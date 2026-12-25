@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import batched
 from typing import Any
 
 from pymongo.database import Database
@@ -49,6 +50,7 @@ from pauk.storage import LlmLogStore
 logger = logging.getLogger(__name__)
 
 CACHE_COLLECTION = "llm_person_resolution_cache"
+CACHE_READ_BATCH_SIZE = 256
 LOG_COLLECTION = "llm_logs_person_resolution"
 FIRST_STAGE = "qwen_first"
 SECOND_STAGE = "qwen_second"
@@ -108,6 +110,19 @@ def _renumbered(stage: str, parsed: Mapping[str, Any], pair_id: int) -> dict[str
 def _batch_request(request: _Request) -> _Request:
     """The request a batch answer is cached under: the same evidence asked with the batch prompt."""
     return replace(request, stage=BATCH_STAGE, system_prompt=BATCH_SYSTEM_PROMPT)
+
+
+class PersonResolutionLimitExceeded(RuntimeError):
+    """The uncached pairs exceed the configured budget for LLM adjudication."""
+
+    def __init__(self, group: str, *, pending: int, cached: int, limit: int) -> None:
+        self.pending = pending
+        self.cached = cached
+        self.limit = limit
+        super().__init__(
+            f"Дедупликация авторов остановлена (группа {group}). Новых пар - {pending}, ответов в кеше - {cached}, "
+            f"лимит PAUK_PERSON_RESOLUTION_MAX_PAIRS={limit}. Новых запросов к LLM - 0."
+        )
 
 
 class ResolutionModels:
@@ -204,8 +219,8 @@ class ResolutionModels:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def _cached(self, request: _Request) -> _Result | None:
-        cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
+    @staticmethod
+    def _cached_result(request: _Request, cached: Mapping[str, Any] | None) -> _Result | None:
         if not cached or not isinstance(cached.get("parsed"), dict):
             return None
         parsed = _renumbered(request.stage, cached["parsed"], request.pair_id)
@@ -231,11 +246,13 @@ class ResolutionModels:
         )
 
     def _invoke(self, request: _Request) -> _Result:
-        if cached := self._cached(request):
-            return cached
-
         if self._unavailable:
             return _Result(request, None, None, None, None, self._unavailable, False)
+
+        # Another worker may have stored the answer while this request was queued.
+        cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
+        if result := self._cached_result(request, cached):
+            return result
 
         client = self._client()
         parsed = None
@@ -326,24 +343,26 @@ class ResolutionModels:
             results.append(_Result(keyed, verdict, None, answer, None, None, False, batch_id))
         return results
 
-    def _hit(self, request: _Request, batch_size: int) -> _Result | None:
-        """A cached single answer, or in batch mode a cached batch answer."""
-        return self._cached(request) or (self._cached(_batch_request(request)) if batch_size > 1 else None)
-
-    def _jobs(
-        self, requests: list[_Request], batch_size: int
-    ) -> tuple[list[_Result], list[Callable[[], list[_Result]]]]:
-        """Cache hits, and the calls left to make: one per request, or one per batch of uncached requests."""
-        if batch_size == 1:
-            return [], [partial(self._invoke_one, request) for request in requests]
+    def _partition_cached(
+        self, requests: list[_Request], batch_size: int,
+    ) -> tuple[list[_Result], list[_Request]]:
+        """Validate cached answers before counting the pairs that would use the provider."""
         hits, pending = [], []
-        for request in requests:
-            if cached := self._hit(request, batch_size):
-                hits.append(cached)
-            else:
-                pending.append(request)
-        batches = [pending[start : start + batch_size] for start in range(0, len(pending), batch_size)]
-        return hits, [partial(self._invoke_batch, batch) for batch in batches]
+        for chunk in batched(requests, CACHE_READ_BATCH_SIZE):
+            choices = []
+            for request in chunk:
+                candidates = (request, _batch_request(request)) if batch_size > 1 else (request,)
+                choices.append([(candidate, self._fingerprint(candidate)) for candidate in candidates])
+            ids = {key for candidates in choices for _, key in candidates}
+            saved = {row["_id"]: row for row in self._cache.find({"_id": {"$in": list(ids)}, "model": self.model})}
+            for original, candidates in zip(chunk, choices, strict=True):
+                for candidate, key in candidates:
+                    if cached := self._cached_result(candidate, saved.get(key)):
+                        hits.append(cached)
+                        break
+                else:
+                    pending.append(original)
+        return hits, pending
 
     def _run_jobs(
         self, requests: list[_Request], jobs: list[Callable[[], list[_Result]]], results: list[_Result]
@@ -374,16 +393,21 @@ class ResolutionModels:
     def _run(self, requests: list[_Request], batch_size: int = 1) -> dict[int, Verdict | None]:
         if not requests:
             return {}
+        results, pending = self._partition_cached(requests, batch_size)
         if self.cache_only:
-            return {
-                request.pair_id: cached.verdict if (cached := self._hit(request, batch_size)) else None
-                for request in requests
+            return {request.pair_id: None for request in pending} | {
+                result.request.pair_id: result.verdict for result in results
             }
-        results: list[_Result] = []
+        limit = self.config.person_resolution_max_pairs
+        if not self._unavailable and len(pending) > limit:
+            raise PersonResolutionLimitExceeded(self.group, pending=len(pending), cached=len(results), limit=limit)
         if self._unavailable:
-            results = [self._hit(request, batch_size) or self._invoke(request) for request in requests]
-        else:
-            results, jobs = self._jobs(requests, batch_size)
+            results.extend(self._invoke(request) for request in pending)
+        elif pending:
+            if batch_size == 1:
+                jobs = [partial(self._invoke_one, request) for request in pending]
+            else:
+                jobs = [partial(self._invoke_batch, list(batch)) for batch in batched(pending, batch_size)]
             try:
                 self._run_jobs(requests, jobs, results)
             finally:
