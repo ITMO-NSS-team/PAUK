@@ -11,7 +11,6 @@ from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps, nodes
-from pauk.admin.auth import create_user
 from pauk.graph.mutations import NODE_LIST_FIELDS, MutationError
 from pauk.graph.overrides import (
     COLLECTION,
@@ -26,14 +25,14 @@ from pauk.graph.overrides import (
 )
 from pauk.gui.graph_builder.nodes import dense_rank
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase, build_panel
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
 class NodeScreenTest(AdminGraphTestCase):
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {
             "id": "A1", "name_en": "Ivan Petrov", "name_ru": "Иван Петров",
             "orcid": "0000-0002-1825-0097", "updated_at": "2026-08-01"}
@@ -316,7 +315,7 @@ class NodeScreenTest(AdminGraphTestCase):
 class RelationshipScreenTest(AdminGraphTestCase):
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1", "title": "A paper"}
 
@@ -564,7 +563,7 @@ class CreateNodeTest(AdminGraphTestCase):
 
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
 
         self.client = self.make_client()
@@ -652,7 +651,7 @@ class DeleteConfirmationTest(AdminGraphTestCase):
 
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1", "title": "A paper"}
 
@@ -809,7 +808,7 @@ class ConcurrentEditTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         for who in ("roman", "petrov"):
-            create_user(self.db, who, "hunter2", role="editor")
+            add_panel_user(self.db, who, role="editor")
         self.graph = FakePanelGraph()
         self.graph.add("Person", "A1", name_ru="Иван")
 

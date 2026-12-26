@@ -13,11 +13,11 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, health
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, session_key
 from pauk.jobs import store
 from pauk.jobs.models import JobKind
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import build_panel
+from tests.unit.admin_case import add_panel_user, build_panel
 
 
 def check(check_id, group="Пропуски", status="ok", n=0, of=100, pct=0.0,
@@ -101,8 +101,8 @@ class WhatCanBeOpenedTest(unittest.TestCase):
 class PageTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph = FakePanelGraph()
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
@@ -192,7 +192,7 @@ class RowsBehindACheckTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)

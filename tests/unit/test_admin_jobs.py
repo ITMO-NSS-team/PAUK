@@ -8,7 +8,7 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, session_key
 from pauk.jobs import locks, store
 from pauk.jobs.models import GRAPH, JobKind, JobState, now
 from pauk.jobs.worker import STEPS, Worker
@@ -17,7 +17,7 @@ from pauk.pipeline.stages import ALL_STAGES
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase, build_panel
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -152,7 +152,7 @@ class JobsPageTest(AdminGraphTestCase):
     def test_a_viewer_may_read_it(self):
         # Whether a publish is under way explains what somebody is looking
         # at; that is not a privilege.
-        create_user(self.db, "petrov", "hunter2", role="viewer")
+        add_panel_user(self.db, "petrov", role="viewer")
         client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         self.assertEqual(client.get("/jobs").status_code, 200)
@@ -259,9 +259,9 @@ class SchedulingTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         self.db.publications.insert_one({"id": "W1", "groups": ["2024"]})
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        create_user(self.db, "ivanov", "hunter2", role="viewer")
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
+        add_panel_user(self.db, "ivanov", role="viewer")
         self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
@@ -413,8 +413,8 @@ class CancelTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
         self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
@@ -509,7 +509,7 @@ class CancelTest(unittest.TestCase):
 class PipelineOrderTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
@@ -575,7 +575,7 @@ class MapOptionsTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
@@ -620,7 +620,7 @@ class SilentJobOnThePageTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
@@ -674,8 +674,8 @@ class GiveUpTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
         self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
@@ -748,8 +748,8 @@ class RepeatTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
         self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
@@ -815,7 +815,7 @@ class PhaseBarTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
@@ -865,7 +865,7 @@ class PruneJobTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
@@ -897,7 +897,7 @@ class PruneJobTest(unittest.TestCase):
         self.assertEqual(self.queued().resource, "graph")
 
     def test_an_editor_cannot_queue_one(self):
-        create_user(self.db, "petrov", "hunter2", role="editor")
+        add_panel_user(self.db, "petrov", role="editor")
         client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         csrf = self.db[SESSIONS].find_one(
@@ -916,7 +916,7 @@ class ResultTooLongTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
+        add_panel_user(self.db, "chief", role="admin")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)

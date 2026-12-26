@@ -11,7 +11,6 @@ from neo4j.exceptions import ServiceUnavailable
 
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import deps
-from pauk.admin.auth import create_user
 from pauk.admin.review_routes import PAGE, TABS, _reason_words, _shown
 from pauk.aliases import MergeAliasConflict, flatten_merges
 from pauk.graph.alias_review import record_alias_conflict
@@ -27,7 +26,7 @@ from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
 from tests.support.publish import load_group
 from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
-from tests.unit.admin_case import build_panel
+from tests.unit.admin_case import add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -80,8 +79,8 @@ class AliasIncidentPageTest(unittest.TestCase):
 class ReviewPageTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [
             held_pair("A1", "A2"),
             held_pair("A3", "A4", because="only one person is ITMO-affiliated"),
@@ -290,7 +289,7 @@ class AnsweredTabTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2"), held_pair("A3", "A4")])
         self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -327,7 +326,7 @@ class FoldNowTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.graph = FakePanelGraph()
         app = build_panel(self.db)
@@ -418,7 +417,7 @@ class FactsInTheRowTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.graph = FakePanelGraph()
         self.graph.add("Person", "A1", name_raw="Ivan Smirnov",
@@ -458,7 +457,7 @@ class DisputedTabTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:andrey", note="two physicists")
@@ -515,7 +514,7 @@ class SplitFromThePageTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_group(("A1", "A2", "A3"))])
         self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -601,7 +600,7 @@ class GitHubQuestionTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "login": "XieN-N", "person": "A5140754163",
             "name_raw": "Stanislav Shtuka", "url": "https://github.com/XieN-N",
@@ -740,7 +739,7 @@ class GitHubChoiceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "login": "coder42", "person": "A1", "name_raw": "Ivan Petrov",
             "url": "https://github.com/coder42", "signals": ["name_exact"], "repos": [],
@@ -969,7 +968,7 @@ class StaffChoiceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "person": "A1", "name_raw": "Andrei Kuznetsov",
             "records": self.RECORDS,
@@ -1039,7 +1038,7 @@ class ChoiceFormGuardTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "person": "A1", "name_raw": "Andrei Kuznetsov",
             "records": self.RECORDS,
@@ -1083,7 +1082,7 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [
             held_pair("A1", "A2"),
             held_group(("B1", "B2", "B3")),
@@ -1114,8 +1113,8 @@ class ColumnsSayWhoSpeaksTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:andrey", note="разные кафедры")
@@ -1165,7 +1164,7 @@ class QuestionWithNoEvidenceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:roman")
         self.client = TestClient(build_panel(self.db), follow_redirects=False)
@@ -1199,7 +1198,7 @@ class SkippedTabTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.skip(self.db, review.PAIR, ["A1", "A2"], actor="user:roman")
         self.client = TestClient(build_panel(self.db), follow_redirects=False)
@@ -1233,8 +1232,8 @@ class SplitBackTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.prepared = PreparedStore(self.db, "sample")
         self.prepared.write_models("persons", [
@@ -1399,7 +1398,7 @@ class VersionQuestionTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "entity": "publication", "bucket": "PREPRINT_PUBLISHED",
             "mergeable": True, "record_a": "W1", "title_a": "Spider webs, preprint",

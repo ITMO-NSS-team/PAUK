@@ -9,7 +9,7 @@ from pymongo.errors import AutoReconnect
 
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import decision_routes, decisions, deps, feed
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, session_key
 from pauk.aliases import flatten_merges
 from pauk.graph.audit import AuditedNeo4jClient, MongoAuditSink
 from pauk.graph.client import _merge_duplicate_properties
@@ -31,7 +31,7 @@ from pauk.jobs.worker import Worker
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, link_suggestions, review, version_repair
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase, build_panel
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -162,7 +162,7 @@ class ConflictTest(unittest.TestCase):
 class DecisionsPageTest(AdminGraphTestCase):
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         record_override(self.db, "Person", "A1", "set", {"name_ru": "Пётр"},
                         actor="user:roman", note="по письму", auto_value={"name_ru": "Иван"})
         source_wrote(self.db, "Person", "A1", "name_ru", "Иван", "И. П. Петров")
@@ -460,7 +460,7 @@ class VersionDeletionUndoTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient().pauk_test
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         self.graph = FakePanelGraph()
         for work_id, day in (("W1", "2024-01-01"), ("W2", "2024-06-01")):
             self.graph.add(
@@ -770,7 +770,7 @@ class PagingTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         for n in range(decisions.PAGE + 20):
             record_override(self.db, "Person", f"A{n:03}", "delete", actor="user:roman")
         self.client = TestClient(build_panel(self.db), follow_redirects=False)
@@ -1097,7 +1097,7 @@ class PublicationFoldGraph(FakePanelGraph):
 class AdditiveDecisionDisplayAndUndoTest(unittest.TestCase):
     def setUp(self) -> None:
         self.db = mongomock.MongoClient()["pauk_additive_ui_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         self.graph = PublicationFoldGraph()
         self.graph.add(
             "Publication",

@@ -10,9 +10,8 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, source
-from pauk.admin.auth import create_user
 from pauk.storage import PreparedStore
-from tests.unit.admin_case import AdminGraphTestCase, build_panel
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 
 
 def archived(entity, entity_id, version, snapshot, group, when):
@@ -156,7 +155,7 @@ class HistoryOnThePageTest(AdminGraphTestCase):
         self.assertIn("Изменения при сборе данных", body)
 
     def test_a_viewer_sees_it_too(self):
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         client = TestClient(app, follow_redirects=False)

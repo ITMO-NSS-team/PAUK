@@ -5,10 +5,9 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, feed
-from pauk.admin.auth import create_user
 from pauk.graph.overrides import CREATE, active_overrides, record_override
 from tests.support.graph import FakePanelGraph
-from tests.unit.admin_case import AdminGraphTestCase, build_panel
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
 
 
@@ -76,7 +75,7 @@ class FeedTest(unittest.TestCase):
 class AuditPageTest(AdminGraphTestCase):
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.db[feed.COLLECTION].insert_many([entry(), entry(actor="pipeline", source="publish")])
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_ru": "Пётр"}
 
@@ -174,7 +173,7 @@ class RestoreTest(AdminGraphTestCase):
 
     def setUp(self):
         super().setUp()
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "guest", role="viewer")
         self.db[feed.COLLECTION].insert_one(
             entry(entity_type="LinkCandidate", entity_id="L1", change_kind="deleted",
                   diff={"id": ["L1", None], "url": ["https://x.test", None],
@@ -356,7 +355,7 @@ class PagerKeepsTheFilterTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         self.db[feed.COLLECTION].insert_many([
             {"entity_type": "LinkCandidate", "entity_id": self.URL, "actor": "pipeline",
              "change_kind": "updated", "timestamp": f"2026-08-{10 + index // 24:02d}"
@@ -516,7 +515,7 @@ class FeedFiltersTest(unittest.TestCase):
                                  len(feed.entries(self.db, **filters)))
 
     def test_the_page_offers_the_new_filters(self):
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
         body = client.get("/audit", params={"since": "2026-08-22", "order": "old"}).text

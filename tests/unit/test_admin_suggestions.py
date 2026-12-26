@@ -12,7 +12,7 @@ from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect, WriteConcernError
 
 from pauk.admin import decision_routes, decisions, deps
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, session_key
 from pauk.graph.implementation_edits import ImplementationWriteUncertain
 from pauk.graph.jsonl_loader import load_prepared_rows
 from pauk.graph.overrides import COLLECTION as OVERRIDES
@@ -36,15 +36,15 @@ from pauk.jobs.models import GRAPH
 from pauk.storage import link_suggestions
 from tests.support.graph import FakePanelGraph
 from tests.support.recording_graph import RecordingNeo4jClient
-from tests.unit.admin_case import build_panel
+from tests.unit.admin_case import add_panel_user, build_panel
 
 
 class AdminSuggestionsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.db = mongomock.MongoClient()["pauk_admin_suggestions_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "adminuser", "hunter2", role="admin")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "adminuser", role="admin")
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph = FakePanelGraph()
         self.graph.add("Publication", "W1", title="Paper One", doi="10.1234/w1", year=2025, pdf_urls=[])
         self.graph.add(

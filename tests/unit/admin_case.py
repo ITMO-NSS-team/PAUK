@@ -1,13 +1,26 @@
 import unittest
+from functools import cache
+from types import MappingProxyType
 
 import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps
 from pauk.admin.app import build
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, USERS, create_user, session_key
 from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
+
+
+@cache
+def _panel_account(login: str, role: str):
+    """Hash the fixture password once per account. Logins still verify it with scrypt."""
+    db = mongomock.MongoClient()["pauk_test"]
+    return MappingProxyType(create_user(db, login, "hunter2", role=role))
+
+
+def add_panel_user(db, login: str, *, role: str) -> None:
+    db[USERS].insert_one(_panel_account(login, role).copy())
 
 
 def build_panel(db):
@@ -20,7 +33,7 @@ class AdminGraphTestCase(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         self.graph = FakePanelGraph()
 
     def make_client(self, *, raise_server_exceptions=True):
