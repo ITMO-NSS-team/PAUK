@@ -188,7 +188,7 @@ class LocalPdfTest(unittest.TestCase):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cls.cert, key)
             cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         cls.thread.start()
         cls.url = f"{'https' if cls.secure else 'http'}://127.0.0.1:{cls.server.server_port}"
 
@@ -2337,7 +2337,7 @@ class HttpsPdfTest(LocalPdfTest):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(self.cert, self.cert.with_name("key.pem"))
             proxy.socket = context.wrap_socket(proxy.socket, server_side=True)
-        background = threading.Thread(target=proxy.serve_forever, daemon=True)
+        background = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         background.start()
         self.addCleanup(background.join)
         self.addCleanup(proxy.shutdown)
