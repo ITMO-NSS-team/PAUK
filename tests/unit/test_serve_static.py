@@ -39,7 +39,7 @@ class ServeStaticTest(unittest.TestCase):
         (root / "index.html").write_bytes(b"<html></html>")  # no .gz next to it
         handler = partial(_QuietHandler, directory=str(root))
         self.server = serve_static.ThreadingServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def tearDown(self):
         self.server.shutdown()
