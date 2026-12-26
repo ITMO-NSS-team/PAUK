@@ -11,7 +11,6 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.unmerge import split_person
 from pauk.gui.graph_builder.authorship import build_authorship_index
 from pauk.models import Authorship, Person, Publication
@@ -24,6 +23,7 @@ from pauk.pipeline.stages.persons import PersonsStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 from tests.support.recording_graph import RecordingNeo4jClient
 
 
@@ -499,13 +499,9 @@ class MembershipIntegrationTest(unittest.TestCase):
         self.prepared.write_models("publications", [Publication(id=w, title=w) for w in ("W1", "W2")])
         graph = FakePanelGraph()
 
-        def publish():
-            load_prepared_rows(graph, {filename: list(self.prepared.read_rows(entity))
-                                      for entity, filename in ENTITY_FILES.items()})
-
-        publish()
+        load_group(graph, self.prepared)
         DedupStage(self.prepared, self.raw, self.config)._dedup_persons()
-        publish()
+        load_group(graph, self.prepared)
         merged = list(self.prepared.read_models("persons", Person))
         self.assertEqual(len(merged), 1)
         self.assertTrue(merged[0].is_itmo)
@@ -516,7 +512,7 @@ class MembershipIntegrationTest(unittest.TestCase):
         self.assertEqual(restored["A1"].membership_evidence, [])
         self.assertTrue(restored["A2"].is_itmo)
         self.assertEqual({e.source_person_id for e in restored["A2"].membership_evidence}, {"A2"})
-        publish()
+        load_group(graph, self.prepared)
         self.assertFalse(graph.nodes[("Person", "A1")]["is_itmo"])
         self.assertTrue(graph.nodes[("Person", "A2")]["is_itmo"])
 
@@ -683,8 +679,7 @@ class SharedAuthorshipMembershipTest(unittest.TestCase):
         return graph, people
 
     def publish_to(self, graph):
-        load_prepared_rows(graph, {filename: list(self.prepared.read_rows(entity))
-                                  for entity, filename in ENTITY_FILES.items()})
+        load_group(graph, self.prepared)
 
     def test_shared_edge_and_base_fields_return_to_their_original_owners(self):
         graph, original = self.shared_pair()

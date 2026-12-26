@@ -12,8 +12,6 @@ from bson import json_util
 
 from pauk.graph.client import _person_membership_update
 from pauk.graph.extract import extract_node, extract_relationships, person_spec
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import NothingToRebuild, split_person
 from pauk.models import Authorship, Person, Publication
@@ -27,6 +25,7 @@ from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_merge_sources import preserve
 from scripts.reassess_membership import apply_plan, write_plan
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 
 
 class MembershipReassessmentPublishTest(unittest.TestCase):
@@ -219,15 +218,11 @@ class MembershipReassessmentPublishTest(unittest.TestCase):
         archives = list(self.db.person_merge_sources.find({}))
         graph = FakePanelGraph()
 
-        def publish():
-            load_prepared_rows(graph, {filename: list(store.read_rows(entity))
-                                       for entity, filename in ENTITY_FILES.items()})
-
-        publish()
+        load_group(graph, store)
         merge_nodes(graph, "Person", "A2", "A1")
         aggregate = _merge_person(originals[0].model_copy(deep=True), originals[1])
         store.write_models("persons", [aggregate])
-        publish()
+        load_group(graph, store)
         stored_node = copy.deepcopy(graph.nodes[("Person", "A1")])
         self.assertTrue(stored_node["is_itmo"])
         self.source([("A1", []), ("A2", [])])
@@ -239,7 +234,7 @@ class MembershipReassessmentPublishTest(unittest.TestCase):
         _labels, (_identifier, props) = extract_node(row, person_spec(row))
         updated = _person_membership_update(stored_node, props, "A1")
         self.assertEqual((updated["membership_status"], updated["is_itmo"]), ("unsupported", False))
-        publish()
+        load_group(graph, store)
         self.assertFalse(graph.nodes[("Person", "A1")]["is_itmo"])
         self.assertEqual(graph.nodes[("Person", "A1")]["membership_status"], "unsupported")
         self.assertEqual(set(row["emails"]), {"A1@example.test", "A2@example.test"})

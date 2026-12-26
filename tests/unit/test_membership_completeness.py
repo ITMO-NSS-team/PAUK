@@ -8,8 +8,6 @@ import mongomock
 
 from pauk.graph.client import _person_membership_update
 from pauk.graph.extract import extract_node, person_spec
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import Person, Publication
@@ -22,6 +20,7 @@ from pauk.pipeline.membership import (
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage import PreparedStore
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 
 OBSERVED = datetime(2026, 11, 1, tzinfo=UTC)
 
@@ -210,7 +209,7 @@ class MembershipCompletenessTest(unittest.TestCase):
             apply_membership(person)
         store.write_models("persons", originals)
         store.write_models("publications", [Publication(id=work, title=work) for work in ("W1", "W2")])
-        load_prepared_rows(graph, {filename: list(store.read_rows(entity)) for entity, filename in ENTITY_FILES.items()})
+        load_group(graph, store)
         merge_nodes(graph, "Person", "A2", "A1")
         split_person(graph, database, ["A1", "A2"])
         restored = {row.id: row for row in store.read_models("persons", Person)}

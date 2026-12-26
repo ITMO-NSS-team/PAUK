@@ -6,8 +6,6 @@ from datetime import UTC, datetime
 import mongomock
 
 from pauk.graph.client import _person_membership_update
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import Authorship, Person, Publication
@@ -15,6 +13,7 @@ from pauk.pipeline.membership import POLICY_VERSION, apply_membership
 from pauk.pipeline.normalize import _merge_person
 from pauk.storage import PreparedStore
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 
 
 class MembershipSourceCoverageTest(unittest.TestCase):
@@ -101,8 +100,7 @@ class MembershipSourceCoverageTest(unittest.TestCase):
         negative, legacy = self.negative_person(), self.legacy_person()
         store.write_models("persons", [negative, legacy])
         store.write_models("publications", [Publication(id="W1", title="Original work")])
-        load_prepared_rows(graph, {filename: list(store.read_rows(entity))
-                                   for entity, filename in ENTITY_FILES.items()})
+        load_group(graph, store)
         merge_nodes(graph, "Person", "A2", "A1")
         self.assertTrue(graph.nodes[("Person", "A1")]["is_itmo"])
         split_person(graph, database, ["A1", "A2"])

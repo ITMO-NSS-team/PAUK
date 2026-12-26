@@ -8,11 +8,10 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.graph import version_link
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.pipeline.normalize import OpenAlexNormalizer, _clean_markup
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
+from tests.support.publish import load_group
 from tests.support.recording_graph import RecordingNeo4jClient
 
 ABSTRACT = (
@@ -65,9 +64,7 @@ class AbstractIngestVersionTest(unittest.TestCase):
         if replay:
             OpenAlexNormalizer(raw, prepared).run()
         graph = RecordingNeo4jClient()
-        load_prepared_rows(
-            graph, {filename: list(prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()}
-        )
+        load_group(graph, prepared)
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(version_link, "audited_client", return_value=graph),

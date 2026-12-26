@@ -15,8 +15,6 @@ from pauk.admin.auth import create_user
 from pauk.admin.review_routes import PAGE, TABS, _reason_words, _shown
 from pauk.aliases import MergeAliasConflict, flatten_merges
 from pauk.graph.alias_review import record_alias_conflict
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.overrides import DELETE, record_relationship_override
 from pauk.graph.version_link import run_version_pair
@@ -27,6 +25,7 @@ from pauk.pipeline.stages.github_match import GitHubMatchStage, hold_reason
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
 from tests.unit.admin_case import build_panel
 from tests.unit.admin_forms import RenderedForms
@@ -924,8 +923,7 @@ class GitHubChoiceTest(unittest.TestCase):
                 form["fields"]["chosen"] = chosen
                 self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
                 stage.run()
-                load_prepared_rows(graph, {filename: list(prepared.read_rows(entity))
-                                           for entity, filename in ENTITY_FILES.items()})
+                load_group(graph, prepared)
                 self.assertEqual(graph.nodes["Person", chosen]["github"], "coder42")
 
             self.assertIsNone(graph.nodes["Person", "A1"].get("github"))
@@ -1248,9 +1246,7 @@ class SplitBackTest(unittest.TestCase):
         self.prepared.write_models("publications", [
             Publication(id="W1", title="W1"), Publication(id="W2", title="W2")])
         self.graph = FakePanelGraph()
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        load_group(self.graph, self.prepared)
         app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)

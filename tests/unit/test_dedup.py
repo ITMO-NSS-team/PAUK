@@ -14,8 +14,7 @@ from pauk.graph.dedup import (
     dedup_graph_publications,
     dedup_graph_repositories,
 )
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES, load_jsonl_group
+from pauk.graph.load import load_jsonl_group
 from pauk.graph.person_resolution import ModelVerdict
 from pauk.models import (
     Affiliation,
@@ -38,6 +37,7 @@ from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _paired_
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
+from tests.support.publish import load_group
 from tests.support.recording_graph import RecordingNeo4jClient
 
 CATALOG_HEADER = "name_ru,surname,name,patronymic,degree\n"
@@ -64,15 +64,6 @@ def repository(rid, name, url, *, github_id=None, cited=(), publications=(), day
         access_date=day,
         processing={"repositories": {"status": "completed", "attempts": 1}},
     )
-
-
-def load_group(client: RecordingNeo4jClient, prepared: PreparedStore) -> None:
-    """Publish one group's prepared rows into a (fake) Neo4j client, the
-    same way `pauk publish graph` does - via Mongo, not a directory."""
-    load_prepared_rows(client, {
-        filename: list(prepared.read_rows(entity))
-        for entity, filename in ENTITY_FILES.items()
-    })
 
 
 class DedupStageTest(unittest.TestCase):

@@ -34,7 +34,6 @@ from pauk.cache.export import GraphSnapshotExporter
 from pauk.graph.audit import AuditedNeo4jClient
 from pauk.graph.client import Neo4jClient
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import (
     NotFound,
     VersionConflict,
@@ -68,6 +67,7 @@ from pauk.pipeline.stages.github_match import GitHubMatchStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review, version_repair
 from pauk.urls import approved_pdf_id
+from tests.support.publish import load_group
 
 try:
     from testcontainers.community.mongodb import MongoDbContainer
@@ -518,8 +518,7 @@ class GitHubMatchPublicationIntegrationTest(unittest.TestCase):
             for chosen in ("A1", "A2"):
                 review.record_account_choice(db, "coder42", ["A1", "A2"], chosen)
                 stage.run()
-                load_prepared_rows(_client, {filename: list(prepared.read_rows(entity))
-                                             for entity, filename in ENTITY_FILES.items()})
+                load_group(_client, prepared)
                 self.assertEqual(_client.fetch_node_properties("Person", chosen)["github"], "coder42")
 
             previous = _client.fetch_node_properties("Person", "A1")

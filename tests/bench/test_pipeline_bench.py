@@ -16,8 +16,7 @@ from unittest import mock
 import mongomock
 import pytest
 
-from pauk.graph.jsonl_loader import load_prepared_rows, normalize_repo_url
-from pauk.graph.load import ENTITY_FILES
+from pauk.graph.jsonl_loader import normalize_repo_url
 from pauk.graph.version_candidates import find_version_candidates
 from pauk.models import GitHubProfile, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
@@ -69,6 +68,7 @@ from tests.bench.universe import (
     build_universe,
     repo_github_id,
 )
+from tests.support.publish import load_group
 from tests.support.recording_graph import RecordingNeo4jClient
 
 GROUP = "bench"
@@ -158,13 +158,10 @@ def bench(tmp_path_factory) -> SimpleNamespace:
         for p in patches:
             p.stop()
 
-    def rows_by_file():
-        return {filename: list(prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()}
-
     client = RecordingNeo4jClient()
-    load_prepared_rows(client, rows_by_file())
+    load_group(client, prepared)
     snapshot_first = client.snapshot()
-    load_prepared_rows(client, rows_by_file())
+    load_group(client, prepared)
     snapshot_second = client.snapshot()
 
     publications = {p.id: p for p in prepared.read_models("publications", Publication)}

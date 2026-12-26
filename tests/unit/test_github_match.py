@@ -8,8 +8,6 @@ from unittest import mock
 
 import mongomock
 
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.models import Contribution, GitHubProfile, Person, Repository
 from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.stages import social_graph
@@ -29,6 +27,7 @@ from pauk.pipeline.stages.github_match import (
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
 from tests.unit.stage_case import StageStoreTestCase
 
 
@@ -528,10 +527,7 @@ class GitHubReviewTest(StageStoreTestCase):
         return result, {p.id: p for p in self.prepared.read_models("persons", Person)}
 
     def publish(self, graph):
-        load_prepared_rows(graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()
-        })
+        load_group(graph, self.prepared)
 
     def unsure(self):
         """A name that matches exactly and nothing else backing it up."""
@@ -1038,8 +1034,7 @@ class GitHubReviewTest(StageStoreTestCase):
                     self.assertEqual({row["id"] for row in db.persons.find({"github": "coder42"})}, expected)
                     groups.append(prepared)
                     for saved in reversed(groups):
-                        load_prepared_rows(graph, {filename: list(saved.read_rows(entity))
-                                                   for entity, filename in ENTITY_FILES.items()})
+                        load_group(graph, saved)
                         actual = {node_id for (label, node_id), props in graph.nodes.items()
                                   if label == "Person" and props.get("github") == "coder42"}
                         self.assertEqual(actual, expected)

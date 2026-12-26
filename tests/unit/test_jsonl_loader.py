@@ -7,7 +7,6 @@ import mongomock
 
 from pauk.graph import load
 from pauk.graph.jsonl_loader import extract_repo_links, load_prepared_rows, normalize_repo_url
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import (
@@ -25,6 +24,7 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from pauk.urls import deduplicate_repo_urls, repository_citation
 from tests.support.graph import FakePanelGraph
+from tests.support.publish import group_rows, load_group
 from tests.support.recording_graph import RecordingNeo4jClient
 
 
@@ -1206,9 +1206,7 @@ class MergesSurviveAPublishTest(unittest.TestCase):
         self.publish()
 
     def publish(self):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        load_group(self.graph, self.prepared)
 
     def people(self):
         return sorted(node_id for label, node_id in self.graph.nodes if label == "Person")
@@ -1267,9 +1265,7 @@ class PublishProgressTest(unittest.TestCase):
         self.graph = FakePanelGraph()
 
     def publish(self, report=None):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()}, report=report)
+        load_prepared_rows(self.graph, group_rows(self.prepared), report=report)
 
     def test_it_says_what_it_is_doing(self):
         told = []
