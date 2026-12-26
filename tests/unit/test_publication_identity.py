@@ -3,23 +3,12 @@ import unittest
 from unittest.mock import patch
 
 from pauk.aliases import MergeAliasConflict
-from pauk.graph.person_resolution import Decision
-from pauk.graph.person_resolution_single import SingleVerdict
 from pauk.models import Person
 from pauk.models.person import Authorship
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.publication_identity import publication_identity_map
 from pauk.pipeline.stages.dedup import plan_person_merges
-
-
-class RecordingJudge:
-    def __init__(self):
-        self.calls = []
-
-    def single_many(self, items):
-        self.calls.extend(items)
-        return {context.pair_id: SingleVerdict(Decision.MERGE, 0.99, "matching names")
-                for context, _ in items}
+from tests.support.person_resolution import MergeJudge
 
 
 class PublicationIdentityTest(unittest.TestCase):
@@ -44,7 +33,7 @@ class PublicationIdentityTest(unittest.TestCase):
                 original = [person.model_dump() for person in people]
                 saved_details = copy.deepcopy(details)
                 legacy_groups, _ = plan_person_merges(people, {}, publication_details=details)
-                judge = RecordingJudge()
+                judge = MergeJudge()
                 with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
                     groups, report = plan_person_merges_resolved(people, {}, publication_details=details, models=judge)
                 self.assertEqual(legacy_groups, [])
@@ -66,7 +55,7 @@ class PublicationIdentityTest(unittest.TestCase):
         details = {"W1": {"doi": "10.1234/one"}, "W2": {"doi": "10.1234/two"}}
         people = self.people()
         self.assertEqual(len(plan_person_merges(people, {}, publication_details=details)[0]), 1)
-        judge = RecordingJudge()
+        judge = MergeJudge()
         with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
             groups, _ = plan_person_merges_resolved(people, {}, publication_details=details, models=judge)
         self.assertEqual(len(groups), 1)
@@ -94,7 +83,7 @@ class PublicationIdentityTest(unittest.TestCase):
             {"W2": {"merged_ids": ["W1"]}, "W1": {"merged_ids": ["W2"]}},
         ):
             with self.subTest(details=details):
-                judge = RecordingJudge()
+                judge = MergeJudge()
                 with self.assertRaises(MergeAliasConflict):
                     plan_person_merges_resolved(self.people(), {}, publication_details=details, models=judge)
                 self.assertEqual(judge.calls, [])

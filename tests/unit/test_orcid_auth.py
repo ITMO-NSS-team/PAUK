@@ -11,13 +11,12 @@ from pauk.settings import Settings
 from pauk.sources.base import HttpClient
 from pauk.sources.orcid import TOKEN_URL, OrcidAuthenticationError, OrcidClient
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit
-from tests.unit.test_http_rate_limit import _attach
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock, attach_transport
 
 
 class OrcidAuthenticationTest(unittest.TestCase):
     def setUp(self):
-        self.clock = _Clock()
+        self.clock = FakeClock()
         limiter = HostRateLimiter(clock=self.clock)
         state = limiter._state("pub.orcid.org", RateLimit(12))
         self.enterContext(mock.patch.object(state.condition, "wait", side_effect=self.clock.wait))
@@ -36,7 +35,7 @@ class OrcidAuthenticationTest(unittest.TestCase):
 
         def init(client, *args, **kwargs):
             original_init(client, *args, **kwargs)
-            _attach(client, self.handler)
+            attach_transport(client, self.handler)
             client.session.close = mock.Mock(wraps=client.session.close)
             self.clients.append(client)
             self.addCleanup(client.session.close)

@@ -14,7 +14,6 @@ from pymongo.errors import PyMongoError
 from pauk.graph import load, prune
 from pauk.graph.dedup import dedup_graph_repositories
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.overrides import LINK, record_relationship_override
 from pauk.ingest.aggregate import build_publication
 from pauk.jobs.locks import Busy, held
@@ -37,9 +36,10 @@ from pauk.settings import Settings
 from pauk.sources.base import HttpRequestError
 from pauk.sources.llm import OpenRouterClient, SubscriptionLimitError, llm_client
 from pauk.storage import PreparedStore, RawStore
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_code_links_pdf import _make_pdf_bytes
-from tests.unit.test_pdf_download import _LocalSession
+from tests.support.http import LocalSession
+from tests.support.pdf import make_pdf_bytes
+from tests.support.publish import group_rows, load_group
+from tests.support.recording_graph import RecordingNeo4jClient
 
 STAGE = "link_relevance"
 URL = "https://github.com/org/"
@@ -50,7 +50,7 @@ TIMEOUT = 3
 @contextmanager
 def _local_openrouter(respond):
     def session():
-        client = _LocalSession()
+        client = LocalSession()
         client.trust_env = False
         return client
 
@@ -722,13 +722,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         ])
         graph = RecordingNeo4jClient()
 
-        def publish():
-            load_prepared_rows(graph, {
-                filename: list(self.prepared.read_rows(entity))
-                for entity, filename in ENTITY_FILES.items()
-            })
-
-        publish()
+        load_group(graph, self.prepared)
         write = self.prepared.modify_model
 
         def fail_final_write(entity, identifier, model, change, **options):
@@ -742,7 +736,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             self.stage(force=True).run()
 
         self.assertIs(self.row().links[0].is_relevant, False)
-        publish()
+        load_group(graph, self.prepared)
         self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
         edge = graph.edges["Publication", "MENTIONS_LINK", "Repository", "W1", URL + "repo"]
         self.assertIs(edge["is_relevant"], True)
@@ -751,12 +745,6 @@ class LinkRelevanceParallelTest(unittest.TestCase):
     def test_publishing_during_evidence_refresh_keeps_the_last_complete_verdict(self):
         def abstract(suffix):
             return f"Our implementation: {URL}repo. " + "context " * 120 + f"Another link: {URL}{suffix}."
-
-        def publish(graph):
-            load_prepared_rows(graph, {
-                filename: list(self.prepared.read_rows(entity))
-                for entity, filename in ENTITY_FILES.items()
-            })
 
         self.prepared.upsert_models("publications", [Publication(id="W1", title="Paper", abstract=abstract("old"))])
         with tempfile.TemporaryDirectory() as directory:
@@ -769,7 +757,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 Repository(id="github_org_repo", name="repo", url=URL + "repo", publication_ids=["W1"]),
             ])
             graph = RecordingNeo4jClient()
-            publish(graph)
+            load_group(graph, self.prepared)
 
             def update_evidence(prompt):
                 if f"{URL}old\n" in prompt:
@@ -785,7 +773,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             self.stage(force=True).run()
 
         self.assertIs(self.row().links[0].is_relevant, False)
-        publish(graph)
+        load_group(graph, self.prepared)
         edge = graph.edges["Publication", "MENTIONS_LINK", "Repository", "W1", URL + "repo"]
         self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
         self.assertIs(edge["is_relevant"], True)
@@ -818,9 +806,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                     processing = self.publication().processing
                     observed.append((processing["code_links"].status, processing[STAGE].status, graph.edges[edge].get("is_relevant")))
                     # A publisher can hold an earlier publication row while reading fresh links.
-                    mixed_rows = {
-                        filename: list(self.prepared.read_rows(name)) for name, filename in ENTITY_FILES.items()
-                    }
+                    mixed_rows = group_rows(self.prepared)
                     mixed_rows["publications.jsonl"] = [previous]
                     load_prepared_rows(graph, mixed_rows)
                     observed.append(graph.edges[edge].get("is_relevant"))
@@ -908,9 +894,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
         [repo] = self.prepared.read_models("repositories", Repository)
         self.assertEqual(repo.publication_ids, ["W2"])
         graph = RecordingNeo4jClient()
-        load_prepared_rows(graph, {
-            filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
-        })
+        load_group(graph, self.prepared)
         self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", repo.id, "W1"), graph.edges)
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", repo.id, "W2"), graph.edges)
 
@@ -938,9 +922,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
                 RepositoriesStage(self.prepared, raw, selection=selected).run()
                 [saved] = self.prepared.read_models("repositories", Repository)
                 self.assertEqual(saved.automatic_publication_ids, ["W1"])
-                load_prepared_rows(graph, {
-                    filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
-                })
+                load_group(graph, self.prepared)
                 self.assertIn(edge, graph.edges)
         github.return_value.get_repository.assert_called_once_with("org", "old")
 
@@ -1222,7 +1204,7 @@ class LinkRelevanceParallelTest(unittest.TestCase):
             self.assertEqual(graph.edge_pairs("IMPLEMENTS"), set())
             if rewrite == "code_links":
                 config.pdf_dir.mkdir()
-                (config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Code: " + URL + "old"))
+                (config.pdf_dir / "W1.pdf").write_bytes(make_pdf_bytes("Code: " + URL + "old"))
                 CodeLinksStage(self.prepared, raw, config, force=True).run()
             elif rewrite == STAGE:
                 answer = self.reply(lambda _: {**ANSWER, "is_authors_artifact": False})

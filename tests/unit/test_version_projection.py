@@ -10,7 +10,7 @@ from pauk.graph.overrides import LINK, relationship_override_id
 from pauk.graph.version_link import REL_TYPE, _write_diff
 from pauk.graph.version_repair import apply_pending_version_repair_locked
 from pauk.storage import version_repair
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class VersionProjectionTest(unittest.TestCase):

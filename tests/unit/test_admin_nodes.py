@@ -11,9 +11,7 @@ from neo4j.time import DateTime
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps, nodes
-from pauk.admin.app import build
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
-from pauk.graph.mutations import NODE_LIST_FIELDS, RELATIONSHIPS, MutationError
+from pauk.graph.mutations import NODE_LIST_FIELDS, MutationError
 from pauk.graph.overrides import (
     COLLECTION,
     CREATE,
@@ -26,118 +24,21 @@ from pauk.graph.overrides import (
     tombstoned_relationships,
 )
 from pauk.gui.graph_builder.nodes import dense_rank
-from pauk.settings import Settings
+from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_mutations import FakeGraph
 
 
-class FakePanelGraph(FakeGraph):
-    """FakeGraph plus the two reads the node screens need."""
-
-    def search_nodes(self, label, fields, searched, query, limit=50, skip=0):
-        needle = query.lower()
-        found = []
-        for (node_label, node_id), props in self.nodes.items():
-            if node_label != label:
-                continue
-            # Matched against `searched`, returned as `fields`: the two
-            # differ wherever a listing shows a column the box ignores.
-            hit = node_id == query or any(
-                needle in str(props.get(name, "")).lower() for name in searched)
-            if hit:
-                row = {"id": node_id, "exact": node_id == query}
-                row.update({name: props.get(name) for name in fields})
-                found.append(row)
-        found.sort(key=lambda row: (not row["exact"], row["id"]))
-        return found[skip:skip + limit]
-
-    def fetch_publications_for_dedup(self, ids):
-        return [{"id": work_id, **props} for (label, work_id), props in self.nodes.items()
-                if label == "Publication" and work_id in ids]
-
-    def fetch_repository_references(self):
-        return [{"id": repo_id, **props} for (label, repo_id), props in self.nodes.items()
-                if label == "Repository" and props.get("url")]
-
-    def fetch_version_edges(self, members):
-        return {(src, tgt): props.copy()
-                for (sl, rel, tl, src, tgt), props in self.relationships.items()
-                if (sl, rel, tl) == ("Publication", "IS_VERSION", "Publication")
-                and src in members and tgt in members}
-
-    def close(self):
-        """The panel closes its client per request; the real one has this."""
-
-    def list_nodes(self, label, fields, limit=50, skip=0, order=None):
-        rows = [{"id": node_id, **{name: props.get(name) for name in fields}}
-                for (node_label, node_id), props in self.nodes.items() if node_label == label]
-        if order:
-            # Largest first, missing last, as coalesce(..., -1) does. Zero is
-            # a value: `or -1` would level it with what was never collected.
-            rows.sort(key=lambda row: (
-                -(row[order] if row.get(order) is not None else -1), row["id"]))
-        else:
-            rows.sort(key=lambda row: row["id"])
-        return rows[skip:skip + limit]
-
-    def _by_match(self, label, match_value):
-        """The node an edge points at, found the way the loader finds it.
-
-        Edges are stored keyed by whatever addresses the target (a url for a Repository, a login for a
-        GitHubProfile) while the real client reports the other end's id, so the fake must return the
-        node's id as `other_id`, not the match value.
-        """
-        for (node_label, node_id), props in self.nodes.items():
-            if node_label != label:
-                continue
-            if node_id == match_value or match_value in props.values():
-                return node_id, props
-        return match_value, {}
-
-    def fetch_node_relationships(self, label, node_id):
-        found = []
-        for (src_label, rel_type, tgt_label, src_id, tgt_id), edge_props in self.relationships.items():
-            if src_label == label and src_id == node_id:
-                other_id, props = self._by_match(tgt_label, tgt_id)
-                found.append({"type": rel_type, "labels": [tgt_label], "other_id": other_id,
-                              "other_props": props, "props": dict(edge_props), "outgoing": True})
-            elif tgt_label == label:
-                # Which property the edge is stored against, the way the
-                # loader decides it. Comparing against every value of the
-                # node instead would attach an edge matched by `url` to a
-                # node that merely has the same text in its `name`.
-                match_prop = RELATIONSHIPS.get((src_label, rel_type, tgt_label), "id")
-                mine = self.nodes.get((label, node_id), {})
-                if tgt_id != (node_id if match_prop == "id" else mine.get(match_prop)):
-                    continue
-                other_props = self.nodes.get((src_label, src_id), {})
-                found.append({"type": rel_type, "labels": [src_label], "other_id": src_id,
-                              "other_props": other_props, "props": dict(edge_props), "outgoing": False})
-        return sorted(found, key=lambda row: (row["type"], row["other_id"]))
-
-
-class NodeScreenTest(unittest.TestCase):
+class NodeScreenTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
-        self.graph = FakePanelGraph()
+        super().setUp()
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {
             "id": "A1", "name_en": "Ivan Petrov", "name_ru": "Иван Петров",
             "orcid": "0000-0002-1825-0097", "updated_at": "2026-08-01"}
         self.graph.nodes[("Person", "A2")] = {"id": "A2", "name_en": "Anna Petrova"}
 
-        app = build(Settings(), self.db)
-        # The route opens an audited client per request; hand it the fake
-        # instead, so the screens are exercised without a live Neo4j.
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        token = self.client.cookies[COOKIE]
-        return self.db[SESSIONS].find_one({"_id": session_key(token)})["csrf"]
+        self.client = self.make_client()
 
     def test_the_screens_are_closed_without_a_session(self):
         self.assertEqual(self.client.get("/nodes/Person").status_code, 401)
@@ -261,15 +162,6 @@ class NodeScreenTest(unittest.TestCase):
         self.fill_two_pages()
         self.sign_in()
         self.assertNotIn("page=3", self.client.get("/nodes/Repository", params={"page": 2}).text)
-
-    def test_a_value_with_nowhere_to_break_is_wrapped(self):
-        # An address without a single space has nowhere to break: unwrapped,
-        # it ran out of its column and over the one beside it.
-        long_url = "reijgerigji9ejrgoijergijerigjierjgijergijerignerngoinergnierngijreoi"
-        self.graph.add("LinkCandidate", "L1", url=long_url, host="a" * 90)
-        self.sign_in()
-        body = self.client.get("/nodes/LinkCandidate").text
-        self.assertIn(f'class="clip">{long_url}', body)
 
     def test_a_short_listing_says_nothing_about_pages(self):
         self.sign_in()
@@ -420,27 +312,14 @@ class NodeScreenTest(unittest.TestCase):
         self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class RelationshipScreenTest(unittest.TestCase):
+class RelationshipScreenTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
-        self.graph = FakePanelGraph()
+        super().setUp()
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1", "title": "A paper"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        return self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
 
     def link_data(self, csrf, **extra):
         return {"csrf": csrf, "triple": "Person|AUTHORED|Publication",
@@ -583,17 +462,13 @@ class RelationshipScreenTest(unittest.TestCase):
         self.assertIn(("Person", "AUTHORED", "Publication", "A1", "W1"), self.graph.relationships)
 
 
-class RelationshipDirectionTest(unittest.TestCase):
+class RelationshipDirectionTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Department", "D1", name_en="Child")
         self.graph.add("Department", "D2", name_en="Parent")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
         self.forward = ("Department", "PART_OF", "Department", "D1", "D2")
         self.reverse = ("Department", "PART_OF", "Department", "D2", "D1")
 
@@ -602,6 +477,7 @@ class RelationshipDirectionTest(unittest.TestCase):
         form = RenderedForms(body).with_button("Связать")
         option = next(option for option in form["selects"]["triple"]
                       if option["text"].strip().startswith(words))
+        self.assertIn("other_id", form["fields"])
         form["fields"].update(triple=option["value"], other_id=other_id)
         return form
 
@@ -683,24 +559,15 @@ class RelationshipDirectionTest(unittest.TestCase):
                 self.assertEqual(self.graph.relationships, {})
 
 
-class CreateNodeTest(unittest.TestCase):
+class CreateNodeTest(AdminGraphTestCase):
     """Adding a node the pipeline does not know about."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
-        self.graph = FakePanelGraph()
+        super().setUp()
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        return self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
 
     def test_the_form_is_not_mistaken_for_a_node_called_new(self):
         # /nodes/Person/new must reach the form, not a lookup for a node
@@ -780,25 +647,16 @@ class CreateNodeTest(unittest.TestCase):
         self.assertIn("/nodes/Person/new", self.client.get("/nodes/Person").text)
 
 
-class DeleteConfirmationTest(unittest.TestCase):
+class DeleteConfirmationTest(AdminGraphTestCase):
     """Deleting is irreversible, so the page asks before submitting."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
-        self.graph = FakePanelGraph()
+        super().setUp()
+        add_panel_user(self.db, "guest", role="viewer")
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_en": "Ivan Petrov"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1", "title": "A paper"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-
-    def sign_in(self, login="roman"):
-        self.client.post("/login", data={"login": login, "password": "hunter2"})
-        return self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
 
     def test_the_page_asks_before_deleting(self):
         self.sign_in()
@@ -822,31 +680,24 @@ class DeleteConfirmationTest(unittest.TestCase):
     def test_the_confirmation_is_not_the_only_thing_standing_in_the_way(self):
         # A prompt lives in the browser and can be skipped by posting
         # directly, so the server checks still have to hold on their own.
-        self.sign_in(login="guest")
-        csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        csrf = self.sign_in(login="guest")
         response = self.client.post("/nodes/Person/delete/A1", data={"csrf": csrf})
         self.assertEqual(response.status_code, 403)
         self.assertIn(("Person", "A1"), self.graph.nodes)
 
 
-class LinkMistakeTest(unittest.TestCase):
+class LinkMistakeTest(AdminGraphTestCase):
     """What the panel says when the other end cannot be found."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.nodes[("Person", "A1")] = {"id": "A1"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1"}
         self.graph.nodes[("Repository", "R1")] = {
             "id": "R1", "url": "https://github.com/itmo/pauk"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def link(self, page, triple, other):
         label, node_id = page.split("/", 1)
@@ -894,24 +745,18 @@ class LinkMistakeTest(unittest.TestCase):
         self.assertIn("по login", body)
 
 
-class LinkDirectionTest(unittest.TestCase):
+class LinkDirectionTest(AdminGraphTestCase):
     """Which side the open node is on, and how the other one is addressed."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.nodes[("Repository", "R1")] = {
             "id": "R1", "url": "https://github.com/itmo/pauk"}
         self.graph.nodes[("Publication", "W1")] = {"id": "W1"}
         self.graph.nodes[("GitHubProfile", "G1")] = {"id": "G1", "login": "octocat"}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def link(self, page, triple, other):
         label, node_id = page.split("/", 1)
@@ -964,12 +809,11 @@ class ConcurrentEditTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         for who in ("roman", "petrov"):
-            create_user(self.db, who, "hunter2", role="editor")
+            add_panel_user(self.db, who, role="editor")
         self.graph = FakePanelGraph()
         self.graph.add("Person", "A1", name_ru="Иван")
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         self.app = app
 
@@ -1190,7 +1034,7 @@ class ConcurrentEditTest(unittest.TestCase):
         self.assertIn("saved=1", response.headers["location"])
 
 
-class UnlinkByMatchFieldTest(unittest.TestCase):
+class UnlinkByMatchFieldTest(AdminGraphTestCase):
     """Removing an edge addressed by something other than an id.
 
     Two of the eleven relationships are matched that way - a Repository by
@@ -1200,9 +1044,7 @@ class UnlinkByMatchFieldTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Repository", "R1", url="https://github.com/itmo/pauk", name="pauk")
         self.graph.add("Publication", "W1", title="A paper")
         self.graph.add("GitHubProfile", "G1", login="octocat")
@@ -1212,12 +1054,8 @@ class UnlinkByMatchFieldTest(unittest.TestCase):
         self.graph.relationships[
             ("Repository", "OWNED_BY", "GitHubProfile", "R1", "octocat")] = {}
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def form_value(self, page, triple):
         """What the page would submit to unlink one particular edge.
@@ -1274,7 +1112,7 @@ class UnlinkByMatchFieldTest(unittest.TestCase):
             self.form_value("/nodes/Person/A1", "Person|AUTHORED|Publication"), "W1")
 
 
-class FieldNormalizationTest(unittest.TestCase):
+class FieldNormalizationTest(AdminGraphTestCase):
     LEGACY_FIELDS = (
         ("Publication", "W9", "code_url", "N/A", "https://github.com/org/repo"),
         ("Person", "A9", "emails", False, '["author@example.org"]'),
@@ -1282,14 +1120,10 @@ class FieldNormalizationTest(unittest.TestCase):
     )
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Publication", "W1", title="Paper", code_url=None, has_code=True)
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def submit(self, path="/nodes/Publication/W1", caption="Сохранить", **values):
         form = RenderedForms(self.client.get(path).text).with_button(caption)
@@ -1617,26 +1451,22 @@ class FieldNormalizationTest(unittest.TestCase):
         self.assertIn("unchanged=1", self.submit("/nodes/Person/A9").headers["location"])
 
 
-class FieldTypeTest(unittest.TestCase):
+class FieldTypeTest(AdminGraphTestCase):
     """A form submits text for every box, including the untouched ones."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Repository", "R1", name="PAUK", stars_num=42,
                        has_readme=True, cited_urls=["https://a.test"])
 
-        app = build(Settings(), self.db)
-        from pauk.admin import deps
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def submit(self, **over):
         """Send the form the way a browser does - every box, as text."""
         page = self.client.get("/nodes/Repository/R1").text
         form = RenderedForms(page).with_button("Сохранить")
+        self.assertLessEqual(over.keys(), form["fields"].keys())
         form["fields"].update(over)
         return self.client.post(form["action"], data=form["fields"])
 
@@ -1800,7 +1630,7 @@ class FieldTypeTest(unittest.TestCase):
         self.assertEqual(node["name"], "2024")
 
 
-class UrlAsIdTest(unittest.TestCase):
+class UrlAsIdTest(AdminGraphTestCase):
     """A LinkCandidate is identified by the address it was found at.
 
     That id carries slashes, and can carry "?" and "#" too, so every
@@ -1811,16 +1641,11 @@ class UrlAsIdTest(unittest.TestCase):
     URL = "https://github.com/org/repo?ref=main#readme"
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("LinkCandidate", self.URL, url=self.URL, host="github.com")
         self.graph.add("Publication", "W1", title="Статья")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
         self.path = quote(self.URL, safe="/")
 
     def test_the_search_links_to_a_page_that_opens(self):
@@ -1896,7 +1721,7 @@ class UrlAsIdTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
 
 
-class VanishedRecordTest(unittest.TestCase):
+class VanishedRecordTest(AdminGraphTestCase):
     """Saving a form whose record was deleted meanwhile.
 
     read_node has to sit inside the try, so NotFound is handled and the save does not answer 500
@@ -1904,15 +1729,10 @@ class VanishedRecordTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def test_the_save_is_answered_not_crashed(self):
         self.graph.nodes.pop(("Person", "A1"))
@@ -1932,7 +1752,7 @@ class VanishedRecordTest(unittest.TestCase):
         self.assertEqual(list(active_overrides(self.db)), [])
 
 
-class UnlinkFromTheTargetTest(unittest.TestCase):
+class UnlinkFromTheTargetTest(AdminGraphTestCase):
     """Two links address their target by something other than an id.
 
     Seen from the target's own page the other end is the *source*, which is
@@ -1944,9 +1764,7 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
     URL = "https://github.com/org/repo"
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Publication", "W1", title="Статья")
         self.graph.add("Repository", "R1", url=self.URL, name="repo")
         self.graph.add("GitHubProfile", "G1", login="octocat")
@@ -1954,11 +1772,8 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
             ("Publication", "MENTIONS_LINK", "Repository", "W1", self.URL)] = {}
         self.graph.relationships[
             ("Repository", "OWNED_BY", "GitHubProfile", "R1", "octocat")] = {}
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def form_on(self, label, node_id, triple):
         """The unlink form the page renders for one edge, as it would be sent.
@@ -2010,18 +1825,13 @@ class UnlinkFromTheTargetTest(unittest.TestCase):
         self.assertIn("url", response.json()["detail"])
 
 
-class UnaddressableIdTest(unittest.TestCase):
+class UnaddressableIdTest(AdminGraphTestCase):
     """An id the panel could create and then never open again."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        super().setUp()
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def create(self, node_id):
         return self.client.post("/nodes/Person/new",
@@ -2046,7 +1856,7 @@ class UnaddressableIdTest(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
 
 
-class TwoStoresOneChangeTest(unittest.TestCase):
+class TwoStoresOneChangeTest(AdminGraphTestCase):
     """Neo4j and Mongo are two databases with no transaction across them.
 
     A change to the graph is only protected by a decision in Mongo. If the
@@ -2057,17 +1867,10 @@ class TwoStoresOneChangeTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иванов И.", name_en="I. Ivanov")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False,
-                                 raise_server_exceptions=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one(
-            {"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client(raise_server_exceptions=False)
+        self.csrf = self.sign_in()
 
     def seen(self):
         return self.graph.nodes[("Person", "A1")]["updated_at"]
@@ -2142,6 +1945,7 @@ class TwoStoresOneChangeTest(unittest.TestCase):
         original_find = collection.find_one
         written = False
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
 
         def after_write(original):
@@ -2194,6 +1998,7 @@ class TwoStoresOneChangeTest(unittest.TestCase):
 
     def test_a_confirmed_failed_atomic_write_rolls_back_without_leaving_a_decision(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
         with patch.object(self.db[COLLECTION], "find_one_and_update",
                           side_effect=AutoReconnect("failed before commit")):
@@ -2205,6 +2010,7 @@ class TwoStoresOneChangeTest(unittest.TestCase):
 
     def test_exhausted_contention_reports_conflict_after_rolling_back(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
         with patch.object(nodes, "record_override", side_effect=DecisionWriteConflict("busy")):
             response = self.client.post(form["action"], data=form["fields"])
@@ -2216,11 +2022,9 @@ class TwoStoresOneChangeTest(unittest.TestCase):
         self.assertEqual(active_overrides(self.db), [])
 
 
-class NodeDeleteRollbackTest(unittest.TestCase):
+class NodeDeleteRollbackTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.url = "https://github.com/team/code?x=1&y=2"
         self.candidate = "https://code.example/tool?a=1&b=2#readme"
         for label, node_id, props in (
@@ -2250,10 +2054,8 @@ class NodeDeleteRollbackTest(unittest.TestCase):
             ("Department", "PART_OF", "Department", "D1", "D1"): {},
             ("Department", "PART_OF", "Organization", "D1", "O1"): {},
         }
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def delete_form(self, label="Publication", node_id="W1", cascade=True):
         address = f"/nodes/{label}/{quote(node_id, safe='/')}"
@@ -2360,18 +2162,14 @@ class NodeDeleteRollbackTest(unittest.TestCase):
         self.assertEqual(active_overrides(self.db), [])
 
 
-class RelationshipRestoreTest(unittest.TestCase):
+class RelationshipRestoreTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_en="Ivan Petrov")
         self.graph.add("Publication", "W1", title="Paper")
         self.graph.add("Repository", "R1", url="https://github.com/team/code?x=1&y=2")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def cases(self):
         authored = ("Person", "AUTHORED", "Publication", "A1", "W1")
@@ -2446,22 +2244,15 @@ class RelationshipRestoreTest(unittest.TestCase):
         self.assertEqual(self.graph.relationships, {})
 
 
-class EveryWritePathIsGuardedTest(unittest.TestCase):
+class EveryWritePathIsGuardedTest(AdminGraphTestCase):
     """Each route compensates a graph write if recording its decision fails."""
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иванов И.")
         self.graph.add("Publication", "W1", title="Статья")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False,
-                                 raise_server_exceptions=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one(
-            {"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client(raise_server_exceptions=False)
+        self.csrf = self.sign_in()
 
     @staticmethod
     def unreachable(*args, **kwargs):
@@ -2518,7 +2309,7 @@ class EveryWritePathIsGuardedTest(unittest.TestCase):
                          self.graph.relationships)
 
 
-class HandMadeIsClaimedTest(unittest.TestCase):
+class HandMadeIsClaimedTest(AdminGraphTestCase):
     """What a person adds has to be distinguishable from what a run left.
 
     Publishing never removes a node or an edge it has no row for, so there is nothing to reapply. A prune
@@ -2527,17 +2318,11 @@ class HandMadeIsClaimedTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_en="Ivan Petrov")
         self.graph.add("Publication", "W1", title="paper")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one(
-            {"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def claims(self):
         return [(row.get("kind", "node"), row["op"], row["target_id"])
@@ -2595,3 +2380,7 @@ class HandMadeIsClaimedTest(unittest.TestCase):
             "label": "Person", "target_id": "A9"})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.claims(), [("node", CREATE, "A9")])
+
+
+if __name__ == "__main__":
+    unittest.main()

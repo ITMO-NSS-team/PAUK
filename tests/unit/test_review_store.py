@@ -5,23 +5,7 @@ from unittest.mock import patch
 import mongomock
 
 from pauk.storage import review
-
-
-def held_pair(a="A1", b="A2", because="identical name with nothing corroborating it"):
-    """One held row in the shape plan_person_merges actually produces."""
-    return {"status": "held",
-            "person_a": a, "name_a": "A. V. Yulin",
-            "person_b": b, "name_b": "A. V. Yulin",
-            "shared_coauthors": 0, "shared_departments": 0,
-            "shared_fields": ["Physics and Astronomy"],
-            "held_because": [because]}
-
-
-def held_group(members=("A1", "A2", "A3"), because="group spans 2 distinct ORCID values"):
-    """A group the rules refused whole. A different shape, same report."""
-    return {"status": "held", "persons": sorted(members),
-            "names": ["Andrey Bogdanov"] * len(members),
-            "held_because": [because]}
+from tests.support.review import held_group, held_pair
 
 
 class QuestionIdTest(unittest.TestCase):
@@ -281,10 +265,6 @@ class QueueTest(unittest.TestCase):
         second = review.questions(self.db, limit=2, skip=2)
         self.assertEqual(len(first) + len(second), 3)
         self.assertFalse({row["_id"] for row in first} & {row["_id"] for row in second})
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PressingTest(unittest.TestCase):
@@ -1150,3 +1130,7 @@ class MarkingWhatARunFoldedTest(unittest.TestCase):
         first = self.applied_at()
         self.assertEqual(review.mark_applied_merges(self.db, {"A2": "A1"}), 0)
         self.assertEqual(self.applied_at(), first)
+
+
+if __name__ == "__main__":
+    unittest.main()

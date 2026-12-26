@@ -10,11 +10,8 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps, source
-from pauk.admin.app import build
-from pauk.admin.auth import create_user
-from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
 
 
 def archived(entity, entity_id, version, snapshot, group, when):
@@ -119,16 +116,12 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(source.count(self.db, "Person", "A4"), 5)
 
 
-class HistoryOnThePageTest(unittest.TestCase):
+class HistoryOnThePageTest(AdminGraphTestCase):
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_en="Ivan Smirnov")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def body(self):
         return self.client.get("/nodes/Person/A1").text
@@ -162,8 +155,8 @@ class HistoryOnThePageTest(unittest.TestCase):
         self.assertIn("Изменения при сборе данных", body)
 
     def test_a_viewer_sees_it_too(self):
-        create_user(self.db, "guest", "hunter2", role="viewer")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "guest", role="viewer")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "guest", "password": "hunter2"})

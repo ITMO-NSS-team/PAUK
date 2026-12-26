@@ -8,7 +8,7 @@ from pauk.jobs.worker import Cancelled
 from pauk.sources.base import HttpClient, HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.sources.rate_limit import HostRateLimiter
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock
 
 
 class _Resp:
@@ -298,7 +298,7 @@ class GitHubBatchTest(unittest.TestCase):
         pause.assert_not_called()
 
     def test_secondary_graphql_limit_pauses_rest_after_exhausted_retries_and_keeps_partial_data(self):
-        clock = _Clock()
+        clock = FakeClock()
         limiter = HostRateLimiter(clock=clock)
         self.client.rate_limiter = limiter
         throttled = _Resp(200, url=self.client.GRAPHQL_URL, payload={

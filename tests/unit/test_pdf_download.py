@@ -19,7 +19,6 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, quote, urlsplit
 
 import mongomock
-import pymupdf
 import requests
 from pymongo.errors import AutoReconnect
 
@@ -35,30 +34,19 @@ from pauk.sources.rate_limit import HostRateLimiter, RateLimit, RequestDeferred
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.atomic import atomic_write_bytes
 from pauk.storage.pdf import pdf_inputs_key
-from tests.unit.test_rate_limit import _Clock
-
-_SEND = requests.Session.send
-
-
-class _LocalSession(requests.Session):
-    def send(self, request, **kwargs):
-        # Benchmark fixtures replace Session.send; this bypass permits only our local server.
-        if urlsplit(request.url).hostname not in {"127.0.0.1", "localhost"}:
-            raise AssertionError("test attempted an external HTTP request")
-        return _SEND(self, request, **kwargs)
+from tests.support.http import FakeClock, LocalSession
+from tests.support.pdf import make_pdf_bytes
 
 
 def _client(*args, **kwargs):
     client = HttpClient(*args, **kwargs)
     client.session.close()
-    client.session = _LocalSession()
+    client.session = LocalSession()
     return client
 
 
 def _pdf(repo="repo"):
-    with pymupdf.open() as document:
-        document.new_page().insert_text((72, 72), f"Code: https://github.com/org/{repo}")
-        return document.tobytes()
+    return make_pdf_bytes(f"Code: https://github.com/org/{repo}")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -200,7 +188,7 @@ class LocalPdfTest(unittest.TestCase):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cls.cert, key)
             cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         cls.thread.start()
         cls.url = f"{'https' if cls.secure else 'http'}://127.0.0.1:{cls.server.server_port}"
 
@@ -235,7 +223,7 @@ class PdfTransportTest(LocalPdfTest):
     def test_deferred_api_admission_does_not_reserve_a_pdf_start(self):
         path = "/pdf-deferred-admission"
         url = self.url + path
-        clock = _Clock()
+        clock = FakeClock()
         host = urlsplit(self.url).hostname
         api = HostRateLimiter(clock=clock)
         pdf = HostRateLimiter(clock=clock)
@@ -710,7 +698,7 @@ class PdfStageTest(LocalPdfTest):
         stage = CodeLinksStage(self.prepared, self.raw, config)
         perform = stage._perform_pdf_io
         first_queued, finish_both = threading.Event(), threading.Event()
-        clock = _Clock()
+        clock = FakeClock()
         dispatched = []
 
         def push(queue, entry):
@@ -934,7 +922,7 @@ class PdfStageTest(LocalPdfTest):
         self.prepared.upsert_models("publications", [*records, ready])
         config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 1}))
         stage = CodeLinksStage(self.prepared, self.raw, config)
-        clock = _Clock()
+        clock = FakeClock()
         resume_at = clock.now + 1
         start_times = []
 
@@ -994,7 +982,7 @@ class PdfStageTest(LocalPdfTest):
         self.prepared.upsert_models("publications", [*records, ready])
         cache.save(first.key, _pdf("cached"))
         cache.save(second.key, b"corrupt PDF")
-        clock = _Clock()
+        clock = FakeClock()
         resume_at = clock.now + 1
         config = Settings(**(self.config.__dict__ | {"code_links_concurrency": 2, "pdf_host_concurrency": 1}))
         stage = CodeLinksStage(self.prepared, self.raw, config)
@@ -1896,9 +1884,7 @@ class PdfStageTest(LocalPdfTest):
             id="W1", title="Paper", doi="10.1/test",
             arxiv_sources=[ArxivSource(url=arxiv_url), ArxivSource(url=other_url)],
         )])
-        with pymupdf.open() as document:
-            document.new_page()
-            blank = document.tobytes()
+        blank = make_pdf_bytes()
         written = threading.Event()
 
         def stop_after_arxiv_cache(*_args):
@@ -1946,9 +1932,7 @@ class PdfStageTest(LocalPdfTest):
             id="W1", title="Paper", doi="10.1/test", pdf_urls=[self.url + "/old-paper"],
             arxiv_sources=[ArxivSource(url=arxiv_url)],
         )])
-        with pymupdf.open() as document:
-            document.new_page()
-            blank = document.tobytes()
+        blank = make_pdf_bytes()
         stage = CodeLinksStage(self.prepared, self.raw, config)
         perform = stage._perform_pdf_io
 
@@ -2022,9 +2006,7 @@ class PdfStageTest(LocalPdfTest):
         store = PdfStore(self.db, config.pdf_dir)
         store.save(article.key, _pdf("old-first"))
         store.save(version.key, _pdf("old-second"))
-        with pymupdf.open() as document:
-            document.new_page()
-            store.save_source(arxiv_url, document.tobytes())
+        store.save_source(arxiv_url, make_pdf_bytes())
         CodeLinksStage(self.prepared, self.raw, config).run()
         for key in (article.key, version.key):
             Path(store.cache_identity(key)).unlink()
@@ -2081,9 +2063,7 @@ class PdfStageTest(LocalPdfTest):
         config = Settings(**(self.config.__dict__ | {"pdf_crawler_url": self.url + "/api"}))
         store = PdfStore(self.db, config.pdf_dir)
         store.save("W1", self.server.pdf, inputs_key=pdf_inputs_key([self.url + "/old-paper"], doi))
-        with pymupdf.open() as document:
-            document.new_page().insert_text((72, 72), "Current preprint text")
-            store.save_source(arxiv_url, document.tobytes())
+        store.save_source(arxiv_url, make_pdf_bytes("Current preprint text"))
         self.prepared.upsert_models("publications", [Publication(
             id="W1", title="Paper", doi=doi, full_text="Old primary text",
             arxiv_sources=[ArxivSource(url=arxiv_url, state=ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY))],
@@ -2357,7 +2337,7 @@ class HttpsPdfTest(LocalPdfTest):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(self.cert, self.cert.with_name("key.pem"))
             proxy.socket = context.wrap_socket(proxy.socket, server_side=True)
-        background = threading.Thread(target=proxy.serve_forever, daemon=True)
+        background = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         background.start()
         self.addCleanup(background.join)
         self.addCleanup(proxy.shutdown)

@@ -13,7 +13,6 @@ import mongomock
 
 from pauk.graph import prune
 from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.overrides import claimed_relationships, record_override, record_relationship_override
 from pauk.graph.unmerge import split_person
@@ -25,7 +24,8 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.support.publish import group_rows, load_group
 
 GROUP = "sample"
 
@@ -53,9 +53,7 @@ class PruneTest(unittest.TestCase):
             self.prepared.write_models(entity, rows)
 
     def publish(self):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        load_group(self.graph, self.prepared)
 
     def plan(self):
         return prune.plan(self.graph, self.db)
@@ -105,10 +103,11 @@ class NothingToDoTest(PruneTest):
                 record_relationship_override(self.db, "Publication", "MENTIONS_LINK", label, "W1", old, op="link")
                 with (patch.object(self.graph, "sync_mentions_links_batch", create=True, return_value=0) as sync,
                       patch.object(self.graph, "sync_implements_relationships_batch", create=True, return_value=0)):
-                    load_prepared_rows(self.graph, {
-                        filename: list(self.prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()
-                    }, claimed_relationships=claimed_relationships(self.db),
-                       repository_references=self.graph.fetch_repository_references())
+                    load_prepared_rows(
+                        self.graph, group_rows(self.prepared),
+                        claimed_relationships=claimed_relationships(self.db),
+                        repository_references=self.graph.fetch_repository_references(),
+                    )
                 self.assertIn("R1", sync.call_args.args[0][0][1])
                 self.assertNotIn("R2", sync.call_args.args[0][0][1])
                 self.assertEqual(self.plan().edges, {triple: [("W1", other.url)]})

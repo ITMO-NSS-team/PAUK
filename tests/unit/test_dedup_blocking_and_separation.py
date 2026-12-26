@@ -12,7 +12,7 @@ from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.storage import review
 
 
-class NameBlockingFollowupTest(unittest.TestCase):
+class NameBlockingTest(unittest.TestCase):
     def test_corpus_frequency_cannot_remove_every_surname(self):
         people = [Person(id=str(i), name_raw=f"Kim Jae{i}", is_itmo=True) for i in range(100)]
         people += [Person(id="A", name_raw="J. Kim", is_itmo=True),

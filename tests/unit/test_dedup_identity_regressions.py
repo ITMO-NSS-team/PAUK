@@ -23,7 +23,7 @@ from pauk.pipeline.stages.dedup import DedupStage, _merge_publication, publicati
 from pauk.pipeline.stages.persons import PersonsStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 ORCID = "0000-0002-1825-0097"
 OTHER_ORCID = "0000-0001-5109-3700"

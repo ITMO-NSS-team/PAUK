@@ -8,8 +8,6 @@ from unittest import mock
 
 import mongomock
 
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.models import Contribution, GitHubProfile, Person, Repository
 from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.stages import social_graph
@@ -28,7 +26,9 @@ from pauk.pipeline.stages.github_match import (
 )
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
+from tests.unit.stage_case import StageStoreTestCase
 
 
 def person(pid, name, *, itmo=True, email=None, emails=(), variants=(), other=(),
@@ -501,7 +501,7 @@ class ItmoInTextTest(unittest.TestCase):
         self.assertFalse(ITMO_IN_TEXT.search("RITMO, University of Oslo"))
 
 
-class GitHubReviewTest(unittest.TestCase):
+class GitHubReviewTest(StageStoreTestCase):
     """Accounts the signals cannot settle, and what a person decides about them.
 
     An answer has to reach the rules on the next run, both ways round:
@@ -513,9 +513,7 @@ class GitHubReviewTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config = Settings(data_dir=Path(tmp.name))
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, "sample")
-        self.raw = RawStore(self.db, "sample")
+        super().setUp()
 
     def run_stage(self, people, profiles, repositories=(), selection=None):
         self.prepared.write_models("persons", people)
@@ -529,10 +527,7 @@ class GitHubReviewTest(unittest.TestCase):
         return result, {p.id: p for p in self.prepared.read_models("persons", Person)}
 
     def publish(self, graph):
-        load_prepared_rows(graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()
-        })
+        load_group(graph, self.prepared)
 
     def unsure(self):
         """A name that matches exactly and nothing else backing it up."""
@@ -1039,8 +1034,7 @@ class GitHubReviewTest(unittest.TestCase):
                     self.assertEqual({row["id"] for row in db.persons.find({"github": "coder42"})}, expected)
                     groups.append(prepared)
                     for saved in reversed(groups):
-                        load_prepared_rows(graph, {filename: list(saved.read_rows(entity))
-                                                   for entity, filename in ENTITY_FILES.items()})
+                        load_group(graph, saved)
                         actual = {node_id for (label, node_id), props in graph.nodes.items()
                                   if label == "Person" and props.get("github") == "coder42"}
                         self.assertEqual(actual, expected)

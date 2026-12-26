@@ -7,7 +7,6 @@ import mongomock
 
 from pauk.graph import load
 from pauk.graph.jsonl_loader import extract_repo_links, load_prepared_rows, normalize_repo_url
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
 from pauk.models import (
@@ -24,8 +23,9 @@ from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
 from pauk.urls import deduplicate_repo_urls, repository_citation
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.support.publish import group_rows, load_group
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class RepositoryNamePreflightTest(unittest.TestCase):
@@ -1182,10 +1182,6 @@ class RelevancePropertySynchronizationTest(unittest.TestCase):
         self.assertEqual(edge["llm_confidence"], 0.9)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergesSurviveAPublishTest(unittest.TestCase):
     """A fold the rows never learned about must outlive a republish.
 
@@ -1210,9 +1206,7 @@ class MergesSurviveAPublishTest(unittest.TestCase):
         self.publish()
 
     def publish(self):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        load_group(self.graph, self.prepared)
 
     def people(self):
         return sorted(node_id for label, node_id in self.graph.nodes if label == "Person")
@@ -1271,9 +1265,7 @@ class PublishProgressTest(unittest.TestCase):
         self.graph = FakePanelGraph()
 
     def publish(self, report=None):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()}, report=report)
+        load_prepared_rows(self.graph, group_rows(self.prepared), report=report)
 
     def test_it_says_what_it_is_doing(self):
         told = []
@@ -1312,3 +1304,7 @@ class PublishProgressTest(unittest.TestCase):
     def test_a_publish_nobody_is_watching_still_works(self):
         self.publish()
         self.assertEqual(len([key for key in self.graph.nodes if key[0] == "Person"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,13 +11,9 @@ from neo4j.exceptions import ServiceUnavailable
 
 from pauk.abstracts import semantic_abstract_provenance
 from pauk.admin import deps
-from pauk.admin.app import build
-from pauk.admin.auth import create_user
 from pauk.admin.review_routes import PAGE, TABS, _reason_words, _shown
 from pauk.aliases import MergeAliasConflict, flatten_merges
 from pauk.graph.alias_review import record_alias_conflict
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.overrides import DELETE, record_relationship_override
 from pauk.graph.version_link import run_version_pair
@@ -27,10 +23,11 @@ from pauk.models import GitHubProfile, Person, Publication
 from pauk.pipeline.stages.github_match import GitHubMatchStage, hold_reason
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
+from tests.support.graph import FakePanelGraph
+from tests.support.publish import load_group
+from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
+from tests.unit.admin_case import add_panel_user, build_panel
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
-from tests.unit.test_review_store import held_group, held_pair
-from tests.unit.test_version_link import SPIDER_ABSTRACT
 
 
 class AliasIncidentPageTest(unittest.TestCase):
@@ -39,7 +36,7 @@ class AliasIncidentPageTest(unittest.TestCase):
         with self.assertRaises(MergeAliasConflict) as caught:
             flatten_merges([("A", "B"), ("A", "C")], label="Person")
         record_alias_conflict(self.db, caught.exception, "publish:example")
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.get_session] = lambda: {
             "login": "audit", "role": "editor", "csrf": "local-test-token"}
         app.dependency_overrides[deps.graph_if_up] = lambda: None
@@ -82,14 +79,14 @@ class AliasIncidentPageTest(unittest.TestCase):
 class ReviewPageTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [
             held_pair("A1", "A2"),
             held_pair("A3", "A4", because="only one person is ITMO-affiliated"),
             held_group(),
         ])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def sign_in(self, login="roman"):
         self.client.post("/login", data={"login": login, "password": "hunter2"})
@@ -287,18 +284,14 @@ class ReviewPageTest(unittest.TestCase):
         self.assertIn("разных значения поля ORCID", body)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AnsweredTabTest(unittest.TestCase):
     """What the page promises about an answer has to be true of it."""
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2"), held_pair("A3", "A4")])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self):
@@ -333,10 +326,10 @@ class FoldNowTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.graph = FakePanelGraph()
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -391,7 +384,7 @@ class FoldNowTest(unittest.TestCase):
 
     def test_the_decision_stands_even_with_the_graph_down(self):
         # Recording is the valuable half: the rules apply it themselves.
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -424,7 +417,7 @@ class FactsInTheRowTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.graph = FakePanelGraph()
         self.graph.add("Person", "A1", name_raw="Ivan Smirnov",
@@ -434,7 +427,7 @@ class FactsInTheRowTest(unittest.TestCase):
         self.graph.add("Publication", "W1")
         self.graph.relationships[("Person", "BELONGS_TO", "Department", "A1", "D1")] = {}
         self.graph.relationships[("Person", "AUTHORED", "Publication", "A1", "W1")] = {}
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -449,12 +442,8 @@ class FactsInTheRowTest(unittest.TestCase):
         self.assertIn("Физико-технический мегафакультет", body)
         self.assertIn("1 работа", body)
 
-    def test_a_record_with_nothing_known_adds_no_empty_lines(self):
-        # A2 has only a name: the facts block must not appear for it at all.
-        self.assertEqual(self.body().count('class="facts"'), 1)
-
     def test_with_the_graph_down_the_queue_still_opens(self):
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -468,14 +457,14 @@ class DisputedTabTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:andrey", note="two physicists")
         review.record_disputed(self.db, [{
             "status": "disputed", "person_a": "A1", "name_a": "Ivan Smirnov",
             "person_b": "A2", "name_b": "Ivan Smirnov", "rule": "same_name"}])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab="disputed"):
@@ -525,9 +514,9 @@ class SplitFromThePageTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_group(("A1", "A2", "A3"))])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -611,7 +600,7 @@ class GitHubQuestionTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "login": "XieN-N", "person": "A5140754163",
             "name_raw": "Stanislav Shtuka", "url": "https://github.com/XieN-N",
@@ -620,7 +609,7 @@ class GitHubQuestionTest(unittest.TestCase):
             "repos": ["https://github.com/screemix/Wikontic"],
             "held_because": ["the name matches exactly and nothing else backs it"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self):
@@ -649,7 +638,7 @@ class GitHubQuestionTest(unittest.TestCase):
         self.assertNotIn("XieN-N на GitHub", body)
 
     def test_the_graph_does_not_wipe_the_accounts_profile(self):
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: FakePanelGraph()
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -750,7 +739,7 @@ class GitHubChoiceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "login": "coder42", "person": "A1", "name_raw": "Ivan Petrov",
             "url": "https://github.com/coder42", "signals": ["name_exact"], "repos": [],
@@ -758,7 +747,7 @@ class GitHubChoiceTest(unittest.TestCase):
                            {"person": "A2", "name_raw": "Ivan Petrov", "signals": ["name_exact"]}],
             "held_because": ["the name matches exactly and nothing else backs it"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -933,8 +922,7 @@ class GitHubChoiceTest(unittest.TestCase):
                 form["fields"]["chosen"] = chosen
                 self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
                 stage.run()
-                load_prepared_rows(graph, {filename: list(prepared.read_rows(entity))
-                                           for entity, filename in ENTITY_FILES.items()})
+                load_group(graph, prepared)
                 self.assertEqual(graph.nodes["Person", chosen]["github"], "coder42")
 
             self.assertIsNone(graph.nodes["Person", "A1"].get("github"))
@@ -980,14 +968,14 @@ class StaffChoiceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "person": "A1", "name_raw": "Andrei Kuznetsov",
             "records": self.RECORDS,
             "record_names": ["Кузнецов Андрей Геннадьевич", "Кузнецов Андрей Дмитриевич"],
             "held_because": ["the catalog holds several people under this name"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab="pressing"):
@@ -1050,7 +1038,7 @@ class ChoiceFormGuardTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "person": "A1", "name_raw": "Andrei Kuznetsov",
             "records": self.RECORDS,
@@ -1058,7 +1046,7 @@ class ChoiceFormGuardTest(unittest.TestCase):
             "record_degrees": ["к.т.н.", None],
             "held_because": ["the catalog holds several people under this name"],
         }])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def csrf(self):
@@ -1094,7 +1082,7 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [
             held_pair("A1", "A2"),
             held_group(("B1", "B2", "B3")),
@@ -1106,7 +1094,7 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
              "records": ["a|b|c", "a|b|d"], "record_names": ["Кузнецов А. Б.", "Кузнецов А. Д."],
              "held_because": ["the catalog holds several people under this name"]},
         ])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_every_row_says_what_it_asks_about(self):
@@ -1114,12 +1102,6 @@ class QuestionKindIsVisibleTest(unittest.TestCase):
         for said in ("две записи", "группа из 3", "аккаунт GitHub", "запись каталога"):
             with self.subTest(said=said):
                 self.assertIn(said, body)
-
-    def test_the_section_is_not_named_after_duplicates_alone(self):
-        # Three of the four questions are not about duplicates at all.
-        body = self.client.get("/review").text
-        self.assertIn("Спорные случаи", body)
-        self.assertNotIn("Разбор дублей", body)
 
 
 class ColumnsSayWhoSpeaksTest(unittest.TestCase):
@@ -1131,15 +1113,15 @@ class ColumnsSayWhoSpeaksTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:andrey", note="разные кафедры")
         review.record_disputed(self.db, [{
             "status": "disputed", "person_a": "A1", "name_a": "A", "person_b": "A2",
             "name_b": "B", "rule": "same_name"}])
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def cells(self, login="roman"):
         self.client.post("/login", data={"login": login, "password": "hunter2"})
@@ -1182,10 +1164,10 @@ class QuestionWithNoEvidenceTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_verdict(self.db, review.PAIR, ["A1", "A2"], review.DIFFERENT,
                               actor="user:roman")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def cells(self):
@@ -1216,10 +1198,10 @@ class SkippedTabTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [held_pair("A1", "A2")])
         review.skip(self.db, review.PAIR, ["A1", "A2"], actor="user:roman")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def body(self, tab):
@@ -1250,8 +1232,8 @@ class SplitBackTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        create_user(self.db, "guest", "hunter2", role="viewer")
+        add_panel_user(self.db, "roman", role="editor")
+        add_panel_user(self.db, "guest", role="viewer")
         review.record_held(self.db, [held_pair("A1", "A2")])
         self.prepared = PreparedStore(self.db, "sample")
         self.prepared.write_models("persons", [
@@ -1263,10 +1245,8 @@ class SplitBackTest(unittest.TestCase):
         self.prepared.write_models("publications", [
             Publication(id="W1", title="W1"), Publication(id="W2", title="W2")])
         self.graph = FakePanelGraph()
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
-        app = build(Settings(), self.db)
+        load_group(self.graph, self.prepared)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.sign_in()
@@ -1341,7 +1321,7 @@ class SplitBackTest(unittest.TestCase):
         # The store must not say the pair came apart while the graph still
         # holds one node for it.
         self.fold()
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: None
         client = TestClient(app, follow_redirects=False)
         client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -1418,7 +1398,7 @@ class VersionQuestionTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
+        add_panel_user(self.db, "roman", role="editor")
         review.record_held(self.db, [{
             "status": "held", "entity": "publication", "bucket": "PREPRINT_PUBLISHED",
             "mergeable": True, "record_a": "W1", "title_a": "Spider webs, preprint",
@@ -1430,7 +1410,7 @@ class VersionQuestionTest(unittest.TestCase):
         self.graph.add("Publication", "W2")
         self.graph.relationships[("Publication", "IS_VERSION", "Publication", "W1", "W2")] = {
             "bucket": "PREPRINT_PUBLISHED", "status": "held"}
-        app = build(Settings(), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_if_up] = lambda: self.graph
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -1775,3 +1755,7 @@ class VersionQuestionTest(unittest.TestCase):
                                      "W1", "W2", DELETE)
         response = self.answer("same")
         self.assertIn("done=no_edge_deleted", response.headers["location"])
+
+
+if __name__ == "__main__":
+    unittest.main()

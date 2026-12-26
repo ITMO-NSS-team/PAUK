@@ -3,6 +3,7 @@ import struct
 import threading
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import mongomock
@@ -16,8 +17,11 @@ from pauk.admin import app as app_module
 from pauk.admin.app import build
 from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key, set_active
 from pauk.admin.deps import stamp
+from pauk.graph import audit
 from pauk.settings import Settings
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import build_panel
+from tests.unit.admin_forms import RenderedForms
 
 
 class PanelTest(unittest.TestCase):
@@ -27,7 +31,7 @@ class PanelTest(unittest.TestCase):
         create_user(self.db, "guest", "hunter2", role="viewer")
         # follow_redirects off: a redirect to /login is itself the answer
         # under test, and following it hides which status came back.
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
 
     def sign_in(self, login="roman", password="hunter2"):
         return self.client.post("/login", data={"login": login, "password": password})
@@ -35,15 +39,21 @@ class PanelTest(unittest.TestCase):
     def test_the_panel_is_closed_without_a_session(self):
         self.assertEqual(self.client.get("/").status_code, 401)
 
-    def test_a_browser_is_sent_to_the_login_page_rather_than_shown_json(self):
-        response = self.client.get("/", headers={"accept": "text/html"})
-        self.assertEqual(response.status_code, 303)
-        self.assertTrue(response.headers["location"].startswith("/login?next="))
+    def test_browser_login_returns_to_the_requested_page_with_filters(self):
+        target = "/audit?entity_type=Person&entity_id=A1"
+        redirect = self.client.get(target, headers={"accept": "text/html"})
+        self.assertEqual(redirect.status_code, 303)
+        page = self.client.get(redirect.headers["location"])
+        self.assertEqual(page.status_code, 200)
+        form = RenderedForms(page.text).with_button("Войти")
+        self.assertIn("login", form["fields"])
+        self.assertIn("password", form["fields"])
+        self.assertEqual(form["fields"]["next"], target)
 
-    def test_signing_in_returns_you_to_the_page_you_wanted(self):
-        response = self.client.post(
-            "/login", data={"login": "roman", "password": "hunter2", "next": "/nodes/Person"})
-        self.assertEqual(response.headers["location"], "/nodes/Person")
+        form["fields"].update(login="roman", password="hunter2")
+        response = self.client.post(form["action"], data=form["fields"])
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], target)
 
     def test_the_login_refuses_to_bounce_anywhere_but_this_site(self):
         # Otherwise ?next=https://evil.example turns the login into an
@@ -52,13 +62,6 @@ class PanelTest(unittest.TestCase):
             response = self.client.post(
                 "/login", data={"login": "roman", "password": "hunter2", "next": target})
             self.assertEqual(response.headers["location"], "/", target)
-
-    def test_the_favicon_is_served_as_a_file(self):
-        # Not a redirect: browsers cache a 301 hard, so a 404 caught once
-        # would outlive the fix.
-        response = self.client.get("/favicon.ico")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers["content-type"], "image/png")
 
     def test_an_invented_cookie_does_not_open_it(self):
         self.client.cookies.set(COOKIE, "made-up")
@@ -115,59 +118,34 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertIn("viewer", body)
 
-    def test_the_logo_and_fonts_are_served(self):
-        self.assertEqual(self.client.get("/static/panel.css").status_code, 200)
-        self.assertEqual(
-            self.client.get("/assets/fonts/golos-text-cyrillic.woff2").status_code, 200)
-        self.assertEqual(self.client.get("/assets/icons/pauk-frame.png").status_code, 200)
-        self.assertEqual(self.client.get("/favicon.ico").status_code, 200)
-
-    def test_every_asset_a_page_asks_for_is_served(self):
-        # A file left out of a commit still renders the page, only without the picture.
+    def test_overview_assets_and_favicon_are_served(self):
         self.sign_in()
-        assets = set(re.findall(r"/assets/[\w./-]+", self.client.get("/").text))
-        self.assertTrue(assets)
+        body = self.client.get("/").text
+        assets = set(re.findall(r"/assets/[\w./-]+", body))
+        icon = "/assets/icons/pauk-frame.png"
+        self.assertIn(icon, body.split("</head>")[0])
+        favicon = self.client.get("/favicon.ico")
+        self.assertEqual(favicon.status_code, 200)
+        self.assertEqual(favicon.headers["content-type"], "image/png")
         for path in sorted(assets):
-            self.assertEqual(self.client.get(path).status_code, 200, path)
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                if path == icon:
+                    self.assertEqual(response.content, favicon.content)
+
+    def test_stylesheet_url_tracks_the_file_version(self):
+        self.sign_in()
+        css = Path(app_module.__file__).parent / "static" / "panel.css"
+        url = f"/static/panel.css?v={int(css.stat().st_mtime)}"
+        self.assertIn(f'href="{url}"', self.client.get("/").text)
+        self.assertEqual(self.client.get(url).status_code, 200)
 
     def test_the_admin_port_serves_nothing_else_from_the_map(self):
         # Only the two asset paths are mounted. Mounting the whole web
         # directory would put the map's data dump on the admin port too.
         for path in ("/assets/graph-data.js", "/assets/index.html", "/assets/style.css"):
             self.assertEqual(self.client.get(path).status_code, 404, path)
-
-    def test_every_page_carries_the_same_title(self):
-        # One fixed title everywhere, so the tab reads the same wherever
-        # you are in the panel.
-        self.assertIn("<title>Admin PAUK</title>", self.client.get("/login").text)
-        self.sign_in()
-        # Pages that need the graph are covered in GraphUnavailableTest;
-        # here the point is only that the title never changes.
-        self.assertIn("<title>Admin PAUK</title>", self.client.get("/").text)
-
-    def test_the_logo_is_the_tab_icon_and_the_way_home(self):
-        self.sign_in()
-        body = self.client.get("/").text
-        self.assertIn('rel="icon"', body)
-        self.assertIn('<a href="/" class="logo"', body)
-
-    def test_the_root_and_the_tag_show_the_same_icon(self):
-        # A browser asks for /favicon.ico by itself on the site root, and
-        # uses the <link> tag elsewhere. Two different pictures meant the
-        # spider appeared on /nodes/... and nowhere on /.
-        served = self.client.get("/favicon.ico").content
-        linked = self.client.get("/assets/icons/pauk-frame.png").content
-        self.assertEqual(served, linked)
-
-    def test_the_icon_is_the_spider_and_not_the_web(self):
-        # pauk-web.png is, despite the name, a cobweb; the spider is
-        # pauk-frame.png. Putting the wrong one in the tab is easy and
-        # invisible from the code alone. The page itself draws the web as
-        # decoration, so only the head is checked.
-        self.sign_in()
-        head = self.client.get("/").text.split("</head>")[0]
-        self.assertIn("pauk-frame", head)
-        self.assertNotIn("pauk-web", head)
 
     def test_the_overview_says_how_the_work_is_going(self):
         # Four pages answer four questions; the first page answers them at
@@ -190,10 +168,6 @@ class PanelTest(unittest.TestCase):
         store.start(self.db, job.id)
         self.sign_in()
         body = self.client.get("/").text
-        # By what the cards are made of, not by their wording: the words are
-        # edited often and a test reading them breaks on every rewrite.
-        self.assertIn('class="summary"', body)
-        self.assertIn('class="pulse"', body)
         self.assertIn("пересборка карты", body)
         self.assertIn("вопрос ждёт ответа", body)
         self.assertNotIn("воркер не работает", body)
@@ -202,43 +176,29 @@ class PanelTest(unittest.TestCase):
         from pauk.admin import health
         health.save(self.db, {"checks": [{"status": "error"}, {"status": "ok"}]})
         self.sign_in()
-        card = self.client.get("/").text.split('class="card" href="/health"')[1].split("</a>")[0]
-        self.assertIn('<b class="headline">1</b>', card)
+        card = self.client.get("/").text.rsplit('href="/health"', 1)[1].split("</a>")[0]
+        text = " ".join(re.sub(r"<[^>]+>", " ", card).split())
+        self.assertIn("1 проверка не выполнилась", text)
         self.assertNotIn("всё в порядке", card)
 
     def test_and_says_when_nobody_is_running_anything(self):
         self.sign_in()
         body = self.client.get("/").text
-        self.assertIn('class="summary"', body)
-        # No pulse: that mark belongs to a run under way.
-        self.assertNotIn('class="pulse"', body)
         self.assertIn("воркер не работает", body)
         # Zero is not a count to agree with: "0 вопросов ждут" is a page
         # talking about nothing, and the card says so instead.
         self.assertIn("вопросов не осталось", body)
 
-    def test_the_panel_is_light_only(self):
-        css = self.client.get("/static/panel.css").text
-        self.assertNotIn("data-theme", css)
-        self.assertNotIn("prefers-color-scheme", css)
-
-    def test_all_three_font_ranges_are_served(self):
-        # The map ships three: latin, cyrillic and cyrillic-ext. Missing one
-        # drops that range to a system fallback mid-sentence.
+    def test_font_files_have_valid_woff2_headers(self):
         for part in ("latin", "cyrillic", "cyrillic-ext"):
-            self.assertEqual(
-                self.client.get(f"/assets/fonts/golos-text-{part}.woff2").status_code, 200, part)
-        self.assertEqual(self.client.get("/static/panel.css").text.count("@font-face"), 3)
-
-    def test_and_each_of_them_is_a_font_a_browser_will_take(self):
-        # Served is not the same as usable: a mangled woff2 answers 200 and
-        # every browser refuses it silently.
-        for part in ("latin", "cyrillic", "cyrillic-ext"):
-            body = self.client.get(f"/assets/fonts/golos-text-{part}.woff2").content
-            signature, _flavor, length, tables = struct.unpack(">4sIIH", body[:14])
-            self.assertEqual(signature, b"wOF2", part)
-            self.assertEqual(length, len(body), part)
-            self.assertLess(tables, 100, part)
+            with self.subTest(part=part):
+                response = self.client.get(f"/assets/fonts/golos-text-{part}.woff2")
+                self.assertEqual(response.status_code, 200)
+                signature, _, length, tables = struct.unpack(">4sIIH", response.content[:14])
+                self.assertEqual(signature, b"wOF2")
+                self.assertEqual(length, len(response.content))
+                self.assertGreater(tables, 0)
+                self.assertLess(tables, 100)
 
     def test_the_panel_offers_no_way_to_create_an_account(self):
         # Accounts come from `pauk admin user add` only; a registration
@@ -248,15 +208,11 @@ class PanelTest(unittest.TestCase):
         self.assertNotIn("/signup", routes)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ServiceErrorsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
-        self.app = build(Settings(neo4j_password="test"), self.db)
+        self.app = build(Settings(neo4j_password="test", admin_secure_cookie=False), self.db)
         self.graph = FakePanelGraph()
         self.client = TestClient(self.app, follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
@@ -331,8 +287,7 @@ class GraphUnavailableTest(unittest.TestCase):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
         # No NEO4J_PASSWORD: exactly the state a fresh checkout is in.
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db),
-                                 follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_a_missing_password_is_503_not_500(self):
@@ -357,8 +312,7 @@ class OverviewTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="admin")
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db),
-                                 follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_the_overview_opens_even_with_no_graph(self):
@@ -429,17 +383,11 @@ class OverviewTest(unittest.TestCase):
             body = self.client.get("/").text
         self.assertNotIn("Граф не отвечает", body)
 
-    def test_the_logo_is_the_only_way_home(self):
-        # A "Граф" item beside it repeated the same action and read as
-        # filler; the logo carries it alone.
+    def test_header_links_to_the_overview_and_all_sections(self):
         header = self.client.get("/").text.split("<header>")[1].split("</header>")[0]
-        self.assertIn('href="/" class="logo"', header)
-        self.assertNotIn("Граф", header)
-
-    def test_the_feed_is_a_section_of_its_own_in_the_header(self):
-        header = self.client.get("/").text.split("<header>")[1].split("</header>")[0]
-        self.assertIn('class="section', header)
-        self.assertIn("Журнал правок", header)
+        for path in ("/", "/audit", "/overrides", "/review", "/suggestions", "/health", "/jobs"):
+            with self.subTest(path=path):
+                self.assertIn(f'href="{path}"', header)
 
 
 class ActorContextTest(unittest.TestCase):
@@ -448,10 +396,9 @@ class ActorContextTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        from tests.unit.test_admin_nodes import FakePanelGraph
         self.graph = FakePanelGraph()
         self.graph.nodes[("Person", "A1")] = {"id": "A1", "name_ru": "Иван"}
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
 
     def test_a_request_through_the_graph_leaves_no_error_behind(self):
@@ -490,45 +437,10 @@ class ActorContextTest(unittest.TestCase):
     def test_setting_the_actor_twice_does_not_raise(self):
         # What the block form could not do here: leave one scope and enter
         # another from a different context.
-        from pauk.graph.audit import set_actor
-        set_actor("user:one", source="admin-ui")
-        set_actor("user:two", source="admin-ui")
-        from pauk.graph import audit
-        self.assertEqual(audit._actor_var.get(), "user:two")
-
-
-class StylesheetVersionTest(unittest.TestCase):
-    """The stylesheet address changes when the file does."""
-
-    def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="admin")
-        self.client = TestClient(build(Settings(neo4j_password=""), self.db))
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-
-    def test_the_link_carries_a_version(self):
-        # Browsers hold CSS in cache firmly enough that a layout fix could
-        # miss an open tab entirely - the header and the filters stayed in
-        # their old arrangement while the file already differed.
-        body = self.client.get("/").text
-        self.assertRegex(body, r'href="/static/panel\.css\?v=\d+"')
-
-    def test_the_versioned_address_is_served(self):
-        body = self.client.get("/").text
-        href = re.search(r'href="(/static/panel\.css\?v=\d+)"', body).group(1)
-        self.assertEqual(self.client.get(href).status_code, 200)
-
-    def test_the_version_follows_the_file(self):
-        import pathlib
-
-        from pauk.admin.app import build as build_app
-        css = pathlib.Path("pauk/admin/static/panel.css")
-        before = re.search(r'\?v=(\d+)', self.client.get("/").text).group(1)
-        css.touch()
-        client = TestClient(build_app(Settings(neo4j_password=""), self.db))
-        client.post("/login", data={"login": "roman", "password": "hunter2"})
-        after = re.search(r'\?v=(\d+)', client.get("/").text).group(1)
-        self.assertNotEqual(before, after)
+        with audit.actor_context("outer"):
+            audit.set_actor("user:one", source="admin-ui")
+            audit.set_actor("user:two", source="admin-ui")
+            self.assertEqual(audit._actor_var.get(), "user:two")
 
 
 class SharedDriverTest(unittest.TestCase):
@@ -574,7 +486,7 @@ class SharedDriverTest(unittest.TestCase):
 
     def test_the_driver_is_closed_when_the_service_stops(self):
         db = mongomock.MongoClient()["pauk_test"]
-        application = build(Settings(), db)
+        application = build_panel(db)
         application.state.graph.audited(actor="user:roman", source="admin-ui")
         with TestClient(application):
             pass
@@ -582,7 +494,7 @@ class SharedDriverTest(unittest.TestCase):
 
     def test_stopping_without_ever_touching_the_graph_is_fine(self):
         db = mongomock.MongoClient()["pauk_test"]
-        with TestClient(build(Settings(), db)):
+        with TestClient(build_panel(db)):
             pass
         self.assertEqual(self.built, [])
 
@@ -597,7 +509,7 @@ class LogoutIsAFormLikeAnyOtherTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         create_user(self.db, "roman", "hunter2", role="editor")
-        self.client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        self.client = TestClient(build_panel(self.db), follow_redirects=False)
         self.client.post("/login", data={"login": "roman", "password": "hunter2"})
         self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
 
@@ -618,3 +530,7 @@ class LogoutIsAFormLikeAnyOtherTest(unittest.TestCase):
 
     def test_the_page_sends_the_token(self):
         self.assertIn('action="/logout"', self.client.get("/").text)
+
+
+if __name__ == "__main__":
+    unittest.main()

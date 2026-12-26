@@ -32,7 +32,7 @@ class EagerRecordingJudge:
                 for context, _ in rows}
 
 
-class DedupReviewScenariosTest(unittest.TestCase):
+class DedupAuthorshipEvidenceTest(unittest.TestCase):
     def people(self, first_work="W1", second_work="W2"):
         return [
             Person(id="A", name_raw="Ivan Petrov", is_itmo=True, email="a@example.org",
@@ -219,7 +219,7 @@ class ConflictingHistoricalLedgerScenariosTest(unittest.TestCase):
         self.old = PreparedStore(self.db, "old")
         self.config = Settings(data_dir=Path(self.temporary.name), person_resolution_enabled=True)
         self.stage = DedupStage(self.current, RawStore(self.db, "current"), self.config)
-        self.current.write_models("persons", DedupReviewScenariosTest().people("W2", "W3"))
+        self.current.write_models("persons", DedupAuthorshipEvidenceTest().people("W2", "W3"))
 
     def exercise_ledgers(self, *, conflicting, reverse):
         rows = [

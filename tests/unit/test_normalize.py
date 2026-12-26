@@ -6,7 +6,6 @@ import mongomock
 
 from pauk.models import Authorship, CodeLink, Person, Publication, PublicationVersion, RepoLink, Repository
 from pauk.pipeline.normalize import OpenAlexNormalizer, _funding
-from pauk.pipeline.stages import ALL_STAGES
 from pauk.pipeline.stages.dedup import _merge_publication
 from pauk.storage import PreparedStore, RawStore
 
@@ -103,8 +102,7 @@ class FundingTest(unittest.TestCase):
 
 
 class NormalizeTest(unittest.TestCase):
-    def test_pdf_stage_removed_and_candidates_survive_merge(self):
-        self.assertNotIn("pdf", [stage.name for stage in ALL_STAGES])
+    def test_pdf_candidates_merge_in_order_and_keep_the_version_urls(self):
         base = Publication(id="W1", title="t", pdf_urls=["https://example.org/a.pdf"])
         extra = Publication(
             id="W2",

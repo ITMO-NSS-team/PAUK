@@ -487,7 +487,7 @@ class BatchTest(unittest.TestCase):
                     "entry_points": [], "notes": [], "trace": {}, "timings": {"parse": 0.1}, "answer": None}
 
     def setUp(self):
-        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.out = self.dir / "out"
 
     def _review(self, summary):
@@ -647,7 +647,7 @@ class EvaluationTest(unittest.TestCase):
         engine.graph.read.side_effect = lambda query, **params: graph_rows[query]
 
         with tempfile.TemporaryDirectory() as tmp, patch("pauk.search.pipeline.compose_answer") as compose:
-            search_dir = Path(tmp)
+            search_dir = Path(tmp).resolve()
             engine.config = Mock(search_dir=search_dir)
             questions = search_dir / "q.txt"
             questions.write_text("topic\n", encoding="utf-8")

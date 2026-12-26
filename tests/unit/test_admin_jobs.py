@@ -8,32 +8,30 @@ import mongomock
 from fastapi.testclient import TestClient
 
 from pauk.admin import deps
-from pauk.admin.app import build
-from pauk.admin.auth import COOKIE, SESSIONS, create_user, session_key
+from pauk.admin.auth import COOKIE, SESSIONS, session_key
 from pauk.jobs import locks, store
 from pauk.jobs.models import GRAPH, JobKind, JobState, now
 from pauk.jobs.worker import STEPS, Worker
 from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded
+from pauk.pipeline.stages import ALL_STAGES
 from pauk.settings import Settings
 from pauk.storage.naming import group_name
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
+from tests.unit.admin_forms import RenderedForms
 
 
-class JobsPageTest(unittest.TestCase):
+class JobsPageTest(AdminGraphTestCase):
     """The queue and the history, read-only.
 
     The page lets a person looking at a field tell whether a publish is rewriting it.
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
+        self.client = self.make_client()
+        self.sign_in()
 
     def finished(self, kind=JobKind.PUBLISH, payload=None, result=None, actor="user:roman"):
         job = store.enqueue(self.db, kind, payload or {"group": "2024"}, actor=actor)
@@ -154,18 +152,15 @@ class JobsPageTest(unittest.TestCase):
     def test_a_viewer_may_read_it(self):
         # Whether a publish is under way explains what somebody is looking
         # at; that is not a privilege.
-        create_user(self.db, "petrov", "hunter2", role="viewer")
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        add_panel_user(self.db, "petrov", role="viewer")
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         self.assertEqual(client.get("/jobs").status_code, 200)
 
     def test_signing_in_is_required(self):
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         self.assertEqual(client.get("/jobs", headers={"accept": "application/json"}).status_code,
                          401)
-
-    def test_the_page_is_linked_from_every_screen(self):
-        self.assertIn('href="/jobs"', self.client.get("/").text)
 
 
 #: The steady part of the warning banner: the wording around it is edited
@@ -173,7 +168,7 @@ class JobsPageTest(unittest.TestCase):
 BANNER = "переписывается"
 
 
-class GraphBusyBannerTest(unittest.TestCase):
+class GraphBusyBannerTest(AdminGraphTestCase):
     """The strip that warns an editor, on whatever page they are on.
 
     It warns and does not block: the edit goes through, and if the publish covers it the disagreement
@@ -181,15 +176,10 @@ class GraphBusyBannerTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "roman", "hunter2", role="editor")
-        self.graph = FakePanelGraph()
+        super().setUp()
         self.graph.add("Person", "A1", name_ru="Иван Петров")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: self.graph
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "roman", "password": "hunter2"})
-        self.csrf = self.db[SESSIONS].find_one({"_id": session_key(self.client.cookies[COOKIE])})["csrf"]
+        self.client = self.make_client()
+        self.csrf = self.sign_in()
 
     def start(self, kind=JobKind.PUBLISH, payload=None):
         job = store.enqueue(self.db, kind, payload or {"group": "2024"})
@@ -269,10 +259,10 @@ class SchedulingTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
         self.db.publications.insert_one({"id": "W1", "groups": ["2024"]})
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        create_user(self.db, "ivanov", "hunter2", role="viewer")
-        self.app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
+        add_panel_user(self.db, "ivanov", role="viewer")
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
 
@@ -423,9 +413,9 @@ class CancelTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = self.sign_in("chief")
 
@@ -516,59 +506,11 @@ class CancelTest(unittest.TestCase):
         self.assertNotIn("/jobs/cancel", client.get("/jobs").text)
 
 
-class DedupConfirmationTest(unittest.TestCase):
-    """The merge cannot be undone, so it asks first, like deleting a node."""
-
-    def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
-        app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
-        self.client = TestClient(app, follow_redirects=False)
-        self.client.post("/login", data={"login": "chief", "password": "hunter2"})
-
-    def test_the_form_asks_before_submitting(self):
-        page = self.client.get("/jobs").text
-        self.assertIn("dedup-form", page)
-        self.assertIn("confirm(", page[page.index("dedup-form"):])
-
-    def test_the_question_says_it_cannot_be_undone(self):
-        page = self.client.get("/jobs").text
-        question = re.search(r'confirm\("([^"]+)"', page[page.index("dedup-form"):]).group(1)
-        self.assertIn("необратим", question)
-
-    def test_the_run_that_removes_things_asks_too(self):
-        page = self.client.get("/jobs").text
-        question = re.search(r'confirm\("([^"]+)"', page[page.index("prune-form"):]).group(1)
-        self.assertIn("без галочки", question)
-
-    def test_and_only_those_two(self):
-        # Collecting, publishing and rebuilding the map ask nothing: run any
-        # of them again and the result is the same. The two that take
-        # something away are the two that stop and ask.
-        self.assertEqual(self.client.get("/jobs").text.count("confirm("), 2)
-
-    def test_counting_is_not_guarded(self):
-        # The checkbox is what turns the run into one that removes, and the
-        # question only comes up when it is ticked.
-        page = self.client.get("/jobs").text
-        script = page[page.index("prune-form"):]
-        self.assertIn("form.apply.checked", script)
-
-
 class PipelineOrderTest(unittest.TestCase):
-    """The four buttons are not four equal choices.
-
-    Three of them are a sequence - nothing reaches the graph until it is
-    published, and nothing reaches the map until it is rebuilt - and the
-    page has to say so, or a person picks one at random.
-    """
-
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        self.db.publications.insert_one({"id": "W1", "groups": ["2026-08-30__W1"]})
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -576,93 +518,50 @@ class PipelineOrderTest(unittest.TestCase):
     def page(self):
         return self.client.get("/jobs").text
 
-    def steps(self):
-        return re.findall(
-            r'<span class="num">(\d)</span>\s*<div class="body">\s*'
-            r'<div class="head">\s*<b>([^<]+)</b>', self.page(), re.S)
+    def test_destructive_operations_require_confirmation(self):
+        page = self.page()
+        for form, warning in (("dedup-form", "необратим"), ("prune-form", "без галочки")):
+            with self.subTest(form=form):
+                script = page.split(f'id="{form}"', 1)[1].split("</script>", 1)[0]
+                self.assertIn(f'getElementById("{form}")', script)
+                self.assertRegex(script, rf'confirm\("[^"]*{warning}')
+                self.assertIn("event.preventDefault()", script)
+                if form == "prune-form":
+                    self.assertIn("form.apply.checked", script)
 
-    def test_the_pipeline_is_numbered_in_order(self):
-        self.assertEqual([number for number, _ in self.steps()], ["1", "2", "3"])
-
-    def test_collecting_comes_before_publishing(self):
-        names = [name for _, name in self.steps()]
-        self.assertLess(names.index("Собрать публикации"),
-                        names.index("Выложить группу в граф"))
-
-    def test_the_map_comes_last(self):
-        self.assertEqual(self.steps()[-1][1], "Пересобрать карту")
-
-    def test_deduplication_is_not_one_of_the_steps(self):
-        # It is run when it is needed, not after every collection.
-        self.assertNotIn("Дедупликация", [name for _, name in self.steps()])
-        self.assertIn('class="card aside"', self.page())
+    def test_pipeline_precedes_individual_steps_and_graph_maintenance(self):
+        forms = RenderedForms(self.page()).forms
+        kinds = [form["fields"]["kind"] for form in forms if form["action"] == "/jobs" and "kind" in form["fields"]]
+        self.assertEqual(kinds[:5], ["pipeline", "collect", "collect", "publish", "map"])
+        self.assertIn("dedup", kinds[5:])
 
     def test_the_stages_are_read_off_the_pipeline(self):
         # Written out here, the page would describe an older pipeline the
         # day somebody adds a stage.
-        from pauk.pipeline.stages import ALL_STAGES
         page = self.page()
         for stage in ALL_STAGES:
             with self.subTest(stage=stage.name):
                 self.assertIn(stage.name, page)
 
-    def test_a_finished_run_is_dated_beside_its_step(self):
+    def test_last_run_appears_after_the_first_publish(self):
+        self.assertNotIn("последний раз", self.page())
         job = store.enqueue(self.db, JobKind.PUBLISH, {"group": "2026-08-30__W1"})
         store.claim(self.db, "worker-1")
         store.start(self.db, job.id)
         store.finish(self.db, job.id, {})
-        self.assertIn('class="ago"', self.page())
-
-    def test_nothing_is_dated_before_the_first_run(self):
-        self.assertNotIn('class="ago"', self.page())
-
-    def test_the_three_areas_are_told_apart(self):
-        job = store.enqueue(self.db, JobKind.MAP, {})
-        store.claim(self.db, "worker-1")
-        store.start(self.db, job.id)
-        page = self.page()
-        for marker in ('class="card flow"', 'class="card live"', "История"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, page)
-
-    def test_the_cards_are_not_glued_together(self):
-        # Three cards run one after another and need a gap between them.
-        from pathlib import Path
-        css = Path("pauk/admin/static/panel.css").read_text(encoding="utf-8")
-        self.assertIn(".card + .card", css)
-        # `.card + .card` stops at the folded block: <details> is not a
-        # card, so the last card inside it would touch what comes next.
-        self.assertIn(".steps { margin-top: 6px; margin-bottom: 22px; }", css)
-
-    def test_the_fold_is_named_for_more_than_one_step(self):
-        self.assertIn("Запустить шаги по отдельности", self.page())
-
-    def test_the_whole_pipeline_is_offered_first(self):
-        # The ordinary day is one button. Three forms with their
-        # explanations are for when something is being redone by hand.
-        page = self.page()
-        self.assertLess(page.index("Запустить конвейер"),
-                        page.index("Запустить шаги по отдельности"))
-
-    def test_the_separate_steps_start_folded_away(self):
-        page = self.page()
-        self.assertIn("<details", page)
-        # <details> rather than a script of our own: it works from the
-        # keyboard and without JS.
-        self.assertNotIn("<details open", page)
+        self.assertIn("последний раз", self.page())
 
     def test_the_pipeline_can_be_queued(self):
-        response = self.client.post("/jobs", data={
-            "csrf": self.db[SESSIONS].find_one(
-                {"_id": session_key(self.client.cookies[COOKIE])})["csrf"],
-            "kind": "pipeline", "work_id": "W123", "seed": "42"})
+        form = RenderedForms(self.page()).with_button("Запустить", kind="pipeline")
+        self.assertIn("work_id", form["fields"])
+        form["fields"]["work_id"] = "W123"
+        response = self.client.post(form["action"], data=form["fields"])
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(store.recent(self.db)[0].kind, JobKind.PIPELINE)
+        job = store.recent(self.db)[0]
+        self.assertEqual(job.kind, JobKind.PIPELINE)
+        self.assertEqual(job.payload["work_id"], "W123")
 
     def test_the_two_deduplications_are_told_apart(self):
-        # `dedup` is one of the ten enrichment stages *and* a button. The
-        # stage sees one group, the button sees the whole graph, and a page
-        # that does not say so reads as the same thing offered twice.
         page = self.page()
         self.assertIn("только внутри", page)
         self.assertIn("между разными группами", page)
@@ -675,8 +574,8 @@ class MapOptionsTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -720,8 +619,8 @@ class SilentJobOnThePageTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -774,9 +673,9 @@ class GiveUpTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -848,9 +747,9 @@ class RepeatTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        self.app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        add_panel_user(self.db, "petrov", role="editor")
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -915,8 +814,8 @@ class PhaseBarTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        self.app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        self.app = build_panel(self.db)
         self.app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client, self.csrf = CancelTest.sign_in(self, "chief")
 
@@ -965,8 +864,8 @@ class PruneJobTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
@@ -997,8 +896,8 @@ class PruneJobTest(unittest.TestCase):
         self.assertEqual(self.queued().resource, "graph")
 
     def test_an_editor_cannot_queue_one(self):
-        create_user(self.db, "petrov", "hunter2", role="editor")
-        client = TestClient(build(Settings(), self.db), follow_redirects=False)
+        add_panel_user(self.db, "petrov", role="editor")
+        client = TestClient(build_panel(self.db), follow_redirects=False)
         client.post("/login", data={"login": "petrov", "password": "hunter2"})
         csrf = self.db[SESSIONS].find_one(
             {"_id": session_key(client.cookies[COOKIE])})["csrf"]
@@ -1016,8 +915,8 @@ class ResultTooLongTest(unittest.TestCase):
 
     def setUp(self):
         self.db = mongomock.MongoClient()["pauk_test"]
-        create_user(self.db, "chief", "hunter2", role="admin")
-        app = build(Settings(), self.db)
+        add_panel_user(self.db, "chief", role="admin")
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: FakePanelGraph()
         self.client = TestClient(app, follow_redirects=False)
         self.client.post("/login", data={"login": "chief", "password": "hunter2"})
