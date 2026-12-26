@@ -553,7 +553,6 @@ class PipelineOrderTest(unittest.TestCase):
 
     def test_the_pipeline_can_be_queued(self):
         form = RenderedForms(self.page()).with_button("Запустить", kind="pipeline")
-        self.assertEqual(form["method"], "post")
         self.assertIn("work_id", form["fields"])
         form["fields"]["work_id"] = "W123"
         response = self.client.post(form["action"], data=form["fields"])

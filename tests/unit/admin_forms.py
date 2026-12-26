@@ -23,7 +23,8 @@ class RenderedForms(HTMLParser):
             if ("disabled" not in attrs and attrs.get("type") not in ("radio", "checkbox")
                     and (name := attrs.get("name"))):
                 self.current["fields"][name] = attrs.get("value", "")
-        elif tag == "button" and self.current is not None and "disabled" not in attrs:
+        elif (tag == "button" and self.current is not None and "disabled" not in attrs
+              and attrs.get("type", "submit").lower() == "submit"):
             self.button = {"name": attrs.get("name"), "value": attrs.get("value", ""), "text": ""}
             self.current["buttons"].append(self.button)
         elif tag == "select" and self.current is not None:
@@ -52,7 +53,10 @@ class RenderedForms(HTMLParser):
             self.option = None
 
     def with_button(self, caption, **fields):
+        """Return the fields submitted by an enabled POST button."""
         for form in self.forms:
+            if form["method"] != "post":
+                continue
             if any(form["fields"].get(name) != value for name, value in fields.items()):
                 continue
             for button in form["buttons"]:
@@ -60,6 +64,5 @@ class RenderedForms(HTMLParser):
                     fields = dict(form["fields"])
                     if button["name"]:
                         fields[button["name"]] = button["value"]
-                    return {"action": form["action"], "method": form["method"],
-                            "fields": fields, "selects": form["selects"]}
-        raise AssertionError(f"no form with button {caption!r}")
+                    return {"action": form["action"], "fields": fields, "selects": form["selects"]}
+        raise AssertionError(f"no POST form with submit button {caption!r}")

@@ -477,6 +477,7 @@ class RelationshipDirectionTest(AdminGraphTestCase):
         form = RenderedForms(body).with_button("Связать")
         option = next(option for option in form["selects"]["triple"]
                       if option["text"].strip().startswith(words))
+        self.assertIn("other_id", form["fields"])
         form["fields"].update(triple=option["value"], other_id=other_id)
         return form
 
@@ -1465,6 +1466,7 @@ class FieldTypeTest(AdminGraphTestCase):
         """Send the form the way a browser does - every box, as text."""
         page = self.client.get("/nodes/Repository/R1").text
         form = RenderedForms(page).with_button("Сохранить")
+        self.assertLessEqual(over.keys(), form["fields"].keys())
         form["fields"].update(over)
         return self.client.post(form["action"], data=form["fields"])
 
@@ -1943,6 +1945,7 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
         original_find = collection.find_one
         written = False
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
 
         def after_write(original):
@@ -1995,6 +1998,7 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
 
     def test_a_confirmed_failed_atomic_write_rolls_back_without_leaving_a_decision(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
         with patch.object(self.db[COLLECTION], "find_one_and_update",
                           side_effect=AutoReconnect("failed before commit")):
@@ -2006,6 +2010,7 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
 
     def test_exhausted_contention_reports_conflict_after_rolling_back(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
+        self.assertIn("name_ru", form["fields"])
         form["fields"]["name_ru"] = "Пётр Иванов"
         with patch.object(nodes, "record_override", side_effect=DecisionWriteConflict("busy")):
             response = self.client.post(form["action"], data=form["fields"])
