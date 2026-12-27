@@ -24,6 +24,10 @@ if HAS_MCP:
     from pauk.mcp.server import Boundary, create_app
 
 
+def _authenticated_client():
+    return httpx.AsyncClient(headers={"Authorization": "Bearer " + TEST_TOKEN}, timeout=5, trust_env=False)
+
+
 class _CloseSpyReader(SyntheticReader):
     def __init__(self) -> None:
         super().__init__()
@@ -57,7 +61,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(Service(reader, b"synthetic-key"), TEST_TOKEN, lifespan=lifespan)
         with live_server(app) as url:
             async with (
-                httpx.AsyncClient(headers={"Authorization": "Bearer " + TEST_TOKEN}, timeout=5) as client,
+                _authenticated_client() as client,
                 streamable_http_client(url, http_client=client) as (rx, tx, _),
                 ClientSession(rx, tx) as session,
             ):
@@ -83,7 +87,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.reader = SyntheticReader()
         self.manager = live_server(create_app(Service(self.reader, b"synthetic-key"), TEST_TOKEN, tool_timeout=0.1))
         self.url = self.manager.__enter__()
-        self.http = httpx.AsyncClient(headers={"Authorization": "Bearer " + TEST_TOKEN}, timeout=5)
+        self.http = _authenticated_client()
 
     async def asyncTearDown(self) -> None:
         await self.http.aclose()
@@ -204,7 +208,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_auth_before_body_or_db_and_dns_rebinding(self) -> None:
         for authorization in (None, "Bearer wrong"):
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(trust_env=False) as client:
                 headers = {} if authorization is None else {"Authorization": authorization}
                 response = await client.post(self.url, content=b"x" * 10000, headers=headers)
                 self.assertEqual(response.status_code, 401)
@@ -409,7 +413,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                 await send({"type": "http.response.body", "body": payload[32000:]})
 
             transport = httpx.ASGITransport(app=Boundary(app, TEST_TOKEN))
-            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost", trust_env=False) as client:
                 response = await client.post(
                     "/mcp",
                     headers={"Authorization": "Bearer " + TEST_TOKEN},
@@ -446,7 +450,7 @@ class SubmissionProtocolTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(str(direct_err.exception), "INPUT")
 
-        async with httpx.AsyncClient(headers={"Authorization": "Bearer " + TEST_TOKEN}, timeout=5) as http:
+        async with _authenticated_client() as http:
             with live_server(create_app(Service(SyntheticReader(), b"key"), TEST_TOKEN)) as url:
                 disabled_resp = await http.post(
                     url,

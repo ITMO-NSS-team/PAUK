@@ -64,6 +64,10 @@ def attach_transport(client, handler):
 
 
 class LocalSession(requests.Session):
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+
     def send(self, request, **kwargs):
         if urlsplit(request.url).hostname not in {"127.0.0.1", "localhost"}:
             raise AssertionError("test attempted an external HTTP request")

@@ -49,11 +49,6 @@ TIMEOUT = 3
 
 @contextmanager
 def _local_openrouter(respond):
-    def session():
-        client = LocalSession()
-        client.trust_env = False
-        return client
-
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
@@ -68,7 +63,7 @@ def _local_openrouter(respond):
         thread.start()
         try:
             with (patch("pauk.sources.llm.OPENROUTER_URL", f"http://127.0.0.1:{server.server_port}/"),
-                  patch("pauk.sources.base.requests.Session", side_effect=session)):
+                  patch("pauk.sources.base.requests.Session", side_effect=LocalSession)):
                 yield
         finally:
             server.shutdown()

@@ -1,5 +1,4 @@
 import gzip
-import os
 import shutil
 import socket
 import ssl
@@ -200,7 +199,6 @@ class LocalPdfTest(unittest.TestCase):
         cls.thread.join()
 
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}))
         self.enterContext(patch("pauk.sources.base.RATE_LIMITER", HostRateLimiter()))
         self.enterContext(patch("pauk.sources.pdf.PDF_RATE_LIMITER", HostRateLimiter()))
         with self.server.lock:
@@ -2341,7 +2339,6 @@ class HttpsPdfTest(LocalPdfTest):
         background.start()
         self.addCleanup(background.join)
         self.addCleanup(proxy.shutdown)
-        self.client.session.trust_env = False
         scheme = "https" if secure else "http"
         self.client.session.proxies = {"https": f"{scheme}://127.0.0.1:{proxy.server_address[1]}"}
 
