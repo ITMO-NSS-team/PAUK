@@ -21,7 +21,7 @@ from pauk.graph import audit
 from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
 from tests.unit.admin_case import build_panel
-from tests.unit.admin_forms import RenderedForms
+from tests.unit.admin_forms import RenderedForms, form_data
 
 
 class PanelTest(unittest.TestCase):
@@ -46,12 +46,9 @@ class PanelTest(unittest.TestCase):
         page = self.client.get(redirect.headers["location"])
         self.assertEqual(page.status_code, 200)
         form = RenderedForms(page.text).with_button("Войти")
-        self.assertIn("login", form["fields"])
-        self.assertIn("password", form["fields"])
         self.assertEqual(form["fields"]["next"], target)
 
-        form["fields"].update(login="roman", password="hunter2")
-        response = self.client.post(form["action"], data=form["fields"])
+        response = self.client.post(form["action"], data=form_data(form, login="roman", password="hunter2"))
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], target)
 

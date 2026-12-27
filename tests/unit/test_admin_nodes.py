@@ -26,7 +26,7 @@ from pauk.graph.overrides import (
 from pauk.gui.graph_builder.nodes import dense_rank
 from tests.support.graph import FakePanelGraph
 from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
-from tests.unit.admin_forms import RenderedForms
+from tests.unit.admin_forms import RenderedForms, form_data
 
 
 class NodeScreenTest(AdminGraphTestCase):
@@ -475,10 +475,10 @@ class RelationshipDirectionTest(AdminGraphTestCase):
     def link_form(self, node_id, words, other_id):
         body = self.client.get(f"/nodes/Department/{node_id}").text
         form = RenderedForms(body).with_button("Связать")
-        option = next(option for option in form["selects"]["triple"]
-                      if option["text"].strip().startswith(words))
-        self.assertIn("other_id", form["fields"])
-        form["fields"].update(triple=option["value"], other_id=other_id)
+        options = [option for option in form["selects"].get("triple", [])
+                   if option["text"].strip().startswith(words)]
+        self.assertEqual(len(options), 1, f"Expected one available relationship starting with {words!r}")
+        form["fields"] = form_data(form, triple=options[0]["value"], other_id=other_id)
         return form
 
     def unlink_form(self, words):
@@ -822,7 +822,7 @@ class ConcurrentEditTest(unittest.TestCase):
         client = TestClient(self.app, follow_redirects=False)
         client.post("/login", data={"login": login, "password": "hunter2"})
         page = client.get("/nodes/Person/A1").text
-        return client, RenderedForms(page).with_button("Сохранить")["fields"]
+        return client, RenderedForms(page).with_button("Сохранить")
 
     def delayed_decision(self, first_changes, second_changes, after_second=None):
         first, form = self.open_form("roman")
@@ -834,14 +834,14 @@ class ConcurrentEditTest(unittest.TestCase):
             if not interleaved:
                 interleaved = True
                 second, fresh = self.open_form("petrov")
-                response = second.post("/nodes/Person/A1", data={**fresh, **second_changes})
+                response = second.post("/nodes/Person/A1", data=form_data(fresh, **second_changes))
                 self.assertIn("saved=1", response.headers["location"])
                 if after_second is not None:
                     after_second(second)
             return original(*args, **kwargs)
 
         with patch.object(nodes, "record_override", save_second_before_recording_first):
-            response = first.post("/nodes/Person/A1", data={**form, **first_changes})
+            response = first.post("/nodes/Person/A1", data=form_data(form, **first_changes))
         self.assertTrue(interleaved)
         return response
 
@@ -907,12 +907,12 @@ class ConcurrentEditTest(unittest.TestCase):
 
     def test_a_new_edit_after_undo_does_not_reapply_the_cancelled_field(self):
         first, form = self.open_form("roman")
-        first.post("/nodes/Person/A1", data={**form, "name_ru": "Пётр"})
+        first.post("/nodes/Person/A1", data=form_data(form, name_ru="Пётр"))
         undo = RenderedForms(first.get("/overrides").text).with_button("отменить")
         self.assertEqual(first.post(undo["action"], data=undo["fields"]).status_code, 303)
         second, fresh = self.open_form("petrov")
 
-        response = second.post("/nodes/Person/A1", data={**fresh, "email": "new@example.org"})
+        response = second.post("/nodes/Person/A1", data=form_data(fresh, email="new@example.org"))
 
         self.assertEqual(response.status_code, 303)
         (decision,) = active_overrides(self.db)
@@ -931,7 +931,7 @@ class ConcurrentEditTest(unittest.TestCase):
                 if not interleaved:
                     interleaved = True
                     response = second.post("/nodes/Person/A1",
-                                           data={**form_second, "name_ru": "Иоанн"})
+                                           data=form_data(form_second, name_ru="Иоанн"))
                     self.assertIn("saved=1", response.headers["location"])
                 return original(*args, **kwargs)
             return call
@@ -940,7 +940,7 @@ class ConcurrentEditTest(unittest.TestCase):
                           save_other_first(self.graph.upsert_nodes_batch)), \
                 patch.object(self.graph, "update_node_properties", save_other_first(
                     getattr(self.graph, "update_node_properties", None)), create=True):
-            response = first.post("/nodes/Person/A1", data={**form_first, "name_ru": "Пётр"})
+            response = first.post("/nodes/Person/A1", data=form_data(form_first, name_ru="Пётр"))
 
         self.assertTrue(interleaved)
         self.assertIn("stale=1", response.headers["location"])
@@ -961,7 +961,7 @@ class ConcurrentEditTest(unittest.TestCase):
                           delete_before_update(self.graph.upsert_nodes_batch)), \
                 patch.object(self.graph, "update_node_properties", delete_before_update(
                     getattr(self.graph, "update_node_properties", None)), create=True):
-            response = client.post("/nodes/Person/A1", data={**form, "name_ru": "Пётр"})
+            response = client.post("/nodes/Person/A1", data=form_data(form, name_ru="Пётр"))
 
         self.assertEqual(response.status_code, 303)
         self.assertNotIn("saved=1", response.headers["location"])
@@ -979,12 +979,12 @@ class ConcurrentEditTest(unittest.TestCase):
                 return original(*args, **kwargs)
             interleaved = True
             second, fresh_form = self.open_form("petrov")
-            response = second.post("/nodes/Person/A1", data={**fresh_form, "name_ru": "Иоанн"})
+            response = second.post("/nodes/Person/A1", data=form_data(fresh_form, name_ru="Иоанн"))
             self.assertIn("saved=1", response.headers["location"])
             raise AutoReconnect("first decision was not written")
 
         with patch.object(nodes, "record_override", save_other_then_fail):
-            response = first.post("/nodes/Person/A1", data={**form_first, "name_ru": "Пётр"})
+            response = first.post("/nodes/Person/A1", data=form_data(form_first, name_ru="Пётр"))
 
         self.assertEqual(response.status_code, 503)
         self.assertIn("не откатилась", response.json()["detail"])
@@ -999,8 +999,8 @@ class ConcurrentEditTest(unittest.TestCase):
         first, form_first = self.open_form("roman")
         second, form_second = self.open_form("petrov")
 
-        first.post("/nodes/Person/A1", data={**form_first, "name_ru": "Пётр"})
-        response = second.post("/nodes/Person/A1", data={**form_second, "name_ru": "Иоанн"})
+        first.post("/nodes/Person/A1", data=form_data(form_first, name_ru="Пётр"))
+        response = second.post("/nodes/Person/A1", data=form_data(form_second, name_ru="Иоанн"))
 
         self.assertIn("stale=1", response.headers["location"])
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Пётр")
@@ -1013,24 +1013,24 @@ class ConcurrentEditTest(unittest.TestCase):
     def test_reopening_the_page_lets_the_edit_go_through(self):
         first, form_first = self.open_form("roman")
         second, form_second = self.open_form("petrov")
-        first.post("/nodes/Person/A1", data={**form_first, "name_ru": "Пётр"})
-        second.post("/nodes/Person/A1", data={**form_second, "name_ru": "Иоанн"})
+        first.post("/nodes/Person/A1", data=form_data(form_first, name_ru="Пётр"))
+        second.post("/nodes/Person/A1", data=form_data(form_second, name_ru="Иоанн"))
 
         # Reading the page again picks up the new updated_at. The client
         # has to be the one that read it: the csrf token belongs to that
         # session, not to the earlier one.
         again, fresh = self.open_form("petrov")
-        response = again.post("/nodes/Person/A1", data={**fresh, "name_ru": "Иоанн"})
+        response = again.post("/nodes/Person/A1", data=form_data(fresh, name_ru="Иоанн"))
         self.assertIn("saved=1", response.headers["location"])
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иоанн")
 
     def test_the_form_carries_the_moment_it_was_rendered(self):
         _, form = self.open_form("roman")
-        self.assertEqual(form["seen_at"], str(self.graph.nodes[("Person", "A1")]["updated_at"]))
+        self.assertEqual(form["fields"]["seen_at"], str(self.graph.nodes[("Person", "A1")]["updated_at"]))
 
     def test_an_edit_still_works_when_nobody_else_touched_the_record(self):
         client, form = self.open_form("roman")
-        response = client.post("/nodes/Person/A1", data={**form, "name_ru": "Пётр"})
+        response = client.post("/nodes/Person/A1", data=form_data(form, name_ru="Пётр"))
         self.assertIn("saved=1", response.headers["location"])
 
 
@@ -1127,8 +1127,7 @@ class FieldNormalizationTest(AdminGraphTestCase):
 
     def submit(self, path="/nodes/Publication/W1", caption="Сохранить", **values):
         form = RenderedForms(self.client.get(path).text).with_button(caption)
-        form["fields"].update(values)
-        return self.client.post(form["action"], data=form["fields"])
+        return self.client.post(form["action"], data=form_data(form, **values))
 
     def test_undo_restores_legacy_field_values_exactly(self):
         for label, node_id, field, legacy, replacement in self.LEGACY_FIELDS:
@@ -1198,7 +1197,9 @@ class FieldNormalizationTest(AdminGraphTestCase):
         self.assertEqual(self.graph.nodes["Publication", "W1"], before)
 
     def test_a_form_cannot_bypass_new_input_validation(self):
-        response = self.submit(code_url="N/A", from_snapshot="1")
+        form = RenderedForms(self.client.get("/nodes/Publication/W1").text).with_button("Сохранить")
+        forged = {**form_data(form, code_url="N/A"), "from_snapshot": "1"}
+        response = self.client.post(form["action"], data=forged)
         self.assertEqual(response.status_code, 400)
         self.assertIsNone(self.graph.nodes["Publication", "W1"]["code_url"])
         self.assertEqual(self.db[COLLECTION].count_documents({}), 0)
@@ -1466,9 +1467,7 @@ class FieldTypeTest(AdminGraphTestCase):
         """Send the form the way a browser does - every box, as text."""
         page = self.client.get("/nodes/Repository/R1").text
         form = RenderedForms(page).with_button("Сохранить")
-        self.assertLessEqual(over.keys(), form["fields"].keys())
-        form["fields"].update(over)
-        return self.client.post(form["action"], data=form["fields"])
+        return self.client.post(form["action"], data=form_data(form, **over))
 
     def test_untouched_fields_keep_their_types(self):
         # "42" is not 42, so an untouched count counted as an edit and was
@@ -1544,7 +1543,7 @@ class FieldTypeTest(AdminGraphTestCase):
     def test_previously_empty_fields_take_their_types_from_the_model(self):
         self.graph.add("Publication", "W9", title="Paper", has_code=None, year=None)
         form = RenderedForms(self.client.get("/nodes/Publication/W9").text).with_button("Сохранить")
-        response = self.client.post(form["action"], data={**form["fields"], "has_code": "false", "year": "2026"})
+        response = self.client.post(form["action"], data=form_data(form, has_code="false", year="2026"))
         self.assertEqual(response.status_code, 303)
         node = self.graph.nodes["Publication", "W9"]
         self.assertIs(node["has_code"], False)
@@ -1596,8 +1595,8 @@ class FieldTypeTest(AdminGraphTestCase):
 
     def test_a_new_person_validates_membership_and_timestamp_before_writing(self):
         form = RenderedForms(self.client.get("/nodes/Person/new").text).with_button("Создать")
-        data = {**form["fields"], "id": "A9", "name_en": "New", "membership_status": "supported",
-                "enriched_at": "2026-12-08T10:00:00Z"}
+        data = form_data(form, id="A9", name_en="New", membership_status="supported",
+                         enriched_at="2026-12-08T10:00:00Z")
         for name, value in (("membership_status", "true"), ("membership_status", "unlisted"),
                             ("enriched_at", "1234567890"), ("enriched_at", "2026-12-08")):
             with self.subTest(name=name, value=value):
@@ -1615,8 +1614,8 @@ class FieldTypeTest(AdminGraphTestCase):
 
     def test_a_new_node_parses_model_fields_before_writing(self):
         form = RenderedForms(self.client.get("/nodes/Repository/new").text).with_button("Создать")
-        data = {**form["fields"], "id": "R9", "name": "2024", "url": "https://example.org/R9",
-                "stars_num": "7", "has_readme": "true"}
+        data = form_data(form, id="R9", name="2024", url="https://example.org/R9",
+                         stars_num="7", has_readme="true")
         invalid = self.client.post(form["action"], data={**data, "stars_num": "seven"})
         self.assertEqual(invalid.status_code, 400)
         self.assertIn("stars_num", invalid.json()["detail"])
@@ -1945,8 +1944,7 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
         original_find = collection.find_one
         written = False
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
-        self.assertIn("name_ru", form["fields"])
-        form["fields"]["name_ru"] = "Пётр Иванов"
+        data = form_data(form, name_ru="Пётр Иванов")
 
         def after_write(original):
             def call(*args, **kwargs):
@@ -1967,7 +1965,7 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
                 patch.object(collection, "find_one_and_update",
                              after_write(collection.find_one_and_update)), \
                 patch.object(collection, "find_one", read):
-            return self.client.post(form["action"], data=form["fields"])
+            return self.client.post(form["action"], data=data)
 
     def test_a_post_write_read_failure_cannot_turn_a_saved_edit_into_a_rejection(self):
         response = self.save_with_reply_failure(failed_readback=True)
@@ -1998,11 +1996,10 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
 
     def test_a_confirmed_failed_atomic_write_rolls_back_without_leaving_a_decision(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
-        self.assertIn("name_ru", form["fields"])
-        form["fields"]["name_ru"] = "Пётр Иванов"
+        data = form_data(form, name_ru="Пётр Иванов")
         with patch.object(self.db[COLLECTION], "find_one_and_update",
                           side_effect=AutoReconnect("failed before commit")):
-            response = self.client.post(form["action"], data=form["fields"])
+            response = self.client.post(form["action"], data=data)
 
         self.assertEqual(response.status_code, 503)
         self.assertEqual(self.graph.nodes["Person", "A1"]["name_ru"], "Иванов И.")
@@ -2010,10 +2007,9 @@ class TwoStoresOneChangeTest(AdminGraphTestCase):
 
     def test_exhausted_contention_reports_conflict_after_rolling_back(self):
         form = RenderedForms(self.client.get("/nodes/Person/A1").text).with_button("Сохранить")
-        self.assertIn("name_ru", form["fields"])
-        form["fields"]["name_ru"] = "Пётр Иванов"
+        data = form_data(form, name_ru="Пётр Иванов")
         with patch.object(nodes, "record_override", side_effect=DecisionWriteConflict("busy")):
-            response = self.client.post(form["action"], data=form["fields"])
+            response = self.client.post(form["action"], data=data)
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("Обновите карточку", response.json()["detail"])
@@ -2061,7 +2057,7 @@ class NodeDeleteRollbackTest(AdminGraphTestCase):
         address = f"/nodes/{label}/{quote(node_id, safe='/')}"
         form = RenderedForms(self.client.get(address).text).with_button("Удалить")
         if cascade:
-            form["fields"]["cascade"] = "1"
+            form["fields"] = form_data(form, cascade="1")
         return form
 
     def test_failed_cascade_restores_all_edges_and_their_properties(self):

@@ -18,7 +18,7 @@ from pauk.settings import Settings
 from pauk.storage.naming import group_name
 from tests.support.graph import FakePanelGraph
 from tests.unit.admin_case import AdminGraphTestCase, add_panel_user, build_panel
-from tests.unit.admin_forms import RenderedForms
+from tests.unit.admin_forms import RenderedForms, form_data
 
 
 class JobsPageTest(AdminGraphTestCase):
@@ -553,9 +553,8 @@ class PipelineOrderTest(unittest.TestCase):
 
     def test_the_pipeline_can_be_queued(self):
         form = RenderedForms(self.page()).with_button("Запустить", kind="pipeline")
-        self.assertIn("work_id", form["fields"])
-        form["fields"]["work_id"] = "W123"
-        response = self.client.post(form["action"], data=form["fields"])
+        data = form_data(form, work_id="W123")
+        response = self.client.post(form["action"], data=data)
         self.assertEqual(response.status_code, 303)
         job = store.recent(self.db)[0]
         self.assertEqual(job.kind, JobKind.PIPELINE)

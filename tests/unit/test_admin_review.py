@@ -27,7 +27,7 @@ from tests.support.graph import FakePanelGraph
 from tests.support.publish import load_group
 from tests.support.review import SPIDER_ABSTRACT, held_group, held_pair
 from tests.unit.admin_case import add_panel_user, build_panel
-from tests.unit.admin_forms import RenderedForms
+from tests.unit.admin_forms import RenderedForms, form_data
 
 
 class AliasIncidentPageTest(unittest.TestCase):
@@ -919,8 +919,8 @@ class GitHubChoiceTest(unittest.TestCase):
                     self.assertEqual(self.client.post(withdraw["action"], data=withdraw["fields"]).status_code, 303)
                 page = self.client.get("/review")
                 form = RenderedForms(page.text).with_button("это его аккаунт")
-                form["fields"]["chosen"] = chosen
-                self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+                data = form_data(form, chosen=chosen)
+                self.assertEqual(self.client.post(form["action"], data=data).status_code, 303)
                 stage.run()
                 load_group(graph, prepared)
                 self.assertEqual(graph.nodes["Person", chosen]["github"], "coder42")
@@ -947,8 +947,8 @@ class GitHubChoiceTest(unittest.TestCase):
             page = self.client.get("/review")
             form = RenderedForms(page.text).with_button("это его аккаунт")
             self.assertEqual(set(form["fields"]["members"].split(",")), {"A1", "A2", "coder42"})
-            form["fields"]["chosen"] = "A2"
-            self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+            data = form_data(form, chosen="A2")
+            self.assertEqual(self.client.post(form["action"], data=data).status_code, 303)
             stage.run()
 
             chosen, = prepared.read_models("persons", Person)
