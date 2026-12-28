@@ -12,6 +12,8 @@ from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.stages.author_names import (
     AuthorNamesStage,
     RussianNamesCatalog,
+    _CatalogMatchError,
+    _compatible_catalog_rows,
     _name_split_candidates,
     catalog_given_name_matches,
     to_cyrillic,
@@ -468,6 +470,17 @@ class AuthorNamesStageTest(unittest.TestCase):
         self.assertEqual(result["names_second_name_corrected"], 0)
         self.assertEqual(people["A1"].second_name_en, "Anatolievna")
 
+    def test_conflicting_patronymic_rejects_only_the_wrong_namesake(self) -> None:
+        author = person("A1", "Aleksandr O. Makarenko")
+        wrong = {"surname": "Макаренко", "name": "Александр", "patronymic": "Александрович"}
+        right = dict(wrong, patronymic="Олегович")
+        reply = dict(surname_ru="Макаренко", first_name_ru="Александр", second_name_ru="Александрович")
+        for index in (0, None):
+            with self.subTest(index=index), self.assertRaises(_CatalogMatchError):
+                _compatible_catalog_rows(author, dict(reply, matched_candidate=index), [wrong, right])
+        reply.update(matched_candidate=1, second_name_ru="Олегович")
+        self.assertEqual(_compatible_catalog_rows(author, reply, [wrong, right]), [right])
+
     def test_a_patronymic_backed_by_a_matched_candidate_is_trusted(self):
         result, people = self.run_stage(
             [person("A1", "M.V. Dorogov")],
@@ -797,6 +810,15 @@ class StaffIdentityTest(unittest.TestCase):
             catalog.staff_id(person("A1", "A. V. Dukhanov",
                                     variants=["A. V. Dukhanov", "Alexey Dukhanov"])),
             catalog.staff_id(person("A2", "Aleksei Dukhanov")))
+
+    def test_patronymic_conflicts_in_both_citation_orders(self) -> None:
+        catalog = self.catalog(
+            ("Богданов Константин Александрович", "Богданов", "Константин", "Александрович", ""))
+        for raw in ("K. V. Bogdanov", "Bogdanov K.V.", "Bogdanov, Konstantin V."):
+            with self.subTest(raw=raw):
+                author = person("A1", raw, variants=["Константин Богданов"])
+                self.assertIsNone(catalog.staff_id(author))
+                self.assertIsNone(catalog.match(author))
 
     def test_a_disagreeing_middle_initial_withdraws_the_claim(self):
         # OpenAlex knows this author as "Alexey Dmitriev" too, which fits the

@@ -513,15 +513,10 @@ class RussianNamesCatalog:
     @staticmethod
     def _contradicts(person: Person, row: dict) -> bool:
         """A variant cannot override a conflicting given name or patronymic in the display name."""
-        name = person.name_raw
-        if not catalog_given_name_matches(name, person.name_variants, row):
-            return True
-        patronymic = _fold(row.get("patronymic") or "")
-        surname = _fold(row.get("surname") or "")
-        tokens = _fold(name or "").split()
-        if not patronymic or len(tokens) != 3 or tokens[-1] != surname:
-            return False
-        return not patronymic.startswith(tokens[1])
+        parts = _catalog_source_name_parts(person.name_raw or "", [row])
+        return catalog_patronymic_conflicts(parts, row) or not catalog_given_name_matches(
+            person.name_raw, person.name_variants, row, raw_parts=parts,
+        )
 
     def match(self, person: Person) -> dict | None:
         """The official record to name this person from, if there is one.
@@ -653,6 +648,18 @@ def _catalog_source_name_parts(name: str, candidates: list[dict]) -> tuple[str, 
         if _is_full_surname_first(folded, row):
             return _fold(row["surname"]), row["name"].split()
     return source_name_parts(name)
+
+
+def catalog_patronymic_conflicts(parts: tuple[str, list[str]], row: dict) -> bool:
+    """Check a display spelling with one given name and one middle name or initial."""
+    surname, names = parts
+    patronymic = _fold(row.get("patronymic") or "")
+    if not patronymic or len(names) != 2 or surname != _fold(row.get("surname") or ""):
+        return False
+    if len(_fold(row.get("name") or "").split()) != 1:
+        return False
+    middle = _fold(names[1])
+    return not patronymic.startswith(middle) if _is_source_initial(names[1]) else middle != patronymic
 
 
 def catalog_given_name_matches(
@@ -964,7 +971,8 @@ def _compatible_catalog_rows(person: Person, parsed: dict, candidates: list[dict
     compatible = []
     for index, row in enumerate(candidates):
         catalog_name = (_fold(row.get("surname") or ""), _fold(row.get("name") or ""))
-        if catalog_given_name_matches(person.name_raw, person.name_variants, row, raw_parts=raw_parts):
+        given_matches = catalog_given_name_matches(person.name_raw, person.name_variants, row, raw_parts=raw_parts)
+        if given_matches and not catalog_patronymic_conflicts(raw_parts, row):
             if index == matched and any(
                 actual and actual != expected
                 for response_name in response_names
@@ -973,8 +981,14 @@ def _compatible_catalog_rows(person: Person, parsed: dict, candidates: list[dict
                 raise _CatalogMatchError("The returned surname or given name disagrees with the selected catalog record")
             compatible.append(row)
             continue
-        if index == matched or (all(catalog_name) and catalog_name in response_names):
-            raise _CatalogMatchError("The catalog surname and given name do not agree with the source")
+        copied = all(catalog_name) and catalog_name in response_names
+        if copied and given_matches:
+            copied = any(
+                _fold(parsed.get(f"second_name_{language}") or "") == _fold(row["patronymic"])
+                for language in ("ru", "en")
+            )
+        if index == matched or copied:
+            raise _CatalogMatchError("The catalog name parts do not agree with the source")
     return compatible
 
 

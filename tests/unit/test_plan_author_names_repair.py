@@ -46,6 +46,14 @@ class RequiredNameFieldIssuesTest(unittest.TestCase):
 
 
 class CatalogNameIssuesTest(unittest.TestCase):
+    def test_short_variant_cannot_hide_a_contradictory_patronymic(self) -> None:
+        name = "Лебедев Иван Ильич"
+        rows = {name: [{"surname": "Лебедев", "name": "Иван", "patronymic": "Ильич"}]}
+        author = dict(name_raw="Ivan S. Lebedev", name_ru=name, name_variants=["Ivan Lebedev"])
+        self.assertIn("name_ru", catalog_name_issues(author, rows))
+        author["name_raw"] = "Lebedev I.I."
+        self.assertEqual(catalog_name_issues(author, rows), {})
+
     def test_only_unsupported_catalog_copies_are_selected(self):
         stored_name = "Соколов Дмитрий Сергеевич"
         rows = {stored_name: [{"surname": "Соколов", "name": "Дмитрий"}]}

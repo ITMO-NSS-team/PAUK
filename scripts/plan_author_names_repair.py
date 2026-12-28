@@ -24,6 +24,7 @@ from pauk.pipeline.stages.author_names import (
     _fold,
     catalog_given_name_matches,
     catalog_path,
+    catalog_patronymic_conflicts,
     required_name_field_issues,
     source_name_parts,
 )
@@ -74,10 +75,17 @@ _REPAIR_INITIAL_GROUPS = ("ie", "hkg", "fp", "vw", "ks", "ao")
 
 
 def catalog_name_issues(person: dict, rows_by_name: dict[str, list[dict]]) -> dict[str, str]:
-    """Flag exact catalog copies when all source given initials disagree."""
+    """Flag exact catalog copies with conflicting given initials or a conflicting patronymic."""
     rows = rows_by_name.get(person.get("name_ru"), ())
     if not rows or not person.get("name_raw"):
         return {}
+    parts = source_name_parts(person["name_raw"])
+    if all(
+        catalog_given_name_matches(person["name_raw"], [], row, raw_parts=parts)
+        and catalog_patronymic_conflicts(parts, row)
+        for row in rows
+    ):
+        return {"name_ru": "catalog patronymic disagrees with the source display name"}
     source_initials = set()
     for spelling in (person["name_raw"], *(person.get("name_variants") or [])):
         if any(catalog_given_name_matches(spelling, [], row) for row in rows):

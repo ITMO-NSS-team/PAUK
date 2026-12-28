@@ -31,6 +31,11 @@ last word in given-name-first spellings, the part before a comma in forms like
 recognizes complete surname-first names that match an exact catalog key. A catalog
 name needs a matching full given name or initial next to that surname. A
 conflicting display name with the same surname takes precedence over variants.
+For a single given name followed by a middle name or initial, the catalog
+patronymic must agree when present. This applies to both the model and
+deterministic degree and staff identity lookups. The spellings `K. V. Bogdanov`
+and `Bogdanov K.V.` impose the same constraint. When only the patronymic
+conflicts, an unmarked copy must include that patronymic to trigger a retry.
 Both returned surnames and given names must agree with the selected record.
 If the model selects an incompatible record, copies its surname and given
 name without an index, or returns different names under a valid index, the
@@ -89,6 +94,8 @@ uv run python scripts/plan_author_names_repair.py --catalog-contradictions \
 
 Review the saved `name_ru` in the manifest before replay. The scan flags exact
 catalog copies when every source given initial differs, with allowances for
-common transliteration differences. This identifies likely conflicts while
+common transliteration differences. It also flags a conflicting patronymic
+when the display surname and given name match, even if a shorter variant
+omits the patronymic. This identifies likely conflicts while
 leaving some bad matches involving the same initial for manual review. The
 rerun writes prepared people; graph publication reapplies manual `graph_overrides`.
