@@ -2,7 +2,7 @@
 // filters are personal view settings and stay out of shared links.
 
 import type { Edge, GraphData } from "../contracts/graph";
-import { groupsById, indexByKey } from "./data";
+import { buildPublicationEdgeIndex, groupsById, indexByKey } from "./data";
 import { TAB_KIND, type Screen, type Selection, type TabId } from "./state";
 
 const TAB_SLUGS: Record<TabId, string> = {
@@ -11,7 +11,7 @@ const TAB_SLUGS: Record<TabId, string> = {
   3: "pubs",
 };
 
-const SLUG_TO_TAB: Record<string, TabId> = Object.fromEntries(
+const SLUG_TO_TAB = new Map<string, TabId>(
   Object.entries(TAB_SLUGS).map(([id, slug]) => [slug, Number(id) as TabId]),
 );
 
@@ -24,12 +24,15 @@ function tabEdges(data: GraphData, tab: TabId): Edge[] {
     case 2:
       return data.repo_edges;
     case 3:
-      return data.pub_edges;
+      return [...buildPublicationEdgeIndex(data).values()];
   }
 }
 
-/** Edge weight is not written: parsing takes it from `data`. */
-export function serializeUrlState(state: { screen: Screen; tab: TabId; selection: Selection }): string {
+export function serializeUrlState(state: {
+  screen: Screen;
+  tab: TabId;
+  selection: Selection;
+}): string {
   if (state.screen === "menu") return new URLSearchParams({ tab: MENU_SLUG }).toString();
 
   const params = new URLSearchParams({ tab: TAB_SLUGS[state.tab] });
@@ -53,14 +56,13 @@ export function serializeUrlState(state: { screen: Screen; tab: TabId; selection
   return params.toString();
 }
 
-/**
- * Unknown or missing `tab` opens the menu. A selection missing from `data`
- * (stale link) becomes `null`. Edge endpoints match in either order.
- */
-export function parseUrlState(search: string, data: GraphData): { screen: Screen; tab: TabId; selection: Selection } {
+export function parseUrlState(
+  search: string,
+  data: GraphData,
+): { screen: Screen; tab: TabId; selection: Selection } {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
-  const tab = rawTab !== null ? SLUG_TO_TAB[rawTab] : undefined;
+  const tab = rawTab !== null ? SLUG_TO_TAB.get(rawTab) : undefined;
 
   if (rawTab === null || rawTab === MENU_SLUG || tab === undefined) {
     return { screen: "menu", tab: 1, selection: null };
@@ -70,7 +72,6 @@ export function parseUrlState(search: string, data: GraphData): { screen: Screen
   if (kind === "node") {
     const key = params.get("key");
     const node = key !== null ? indexByKey(data).get(key) : undefined;
-    // The node must belong to the tab being drawn.
     if (key !== null && node && node.kind === TAB_KIND[tab]) {
       return { screen: "app", tab, selection: { kind: "node", key } };
     }

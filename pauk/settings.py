@@ -37,9 +37,10 @@ PDF_HOST_RPS = {
     "www.vestnik-vsuet.ru": 1.0,
 }
 PERSONS_CONCURRENCY = 8
+LINK_RELEVANCE_CONCURRENCY = 8
+PERSON_RESOLUTION_MAX_PAIRS = 20_000
 SEMANTIC_SCHOLAR_RPS = 1
 ARXIV_RPS = 1 / 15
-
 
 def _path_setting(name: str, default: Path) -> Path:
     configured = os.getenv(name)
@@ -47,7 +48,6 @@ def _path_setting(name: str, default: Path) -> Path:
         return default
     path = Path(configured)
     return path if path.is_absolute() else ROOT_DIR / path
-
 
 @dataclass(frozen=True)
 class Settings:
@@ -64,7 +64,13 @@ class Settings:
     semantic_scholar_api_key: str = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
     semantic_scholar_rps: float = float(os.getenv("PAUK_SEMANTIC_SCHOLAR_RPS") or SEMANTIC_SCHOLAR_RPS)
     github_token: str = os.getenv("GITHUB_TOKEN", "")
-    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    openrouter_api_key: str = field(default=os.getenv("OPENROUTER_API_KEY", ""), repr=False)
+    cloudru_api_key: str = field(default=os.getenv("CLOUDRU_API_KEY", ""), repr=False)
+    cloudru_base_url: str = os.getenv("PAUK_CLOUDRU_BASE_URL") or "https://foundation-models.api.cloud.ru/v1"
+    cloudru_model: str = os.getenv("PAUK_CLOUDRU_MODEL") or "GigaChat/GigaChat-4-708B-A41"
+    cloudru_person_resolution_max_tokens: int = int(
+        os.getenv("PAUK_CLOUDRU_PERSON_RESOLUTION_MAX_TOKENS") or "8192"
+    )
     llm_model: str = os.getenv("PAUK_LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
     person_resolution_model: str = (
         os.getenv("PAUK_PERSON_RESOLUTION_MODEL") or "qwen/qwen3-next-80b-a3b-instruct"
@@ -72,9 +78,12 @@ class Settings:
     reports_model: str = os.getenv("PAUK_REPORTS_MODEL") or "anthropic/claude-haiku-5.5"
     claude_cli_model: str = os.getenv("PAUK_CLAUDE_CLI_MODEL") or "claude-haiku-5-5"
     codex_cli_model: str = os.getenv("PAUK_CODEX_CLI_MODEL", "")
-    llm_provider: str = os.getenv("PAUK_LLM_PROVIDER", "openrouter")
+    llm_provider: str = os.getenv("PAUK_LLM_PROVIDER") or "cloudru"
+    link_relevance_concurrency: int = int(os.getenv("PAUK_LINK_RELEVANCE_CONCURRENCY") or LINK_RELEVANCE_CONCURRENCY)
     link_relevance_provider: str = os.getenv("PAUK_LINK_RELEVANCE_PROVIDER", "")
     author_names_provider: str = os.getenv("PAUK_AUTHOR_NAMES_PROVIDER", "")
+    versions_provider: str = os.getenv("PAUK_VERSIONS_PROVIDER", "")
+    reports_provider: str = os.getenv("PAUK_REPORTS_PROVIDER", "")
     person_resolution_provider: str = os.getenv("PAUK_PERSON_RESOLUTION_PROVIDER", "")
     person_resolution_enabled: bool = os.getenv(
         "PAUK_PERSON_RESOLUTION_ENABLED", "true"
@@ -87,6 +96,7 @@ class Settings:
         os.getenv("PAUK_PERSON_RESOLUTION_CONCURRENCY", "8")
     )
     person_resolution_batch_size: int = int(os.getenv("PAUK_PERSON_RESOLUTION_BATCH_SIZE", "1"))
+    person_resolution_max_pairs: int = int(os.getenv("PAUK_PERSON_RESOLUTION_MAX_PAIRS") or PERSON_RESOLUTION_MAX_PAIRS)
     author_names_concurrency: int = int(os.getenv("PAUK_AUTHOR_NAMES_CONCURRENCY", "8"))
     person_resolution_separate_below: float = float(
         os.getenv("PAUK_PERSON_RESOLUTION_SEPARATE_BELOW", str(SEPARATE_BELOW))
@@ -95,9 +105,21 @@ class Settings:
         os.getenv("PAUK_PERSON_RESOLUTION_MERGE_FROM", str(MERGE_FROM))
     )
     openrouter_proxy_url: str = os.getenv("OPENROUTER_PROXY_URL", "")
+    mcp_token: str = os.getenv("PAUK_MCP_TOKEN", "")
+    mcp_neo4j_uri: str = os.getenv("PAUK_MCP_NEO4J_URI", "")
+    mcp_neo4j_user: str = os.getenv("PAUK_MCP_NEO4J_USER", "")
+    mcp_neo4j_password: str = os.getenv("PAUK_MCP_NEO4J_PASSWORD", "")
+    mcp_neo4j_database: str = os.getenv("PAUK_MCP_NEO4J_DATABASE", "")
+    mcp_dataset_policy: str = os.getenv("PAUK_MCP_DATASET_POLICY", "")
+    mcp_port: int = int(os.getenv("PAUK_MCP_PORT", "8091"))
+    mcp_submissions_enabled: bool = os.getenv("PAUK_MCP_SUBMISSIONS_ENABLED", "").lower() in ("1", "true", "yes")
+    mcp_mongo_uri: str = os.getenv("PAUK_MCP_MONGO_URI", "")
+    mcp_mongo_db: str = os.getenv("PAUK_MCP_MONGO_DB", "")
     neo4j_uri: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
     neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
+    rag_embedding_model: str = os.getenv("PAUK_RAG_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B")
+    search_embedding_model: str = os.getenv("PAUK_SEARCH_EMBEDDING_MODEL", "BAAI/bge-m3")
     mongo_uri: str = os.getenv("MONGO_URI", "mongodb://localhost:27017")
     mongo_db: str = os.getenv("MONGO_DB", "pauk")
     request_timeout: int = int(os.getenv("PAUK_REQUEST_TIMEOUT", "30"))
@@ -127,19 +149,27 @@ class Settings:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0 or (name != "pdf_max_retry_wait" and value == 0):
                 raise ValueError(f"invalid {name}")
-        if isinstance(self.persons_concurrency, bool) or not isinstance(self.persons_concurrency, int) or self.persons_concurrency < 1:
-            raise ValueError("persons_concurrency must be a positive integer")
+        for name in ("persons_concurrency", "link_relevance_concurrency", "person_resolution_max_pairs"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
 
     def provider_for(self, stage: str) -> str:
-        """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER; dedup only by its own.
+        """LLM provider for a stage: its own setting, else PAUK_LLM_PROVIDER.
 
         A bare CLI name gets its model from claude_cli_model or codex_cli_model. Codex has no default: the CLI's
         own changes between versions, so a bare "codex" with no model set stays bare and fails check_providers.
         """
-        own = getattr(self, f"{stage}_provider")
-        provider = (own or "openrouter") if stage == "person_resolution" else (own or self.llm_provider)
+        own = getattr(self, f"{stage}_provider").strip()
+        provider = own or self.llm_provider.strip() or "cloudru"
         model = {"claude": self.claude_cli_model, "codex": self.codex_cli_model}.get(provider.strip())
         return f"{provider.strip()}:{model}" if model else provider
+
+    @property
+    def cloudru_options(self) -> dict[str, str]:
+        """Cloud.ru factory arguments, separate from OpenRouter credentials and model IDs."""
+        return {"cloudru_api_key": self.cloudru_api_key, "cloudru_model": self.cloudru_model,
+                "cloudru_base_url": self.cloudru_base_url}
 
     @property
     def static_dir(self) -> Path:
@@ -170,8 +200,11 @@ class Settings:
         return self.data_dir / "gui"
 
     @property
+    def search_dir(self) -> Path:
+        return self.data_dir / "search"
+
+    @property
     def osa_dir(self) -> Path:
         return self.data_dir / "osa"
-
 
 settings = Settings()

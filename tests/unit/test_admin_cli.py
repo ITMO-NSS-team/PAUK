@@ -2,6 +2,7 @@ import argparse
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import patch
 
 import mongomock
@@ -14,9 +15,13 @@ from pauk.graph.mutations import NotFound
 from pauk.graph.overrides import (
     COLLECTION,
     active_overrides,
+    claimed_relationships,
+    record_relationship_override,
     tombstoned_ids,
     tombstoned_relationships,
 )
+from pauk.jobs import locks
+from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage.prepared import REVISIONS
 from tests.unit.test_admin_nodes import FakePanelGraph
@@ -118,6 +123,41 @@ class RunTest(unittest.TestCase):
                       self.config, None)
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иванов")
 
+    def test_node_edits_keep_text_and_reject_a_boolean_for_an_integer(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", stars_num=5)
+        admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "name=2026"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["name"], "2026")
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
+        with self.assertRaisesRegex(SystemExit, "stars_num"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", "stars_num=true"), self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["stars_num"], 5)
+        self.assertEqual(db[COLLECTION].find_one()["fields"], {"name": "2026"})
+
+    def test_node_edits_validate_dates_and_membership(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        for name, value in (("membership_status", "true"), ("enriched_at", '"42"')):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, name):
+                admin_cli.run(parse("node", "set", "Person", "A1", "--set", f"{name}={value}"),
+                              self.config, db)
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
+        admin_cli.run(parse("node", "set", "Person", "A1",
+                            "--set", "membership_status=unknown",
+                            "--set", "enriched_at=2026-12-08T10:00:00Z"), self.config, db)
+        self.assertEqual(db[COLLECTION].find_one()["fields"],
+                         {"membership_status": "unknown", "enriched_at": "2026-12-08T10:00:00Z"})
+
+    def test_node_edits_reject_a_quoted_timestamp_for_a_date(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.add("Repository", "R1", name="repo", last_updated="2026-12-08")
+        with self.assertRaisesRegex(SystemExit, "last_updated"):
+            admin_cli.run(parse("node", "set", "Repository", "R1", "--set", 'last_updated="0"'),
+                          self.config, db)
+        self.assertEqual(self.graph.nodes["Repository", "R1"]["last_updated"], "2026-12-08")
+        self.assertEqual(db[COLLECTION].count_documents({}), 0)
+
     def test_code_urls_use_the_same_format_in_the_graph_and_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Publication", "W1", code_url=None)
@@ -187,10 +227,26 @@ class RunTest(unittest.TestCase):
                           self.config, None)
         self.assertEqual((seen["actor"], seen["source"]), ("user:petrov", "admin-cli"))
 
+    def test_an_unavailable_username_falls_back_to_the_uid(self):
+        for error in (KeyError, OSError):
+            with self.subTest(error=error):
+                db = mongomock.MongoClient()["pauk_test"]
+                self.graph.add("Person", "A1", name_en="Ivan Petrov")
+                with (patch("getpass.getuser", side_effect=error),
+                      patch("os.getuid", return_value=1004)):
+                    admin_cli.run(parse("node", "set", "Person", "A1", "--set", "name_ru=Иванов"),
+                                  self.config, db)
+                (decision,) = active_overrides(db)
+                self.assertEqual(decision["actor"], "user:uid-1004")
+
     def test_an_explicit_actor_wins(self):
+        db = mongomock.MongoClient()["pauk_test"]
         args = parse("--actor", "user:ivanova", "node", "set", "Person", "A1",
                      "--set", "name_ru=Иванова")
-        self.assertEqual(args.actor, "user:ivanova")
+        with patch("getpass.getuser", side_effect=AssertionError("must not look up the user")):
+            admin_cli.run(args, self.config, db)
+        (decision,) = active_overrides(db)
+        self.assertEqual(decision["actor"], "user:ivanova")
 
     def test_merging_asks_before_doing_something_irreversible(self):
         self.graph.add("Person", "A2", name_en="I. Petrov")
@@ -300,6 +356,162 @@ class RelationshipOverrideCliTest(unittest.TestCase):
                             "--note", "не его статья"), self.config, self.db)
         self.assertEqual(tombstoned_relationships(self.db),
                          {("Person", "AUTHORED", "Publication", "A1", "W1")})
+
+    def test_implementation_edits_restore_code_and_preserve_explicit_properties(self) -> None:
+        url = "https://github.com/lab/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        paper = self.graph.nodes["Publication", "W1"]
+        admin_cli.run(parse("rel", "add", *edge, "--set", "note=initial", "--set", "flag=true", "--once"),
+                      self.config, self.db)
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+        self.assertIsNone(self.db[COLLECTION].find_one({"rel_type": "IMPLEMENTS"}))
+        admin_cli.run(parse("rel", "add", *edge, "--set", "note=updated", "--set", "flag=null"),
+                      self.config, self.db)
+        self.assertEqual(self.graph.relationships[edge]["note"], "updated")
+        self.assertNotIn("flag", self.graph.relationships[edge])
+        admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+        self.assertNotIn(edge, self.graph.relationships)
+        admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+        self.assertEqual(self.graph.relationships[edge]["note"], "updated")
+        self.assertTrue(paper["has_code"])
+        self.assertEqual(json.loads(paper["code_url"]), [url])
+
+    def test_implementation_without_a_url_counts_as_code_only_while_linked(self) -> None:
+        self.graph.add("Repository", "R1", name="tool")
+        self.graph.add("Repository", "R2", url="https://github.com/lab/other")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        other = ("Repository", "IMPLEMENTS", "Publication", "R2", "W1")
+        paper = self.graph.nodes["Publication", "W1"]
+
+        admin_cli.run(parse("rel", "add", *edge), self.config, self.db)
+        self.assertIn(edge, self.graph.relationships)
+        self.assertTrue(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+
+        admin_cli.run(parse("rel", "add", *other, "--once"), self.config, self.db)
+        self.assertEqual(json.loads(paper["code_url"]), ["https://github.com/lab/other"])
+        admin_cli.run(parse("rel", "delete", *other, "--once"), self.config, self.db)
+        self.assertTrue(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+
+        paper["has_code"] = False
+        admin_cli.run(parse("overrides", "apply"), self.config, self.db)
+        self.assertTrue(paper["has_code"])
+        admin_cli.run(parse("rel", "delete", *edge, "--once"), self.config, self.db)
+        self.assertFalse(paper["has_code"])
+        admin_cli.run(parse("overrides", "apply"), self.config, self.db)
+        self.assertNotIn(edge, self.graph.relationships)
+        self.assertFalse(paper["has_code"])
+        self.assertNotIn("code_url", paper)
+
+    def test_implementation_lock_covers_decision_write_and_once_allows_no_mongo(self) -> None:
+        self.graph.add("Repository", "R1", url="https://github.com/lab/tool")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+
+        def compete(*args: Any, **kwargs: Any) -> dict:
+            with self.assertRaises(locks.Busy):
+                admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+            return record_relationship_override(*args, **kwargs)
+
+        with patch("pauk.graph.overrides.record_relationship_override", side_effect=compete):
+            admin_cli.run(parse("rel", "add", *edge), self.config, self.db)
+        self.assertIn(edge, self.graph.relationships)
+        self.assertTrue(self.graph.nodes["Publication", "W1"]["has_code"])
+        self.assertIsNone(locks.holder(self.db, GRAPH))
+        with locks.held(self.db, GRAPH):
+            for args in (("rel", "delete", *edge, "--once"), ("overrides", "undo-rel", *edge)):
+                with self.assertRaises(locks.Busy):
+                    admin_cli.run(parse(*args), self.config, self.db)
+        admin_cli.run(parse("rel", "delete", *edge, "--once"), self.config, None)
+        self.assertNotIn(edge, self.graph.relationships)
+
+    def test_undo_repeated_deletion_restores_only_removed_urls_without_an_edge(self) -> None:
+        url = "https://github.com/lab/tool"
+        self.graph.add("Repository", "R1", url=url)
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        paper = self.graph.nodes["Publication", "W1"]
+        paper.update(has_code=True, code_url=json.dumps([url, "https://github.com/lab/old"]))
+        for _ in range(2):
+            admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+        self.assertEqual(json.loads(paper["code_url"]), ["https://github.com/lab/old"])
+        added = "https://github.com/lab/new"
+        paper.update(title="Revised", code_url=json.dumps([added]))
+        admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+        self.assertEqual(json.loads(paper["code_url"]), [added, url])
+        self.assertEqual(paper["title"], "Revised")
+        self.assertTrue(paper["has_code"])
+        self.assertNotIn(edge, self.graph.relationships)
+
+    def test_failed_implementation_update_restores_existing_properties(self) -> None:
+        self.graph.add("Repository", "R1", url="https://github.com/lab/tool")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        self.graph.relationships[edge] = {"note": "previous"}
+        with (patch("pauk.graph.overrides.record_relationship_override", side_effect=AutoReconnect("offline")),
+              self.assertRaises(AutoReconnect)):
+            admin_cli.run(parse("rel", "add", *edge, "--set", "note=new", "--set", "flag=true"),
+                          self.config, self.db)
+        self.assertEqual(self.graph.relationships[edge], {"note": "previous"})
+        self.assertNotIn("code_url", self.graph.nodes["Publication", "W1"])
+
+    def test_undo_of_cli_tombstone_does_not_create_a_missing_implementation(self) -> None:
+        self.graph.add("Repository", "R1", url="https://github.com/lab/tool")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+        admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+        self.assertNotIn(edge, self.graph.relationships)
+        self.assertFalse(self.graph.nodes["Publication", "W1"]["has_code"])
+        self.assertNotIn(edge, tombstoned_relationships(self.db))
+
+    def test_legacy_empty_snapshot_requires_evidence_to_restore_an_implementation(self) -> None:
+        for repo, snapshot, suggestion, restore in (
+            ("R1", {}, None, False),
+            ("R2", {}, "reviewed", True),
+            ("R3", {"note": "prior"}, None, True),
+        ):
+            with self.subTest(repo=repo):
+                self.graph.add("Repository", repo, url=f"https://github.com/lab/{repo}")
+                edge = ("Repository", "IMPLEMENTS", "Publication", repo, "W1")
+                row = record_relationship_override(self.db, *edge, snapshot=snapshot, applied_suggestion_id=suggestion)
+                self.db[COLLECTION].update_one({"_id": row["_id"]}, {"$unset": {"edge_was_absent": ""}})
+                admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+                self.assertNotIn(edge, tombstoned_relationships(self.db))
+                if restore:
+                    self.assertEqual(self.graph.relationships[edge], snapshot)
+                else:
+                    self.assertNotIn(edge, self.graph.relationships)
+                    paper = self.graph.nodes["Publication", "W1"]
+                    self.assertFalse(paper.get("has_code"))
+                    self.assertNotIn("code_url", paper)
+
+    def test_undo_repeated_deletion_restores_an_edge_without_user_properties(self) -> None:
+        self.graph.add("Repository", "R1", url="https://github.com/lab/tool")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "R1", "W1")
+        self.graph.relationships[edge] = {}
+        for _ in range(2):
+            admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+        admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+        self.assertIn(edge, self.graph.relationships)
+        self.assertTrue(self.graph.nodes["Publication", "W1"]["has_code"])
+
+    def test_undo_after_endpoint_removal_withdraws_only_the_deletion(self) -> None:
+        for label, node_id in (("Repository", "R1"), ("Publication", "W2")):
+            with self.subTest(label=label):
+                repo, paper = ("R1", "W1") if label == "Repository" else ("R2", "W2")
+                self.graph.add("Repository", repo, url=f"https://github.com/lab/{repo}")
+                self.graph.add("Publication", paper, title="Paper")
+                edge = ("Repository", "IMPLEMENTS", "Publication", repo, paper)
+                admin_cli.run(parse("rel", "add", *edge), self.config, self.db)
+                admin_cli.run(parse("rel", "delete", *edge), self.config, self.db)
+                admin_cli.run(parse("node", "delete", label, node_id), self.config, self.db)
+                admin_cli.run(parse("overrides", "undo-rel", *edge), self.config, self.db)
+                self.assertNotIn(edge, tombstoned_relationships(self.db))
+                self.assertIn(edge, claimed_relationships(self.db))
+                self.assertNotIn(edge, self.graph.relationships)
+                self.assertNotIn((label, node_id), self.graph.nodes)
 
     def test_linking_claims_the_link(self):
         # Nothing reapplies it - the loader only creates edges, so the link
@@ -487,3 +699,103 @@ class TrimCommandTest(unittest.TestCase):
                           side_effect=AssertionError("the graph was opened")):
             self.run_trim("--keep-days", "30", "--apply")
         self.assertEqual(feed.count(self.db), 1)
+
+
+class AdditiveOverridesCliTest(unittest.TestCase):
+    def test_undo_url_deletion_after_an_approved_repository_moves_to_that_url(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        db = mongomock.MongoClient()["pauk_cli_mention_move"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        url = "https://github.com/org/deleted"
+        record_relationship_override(db, *triple, "W1", "https://github.com/org/old", op="link", mention_repository_id="R1")
+        record_relationship_override(db, *triple, "W1", url)
+        graph.add("Repository", "R1", url=url)
+        admin_cli._run_overrides(parse("overrides", "undo-rel", *triple, "W1", url), graph, db)
+        self.assertEqual(tombstoned_relationships(db), set())
+        self.assertEqual(claimed_relationships(db), {(*triple, "W1", "R1")})
+
+    def test_delete_mention_by_id_cannot_overwrite_a_claim_without_removing_the_edge(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        graph.add("Publication", "W1")
+        url = "https://github.com/org/repo"
+        graph.add("Repository", "R1", url=url)
+        db = mongomock.MongoClient()["pauk_cli_mention_key"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        graph.relationships[*triple, "W1", url] = {"manual_evidence": ["approved"]}
+        claim = record_relationship_override(db, *triple, "W1", url, op="link", mention_repository_id="R1")
+        with self.assertRaisesRegex(SystemExit, "URL"):
+            admin_cli._run_relationship(parse("rel", "delete", *triple, "W1", "R1"), graph, db, "editor")
+        self.assertEqual(active_overrides(db), [claim])
+        self.assertEqual(graph.relationships[*triple, "W1", url]["manual_evidence"], ["approved"])
+
+    def test_undo_automatic_mention_after_the_repository_disappears(self) -> None:
+        from tests.unit.test_admin_nodes import FakePanelGraph
+
+        graph = FakePanelGraph()
+        graph.add("Publication", "W1")
+        db = mongomock.MongoClient()["pauk_cli_mention_undo"]
+        triple = ("Publication", "MENTIONS_LINK", "Repository")
+        url = "https://github.com/org/deleted"
+        for target in ("R1", url):
+            record_relationship_override(db, *triple, "W1", url, mention_repository_id="R1", snapshot={"context": ["auto"]})
+            admin_cli._run_overrides(parse("overrides", "undo-rel", *triple, "W1", target), graph, db)
+            self.assertEqual(tombstoned_relationships(db), set())
+            self.assertEqual(graph.relationships, {})
+
+    def test_pdf_undo_respects_graph_lock_without_blocking_ordinary_decisions(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+
+        db = mongomock.MongoClient()["pauk_cli_pdf_undo"]
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": ["https://example.org/p.pdf"]})
+        record_override(db, "Publication", "W2", SET, {"title": "Title"})
+        undo = parse("overrides", "undo", "Publication", "W1")
+        with locks.held(db, GRAPH):
+            with self.assertRaises(locks.Busy):
+                admin_cli._run_overrides(undo, None, db)
+            admin_cli._run_overrides(parse("overrides", "undo", "Publication", "W2"), None, db)
+        self.assertEqual([row["target_id"] for row in active_overrides(db)], ["W1"])
+        admin_cli._run_overrides(undo, None, db)
+        self.assertEqual(active_overrides(db), [])
+        with locks.held(db, GRAPH), self.assertRaisesRegex(SystemExit, "no override recorded"):
+            admin_cli._run_overrides(undo, None, db)
+
+    def test_undo_cannot_withdraw_a_pdf_added_after_the_lock_check(self) -> None:
+        from pauk.graph.overrides import SET, deactivate_override, record_override
+
+        db = mongomock.MongoClient()["pauk_cli_pdf_changed"]
+        record_override(db, "Publication", "W1", SET, {"title": "Title"})
+        url = "https://example.org/new.pdf"
+
+        def add_pdf(*args: Any, **kwargs: Any) -> bool:
+            record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+            return deactivate_override(*args, **kwargs)
+
+        with (
+            patch.object(admin_cli, "deactivate_override", side_effect=add_pdf),
+            self.assertRaisesRegex(SystemExit, "override changed"),
+        ):
+            admin_cli._run_overrides(parse("overrides", "undo", "Publication", "W1"), None, db)
+        decision, = active_overrides(db)
+        self.assertEqual(decision["append_fields"]["pdf_urls"], [url])
+
+    def test_overrides_list_formats_append_fields(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+
+        db = mongomock.MongoClient()["pauk_cli_append_test"]
+        record_override(
+            db,
+            "Publication",
+            "W1",
+            SET,
+            actor="user:roman",
+            append_fields={"pdf_urls": ["https://arxiv.org/pdf/2501.00001.pdf"]},
+        )
+        printed = []
+        with patch("builtins.print", lambda *words: printed.append(" ".join(map(str, words)))):
+            admin_cli._run_overrides(parse("overrides", "list"), None, db)
+        output = "\n".join(printed)
+        self.assertIn("pdf_urls+=['https://arxiv.org/pdf/2501.00001.pdf']", output)

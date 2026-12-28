@@ -41,6 +41,19 @@ If the model selects an incompatible record, copies its surname and given
 name without an index, or returns different names under a valid index, the
 stage retries using only the source spellings.
 
+A full name part supported by the input in one language must not become an
+initial or disappear in the other language. The same applies to full parts
+of the selected staff record; unselected namesakes are not evidence for
+expanding an initial. If both languages give initials, the validator looks
+for a unique full spelling in the source alongside the same surname (or the
+same given name for a shortened surname). It excludes words already used
+by other fields and distinguishes patronymics from given names. If both
+patronymic fields are blank, a unique patronymic alongside the matching
+surname and given name in the same source spelling triggers a retry.
+Without a catalog match, the stage also rejects a blank pair that would
+erase a previously stored full patronymic for the same surname and given
+name. It never uses the previous split to supply a missing value to the model.
+
 An incomplete semantic response gets one retry with the exact reason for the
 rejection. A catalog conflict gets a catalog-free retry even after an
 incomplete reply. If the retries are exhausted, the row is marked `failed` and the
@@ -49,7 +62,7 @@ erased by a forced run. For a new row only a safe fallback remains, the
 composite `name_ru`/`name_en`; name components are never guessed from word
 order.
 
-`OpenRouterClient` separately retries a network error, `429` and
+`ChatCompletionsClient` separately retries a network error, `429` and
 `500`/`502`/`503`/`504`: at most three transport attempts with exponential
 backoff, honoring `Retry-After`. Other `4xx` errors are not retried. Every
 semantic attempt is logged to `llm_logs_author_names` with its own

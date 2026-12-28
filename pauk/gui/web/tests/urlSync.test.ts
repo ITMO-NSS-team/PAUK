@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Store, type AppState } from "../src/core/state";
 import { mountUrlSync } from "../src/features/urlSync";
 import { loadSampleGraphData } from "./fixtures";
@@ -103,6 +103,69 @@ describe("mountUrlSync", () => {
     expect(store.get().tab).toBe(3);
     expect(store.get().selection).toEqual({ kind: "node", key: pub.key });
     expect(history.length).toBe(lengthBefore);
+  });
+
+  it.each(["constructor", "toString", "__proto__", "hasOwnProperty", "unknown"])(
+    "popstate sends malformed tab %s to the menu without rewriting browser history",
+    async (tab) => {
+      const data = await loadSampleGraphData();
+      const store = new Store<AppState>(initialState({ tab: 3 }));
+      const unmount = mountUrlSync(store, data);
+      const search = `?tab=${tab}&sel=edge&s=A1&t=A2`;
+      history.pushState(null, "", search);
+      const lengthBefore = history.length;
+      const push = vi.spyOn(history, "pushState");
+      const replace = vi.spyOn(history, "replaceState");
+      try {
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        expect(store.get()).toMatchObject({ screen: "menu", tab: 1, selection: null });
+        expect(location.search).toBe(search);
+        expect(history.length).toBe(lengthBefore);
+        expect(push).not.toHaveBeenCalled();
+        expect(replace).not.toHaveBeenCalled();
+      } finally {
+        unmount();
+        push.mockRestore();
+        replace.mockRestore();
+      }
+    },
+  );
+
+  it("returns to the selected author, filters and camera position", async () => {
+    const data = await loadSampleGraphData();
+    const author = data.authors[0];
+    if (!author) throw new Error("missing author fixture");
+    const store = new Store<AppState>(
+      initialState({ selection: { kind: "node", key: author.key } }),
+    );
+    const initial = store.get();
+    const position = { x: 0.2, y: 0.6, ratio: 0.3, angle: 0 };
+    let current = position;
+    const camera = {
+      getState: () => current,
+      async animate(state: typeof position) {
+        current = state;
+      },
+    };
+    const button = document.createElement("button");
+    const unmount = mountUrlSync(store, data, { camera, button });
+    try {
+      expect(button.hidden).toBe(true);
+      store.set({ tab: 2, selection: null });
+      expect(button.textContent).toContain("Авторы");
+      current = { ...position, x: 0.9 };
+      store.set({ filters: { ...initial.filters, minCoauth: 3 } });
+      const popped = new Promise<void>((done) =>
+        window.addEventListener("popstate", () => done(), { once: true }),
+      );
+      button.click();
+      await popped;
+      expect(store.get()).toEqual(initial);
+      expect(current).toEqual(position);
+      expect(button.hidden).toBe(true);
+    } finally {
+      unmount();
+    }
   });
 
   it("unmount removes the popstate handler", async () => {

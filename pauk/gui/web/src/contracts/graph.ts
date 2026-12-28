@@ -29,7 +29,6 @@ export interface Affiliation {
   name: string;
   ror: string;
   years: number[];
-  // "openalex" or "orcid".
   source: string;
 }
 
@@ -77,6 +76,7 @@ export interface RepoDetail {
   license: string;
   contributors: string[];
   owner_type: string;
+  similar_repos?: { key: string; score: number }[];
 }
 
 export type ReportsIndex = Record<string, string[]>;
@@ -128,9 +128,10 @@ export interface Edge {
   t: string;
   w: number;
   via?: RepoEdgeSignal[];
+  semantic_score?: number;
 }
 
-export type RepoEdgeSignal = "pub" | "person" | "coauthor" | "owner";
+export type RepoEdgeSignal = "pub" | "person" | "coauthor" | "owner" | "semantic";
 
 export interface RepoGroup extends Department {
   kind: "org" | "field";
@@ -153,7 +154,14 @@ export interface UnweightedEdge {
   t: string;
 }
 
+export interface PublicationVersionEdge extends UnweightedEdge {
+  /** Rule bucket; absent in older GUI datasets. */
+  bucket?: string;
+}
+
 export interface GraphData {
+  /** Absent on older maps that predate snapshot verification. */
+  snapshot_sha256?: string;
   departments: Department[];
   repo_groups?: RepoGroup[];
   dept_edges: DeptEdge[];
@@ -165,5 +173,7 @@ export interface GraphData {
   repo_pub_edges: UnweightedEdge[];
   pubs: PubNode[];
   pub_edges: Edge[];
+  /** Confirmed IS_VERSION, directed from the version to its publication. */
+  version_edges?: PublicationVersionEdge[];
   all_edges: UnweightedEdge[];
 }
