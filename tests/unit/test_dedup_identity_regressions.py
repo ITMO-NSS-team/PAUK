@@ -251,7 +251,7 @@ class PersonsAuthorIdentityTest(IdentityRegressionTest):
 
 
 class VersionLedgerIdentityTest(IdentityRegressionTest):
-    def _write_same_name_authors(self, source_author_id):
+    def _write_same_name_authors(self, source_author_id: str, schema_version: int = 2) -> None:
         persons = []
         publications = []
         for index in (1, 2):
@@ -270,7 +270,7 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
             publication = Publication(
                 id=f"pub_{index}",
                 title=f"Paper {index}",
-                schema_version=2,
+                schema_version=schema_version,
                 source_records=[record],
                 versions=[PublicationVersion(openalex_id=work_id)],
             )
@@ -288,6 +288,27 @@ class VersionLedgerIdentityTest(IdentityRegressionTest):
             for version in publication.versions
         }
         self.assertEqual(authors, {"W1": ["per_1"], "W2": ["per_2"]})
+
+    def test_legacy_name_key_is_local_to_work_and_position_on_resume(self) -> None:
+        self._write_same_name_authors("name_a4f0289bfeb8", schema_version=1)
+        for work_id in ("W1", "W2"):
+            self.raw.append(
+                "openalex_works",
+                {
+                    "id": f"https://openalex.org/{work_id}",
+                    "authorships": [{"author": {"display_name": "Alex Example"}} for _ in range(2)],
+                },
+                {},
+            )
+
+        for _ in range(2):
+            self.stage().run()
+            authors = {
+                version.openalex_id: [(author.person_id, author.position) for author in version.authors]
+                for publication in self.prepared.read_models("publications", Publication)
+                for version in publication.versions
+            }
+            self.assertEqual(authors, {"W1": [("per_1", 1)], "W2": [("per_2", 1)]})
 
     def test_shared_openalex_author_id_still_conflicts(self):
         self._write_same_name_authors("A12345")

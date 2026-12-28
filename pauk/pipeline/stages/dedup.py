@@ -1341,14 +1341,12 @@ class DedupStage(EnrichmentStage):
 
         refreshed = 0
         for publication in publications:
-            source_records = (
-                {record.source_id: record for record in publication.source_records if record.source == "openalex"}
-                if publication.schema_version >= 2
-                else {}
-            )
+            source_records = {
+                record.source_id: record for record in publication.source_records if record.source == "openalex"
+            }
             for version in publication.versions:
                 source_record = source_records.get(version.openalex_id)
-                if source_record is not None:
+                if publication.schema_version >= 2 and source_record is not None:
                     authors = [
                         VersionAuthor(
                             person_id=author.person_id,
@@ -1373,13 +1371,23 @@ class DedupStage(EnrichmentStage):
                         version.authors = list(version_authors.get(publication.id, ()))
                         refreshed += bool(version.authors)
                     continue
+                local_authors = {
+                    (saved.position, saved.source_author_id): saved.person_id
+                    for saved in source_record.authors
+                } if source_record is not None else {}
                 authors = []
                 for position, authorship in enumerate(work.get("authorships") or [], start=1):
                     author = authorship.get("author") or {}
                     if NOT_A_PERSON_NAME.search(author.get("display_name") or ""):
                         continue
                     person_id = _short_id(author.get("id")) or _fallback_person_id(author)
-                    person = source_people.get(f"openalex:{person_id}") if person_id else None
+                    if not person_id:
+                        continue
+                    if person_id.startswith("name_"):
+                        saved_id = local_authors.get((position, person_id))
+                        person = known_persons.get(saved_id) if saved_id else None
+                    else:
+                        person = source_people.get(f"openalex:{person_id}")
                     if person is None:
                         continue
                     authors.append(VersionAuthor(person_id=person.id, name=person.name_raw, position=position))
