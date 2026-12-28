@@ -1,7 +1,8 @@
 import unittest
 
 from pauk.ingest.aggregate import build_publication
-from pauk.ingest.contracts import RawEnvelope
+from pauk.ingest.contracts import IncomingPublication, RawEnvelope
+from pauk.ingest.normalizer import PublicationNormalizer
 from pauk.ingest.openalex import OpenAlexAdapter
 from pauk.models import PublicationSourceRecord
 from pauk.models.processing import ProcessingState
@@ -39,6 +40,20 @@ class PublicationCitationMetricsTest(unittest.TestCase):
             "p1", [old.model_copy(update={"cited_by_count": 2})], existing=existing)
         self.assertEqual(refreshed.cited_by_count, 2)
         self.assertIn("code_links", refreshed.processing)
+
+    def test_repeated_observation_fills_metrics_without_resetting_enrichment(self):
+        stored = PublicationSourceRecord(key="openalex:W7", source="openalex", source_id="W7",
+                                         title="Same work")
+        publication = build_publication("p1", [stored])
+        publication.processing["code_links"] = ProcessingState()
+        record = next(item for item in publication.source_records if item.key == "openalex:W7")
+        incoming = IncomingPublication(
+            source="openalex", source_id="W7", record_key="openalex:W7", title="Same work",
+            cited_by_count=12, counts_by_year=WORK["counts_by_year"])
+        PublicationNormalizer._refresh_observation(publication, record, incoming)
+        self.assertEqual(publication.cited_by_count, 12)
+        self.assertEqual(publication.counts_by_year, WORK["counts_by_year"])
+        self.assertIn("code_links", publication.processing)
 
 
 if __name__ == "__main__":

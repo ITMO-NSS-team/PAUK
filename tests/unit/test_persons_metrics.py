@@ -1,6 +1,7 @@
 import unittest
 
 from pauk.models import Person
+from pauk.pipeline.normalize import _merge_person
 from pauk.pipeline.stages.persons import _OpenAlexProfile
 
 AUTHOR_PAYLOAD = {
@@ -14,6 +15,10 @@ AUTHOR_PAYLOAD = {
         {"display_name": "Some University", "country_code": "RU"},
     ],
 }
+
+
+def person(identifier, **fields):
+    return Person(id=identifier, is_itmo=False, **fields)
 
 
 class OpenAlexProfileMetricsTest(unittest.TestCase):
@@ -41,6 +46,31 @@ class OpenAlexProfileMetricsTest(unittest.TestCase):
         self.assertEqual(person.cited_by_count, 345)
         self.assertEqual(person.counts_by_year, AUTHOR_PAYLOAD["counts_by_year"])
         self.assertEqual(person.country, "RU")
+
+    def test_saved_response_fills_every_empty_metric(self):
+        profile = _OpenAlexProfile.parse(AUTHOR_PAYLOAD)
+        self.assertEqual(profile.country, "RU")
+        self.assertEqual(profile.stats, {
+            "works_count": 12,
+            "cited_by_count": 345,
+            "h_index": 7,
+            "i10_index": 5,
+            "counts_by_year": AUTHOR_PAYLOAD["counts_by_year"],
+        })
+
+
+class PersonMetricMergeTest(unittest.TestCase):
+    def test_merge_takes_the_metric_snapshot_of_one_profile(self):
+        snapshot = [{"year": 2025, "works_count": 2, "cited_by_count": 9}]
+        self.assertEqual(
+            _merge_person(person("A1"), person("A2", counts_by_year=snapshot)).counts_by_year, snapshot)
+        self.assertEqual(
+            _merge_person(person("A1", counts_by_year=snapshot), person("A2")).counts_by_year, snapshot)
+        self.assertEqual(
+            _merge_person(person("A1", counts_by_year=snapshot),
+                          person("A2", counts_by_year=[{"year": 2024, "cited_by_count": 1}])).counts_by_year,
+            snapshot)
+        self.assertIsNone(_merge_person(person("A1"), person("A2")).counts_by_year)
 
 
 if __name__ == "__main__":
