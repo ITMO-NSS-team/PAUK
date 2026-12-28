@@ -26,7 +26,13 @@ from pauk.storage.prepared import MAX_MODEL_UPDATE_ATTEMPTS, REVISIONS, Prepared
 from .client import _merge_duplicate_properties, chunked
 from .extract import extract_node, extract_relationships, person_spec
 from .mutations import RESERVED_FIELDS, MutationError, NotFound, normalize_fields, restore_node, snapshot_fields
-from .overrides import apply_overrides, claimed_relationships, tombstoned_ids, tombstoned_relationships
+from .overrides import (
+    apply_overrides,
+    claimed_relationships,
+    github_with_folded_edits,
+    tombstoned_ids,
+    tombstoned_relationships,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -637,6 +643,8 @@ def split_person(client, db: Database, members: list[str]) -> dict[str, int | st
 
     patch = _survivor_patch(canonical, canonical_props, duplicate_props,
                             duplicate_id, duplicate_row.get("merged_ids") or [])
+    if canonical_props is not None and patch["merged_ids"]:
+        patch.update(github_with_folded_edits(db, patch["merged_ids"], canonical_props))
     prepared_updates = []
     if used_archive:
         survivor = Person.model_validate(canonical_row)

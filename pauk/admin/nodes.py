@@ -68,6 +68,7 @@ from pauk.graph.overrides import (
     VERSION_RELATIONSHIP,
     deactivate_override,
     mention_repository_id,
+    original_node_fields,
     override_generation,
     record_override,
     record_relationship_override,
@@ -617,6 +618,7 @@ async def edit(request: Request, label: str, node_id: str, user: Editor,
                                     status_code=status.HTTP_303_SEE_OTHER)
         # The updated_at the form was rendered with: parallel saves collide.
         generation = override_generation(db, label, node_id)
+        original = original_node_fields(db, label, before, changed)
         updated = update_node(graph, label, node_id, changed,
                               expected_updated_at=str(form.get("seen_at") or "") or None)
         decisions.record_change(
@@ -625,7 +627,7 @@ async def edit(request: Request, label: str, node_id: str, user: Editor,
                                      expected_updated_at=updated["updated_at"], from_snapshot=True),
             write=lambda: record_override(
                 db, label, node_id, "set", changed, actor=user.actor, note=note,
-                auto_value={name: before.get(name) for name in changed},
+                auto_value=original,
                 graph_updated_at=updated["updated_at"], expected_generation=generation))
     except VersionConflict:
         # Someone got there first: hand the page back with what is there now.

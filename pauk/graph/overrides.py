@@ -909,13 +909,25 @@ def _project_alias_accounts(current: dict, edit: dict, source: dict, survivor_so
     return distinct_github_logins(*retained, *person_github_accounts(fields))
 
 
-def github_after_survivor_undo(db: Database, current: dict, restored: dict) -> dict:
-    """Apply remaining folded edits to the restored source before the single graph write."""
-    ids = [override_id("Person", alias) for alias in current["merged_ids"]]
+def _folded_account_edits(db: Database, aliases: list[str]) -> list[dict]:
+    ids = [override_id("Person", alias) for alias in aliases]
+    return [edit for edit in db[COLLECTION].find({"_id": {"$in": ids}, "active": True, "op": SET})
+            if (edit.get("fields") or {}).keys() & {"github", "github_accounts"}]
+
+
+def original_node_fields(db: Database, label: str, current: dict, fields: dict) -> dict:
+    """Capture undo values without treating folded manual logins as independent sources."""
+    if label == "Person" and current.get("merged_ids") and fields.keys() & {"github", "github_accounts"}:
+        edits = _folded_account_edits(db, current["merged_ids"])
+        if edits:
+            current = _github_source(current, {}, {}, None, survivor_published=True, merged_edits=edits)
+    return {name: current.get(name) for name in fields}
+
+
+def github_with_folded_edits(db: Database, aliases: list[str], restored: dict) -> dict:
+    """Project remaining account edits onto the survivor's independent source."""
     result = {}
-    for edit in db[COLLECTION].find({"_id": {"$in": ids}, "active": True, "op": SET}):
-        if not (edit.get("fields") or {}).keys() & {"github", "github_accounts"}:
-            continue
+    for edit in _folded_account_edits(db, aliases):
         source = {**(edit.get("auto_value") or {}), **(edit.get("source_value") or {})}
         accounts = _project_alias_accounts(result or restored, edit, source, {}, set())
         result = {"github": accounts[0] if accounts else None, "github_accounts": accounts}

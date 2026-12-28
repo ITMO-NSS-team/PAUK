@@ -354,10 +354,43 @@ class FoldNowTest(unittest.TestCase):
         for key, accounts in (("A1", ["first", "second"]), ("A2", ["third", "fourth"])):
             self.graph.add("Person", key, name_raw="Ivan Smirnov", github=accounts[0], github_accounts=accounts)
             if key in edited:
-                form = RenderedForms(self.client.get(f"/nodes/Person/{key}").text).with_button("Сохранить")
-                form["fields"]["github_accounts"] = f'["manual{key}"]'
-                self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+                self._edit_accounts(key)
         self.assertIn("done=merged", self.answer().headers["location"])
+
+    def _edit_accounts(self, key: str) -> None:
+        form = RenderedForms(self.client.get(f"/nodes/Person/{key}").text).with_button("Сохранить")
+        form["fields"]["github_accounts"] = f'["manual{key}"]'
+        self.assertEqual(self.client.post(form["action"], data=form["fields"]).status_code, 303)
+
+    def test_edit_after_merge_undo_alias_first(self) -> None:
+        self._edit_and_fold("A2")
+        self._edit_accounts("A1")
+        self.assertEqual(self._undo_accounts("A2"), ["manualA1"])
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "third", "fourth"])
+
+    def test_edit_after_merge_undo_survivor_first(self) -> None:
+        self._edit_and_fold("A2")
+        self._edit_accounts("A1")
+        self.assertEqual(self._undo_accounts("A1"), ["first", "second", "manualA2"])
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
+
+    def test_partial_split_preserves_remaining_alias_edit(self) -> None:
+        self._edit_and_fold("A2")
+        self.graph.add("Person", "A3", name_raw="Ivan Smirnov", github="fifth", github_accounts=["fifth"])
+        review.record_held(self.db, [held_pair("A1", "A3")])
+        self.assertIn("done=merged", self.answer(members=("A1", "A3")).headers["location"])
+        PreparedStore(self.db, "sample").write_models("persons", [
+            Person(id="A1", is_itmo=True, github="first", github_accounts=["first", "second"]),
+            Person(id="A2", is_itmo=True, github="third", github_accounts=["third", "fourth"]),
+            Person(id="A3", is_itmo=True, github="fifth", github_accounts=["fifth"]),
+        ])
+        result = self.client.post("/review/split-back", data={
+            "csrf": self.csrf(), "kind": review.PAIR, "members": "A1,A3",
+        })
+        self.assertIn("done=apart", result.headers["location"])
+        self.assertEqual(self.graph.nodes["Person", "A3"]["github_accounts"], ["fifth"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["first", "second", "manualA2"])
+        self.assertEqual(self._undo_accounts("A2"), ["first", "second", "third", "fourth"])
 
     def _undo_accounts(self, key):
         form = RenderedForms(self.client.get("/overrides").text).with_button("отменить", target_id=key)

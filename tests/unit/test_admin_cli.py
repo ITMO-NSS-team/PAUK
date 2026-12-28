@@ -298,6 +298,16 @@ class RunTest(unittest.TestCase):
         # What the pipeline had, for the conflict screen later.
         self.assertEqual(stored["auto_value"], {"name_ru": None})
 
+    def test_edit_after_merge_captures_independent_accounts(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first"])
+        self.graph.add("Person", "A2", github="second", github_accounts=["second"])
+        admin_cli.run(parse("node", "set", "Person", "A2", "--set", 'github_accounts=["manual"]'), self.config, db)
+        admin_cli.run(parse("merge", "Person", "A2", "A1", "--yes"), self.config, db)
+        admin_cli.run(parse("node", "set", "Person", "A1", "--set", 'github_accounts=["new"]'), self.config, db)
+        survivor = db.graph_overrides.find_one({"_id": "node:Person:A1"})
+        self.assertEqual(survivor["auto_value"]["github_accounts"], ["first", "second"])
+
     def test_once_edits_the_graph_without_recording_a_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
         admin_cli.run(parse("node", "set", "Person", "A1", "--set", "name_ru=разово", "--once"),

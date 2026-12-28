@@ -53,6 +53,7 @@ from pauk.graph.overrides import (
     deactivate_override,
     deactivate_relationship_override,
     mention_repository_id,
+    original_node_fields,
     override_generation,
     persist_decision,
     record_override,
@@ -462,13 +463,15 @@ def _set_fields(args, client, db, actor: str) -> dict:
     expected = args.expect_updated_at
     if "github_accounts" in fields and expected is None:
         expected = before["updated_at"]
+    if db is not None and not args.once:
+        original = original_node_fields(db, args.label, before, fields)
     node = update_node(client, args.label, args.id, fields, expected_updated_at=expected)
     if db is not None and not args.once:
         persist_decision(
             undo=lambda: update_node(client, args.label, args.id, {name: before.get(name) for name in fields},
                                      expected_updated_at=node["updated_at"], from_snapshot=True),
             write=lambda: record_override(db, args.label, args.id, "set", fields, actor=actor,
-                                          note=args.note or "", auto_value={name: before.get(name) for name in fields},
+                                          note=args.note or "", auto_value=original,
                                           graph_updated_at=node["updated_at"], expected_generation=generation))
     logger.info("updated %s %s%s", args.label, args.id,
                 "" if db is not None and not args.once else " (not recorded as an override)")

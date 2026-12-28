@@ -52,7 +52,7 @@ from pauk.graph.overrides import (
     deactivate_override,
     deactivate_relationship_override,
     github_after_alias_undo,
-    github_after_survivor_undo,
+    github_with_folded_edits,
     override_id,
     relationship_override_id,
     restore_implementation_deletion,
@@ -213,7 +213,7 @@ def _restore_set_fields(graph: Graph, db: Db, label: str, node_id: str,
         before = read_node(graph, label, target_id)
         return target_id, before, github_after_alias_undo(db, target_id, before, edit)
     if label == "Person" and before.get("merged_ids") and back.keys() & {"github", "github_accounts"}:
-        back.update(github_after_survivor_undo(db, before, back))
+        back.update(github_with_folded_edits(db, before["merged_ids"], back))
     if label == "Publication" and back.keys() & {"code_url", "has_code"}:
         back = restored_publication_fields(graph, db, before, back)
     for name in appended.keys() - back.keys():
