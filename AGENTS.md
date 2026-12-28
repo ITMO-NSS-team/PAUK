@@ -52,6 +52,7 @@ wrong, at the cost of a wasted run or a confident wrong conclusion. Read them.
 - Keep shared test doubles and data factories in `tests/support/`. Do not
   import from `test_*.py`. Unit-only setup can live alongside the tests in
   a separate module. Keep `test_*` methods out of shared base classes.
+  Include `__init__.py` in new test packages so `uv run lint-imports` sees them.
 - **Linter is `ruff`**, config in `pyproject.toml`. Before calling a change
   done: `uv run ruff check <changed files>`.
 - **Code comments in English.**

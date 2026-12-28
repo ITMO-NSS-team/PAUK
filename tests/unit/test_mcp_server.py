@@ -2,11 +2,9 @@
 
 import importlib.util
 import json
-import subprocess
 import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -365,21 +363,6 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 missing = await session.call_tool("get_repository", {"repository_id": "null"})
                 self.assertTrue(missing.isError)
                 self.assertEqual(missing.content[0].text, "NOT_FOUND")
-
-
-class AdkRunnerTests(unittest.TestCase):
-    def test_invoke_client_keeps_symlinked_venv_python_path(self) -> None:
-        from tests.integration.adk.run import invoke_client
-
-        python_path = Path("fake-venv/bin/python")
-        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"status":"passed"}\n', stderr="")
-        with (
-            mock.patch.object(Path, "resolve", side_effect=AssertionError("must not resolve symlinks")),
-            mock.patch("tests.integration.adk.run.subprocess.run", return_value=completed) as run_mock,
-        ):
-            report = invoke_client(python_path, "http://127.0.0.1:1/mcp", "http://127.0.0.1:2/mcp", "tok")
-        self.assertEqual(report["status"], "passed")
-        self.assertEqual(run_mock.call_args.args[0][0], str(python_path.absolute()))
 
 
 @unittest.skipUnless(HAS_MCP, "Install the optional mcp extra for boundary tests")

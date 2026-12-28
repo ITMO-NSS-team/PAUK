@@ -22,6 +22,7 @@ Python-пакет `pauk/`, Python >=3.12, управляется через `uv`
 uv sync                                                     # установка зависимостей
 
 # Тесты (стиль unittest.TestCase, в CI запускаются через pytest как раннер)
+uv run lint-imports                                        # границы импортов тестов
 uv run python -m unittest discover -s tests/unit            # локально, обычный раннер unittest
 uv run --extra mcp --with pytest pytest tests/ pauk/cache/tests pauk/gui/graph_builder/tests -q  # первый шаг CI
 uv run --with pytest pytest tests/unit/test_normalize.py -q # один файл
@@ -49,7 +50,8 @@ npm run dev:public / npm run build:public                   # то же на м�
 
 Общие имитации графа, HTTP и данные для тестов — в `tests/support/`.
 Подготовка окружения для unit-тестов — в `tests/unit/admin_case.py`,
-`stage_case.py` и `unmerge_case.py`.
+`stage_case.py` и `unmerge_case.py`. В новые пакеты тестов добавляйте
+`__init__.py`, чтобы Import Linter проверял их импорты.
 
 Точка входа CLI — `pauk` (`pauk/cli.py::main`, argparse, без typer/click):
 
