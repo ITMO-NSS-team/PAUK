@@ -9,7 +9,15 @@ import mongomock
 
 from pauk.models import Person
 from pauk.models.processing import ProcessingState, ProcessingStatus
-from pauk.pipeline.stages.author_names import AuthorNamesStage, RussianNamesCatalog, to_cyrillic
+from pauk.pipeline.stages.author_names import (
+    AuthorNamesStage,
+    RussianNamesCatalog,
+    _CatalogMatchError,
+    _compatible_catalog_rows,
+    _name_split_candidates,
+    catalog_given_name_matches,
+    to_cyrillic,
+)
 from pauk.settings import Settings
 from pauk.sources.llm import SubscriptionLimitError
 from pauk.storage import PreparedStore, RawStore
@@ -287,6 +295,75 @@ class AuthorNamesStageTest(unittest.TestCase):
         self.assertEqual(result["names_failed"], 1)
         self.assertIn("outside", people["A1"].processing["author_names"].error)
 
+    def test_a_contradictory_catalog_name_is_retried_without_the_catalog(self):
+        wrong_name = {
+            "surname_ru": "Соколов", "first_name_ru": "Дмитрий", "second_name_ru": "Сергеевич",
+            "surname_en": "Sokolov", "first_name_en": "Dmitry", "second_name_en": "Sergeevich",
+        }
+        source_name = {
+            "matched_candidate": None,
+            "surname_ru": "Соколов", "first_name_ru": "Г", "second_name_ru": "С",
+            "surname_en": "Sokolov", "first_name_en": "G", "second_name_en": "S",
+        }
+        for claimed_index in (0, None):
+            with self.subTest(claimed_index=claimed_index):
+                result, people = self.run_stage(
+                    [person("A1", "G. S. Sokolov", variants=["Dmitry Sokolov"])],
+                    ["Соколов Дмитрий Сергеевич,Соколов,Дмитрий,Сергеевич,"],
+                    replies=[dict(wrong_name, matched_candidate=claimed_index), source_name],
+                )
+                self.assertEqual(result["names_matched_candidate"], 0)
+                self.assertEqual(result["names_failed"], 0)
+                self.assertEqual(people["A1"].name_ru, "Соколов Г С")
+                self.assertEqual(people["A1"].name_en, "Sokolov G S")
+                first, second = self.db.llm_logs_author_names.find().sort("context.response_attempt")
+                self.assertIn("do not agree with the source", first["error"])
+                self.assertIn("Дмитрий", first["prompt"])
+                self.assertNotIn("Сергеевич", second["prompt"])
+                self.assertIn("no candidates", second["prompt"])
+
+    def test_a_valid_catalog_index_cannot_authorize_different_names_in_the_reply(self):
+        source_name = {
+            "matched_candidate": None,
+            "surname_ru": "Сидоров", "first_name_ru": "Ю", "second_name_ru": "А",
+            "surname_en": "Sidorov", "first_name_en": "Yu", "second_name_en": "A",
+        }
+        for wrong_fields in ({"first_name_ru": "Андрей"}, {"first_name_en": "Andrey"}):
+            with self.subTest(wrong_fields=wrong_fields):
+                wrong = {
+                    **source_name, "matched_candidate": 0, "first_name_ru": "Юрий", "first_name_en": "Yuri",
+                    **wrong_fields,
+                }
+                result, people = self.run_stage(
+                    [person("A1", "Yu. A. Sidorov")],
+                    ["Сидоров Юрий Александрович,Сидоров,Юрий,Александрович,"],
+                    replies=[dict(source_name, first_name_en=42), wrong, source_name],
+                )
+                self.assertEqual(result["names_failed"], 0)
+                self.assertEqual(result["names_matched_candidate"], 0)
+                self.assertEqual((people["A1"].first_name_ru, people["A1"].first_name_en), ("Ю", "Yu"))
+                second = self.db.llm_logs_author_names.find_one({"context.response_attempt": 2})
+                third = self.db.llm_logs_author_names.find_one({"context.response_attempt": 3})
+                self.assertIn("disagrees with the selected catalog record", second["error"])
+                self.assertNotIn("Александрович", third["prompt"])
+
+    def test_an_exact_surname_first_display_name_takes_precedence_over_a_variant(self):
+        wrong_name = {
+            "matched_candidate": 1, "surname_ru": "Петров", "first_name_ru": "Петр",
+            "surname_en": "Petrov", "first_name_en": "Petr",
+        }
+        source_name = dict(
+            wrong_name, matched_candidate=None, first_name_ru="Иван", first_name_en="Ivan",
+            second_name_ru="Иванович", second_name_en="Ivanovich",
+        )
+        result, people = self.run_stage(
+            [person("A1", "Петров Иван Иванович", variants=["Petr Petrov"])],
+            ["Петров Иван Иванович,Петров,Иван,Иванович,", "Петров Петр,Петров,Петр,,"],
+            replies=[wrong_name, source_name],
+        )
+        self.assertEqual(result["names_matched_candidate"], 0)
+        self.assertEqual(people["A1"].first_name_ru, "Иван")
+
     def test_an_invalid_reply_does_not_erase_a_previous_complete_split(self):
         existing = person("A1", "Pavel Zhukov")
         existing.surname_ru = "Жуков"
@@ -395,6 +472,17 @@ class AuthorNamesStageTest(unittest.TestCase):
         )
         self.assertEqual(result["names_second_name_corrected"], 0)
         self.assertEqual(people["A1"].second_name_en, "Anatolievna")
+
+    def test_conflicting_patronymic_rejects_only_the_wrong_namesake(self) -> None:
+        author = person("A1", "Aleksandr O. Makarenko")
+        wrong = {"surname": "Макаренко", "name": "Александр", "patronymic": "Александрович"}
+        right = dict(wrong, patronymic="Олегович")
+        reply = dict(surname_ru="Макаренко", first_name_ru="Александр", second_name_ru="Александрович")
+        for index in (0, None):
+            with self.subTest(index=index), self.assertRaises(_CatalogMatchError):
+                _compatible_catalog_rows(author, dict(reply, matched_candidate=index), [wrong, right])
+        reply.update(matched_candidate=1, second_name_ru="Олегович")
+        self.assertEqual(_compatible_catalog_rows(author, reply, [wrong, right]), [right])
 
     def test_a_patronymic_backed_by_a_matched_candidate_is_trusted(self):
         result, people = self.run_stage(
@@ -661,7 +749,17 @@ class NamePartCompletenessTest(unittest.TestCase):
     def validate(self, raw, parsed, *, variants=(), candidates=()):
         from pauk.pipeline.stages.author_names import _validate_name_split_response
 
-        return _validate_name_split_response(person("A1", raw, variants=variants), parsed, list(candidates))[0]
+        return _validate_name_split_response(
+            person("A1", raw, variants=variants), parsed, list(candidates), catalog_in_prompt=True,
+        )[0]
+
+    def validate_completeness_with_catalog_conflict(self, raw, parsed, *, candidates):
+        from pauk.pipeline.stages.author_names import _validate_unshortened_name_parts
+
+        with self.assertRaises(_CatalogMatchError):
+            self.validate(raw, parsed, candidates=candidates)
+        _validate_unshortened_name_parts(person("A1", raw), parsed, candidates)
+        return self.validate(raw, dict(parsed, matched_candidate=None))
 
     def test_only_a_variant_spells_out_the_shortened_name(self):
         for variant in ("Иванов, Иван", "Ivan Ivanov", "Ivanov Ivan"):
@@ -770,7 +868,7 @@ class NamePartCompletenessTest(unittest.TestCase):
 
     def test_selected_catalog_full_parts_cannot_be_shortened_in_both_languages(self):
         with self.assertRaisesRegex(ValueError, "first_name_ru must preserve"):
-            self.validate("D. A. Usoltsev", {
+            self.validate_completeness_with_catalog_conflict("D. A. Usoltsev", {
                 "matched_candidate": 0,
                 "surname_ru": "Усольцев", "first_name_ru": "Д", "second_name_ru": "А",
                 "surname_en": "Usoltsev", "first_name_en": "D", "second_name_en": "A",
@@ -813,7 +911,7 @@ class NamePartCompletenessTest(unittest.TestCase):
     def test_romanized_short_name_can_be_complete_even_with_a_selected_catalog_record(self):
         for selected in (None, 0):
             with self.subTest(selected=selected):
-                result = self.validate("Yu Li", {
+                result = self.validate_completeness_with_catalog_conflict("Yu Li", {
                     "matched_candidate": selected,
                     "surname_ru": "Ли", "first_name_ru": "Юй",
                     "surname_en": "Li", "first_name_en": "Yu",
@@ -832,7 +930,7 @@ class NamePartCompletenessTest(unittest.TestCase):
     def test_apostrophe_does_not_turn_a_full_name_into_an_initial(self):
         for spelling in ("D'Arcy", "D’Arcy"):
             with self.subTest(spelling=spelling):
-                result = self.validate(f"{spelling} McGee", {
+                result = self.validate_completeness_with_catalog_conflict(f"{spelling} McGee", {
                     "matched_candidate": 0,
                     "surname_ru": "Макги", "first_name_ru": "Дарси",
                     "surname_en": "McGee", "first_name_en": spelling,
@@ -840,7 +938,7 @@ class NamePartCompletenessTest(unittest.TestCase):
                 self.assertEqual(result["first_name_en"], spelling)
 
     def test_apostrophe_prefixed_particle_does_not_become_a_surname_initial(self):
-        result = self.validate("Gerard 't Hooft", {
+        result = self.validate_completeness_with_catalog_conflict("Gerard 't Hooft", {
             "matched_candidate": 0,
             "surname_ru": "т Хоофт", "first_name_ru": "Герард",
             "surname_en": "'t Hooft", "first_name_en": "Gerard",
@@ -867,6 +965,56 @@ class NamePartCompletenessTest(unittest.TestCase):
             "surname_en": "Ivanov", "first_name_en": "I",
         }, variants=["Ivan Ivanov", "Igor Ivanov"])
         self.assertEqual(result["first_name_en"], "I")
+
+
+class CatalogCandidateTest(unittest.TestCase):
+    def test_candidates_use_surname_position_for_each_spelling(self):
+        ali = {"surname": "Али", "name": "Хадиджа"}
+        sidorov = {"surname": "Сидоров", "name": "Юрий", "patronymic": "Александрович"}
+        catalog = RussianNamesCatalog([ali, sidorov])
+        for raw, expected in (
+            ("Ali Haider", []),
+            ("Samira Ali Kyzy Musayeva", []),
+            ("Ammar Ali", [ali]),
+            ("Ю. А. Сидоров", [sidorov]),
+            ("Sidorov, Yuri", [sidorov]),
+            ("Sidorov Yu.A.", [sidorov]),
+            ("Сидоров Юрий Александрович", [sidorov]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(_name_split_candidates(catalog, person("A1", raw)), expected)
+        self.assertEqual(
+            _name_split_candidates(catalog, person("A1", "Yuri Sid", variants=["Sidorov, Yuri"])),
+            [sidorov],
+        )
+
+    def test_catalog_given_name_uses_full_name_or_initial_in_the_given_position(self):
+        row = {"surname": "Сидоров", "name": "Юрий", "patronymic": "Александрович"}
+        for name, agrees in (
+            ("Yuri Sidorov", True),
+            ("Сидоров, Юрий", True),
+            ("Сидоров Юрий Александрович", True),
+            ("Sidorov Yu.A.", True),
+            ("Y. A. Sidorov", True),
+            ("Ю. А. Сидоров", True),
+            ("Yulia Sidorov", False),
+            ("A. Yu. Sidorov", False),
+            ("Alexey Yuri Sidorov", False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(catalog_given_name_matches(name, [], row), agrees)
+
+    def test_a_cyrillic_initial_keeps_its_sound_next_to_a_latin_surname(self):
+        row = {"surname": "Сидоров", "name": "Сергей"}
+        self.assertTrue(catalog_given_name_matches("С. А. Sidorov", [], row))
+
+    def test_an_exact_surname_first_form_does_not_offer_the_patronymic_as_a_surname(self):
+        matching = {"surname": "Петров", "name": "Иван", "patronymic": "Иванович"}
+        unrelated = {"surname": "Иванович", "name": "Михаил", "patronymic": "Андреевич"}
+        catalog = RussianNamesCatalog([matching, unrelated])
+        self.assertEqual(
+            _name_split_candidates(catalog, person("A1", "Петров Иван Иванович")), [matching],
+        )
 
 
 class ToCyrillicTest(unittest.TestCase):
@@ -998,12 +1146,30 @@ class StaffIdentityTest(unittest.TestCase):
         self.assertIsNone(catalog.match(person(
             "A1", "A. D. Dmitriev", variants=["A. D. Dmitriev", "Alexey Dmitriev"])))
 
+    def test_variant_cannot_supply_a_different_employees_degree_or_identity(self):
+        catalog = self.catalog(
+            ("Дмитриев Алексей Андреевич", "Дмитриев", "Алексей", "Андреевич", "к.т.н."))
+        for raw in ("Alexander Dmitriev", "B. Dmitriev", "Александр Дмитриев"):
+            with self.subTest(raw=raw):
+                author = person("A1", raw, variants=["Alexey Dmitriev"])
+                self.assertIsNone(catalog.match(author))
+                self.assertIsNone(catalog.staff_id(author))
+
     def test_a_spelled_out_variant_restores_the_claim(self):
         catalog = self.dukhanov()
         self.assertEqual(
             catalog.staff_id(person("A1", "A. V. Dukhanov",
                                     variants=["A. V. Dukhanov", "Alexey Dukhanov"])),
             catalog.staff_id(person("A2", "Aleksei Dukhanov")))
+
+    def test_patronymic_conflicts_in_both_citation_orders(self) -> None:
+        catalog = self.catalog(
+            ("Богданов Константин Александрович", "Богданов", "Константин", "Александрович", ""))
+        for raw in ("K. V. Bogdanov", "Bogdanov K.V.", "Bogdanov, Konstantin V."):
+            with self.subTest(raw=raw):
+                author = person("A1", raw, variants=["Константин Богданов"])
+                self.assertIsNone(catalog.staff_id(author))
+                self.assertIsNone(catalog.match(author))
 
     def test_a_disagreeing_middle_initial_withdraws_the_claim(self):
         # OpenAlex knows this author as "Alexey Dmitriev" too, which fits the
