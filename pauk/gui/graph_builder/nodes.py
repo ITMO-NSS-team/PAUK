@@ -7,6 +7,7 @@ fields that pauk/gui/web loads lazily after the map.
 from __future__ import annotations
 
 import json
+from urllib.parse import unquote, urlsplit
 
 from .authorship import Authorship
 from .departments import DepartmentAssignment, DepartmentTable
@@ -57,19 +58,6 @@ def _mask_surname(surname: str) -> str:
     return f"{letters[: 1 if len(letters) <= 3 else 2]}…"
 
 
-def _fmt_part(value: str, *, force_initial: bool) -> str:
-    """Formats one part of a name (given name or patronymic) for the label.
-
-    Collapses to an initial when the part sits next to another part. Otherwise
-    left as the author gave it, except that a bare initial (some LLM/catalog
-    data) always gets a period.
-    """
-    stripped = value.rstrip(".")
-    if force_initial or len(stripped) == 1:
-        return _initial(stripped)
-    return value
-
-
 def author_label(
     surname: str | None, first: str | None, second: str | None, *, public: bool = False
 ) -> str:
@@ -86,16 +74,11 @@ def author_label(
     surname, first, second = surname or "", first or "", second or ""
     if not surname:
         return ""
+    initials = [_initial(part) for part in (first.strip(" ."), second.strip(" .")) if part]
     if public:
-        initials = " ".join(_initial(part.strip(".")) for part in (first, second) if part.strip("."))
-        return f"{_mask_surname(surname)} {initials}" if initials else _mask_surname(surname)
-    if first and second:
-        return f"{surname} {_fmt_part(first, force_initial=True)}{_fmt_part(second, force_initial=True)}"
-    if second:  # only the patronymic survived - treat it as the initial
-        return f"{surname} {_fmt_part(second, force_initial=True)}"
-    if first:
-        return f"{surname} {_fmt_part(first, force_initial=False)}"
-    return surname
+        surname = _mask_surname(surname)
+    formatted = (" " if public else "").join(initials)
+    return f"{surname} {formatted}" if formatted else surname
 
 
 def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[str]]:
@@ -129,6 +112,26 @@ def author_variants(row: dict, label_ru: str, label_en: str) -> dict[str, list[s
         "openalex": dedup(row.get("name_variants") or []),
         "orcid": dedup(row.get("other_names") or []),
     }
+
+
+def _repository_label(row: dict) -> str:
+    """Keep unenriched repositories identifiable without guessing from opaque IDs."""
+    name = row.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    raw_url = row.get("url")
+    if not isinstance(raw_url, str):
+        return row["id"]
+    try:
+        url = urlsplit(raw_url.strip())
+    except ValueError:
+        return row["id"]
+    parts = url.path.strip("/").split("/")
+    if url.scheme in {"http", "https"} and url.netloc and len(parts) >= 2:
+        name = unquote(parts[-1].removesuffix(".git")).strip()
+        if name:
+            return name
+    return row["id"]
 
 
 class AuthorNodeBuilder:
@@ -259,7 +262,7 @@ class RepoNodeBuilder:
                     "dept": self.table.g(self.assignment.repo_dept[rid]),
                     # Colour group on the repositories tab, see departments.py::repo_groups.
                     "group": self.group_of[rid],
-                    "label": row["name"] or "",
+                    "label": _repository_label(row),
                     "stars": row["stars_num"] or 0,
                     "rank": rank_r[rid],
                     "gx": x,

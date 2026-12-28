@@ -120,6 +120,29 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             directory(self.config.dumps, "link")
 
+    def test_backup_records_active_mongo_database(self):
+        def dump(args, **kwargs):
+            if "binary" in kwargs:
+                with gzip.open(kwargs["binary"], "wb") as stream:
+                    stream.write(b"test archive")
+                for file in FILES[1:]:
+                    (kwargs["binary"].parent / file).write_bytes(b"dump")
+
+        with patch.object(self.engine, "command", dump):
+            backup_id = self.engine.backup("test", stopped=True)
+
+        _, manifest = self.engine.manifest(backup_id)
+        self.assertTrue(manifest["verified"])
+        self.assertEqual(manifest["mongo_db"], "pauk_test")
+
+    def test_verify_accepts_legacy_manifest_without_database_name(self):
+        self.backup()
+        with patch.object(self.engine, "command"):
+            self.engine.verify("backup1")
+        _, manifest = self.engine.manifest("backup1")
+        self.assertTrue(manifest["verified"])
+        self.assertNotIn("mongo_db", manifest)
+
     def test_tampered_backup_refused_before_maintenance(self):
         path = self.backup()
         (path / FILES[1]).write_text("corrupt")

@@ -249,6 +249,7 @@ class Engine:
             id=backup_id,
             name=name,
             created=now(),
+            mongo_db=self.db.name,
             verified=False,
             restored=False,
             files={file: checksum(path / file) for file in FILES},

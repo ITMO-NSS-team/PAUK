@@ -6,6 +6,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import suppress
+from hashlib import sha1
 
 import requests
 
@@ -13,9 +16,11 @@ from pauk.aliases import flatten_merges
 from pauk.graph.client import (
     MEMBERSHIP_FIELDS,
     _merge_duplicate_properties,
+    _merge_mention_occurrences,
     _person_membership_update,
     _preserve_merged_person_lists,
 )
+from pauk.graph.implementation_code import implementation_code_properties
 from pauk.models import Person
 from pauk.pipeline.stages.author_names import (
     _CYR_TO_LAT,
@@ -24,6 +29,7 @@ from pauk.pipeline.stages.author_names import (
     to_cyrillic,
 )
 from pauk.sources.base import HttpRequestError
+from pauk.sources.github import Readme
 
 
 def _http_404(url: str) -> requests.HTTPError:
@@ -97,8 +103,18 @@ class MockGitHubClient:
             raise _http_404(f"https://api.github.com/repos/{owner}/{name}")
         return payload
 
-    def has_readme(self, owner: str, name: str) -> bool:
-        return True
+    def has_readme(self, owner: str, name: str, *, on_result: Callable[[Readme], None] | None = None) -> bool:
+        key = (owner.lower(), name.lower())
+        payload = self.repos.get(self.renamed.get(key, key))
+        result = Readme(status="missing")
+        if payload is not None:
+            body = f"# {name}\n\n{payload.get('description') or 'Repository example.'}\n".encode()
+            digest = sha1(b"blob " + str(len(body)).encode() + b"\0" + body, usedforsecurity=False).hexdigest()
+            result = Readme(status="available", path="README.md", sha=digest, body=body)
+        if on_result is not None:
+            with suppress(OSError):
+                on_result(result)
+        return result.status != "missing"
 
     # Empty answers, because the universe models no contributors: these are
     # here for the bench's first promise, "no network".
@@ -124,8 +140,11 @@ class MockCrossrefClient:
     def get_work(self, doi: str) -> dict:
         clean = doi.removeprefix("https://doi.org/").removeprefix("http://dx.doi.org/")
         if clean not in self.works:
-            raise _http_404(f"https://api.crossref.org/works/{clean}")
+            raise HttpRequestError("GET", f"https://api.crossref.org/works/{clean}", status_code=404)
         return self.works[clean]
+
+    def close(self) -> None:
+        pass
 
 
 class MockOrcidClient:
@@ -299,6 +318,12 @@ class RecordingNeo4jClient:
         primary = label_str.split(":")[0]
         for node_id, props in nodes:
             clean = {k: v for k, v in props.items() if k not in ("id", "created_at", "updated_at")}
+            if primary == "Repository" and (url := clean.get("url")):
+                previous = self.nodes[primary].get(node_id, {}).get("url")
+                if previous and previous != url:
+                    for edge in list(self.edges):
+                        if edge[1:3] == ("MENTIONS_LINK", "Repository") and edge[4] == previous:
+                            self.edges[(*edge[:4], url)] = self.edges.pop(edge)
             self._set_properties(self.nodes[primary].setdefault(node_id, {}), clean)
 
     def upsert_person_nodes_batch(self, nodes) -> None:
@@ -369,6 +394,27 @@ class RecordingNeo4jClient:
                 matched += 1
         return matched
 
+    def fetch_mention_occurrences_batch(self, label, pairs):
+        return {pair: dict(self.edges.get(("Publication", "MENTIONS_LINK", label, *pair), {})) for pair in pairs}
+
+    def revoke_mention_pdfs_batch(self, publications: list[dict]) -> int:
+        """Record additions from partial publishes without simulating PDF removal."""
+        for row in publications:
+            if row["pdf_ids"]:
+                raise NotImplementedError("PDF withdrawal requires the Neo4j integration tests")
+            paper = row["publication_id"]
+            urls = []
+            for citation in row["confirmed_code_urls"]:
+                repo, url = citation["repository_id"], citation["url"]
+                edge = (("Repository", "IMPLEMENTS", "Publication", repo, paper) if repo is not None
+                        else ("Publication", "MENTIONS_LINK", "LinkCandidate", paper, url))
+                if edge in self.edges:
+                    urls.append(url)
+            if urls:
+                node = self.nodes["Publication"][paper]
+                self._set_properties(node, implementation_code_properties(node.get("code_url"), added_urls=sorted(urls)))
+        return 0
+
     def sync_mentions_links_batch(self, publications) -> int:
         removed = 0
         for publication_id, repository_keys, candidate_ids in publications:
@@ -410,7 +456,7 @@ class RecordingNeo4jClient:
         """Mirror of Neo4jClient.promote_link_candidates_batch: move
         MENTIONS_LINK edges from a LinkCandidate to the now-known Repository
         (matched by url) and delete the candidate node."""
-        for candidate_id, repository_url in candidates:
+        for candidate_id, repository_url, *publication in candidates:
             if candidate_id not in self.nodes.get("LinkCandidate", {}):
                 continue
             repo_exists = any(props.get("url") == repository_url
@@ -420,12 +466,19 @@ class RecordingNeo4jClient:
             moved = {}
             for key, props in list(self.edges.items()):
                 _src, rel_type, tgt_primary, src_id, tgt_id = key
-                if tgt_primary == "LinkCandidate" and tgt_id == candidate_id and rel_type == "MENTIONS_LINK":
-                    del self.edges[key]
-                    moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
+                if tgt_primary != "LinkCandidate" or tgt_id != candidate_id or rel_type != "MENTIONS_LINK":
+                    continue
+                if publication and src_id != publication[0]:
+                    continue
+                del self.edges[key]
+                moved[("Publication", "MENTIONS_LINK", "Repository", src_id, repository_url)] = props
             for key, props in moved.items():
-                self.edges.setdefault(key, {}).update(props)
-            del self.nodes["LinkCandidate"][candidate_id]
+                existing = self.edges.setdefault(key, {})
+                occurrences = _merge_mention_occurrences([existing, props])
+                existing.update(props)
+                existing.update(occurrences)
+            if not any(tgt == "LinkCandidate" and node == candidate_id for _, _, tgt, _, node in self.edges):
+                del self.nodes["LinkCandidate"][candidate_id]
 
     def _fold_nodes(self, label: str, merges) -> int:
         """Mirror of Neo4jClient._fold_nodes_batch: move the duplicate node's
@@ -458,6 +511,8 @@ class RecordingNeo4jClient:
                     continue
                 existing = self.edges.get(moved_key, {})
                 merged = {**props, **existing}
+                if rel_type == "MENTIONS_LINK":
+                    merged.update(_merge_mention_occurrences([existing, props]))
                 if rel_type == "AUTHORED" and any(value is not None for value in (
                     props.get("is_corresponding"), existing.get("is_corresponding")
                 )):
@@ -483,7 +538,7 @@ class RecordingNeo4jClient:
                 "id": person_id,
                 **{field: props.get(field) for field in (
                     "openalex_id", "identifiers", "name_raw", "name_variants", "orcid", "email",
-                    "github", "google_scholar", "merged_ids")},
+                    "github", "google_scholar", "merged_ids", "membership_policy")},
                 "is_itmo": bool(props.get("is_itmo")),
                 "publication_ids": sorted({
                     tgt_id for (src_primary, rel_type, _tgt, src_id, tgt_id) in self.edges
@@ -535,8 +590,8 @@ class RecordingNeo4jClient:
             rows.append({
                 "id": publication_id,
                 **{field: props.get(field) for field in (
-                    "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
-                    "openalex_url", "pdf_urls", "abstract", "versions", "merged_ids")},
+                    "schema_version", "type", "doi", "title", "journal", "venue_type", "publication_date", "year",
+                    "openalex_url", "pdf_urls", "abstract", "abstract_provenance", "versions", "merged_ids")},
                 "author_count": len(authors),
                 "authors": authors,
             })
@@ -586,10 +641,17 @@ class RecordingNeo4jClient:
                 if rel_type == "IMPLEMENTS" and src_primary == "Repository" and src_id == repository_id),
         } for repository_id, props in self.nodes.get("Repository", {}).items()]
 
-    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id"):
-        """Mirror of Neo4jClient.fetch_relationship_pairs (id-matched targets only)."""
+    def fetch_node_ids(self, label: str) -> set[str]:
+        return set(self.nodes.get(label, ()))
+
+    def fetch_repository_references(self) -> list[dict]:
+        return [{"id": repo_id, **props} for repo_id, props in self.nodes.get("Repository", {}).items()
+                if props.get("url")]
+
+    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id", *, source_ids=None):
         return {(src_id, tgt_id) for (src, rel, tgt, src_id, tgt_id) in self.edges
-                if (src, rel, tgt) == (src_label, rel_type, tgt_label)}
+                if (src, rel, tgt) == (src_label, rel_type, tgt_label)
+                and (source_ids is None or src_id in source_ids)}
 
     def fetch_merged_id_map(self, label: str) -> dict[str, str]:
         """Mirror of Neo4jClient.fetch_merged_id_map over recorded state."""

@@ -42,10 +42,12 @@ perfect title similarity and share their authors, yet they are two different
 papers. And a version is not a duplicate even when it is right: a preprint, a
 translation and a journal extension each have their own DOI, venue, text and
 sometimes authors. So nothing here writes `merged_ids`: every version keeps
-its node, and the pair becomes an `IS_VERSION` edge with the bucket on it. A
-mergeable pair also becomes a `publication_version` question in the review
-queue (`status: "held"` on the edge); a person confirms it (`"same"`) or
-removes the edge for good (`"different"`).
+its node, and the pair becomes an `IS_VERSION` edge with the bucket on it.
+Confident pairs are accepted automatically under the policy below (`status:
+"same"`). Other mergeable pairs become `publication_version` questions in the
+review queue (`status: "held"`); a person confirms them (`"same"`) or removes
+the edge for good (`"different"`). The historical name `MERGE_BUCKETS` means
+eligible version candidates, not permission to collapse Publication nodes.
 
 ## Signals and buckets
 
@@ -117,6 +119,177 @@ The types `software`/`dataset`/`peer-review`/`grant`/`other`/`paratext` reach ne
 deposits have their own versioning (repository dedup handles it), and a
 paper-title heuristic says nothing about them.
 
+## Automatic acceptance (`rules-v3`)
+
+`AUTO_CONFIRM_BUCKETS` and `can_auto_confirm_version()` define a separate
+acceptance policy after classification. Exact titles alone are insufficient:
+`MISSED_BY_NORM` and `DOI_SIBLING` are classified before author/date checks.
+All five automatic buckets first require **equal, independently substantive
+abstracts**, through the shared `abstract_version_evidence()` helper. Missing,
+one-sided, short, boilerplate-only or mismatched text holds a candidate for a
+human; it never establishes `different` or removes candidate eligibility.
+
+Abstract equality uses NFC Unicode normalization, HTML entities, known
+presentational tags and whitespace normalization, preserving **all** substantive
+case. There is no finite whitelist of measurement units: `5 mS` and `5 MS`,
+bare/composite units and chemical symbols must not become equal by casefolding.
+It does **not** use `_fold_title`: punctuation, numbers, negation and word order
+remain. Compatibility folding does not flatten `m²` to `m2`; semantic
+sub/superscript markup is not stripped as mere presentation. Raw OpenAlex
+abstract normalization also preserves superscripts/subscripts as explicit
+`^(...)` / `_(...)` markers, so ingest cannot turn `10<sup>3</sup>` into
+plain `103` before the acceptance check sees it. Fenced MathML retains its
+separators and child boundaries rather than flattening an ordered pair into
+an unseparated product.
+
+Automatic acceptance additionally requires `abstract_provenance` on both
+records: the current semantic-parser policy plus a hash of the exact text.
+An equal legacy string without that provenance stays held, because its
+scientific notation may already have been lost. Replaying the **same** raw
+observation with `normalize` regenerates its abstract even when its observation
+watermark is unchanged; an older observation cannot replace newer text.
+Republish the affected groups before running `versions link` to make the
+repaired abstracts and provenance available in Neo4j. A normal link run
+reevaluates previous automatic confirmations; human decisions are preserved.
+
+Only legal-fragment recognition and quality word counting ignore case; ordinary case-only abstract
+differences deliberately stay held, rather than claiming semantic equivalence.
+Only narrow known copyright, Creative Commons and missing-abstract fragments
+are removed before checking residual text. Unrecognized or differently worded
+scientific text is not treated as equivalent.
+
+The residual abstract on **each** side must meet these explicit engineering
+quality floors (`_ABSTRACT_*` constants), not an empirically measured precision
+guarantee:
+
+- at least **160 characters**, **24 word tokens**, and **16 distinct words**;
+- distinct words / total words **≥0.50**;
+- the most frequent word accounts for **≤0.15** of all words;
+- the fraction of trigram occurrences belonging to repeated trigrams is
+  **≤0.25** (all occurrences of a repeated trigram count, including its first).
+
+Word tokens must contain a letter: numeric padding does not satisfy the word
+floors, although every number remains part of equality. These safeguards
+reject common placeholders and repetitive padding, but cannot prove that any
+arbitrary text is scientific or identify all possible templates. Genuine
+translations, rewritten or short abstracts deliberately tend toward review.
+
+Even equal substantive abstracts do not automatically join two known
+**conference** venues. `_venue_kind()` first excludes repository/preprint
+metadata and hosts, then recognizes publication types `conference-paper` and
+`proceedings-article`, explicit conference venues and proceedings-like names.
+Conference publication types beat conflicting journal metadata; opaque names
+such as ICRA/ICCV need explicit type evidence, not an acronym guess. Explicit
+journal metadata and the final nonempty-name fallback follow. Reused conference
+content still needs a human. The same precedence is used by MEDIUM routing.
+No authoritative version/translation metadata is present in these candidate
+rows; `Publication.versions` is a deduplication ledger, not such evidence.
+This policy adds no external API or LLM requests. Notice, series, supplement
+and cover exclusions remain unchanged.
+
+| Bucket | Further acceptance guards after the shared content/venue gates |
+|---|---|
+| `MISSED_BY_NORM` | author Jaccard ≥0.50, known date gap ≤1100 days |
+| `DOI_SIBLING` | at least one shared author; existing DOI/title/type guards remain |
+| `PREPRINT_PUBLISHED` | known date gap ≤1095 days; existing title/shared-author guards remain |
+| `RU_EN_TRANSLATION` | unrounded title similarity ≥0.90, author Jaccard ≥0.50, known date gap ≤1100 days |
+| `STRONG_FUZZY` | author Jaccard ≥0.50, known date gap ≤1100 days; existing title similarity ≥0.90 remains |
+
+Author overlap uses person IDs, not names. Missing dates do not count as zero;
+known years can supply the existing date-gap fallback. A mergeable candidate
+failing any guard stays in manual review. Acceptance is pairwise, never
+propagated transitively through an entire component.
+
+Candidate/report signals include `abstract_evidence` (`match`, `unknown` or
+`mismatch`) and `abstract_evidence_reason`, including early normalized-title
+and DOI-sibling candidates. Unknown reasons identify each side's quality
+outcome; the other reasons are `equal_substantive_text` and
+`different_substantive_text`. These are journal signals, **not new Neo4j
+properties**. Normalization/qualification is cached by raw abstract and
+reused between classification, reporting and acceptance; content qualification
+is not moved ahead of cheap filters for rejected blocked pairs. Existing
+shingle similarity and its **0.40/0.45** routing thresholds remain unchanged
+and are not evidence permitting automatic acceptance.
+
+Every MEDIUM_FUZZY subtype below still needs a human, including `STRONG`,
+`LLM_SAME` and `CONF_JOURNAL`; an LLM verdict does not by itself confirm the
+edge. `MEDIUM_FUZZY_RELATED` and the four look-alike buckets are neither
+auto-accepted nor queued for confirmation.
+
+Accepted edges carry `confirmation_source: "auto"` or `"review"`; automatic
+ones also carry `confirmation_policy: "rules-v3"`. Human decisions and manual
+DELETE overrides outrank this policy. An automatically accepted edge returns
+to held/unconfirmed or disappears when its evidence changes; its provenance
+is cleared, unlike a human `same`, which survives rule changes. Automation
+does not fabricate human answers in MongoDB.
+
+The next ordinary `versions link` reevaluates existing automatic candidates
+under the current policy; no unconditional cleanup migration is needed. It
+retires old open questions that now need no human answer. Answered and
+skipped questions remain for history. The result separates effective
+`version_auto_confirmed`, `version_review_confirmed` and
+`version_manual_pending` counts from changed-edge counts, including on an
+idempotent run. Their real distribution is only known after a run on the
+selected graph; a backlog size alone does not establish it.
+
+Full runs and immediate/deferred pair reconciliation synchronize questions by
+one transition rule: eligible held pairs have a question; automatic, diagnostic,
+deleted and human-rejected pairs do not have an unanswered question. Retiring
+questions does not erase answered/skipped history. An explicit withdrawal about
+a pair no longer classified can retain its existing question; it does not turn
+a diagnostic bucket into held or create evidence from an old edge snapshot.
+
+All manual `IS_VERSION` writers use the same GRAPH lock, including UI and CLI
+add/delete/undo and CLI `--once`. The lock is taken before pair reads, writes,
+persistence and any graph-first compensation. Public wrappers and already-locked
+internals keep `held()` non-reentrant.
+
+Version deletion undo is **decision-first**: its token-CAS withdrawal atomically
+stores a `version_repair` obligation on the override document, then the current
+policy synchronizes graph and questions. It never deletes current pair edges to
+restore a stale pre-undo snapshot. Manual `manual_exists`/`manual_direction`
+provenance survives LINK → DELETE → undo, including an originally bare `{}` edge;
+undo restores an active LINK claim. Full reconciliation includes claim-only
+pairs and can recreate their unconfirmed existence. Historical snapshot status
+or `confirmation_*` never confirms the work; human DIFFERENT and any active
+DELETE still win. Legacy active LINK proves manual origin, but legacy DELETE
+alone does not, and no automatic audit backfill is performed.
+
+The repair intent is part of the source decision, not dependent on inserting a
+job afterwards. Version answers/withdrawals use the same protocol in review rows.
+Worker polling rediscovers due intents, dispatches existing VERSIONS jobs and
+acknowledges only the matching intent after graph **and** question success.
+Every planned `IS_VERSION` upsert must match all of its endpoints; a short
+write count fails projection before stale-edge deletion or question updates.
+The durable obligation remains pending for retry instead of being acknowledged
+when an endpoint disappears between reading and writing.
+Failures, lost job replies, cancellation and stale attempts retain the obligation
+with backoff; obsolete attempts cannot acknowledge a newer one. Explicit
+`current` versus `reopen` modes prevent undo repair from inheriting withdrawal
+semantics. Legacy member-only jobs retain their earlier reopen default. Pending
+repairs remain visible/retryable on the manual-decisions page even without a
+worker; retrying the original undo form cannot withdraw a newer decision.
+
+Version review rows have opaque `write_id` mutation tokens. Human answers,
+withdrawals and skips also receive a durable cross-row order from
+`review_event_counters`, independent of millisecond timestamps; evidence refresh
+never advances that order. New ordered actions outrank legacy timestamp-only
+rows, with withdrawal winning ambiguous legacy ties. Restore the counter with
+`review_pairs` and upgrade all writers together. Full/scoped
+reconciliation captures original rows before deriving answers and retires only
+snapshot-open rows whose token is unchanged. Same-millisecond answer/withdrawal
+ABA changes are therefore protected. Pending repair or withdrawal provenance
+causes soft retirement (`version_retired_at`), not physical deletion. Alias-aware
+queue/counts reuse the original effective skipped/withdrawn source and do not
+copy human events into a canonical duplicate; evidence refresh does not advance
+human recency.
+
+Successful LLM verdicts carry `judged_at` in UTC. When folded publication IDs
+make cache rows collide, the newest successful result wins, followed by current
+IDs and a stable key tie-breaker. Timestamp-free legacy rows use those fallback
+rules without claiming known recency. A failed forced call preserves the previous
+success and its timestamp. This routing cache never supplies a human acceptance.
+
 ## Splitting MEDIUM_FUZZY
 
 172 hand-labelled MEDIUM_FUZZY pairs from a copy of the graph: 16 (9%) were
@@ -160,6 +333,7 @@ paid-for pair new again.
 ```
 pauk versions link [--llm] [--force]
 pauk versions report [--output <path>]
+pauk versions split [--apply | --dry-run] [--from-report <path>] [--report <path>]
 ```
 
 `link` takes the graph lock, like `pauk dedup graph`, and compares the
@@ -170,9 +344,10 @@ every publish waiting on Busy. Then:
 - the edge points from the version to the work's face: the notice or the cover
   to its article, otherwise the record dedup's ranking would not keep
   (a preprint to the article, the older to the newer);
-- edge properties: `bucket`, `mergeable`, `status` (`held` for a mergeable
-  pair, `same` once confirmed, absent for a look-alike), `title_sim`,
-  `llm_verdict`, `llm_reason`;
+- edge properties: `bucket`, `mergeable`, `status` (`held` when human review
+  is needed, `same` after policy/manual acceptance, absent for a look-alike),
+  `title_sim`, `llm_verdict`, `llm_reason`, `confirmation_source` and
+  `confirmation_policy` (above);
 - a pair answered `"different"` gets no edge; an edge the rules no longer
   produce is removed, unless somebody added it by hand (`graph_overrides`,
   `op: "link"`) or confirmed it (`"same"`); an edge deleted by hand
@@ -182,10 +357,12 @@ every publish waiting on Busy. Then:
 - one edge per pair: when the rules turn a confirmed pair around (the dates
   changed), the old direction is removed and the new one carries the
   confirmation; a direction added by hand wins over the rules';
-- mergeable pairs become `publication_version` questions (the "Версии
-  публикаций" tab of `/review`); an answer there changes the edge at once,
-  and withdrawing it puts a confirmed edge back to `held`. A removed edge
-  returns if the rules still find a candidate for that pair.
+- mergeable pairs not accepted automatically become `publication_version`
+  questions (the "Версии публикаций" tab of `/review`). An answer changes
+  the edge at once. Withdrawing an answer returns the pair to the current
+  policy: confident candidates become auto-`same`, MEDIUM candidates remain
+  `held`. A withdrawn `different` can therefore restore a confident edge
+  immediately. Keep an explicit `different` to prohibit automatic linking.
   An open question the rules no longer ask is dropped; an answered or
   skipped one stays, and an answered pair is not asked again under the ids
   of a fold since;
@@ -232,12 +409,25 @@ claims. The version ledger preserves bibliographic clues. The repair uses
 each record's raw OpenAlex response and attributable PDFs to recover its data.
 
 ```sh
-uv run python scripts/split_publication_versions.py
-uv run python scripts/split_publication_versions.py --from-report path/to/split-report.json --apply
+uv run pauk versions split --report data/reports/split-plan.json
+uv run pauk versions split --from-report data/reports/split-plan.json --apply
 ```
 
-Dry run reports the pairs and checks their raw sources. With `--apply`, the
-script stages each survivor and its versions in a temporary Mongo database
+`pauk/graph/version_split.py` owns this repair; the old
+`scripts/split_publication_versions.py` delegates to the same CLI command.
+A ledger record with a different nonempty DOI is restored independently of
+whether the version classifier recognizes a relationship. Same-DOI and DOI-less
+aliases remain folded. Restoring a node does not automatically accept an
+`IS_VERSION` edge.
+
+Dry run is the default (`--dry-run` is explicit). It reports the pairs and
+checks their raw sources, without external API calls or entity writes; it
+still takes operational locks and writes its report. Missing sources are
+reported as blocked families, not silently skipped as "nothing to split".
+Serialized non-array `merged_ids` cause an explicit data-validation error.
+A Neo4j dump without matching MongoDB raw data is not enough for reconstruction.
+
+With `--apply`, the command stages each survivor and its versions in a temporary Mongo database
 and a private PDF cache. It replaces the affected prepared rows with revision
 history, updates the PDF cache, and reconciles the publications' incident
 edges. It keeps repository claims outside the split and claims with separate
@@ -245,7 +435,12 @@ manual or imported evidence. The repair records per-family progress in a
 separate report when given `--from-report`. To resume after interruption, run
 the same command or pass the repair report as input from the same data
 directory. A failed reconstruction leaves its source rows available and
-reports which source or stage failed.
+reports which source or stage failed. Applying may download PDFs, query GitHub
+and invoke the configured link-relevance LLM; it is not an offline-only node
+copy. Back up both databases and stop other writers before applying. Run
+`pauk versions link` afterwards to discover links involving the restored nodes,
+then export a fresh snapshot and rebuild GUI data. Full options and exit behavior:
+[../cli.md](../cli.md#versions-link--versions-report--versions-split).
 
 ## Where this goes next
 

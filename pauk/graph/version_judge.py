@@ -9,8 +9,8 @@ asked again, so a re-run costs nothing unless it is forced. Every verdict is
 kept, a "different" included: a pair routed out of the mergeable buckets is
 not in the review queue, and a run without the LLM must not route it back.
 
-The model is the project's standard one (`Settings.llm_model`), like every
-other LLM stage. The routing was measured on 172 hand-labelled pairs with
+The client uses the configured versions provider and its model settings.
+The routing was measured on 172 hand-labelled pairs with
 qwen3-next: 0.96 precision against 0.76 for claude-haiku-4.5, whose extra
 recall was almost all "one result at two conferences", which the policy
 counts as two works. Another model routes differently; check its split on
@@ -20,8 +20,11 @@ the copy before trusting it.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
+from datetime import UTC, datetime
 
-from pauk.sources import OpenRouterClient
+from pauk.pair_rows import latest_pair_rows
+from pauk.sources.llm import LlmClient
 from pauk.storage import LlmLogStore, review
 
 logger = logging.getLogger(__name__)
@@ -88,7 +91,10 @@ def _pair_key(a_id: str, b_id: str) -> str:
 
 def stored_verdicts(db, aliases: dict[str, str] | None = None,
                     scope: tuple[set[str], set[str]] | None = None) -> dict[frozenset[str], dict]:
-    """Every verdict an earlier run paid for, keyed as `VersionJudge` looks it up.
+    """The newest successful verdict for each alias-resolved pair.
+
+    Timestamp-free legacy collisions prefer current IDs, then a stable ID tie-breaker;
+    neither fallback claims to recover the original order of those calls.
 
     Args:
         aliases: Merged-away id to the id that survived, as for
@@ -96,14 +102,9 @@ def stored_verdicts(db, aliases: dict[str, str] | None = None,
             verdicts under the survivor, or the pair would be asked (and paid
             for) again.
     """
-    aliases = aliases or {}
-    found: dict[frozenset[str], dict] = {}
     query = review.version_pair_filter(scope) if scope is not None else {}
-    for row in db[VERDICTS_COLLECTION].find(query).sort("_id", 1):
-        members = frozenset(aliases.get(member, member) for member in row["members"])
-        if len(members) == 2:
-            found[members] = {"same_work": row["same_work"], "reason": row.get("reason")}
-    return found
+    rows = latest_pair_rows(db[VERDICTS_COLLECTION].find(query), aliases, timestamp_field="judged_at")
+    return {pair: {"same_work": row["same_work"], "reason": row.get("reason")} for pair, row in rows.items()}
 
 
 def parse_verdict(result: dict) -> dict:
@@ -133,7 +134,7 @@ class VersionJudge:
     """
 
     def __init__(self, known: dict[frozenset[str], dict] | None = None,
-                 client: OpenRouterClient | None = None, log: LlmLogStore | None = None,
+                 client: LlmClient | None = None, log: LlmLogStore | None = None,
                  force: bool = False, store=None) -> None:
         self.known = known or {}
         self.client = client
@@ -150,7 +151,11 @@ class VersionJudge:
         if self.client is None:
             return None
         prompt = build_prompt(a, b)
-        result = self.client.chat_json(prompt)
+        diagnostic = self.log.capture_failure(
+            self.client, group="graph", prompt=prompt, context={"record_a": a["id"], "record_b": b["id"]},
+        ) if self.log is not None else nullcontext()
+        with diagnostic:
+            result = self.client.chat_json(prompt)
         self.asked += 1
         verdict, error = None, None
         if result is None:
@@ -177,6 +182,7 @@ class VersionJudge:
         if self.store is not None:
             self.store[VERDICTS_COLLECTION].replace_one(
                 {"_id": _pair_key(a["id"], b["id"])},
-                {"members": sorted((a["id"], b["id"])), **verdict, "model": self.client.model},
+                {"members": sorted((a["id"], b["id"])), **verdict,
+                 "model": self.client.model, "judged_at": datetime.now(UTC)},
                 upsert=True)
         return verdict

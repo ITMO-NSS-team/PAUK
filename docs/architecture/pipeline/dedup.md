@@ -28,6 +28,14 @@ repositories) are shared: `graph/dedup.py` imports them from
 
 ## Persons
 
+Both passes send proposed automatic matches to review if an external author
+has no OpenAlex ID, no saved profile or a failed refresh. A successful lookup
+with no ORCID counts as checked. Both passes read the same latest author
+profiles across groups. Graph dedup also holds published external authors
+with missing profiles if their prepared records are no longer available.
+If a later run merges the pair, its unanswered question leaves the queue.
+Manual matches still go through the component conflict checks.
+
 The rule-based planner (`plan_person_merges`, the fallback when the resolver
 below is disabled) uses four sources of evidence for a match:
 
@@ -205,15 +213,37 @@ or staff IDs take precedence over the multiple-person-name review guard.
 Cache keys include the model, prompt and evidence, but not the transient pair
 number. Retries are reserved for failed or invalid responses.
 
-`PAUK_PERSON_RESOLUTION_PROVIDER` selects OpenRouter (default) or a
-subscription CLI (see `docs/full-run.md`); `PAUK_LLM_PROVIDER` does not switch it.
+Person resolution inherits `PAUK_LLM_PROVIDER` (Cloud.ru by default).
+`PAUK_PERSON_RESOLUTION_PROVIDER` overrides it for dedup: `cloudru[:<model>]`,
+`openrouter`, or a subscription CLI (see `docs/full-run.md`). Cloud.ru uses
+`PAUK_CLOUDRU_MODEL`; the existing `PAUK_PERSON_RESOLUTION_MODEL` selects the
+OpenRouter model. Cloud.ru cache keys also include its endpoint; existing
+OpenRouter cache keys remain valid.
+`PAUK_CLOUDRU_PERSON_RESOLUTION_MAX_TOKENS` (default 8192) sets the Cloud.ru
+completion budget per pair, including reasoning. It is sent as
+`max_completion_tokens`; OpenRouter keeps its existing `max_tokens` budgets.
+Length-truncated responses are rejected even if their JSON parses. Cached
+responses explicitly marked as truncated are ignored; complete cached answers
+remain reusable when the budget changes.
+Cloud.ru dedup allows at least 180 seconds per pair for reasoning; a larger
+`PAUK_REQUEST_TIMEOUT` is respected. Batch timeouts scale with batch size.
+
+`PAUK_PERSON_RESOLUTION_MAX_PAIRS` limits uncached pairs per dedup run
+(default 20,000), regardless of batch size. Above the limit, prepared and
+graph dedup stop before sending any pairs to the model. The job error reports
+the count and limit. Earlier publication and repository merges in MongoDB
+persist. Cache-only runs and unavailable providers bypass the pair limit.
+Missing HTTP credentials still raise a configuration error for uncached
+work outside cache-only mode.
+
 `PAUK_PERSON_RESOLUTION_BATCH_SIZE` (default 1) sends that many uncached pairs
 in one request `{"pairs": [...]}` and expects `{"results": [...]}`. A pair
 missing from the reply, repeated or invalid is asked again alone; a failed
 batch request is retried once, then its pairs go to review. The batch call
 and the records of the pairs it answered share a `batch_id` in the LLM log, and
 the request timeout is multiplied by the batch size. The dedup report names the
-model that decided, because the `qwen_*` routes keep their names on any provider. Batch answers are
+model that decided, because the `qwen_*` routes keep their names on any provider.
+The batch completion budget is the sum of its per-pair budgets. Batch answers are
 cached under the batch prompt: batch mode reuses single answers, single mode
 does not reuse batch answers. Keep 1 for production runs.
 
@@ -270,9 +300,9 @@ When publications merge, `Publication.code_url` is combined alongside
 equal normalized URLs become one `CodeLink` whose occurrences are the
 deduplicated union of all versions' `LinkOccurrence` entries. A preprint's
 context therefore survives even when the journal record is canonical.
-Matching classifications are retained; contradictory verdicts reset the
-combined `CodeLink` to `pending` and clear the publication's `link_relevance`
-processing state so the next run judges all contexts together. The last fully
+An automatic verdict is reused when it covers all merged occurrences and
+agrees with any other verdict. Otherwise the combined `CodeLink` becomes
+`pending` and `link_relevance` judges the evidence together. The last fully
 calculated `code_url` and `Repository.publication_ids` are kept until the
 retry succeeds, as they are on a transient LLM failure.
 
@@ -283,8 +313,20 @@ whether the title is the same or edited (a preprint whose title was polished
 for the journal, a translation into another language, a revision under its
 own DOI). The heuristic search that relates them is a separate graph-level
 command; see [version-candidates.md](version-candidates.md). Records the
-older title rule had folded are taken apart by
-`scripts/split_publication_versions.py`.
+older title rule had folded are taken apart by `pauk versions split`
+(`pauk/graph/version_split.py`), preview-only unless `--apply` is given.
+The old script delegates to the same command.
+
+Publication planning in both dedup layers validates the combined historical
+alias map before writes and keeps its terminal existing owner authoritative,
+even if a resurrected alias now ranks higher by date/type. Ambiguous survivors
+and cycles are errors. Eligible saved `publication_pair` SAME decisions also
+join records whose current titles differ; distinct-DOI and DIFFERENT guards
+apply to the whole proposed component, including transitive joins. Saved
+refusals still veto folds through aliases. Neither kind is reinterpreted as a
+`publication_version` answer. When the preferred record has no full text, a removed duplicate's
+text is retained rather than inheriting a completed extraction state with no
+text; its ID and PDF provenance remain in the ledger.
 
 ### Manual publication decisions
 
@@ -299,10 +341,10 @@ to the survivor.
 The same `github_id` means the same repository even if the URLs have diverged
 (rename or ownership transfer). For rows whose `github_id` is not known yet
 (the `repositories` stage did not finish or failed), the fallback is a match on
-the normalized `url`. Also, a URL cited by two different rows signals a rename
-between runs: the old row holds the citation under the old name, and the new
-one was created under the URL already canonicalized by the server. Every URL
-under which a repository was ever cited accumulates in `cited_urls`.
+the normalized `url`. A shared citation can also identify an old address.
+When the same address connects distinct GitHub IDs, both repositories stay
+separate. Any row without a GitHub ID in that component stays separate until
+its identity is known. Every cited address is recorded in `cited_urls`.
 
 ## The journal: nothing is lost, nothing is trusted blindly
 

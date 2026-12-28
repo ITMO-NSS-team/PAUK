@@ -1581,6 +1581,10 @@ class PdfStageTest(LocalPdfTest):
         cache = PdfStore(self.db, self.config.pdf_dir)
         cached_pdf = _pdf("cached-primary")
         cache.save("W2", cached_pdf)
+        cached_url = "https://github.com/org/cached-primary"
+        self.prepared.upsert_models("repo_links", [RepoLink(
+            publication_id="W2", links=[CodeLink(url=cached_url, availability="available")],
+        )])
         worker_started, probe_parsed, release = threading.Event(), threading.Event(), threading.Event()
         requested = []
 
@@ -1614,8 +1618,12 @@ class PdfStageTest(LocalPdfTest):
 
         self.assertEqual(requested, [slow])
         [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
-        self.assertEqual([link.url for link in row.links], ["https://github.com/org/cached-primary"])
+        [link] = row.links
+        self.assertEqual(link.url, cached_url)
+        self.assertEqual([occurrence.pdf_id for occurrence in link.occurrences], ["W2"])
+        self.assertTrue(link.needs_repository_history)
         [pub] = self.prepared.get_models("publications", ["W2"], Publication)
+        self.assertEqual(pub.processing["link_relevance"].status, ProcessingStatus.NOT_STARTED)
         self.assertEqual(pub.arxiv_sources[0].state.status, ProcessingStatus.NOT_STARTED)
         self.assertEqual(list(self.config.pdf_dir.glob(".code-links-*")), [])
 
@@ -1624,8 +1632,9 @@ class PdfStageTest(LocalPdfTest):
             self.assertEqual(stage.run()["publications"], 2)
         [row] = self.prepared.get_models("repo_links", ["W2"], RepoLink)
         self.assertCountEqual([link.url for link in row.links], [
-            "https://github.com/org/cached-primary", "https://github.com/org/supplement",
+            cached_url, "https://github.com/org/supplement",
         ])
+        self.assertEqual([link.url for link in row.links if link.needs_repository_history], [cached_url])
 
     def test_parked_partial_cache_hit_uses_an_arxiv_pdf_saved_while_waiting(self):
         slow = "https://first.test/slow.pdf"
@@ -2262,7 +2271,7 @@ class PdfStageTest(LocalPdfTest):
             CodeLinksStage(self.prepared, self.raw, config=self.config, force=True).run()
         self.assertEqual(next(self.prepared.read_models("repo_links", RepoLink)).links[0].url, "https://github.com/org/new")
         saved = next(self.prepared.read_models("publications", Publication))
-        self.assertNotIn("link_relevance", saved.processing)
+        self.assertEqual(saved.processing["link_relevance"], ProcessingState(attempts=complete.attempts))
         self.assertEqual(CodeLinksStage(self.prepared, self.raw, config=self.config).run()["publications"], 1)
         self.assertEqual(next(self.prepared.read_models("publications", Publication)).processing["code_links"].attempts, 3)
 

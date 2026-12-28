@@ -5,7 +5,6 @@ import { localize, t, type Lang } from "../../core/i18n";
 
 const DEPT_KEY_PREFIX = "dept:";
 
-/** Departments have only a numeric id, while SearchHit.key is a string. */
 export function deptHitKey(deptId: number): string {
   return `${DEPT_KEY_PREFIX}${deptId}`;
 }
@@ -34,7 +33,7 @@ export function buildSearchIndex(
   const authorHits: SearchHit[] = data.authors.map((author) => ({
     key: author.key,
     kind: "author",
-    label: localize(author.label, author.label_en, lang),
+    label: nodeLabel(author, lang),
     sub: `${deptName(author.dept)} · ${author.pubs_count} ${t("search.pubsCountShort", lang)}`,
     terms: spellings([
       author.label,
@@ -51,8 +50,8 @@ export function buildSearchIndex(
     return {
       key: repo.key,
       kind: "repo",
-      label: repo.label,
-      sub: url ? githubShortPath(url) : null,
+      label: nodeLabel(repo, lang),
+      sub: typeof url === "string" && url.trim() ? githubShortPath(url) : null,
     };
   });
 
@@ -77,7 +76,6 @@ export function buildSearchIndex(
   return [...authorHits, ...repoHits, ...pubHits, ...deptHits];
 }
 
-/** An empty query returns nothing, not everything. */
 export function searchHits(index: SearchHit[], query: string): SearchHit[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];

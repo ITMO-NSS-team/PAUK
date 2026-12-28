@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import batched
 from typing import Any
 
 from pymongo.database import Database
@@ -43,12 +44,22 @@ from pauk.graph.person_resolution_single import (
     split_batch_response,
 )
 from pauk.settings import Settings
-from pauk.sources.llm import LlmClient, kill_running_clis, llm_client, resume_clis
+from pauk.sources.llm import (
+    BadRequestGuard,
+    ChatCompletionsClient,
+    LlmClient,
+    kill_running_clis,
+    llm_client,
+    parse_provider,
+    require_http_credentials,
+    resume_clis,
+)
 from pauk.storage import LlmLogStore
 
 logger = logging.getLogger(__name__)
 
 CACHE_COLLECTION = "llm_person_resolution_cache"
+CACHE_READ_BATCH_SIZE = 256
 LOG_COLLECTION = "llm_logs_person_resolution"
 FIRST_STAGE = "qwen_first"
 SECOND_STAGE = "qwen_second"
@@ -110,6 +121,19 @@ def _batch_request(request: _Request) -> _Request:
     return replace(request, stage=BATCH_STAGE, system_prompt=BATCH_SYSTEM_PROMPT)
 
 
+class PersonResolutionLimitExceeded(RuntimeError):
+    """The uncached pairs exceed the configured budget for LLM adjudication."""
+
+    def __init__(self, group: str, *, pending: int, cached: int, limit: int) -> None:
+        self.pending = pending
+        self.cached = cached
+        self.limit = limit
+        super().__init__(
+            f"Дедупликация авторов остановлена (группа {group}). Новых пар - {pending}, ответов в кеше - {cached}, "
+            f"лимит PAUK_PERSON_RESOLUTION_MAX_PAIRS={limit}. Новых пар отправлено в LLM - 0."
+        )
+
+
 class ResolutionModels:
     """Runs full-context person-resolution requests with bounded concurrency and a Mongo cache."""
 
@@ -125,24 +149,38 @@ class ResolutionModels:
         self.db = db
         self.group = group
         self.cache_only = cache_only
+        provider, _ = parse_provider(config.provider_for("person_resolution"))
+        self._cloudru_max_tokens = None
+        if provider == "cloudru":
+            limit = config.cloudru_person_resolution_max_tokens
+            if type(limit) is not int or limit < 1:
+                raise ValueError("cloudru_person_resolution_max_tokens must be a positive integer")
+            self._cloudru_max_tokens = limit
         self.logreg_model = load_logistic_model(
             config.person_resolution_logreg_model_path, expected_features=MODEL_FEATURES
         )
         self.workers = max(1, config.person_resolution_concurrency)
         self.batch_size = max(1, config.person_resolution_batch_size)
+        self._bad_request_guard = BadRequestGuard()
         self._local = threading.local()
         client = self._client()
         self.model = client.model
+        self.cache_identity = getattr(client, "cache_identity", None)
+        if not isinstance(self.cache_identity, str):
+            self.cache_identity = None
         self._unavailable = client.unavailable_reason()
         self._cache = db[CACHE_COLLECTION]
         self._log = LlmLogStore(db, LOG_COLLECTION)
+
+    def _request_tokens(self, legacy_limit: int) -> int:
+        return self._cloudru_max_tokens if self._cloudru_max_tokens is not None else legacy_limit
 
     def single_many(self, items: list[tuple[SecondStageContext, PairEvidence]]) -> dict[int, SingleVerdict | None]:
         return self._run(
             [
                 _Request(
                     context.pair_id, SINGLE_STAGE, SYSTEM_PROMPT,
-                    full_payload(context, evidence, self.logreg_model), 260, parse_response
+                    full_payload(context, evidence, self.logreg_model), self._request_tokens(260), parse_response
                 )
                 for context, evidence in items
             ],
@@ -156,7 +194,7 @@ class ResolutionModels:
                 stage=FIRST_STAGE,
                 system_prompt=FIRST_STAGE_SYSTEM_PROMPT,
                 payload=first_stage_payload(pair_id, evidence, self.logreg_model),
-                max_tokens=160,
+                max_tokens=self._request_tokens(160),
                 parser=parse_first_stage_response,
             )
             for pair_id, evidence in items
@@ -170,7 +208,7 @@ class ResolutionModels:
                 stage=SECOND_STAGE,
                 system_prompt=SECOND_STAGE_SYSTEM_PROMPT,
                 payload=context.as_judge_payload(),
-                max_tokens=220,
+                max_tokens=self._request_tokens(220),
                 parser=parse_second_stage_response,
             )
             for context in contexts
@@ -180,13 +218,19 @@ class ResolutionModels:
     def _client(self) -> LlmClient:
         client = getattr(self._local, "client", None)
         if client is None:
+            timeout = self.config.request_timeout
+            if self._cloudru_max_tokens is not None:
+                timeout = max(timeout, 180)
             client = llm_client(
                 self.config.provider_for("person_resolution"),
-                timeout=self.config.request_timeout * self.batch_size,
+                timeout=timeout * self.batch_size,
                 api_key=self.config.openrouter_api_key,
                 openrouter_model=self.config.person_resolution_model,
                 proxy_url=self.config.openrouter_proxy_url,
+                **self.config.cloudru_options,
             )
+            if isinstance(client, ChatCompletionsClient):
+                client.bad_request_guard = self._bad_request_guard
             self._local.client = client
         return client
 
@@ -194,6 +238,7 @@ class ResolutionModels:
         raw = json.dumps(
             {
                 "model": self.model,
+                **({"provider_identity": self.cache_identity} if self.cache_identity else {}),
                 "stage": request.stage,
                 "system": request.system_prompt,
                 "payload": cache_payload(request.stage, request.payload),
@@ -204,9 +249,14 @@ class ResolutionModels:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def _cached(self, request: _Request) -> _Result | None:
-        cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
+    @staticmethod
+    def _cached_result(request: _Request, cached: Mapping[str, Any] | None) -> _Result | None:
         if not cached or not isinstance(cached.get("parsed"), dict):
+            return None
+        raw_response = cached.get("raw_response")
+        choices = raw_response.get("choices") if isinstance(raw_response, Mapping) else None
+        if (isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                and choices[0].get("finish_reason") == "length"):
             return None
         parsed = _renumbered(request.stage, cached["parsed"], request.pair_id)
         try:
@@ -231,22 +281,29 @@ class ResolutionModels:
         )
 
     def _invoke(self, request: _Request) -> _Result:
-        if cached := self._cached(request):
-            return cached
-
         if self._unavailable:
             return _Result(request, None, None, None, None, self._unavailable, False)
+
+        # Another worker may have stored the answer while this request was queued.
+        cached = self._cache.find_one({"_id": self._fingerprint(request), "model": self.model})
+        if result := self._cached_result(request, cached):
+            return result
 
         client = self._client()
         parsed = None
         error = None
         verdict = None
         for _attempt in range(2):
-            parsed = client.chat_json(
-                json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
-                system_prompt=request.system_prompt,
-                max_tokens=request.max_tokens,
-            )
+            with self._log.capture_failure(
+                client, group=self.group,
+                prompt=json.dumps({"system": request.system_prompt, "input": request.payload}, ensure_ascii=False),
+                context={"pair_id": request.pair_id, "stage": request.stage},
+            ):
+                parsed = client.chat_json(
+                    json.dumps(request.payload, ensure_ascii=False, separators=(",", ":")),
+                    system_prompt=request.system_prompt,
+                    max_tokens=request.max_tokens,
+                )
             if parsed is None:
                 error = client.last_error or "no response"
                 continue
@@ -276,11 +333,16 @@ class ResolutionModels:
 
     def _ask_batch(self, client: LlmClient, batch: list[_Request], batch_id: str) -> dict | None:
         payload = batch_payload([request.payload for request in batch])
-        parsed = client.chat_json(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            system_prompt=BATCH_SYSTEM_PROMPT,
-            max_tokens=sum(request.max_tokens for request in batch),
-        )
+        with self._log.capture_failure(
+            client, group=self.group,
+            prompt=json.dumps({"system": BATCH_SYSTEM_PROMPT, "input": payload}, ensure_ascii=False),
+            context={"stage": BATCH_STAGE, "batch_id": batch_id, "pair_ids": [request.pair_id for request in batch]},
+        ):
+            parsed = client.chat_json(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                system_prompt=BATCH_SYSTEM_PROMPT,
+                max_tokens=sum(request.max_tokens for request in batch),
+            )
         self._log.record(
             group=self.group,
             model=self.model,
@@ -326,24 +388,26 @@ class ResolutionModels:
             results.append(_Result(keyed, verdict, None, answer, None, None, False, batch_id))
         return results
 
-    def _hit(self, request: _Request, batch_size: int) -> _Result | None:
-        """A cached single answer, or in batch mode a cached batch answer."""
-        return self._cached(request) or (self._cached(_batch_request(request)) if batch_size > 1 else None)
-
-    def _jobs(
-        self, requests: list[_Request], batch_size: int
-    ) -> tuple[list[_Result], list[Callable[[], list[_Result]]]]:
-        """Cache hits, and the calls left to make: one per request, or one per batch of uncached requests."""
-        if batch_size == 1:
-            return [], [partial(self._invoke_one, request) for request in requests]
+    def _partition_cached(
+        self, requests: list[_Request], batch_size: int,
+    ) -> tuple[list[_Result], list[_Request]]:
+        """Validate cached answers before counting the pairs that would use the provider."""
         hits, pending = [], []
-        for request in requests:
-            if cached := self._hit(request, batch_size):
-                hits.append(cached)
-            else:
-                pending.append(request)
-        batches = [pending[start : start + batch_size] for start in range(0, len(pending), batch_size)]
-        return hits, [partial(self._invoke_batch, batch) for batch in batches]
+        for chunk in batched(requests, CACHE_READ_BATCH_SIZE):
+            choices = []
+            for request in chunk:
+                candidates = (request, _batch_request(request)) if batch_size > 1 else (request,)
+                choices.append([(candidate, self._fingerprint(candidate)) for candidate in candidates])
+            ids = {key for candidates in choices for _, key in candidates}
+            saved = {row["_id"]: row for row in self._cache.find({"_id": {"$in": list(ids)}, "model": self.model})}
+            for original, candidates in zip(chunk, choices, strict=True):
+                for candidate, key in candidates:
+                    if cached := self._cached_result(candidate, saved.get(key)):
+                        hits.append(cached)
+                        break
+                else:
+                    pending.append(original)
+        return hits, pending
 
     def _run_jobs(
         self, requests: list[_Request], jobs: list[Callable[[], list[_Result]]], results: list[_Result]
@@ -374,16 +438,23 @@ class ResolutionModels:
     def _run(self, requests: list[_Request], batch_size: int = 1) -> dict[int, Verdict | None]:
         if not requests:
             return {}
+        results, pending = self._partition_cached(requests, batch_size)
         if self.cache_only:
-            return {
-                request.pair_id: cached.verdict if (cached := self._hit(request, batch_size)) else None
-                for request in requests
+            return {request.pair_id: None for request in pending} | {
+                result.request.pair_id: result.verdict for result in results
             }
-        results: list[_Result] = []
+        limit = self.config.person_resolution_max_pairs
+        if not self._unavailable and len(pending) > limit:
+            raise PersonResolutionLimitExceeded(self.group, pending=len(pending), cached=len(results), limit=limit)
         if self._unavailable:
-            results = [self._hit(request, batch_size) or self._invoke(request) for request in requests]
-        else:
-            results, jobs = self._jobs(requests, batch_size)
+            if pending:
+                require_http_credentials(self._client())
+            results.extend(self._invoke(request) for request in pending)
+        elif pending:
+            if batch_size == 1:
+                jobs = [partial(self._invoke_one, request) for request in pending]
+            else:
+                jobs = [partial(self._invoke_batch, list(batch)) for batch in batched(pending, batch_size)]
             try:
                 self._run_jobs(requests, jobs, results)
             finally:

@@ -72,6 +72,7 @@ class IncomingPublication(BaseModel):
     year: int | None = None
     pdf_urls: list[str] = Field(default_factory=list)
     abstract: str | None = None
+    abstract_provenance: str | None = None
     funding: list[Funding] = Field(default_factory=list)
     authors: list[IncomingAuthor] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
