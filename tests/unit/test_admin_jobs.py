@@ -518,16 +518,16 @@ class PipelineOrderTest(unittest.TestCase):
     def page(self):
         return self.client.get("/jobs").text
 
-    def test_destructive_operations_require_confirmation(self):
+    def test_only_destructive_operations_require_confirmation(self):
         page = self.page()
+        self.assertEqual(len(re.findall(r"\bconfirm\s*\(", page)), 2)
         for form, warning in (("dedup-form", "необратим"), ("prune-form", "без галочки")):
             with self.subTest(form=form):
                 script = page.split(f'id="{form}"', 1)[1].split("</script>", 1)[0]
                 self.assertIn(f'getElementById("{form}")', script)
-                self.assertRegex(script, rf'confirm\("[^"]*{warning}')
+                guard = r"form\.apply\.checked\s*&&\s*" if form == "prune-form" else ""
+                self.assertRegex(script, rf'if\s*\(\s*{guard}!confirm\("[^"]*{warning}')
                 self.assertIn("event.preventDefault()", script)
-                if form == "prune-form":
-                    self.assertIn("form.apply.checked", script)
 
     def test_pipeline_precedes_individual_steps_and_graph_maintenance(self):
         forms = RenderedForms(self.page()).forms
@@ -874,18 +874,22 @@ class PruneJobTest(unittest.TestCase):
     def queued(self):
         return store.read(self.db, list(self.db[store.COLLECTION].find())[0]["_id"])
 
-    def test_the_page_offers_it(self):
-        self.assertIn('value="prune"', self.client.get("/jobs").text)
+    def prune_form(self):
+        return RenderedForms(self.client.get("/jobs").text).with_button("Запустить", kind="prune")
 
     def test_an_unticked_box_queues_a_run_that_only_counts(self):
-        response = self.client.post("/jobs", data={"csrf": self.csrf, "kind": "prune"})
+        form = self.prune_form()
+        self.assertNotIn("apply", form["fields"])
+        response = self.client.post(form["action"], data=form["fields"])
         self.assertEqual(response.status_code, 303)
         job = self.queued()
         self.assertEqual(job.kind, JobKind.PRUNE)
         self.assertEqual(job.payload, {"apply": False})
 
     def test_a_ticked_box_queues_one_that_removes(self):
-        self.client.post("/jobs", data={"csrf": self.csrf, "kind": "prune", "apply": "true"})
+        form = self.prune_form()
+        response = self.client.post(form["action"], data=form_data(form, apply="true"))
+        self.assertEqual(response.status_code, 303)
         self.assertEqual(self.queued().payload, {"apply": True})
 
     def test_it_waits_for_whatever_else_is_writing_the_graph(self):

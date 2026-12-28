@@ -405,32 +405,30 @@ class ChangeLookTest(AdminGraphTestCase):
             "source": "admin-ui", "change_kind": kind,
             "timestamp": "2026-08-30T10:00:00", "diff": diff})
 
-    def blocks(self, path="/audit"):
+    def blocks(self, path="/audit", *, label=None):
         page = self.client.get(path).text
+        if label:
+            self.assertIn(label, page.split("<table", 1)[1].split("</table>", 1)[0])
         return re.findall(r'<div class="change">(.*?)</div>', page, re.S)
 
     def test_an_edit_shows_both_halves(self):
         self.record("updated", {"name_ru": ["Иванов И.", "Иванов Иван Петрович"]})
-        (block,) = self.blocks()
+        (block,) = self.blocks(label="изменено")
         self.assertIn('<span class="was">Иванов И.</span>', block)
         self.assertIn('<span class="now">Иванов Иван Петрович</span>', block)
 
     def test_a_creation_shows_only_what_appeared(self):
         # Nothing was replaced, so a struck-out dash would be noise.
         self.record("created", {"name_ru": [None, "Петров Пётр"]})
-        (block,) = self.blocks()
+        (block,) = self.blocks(label="создано")
         self.assertNotIn('class="was"', block)
         self.assertIn('<span class="now">Петров Пётр</span>', block)
 
     def test_a_deletion_shows_only_what_went(self):
         self.record("deleted", {"name_ru": ["Сидоров", None]})
-        (block,) = self.blocks()
+        (block,) = self.blocks(label="удалено")
         self.assertIn('<span class="was">Сидоров</span>', block)
         self.assertNotIn('class="now"', block)
-
-    def test_deletion_is_labelled_in_the_audit_feed(self):
-        self.record("deleted", {"name_ru": ["Сидоров", None]})
-        self.assertIn("удалено", self.client.get("/audit").text.split("<table", 1)[1])
 
     def test_node_history_shows_both_values(self):
         self.record("updated", {"name_ru": ["Иванов И.", "Иванов Иван Петрович"]})

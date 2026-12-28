@@ -3,6 +3,7 @@ import struct
 import threading
 import unittest
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +23,18 @@ from pauk.settings import Settings
 from tests.support.graph import FakePanelGraph
 from tests.unit.admin_case import build_panel
 from tests.unit.admin_forms import RenderedForms, form_data
+
+
+class HeadLinks(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.links = {}
+        self.feed(page.split("</head>", 1)[0])
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "link":
+            link = dict(attrs)
+            self.links[link.get("rel")] = link.get("href")
 
 
 class PanelTest(unittest.TestCase):
@@ -115,28 +128,36 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertIn("viewer", body)
 
-    def test_overview_assets_and_favicon_are_served(self):
-        self.sign_in()
-        body = self.client.get("/").text
-        assets = set(re.findall(r"/assets/[\w./-]+", body))
-        icon = "/assets/icons/pauk-frame.png"
-        self.assertIn(icon, body.split("</head>")[0])
-        favicon = self.client.get("/favicon.ico")
-        self.assertEqual(favicon.status_code, 200)
-        self.assertEqual(favicon.headers["content-type"], "image/png")
-        for path in sorted(assets):
-            with self.subTest(path=path):
-                response = self.client.get(path)
-                self.assertEqual(response.status_code, 200)
-                if path == icon:
-                    self.assertEqual(response.content, favicon.content)
-
-    def test_stylesheet_url_tracks_the_file_version(self):
-        self.sign_in()
+    def test_login_assets_are_served_without_a_session(self):
+        page = self.client.get("/login")
+        self.assertEqual(page.status_code, 200)
+        links = HeadLinks(page.text).links
         css = Path(app_module.__file__).parent / "static" / "panel.css"
-        url = f"/static/panel.css?v={int(css.stat().st_mtime)}"
-        self.assertIn(f'href="{url}"', self.client.get("/").text)
-        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(links.get("stylesheet"), f"/static/panel.css?v={int(css.stat().st_mtime)}")
+        self.assertEqual(links.get("icon"), "/assets/icons/pauk-frame.png")
+
+        def asset(path, mime):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200, path)
+            self.assertEqual(response.headers["content-type"].split(";")[0], mime, path)
+            return response.content
+
+        asset(links["stylesheet"], "text/css")
+        self.assertEqual(asset(links["icon"], "image/png"), asset("/favicon.ico", "image/png"))
+
+    def test_overview_uses_the_same_stylesheet_and_icon_as_login(self):
+        login = HeadLinks(self.client.get("/login").text).links
+        self.sign_in()
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        overview = HeadLinks(page.text).links
+        for rel in ("stylesheet", "icon"):
+            self.assertIn(rel, login)
+            self.assertEqual(overview.get(rel), login[rel])
+        assets = set(re.findall(r"/assets/[\w./-]+", page.text))
+        for path in sorted(assets | {overview["stylesheet"], "/favicon.ico"}):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 200)
 
     def test_the_admin_port_serves_nothing_else_from_the_map(self):
         # Only the two asset paths are mounted. Mounting the whole web
@@ -167,21 +188,29 @@ class PanelTest(unittest.TestCase):
         body = self.client.get("/").text
         self.assertIn("пересборка карты", body)
         self.assertIn("вопрос ждёт ответа", body)
+        self.assertIn("воркер работает", body)
         self.assertNotIn("воркер не работает", body)
+        self.assertNotIn("ничего не запущено", body)
+        self.assertIn("1 проверка не прошла", self.health_summary(body))
+
+    @staticmethod
+    def health_summary(body):
+        card = body.rsplit('href="/health"', 1)[1].split("</a>")[0]
+        return " ".join(re.sub(r"<[^>]+>", " ", card).split())
 
     def test_checks_that_did_not_run_are_not_reported_as_fine(self):
         from pauk.admin import health
         health.save(self.db, {"checks": [{"status": "error"}, {"status": "ok"}]})
         self.sign_in()
-        card = self.client.get("/").text.rsplit('href="/health"', 1)[1].split("</a>")[0]
-        text = " ".join(re.sub(r"<[^>]+>", " ", card).split())
-        self.assertIn("1 проверка не выполнилась", text)
+        card = self.health_summary(self.client.get("/").text)
+        self.assertIn("1 проверка не выполнилась", card)
         self.assertNotIn("всё в порядке", card)
 
-    def test_and_says_when_nobody_is_running_anything(self):
+    def test_overview_shows_an_idle_pipeline_and_offline_worker(self):
         self.sign_in()
         body = self.client.get("/").text
         self.assertIn("воркер не работает", body)
+        self.assertIn("ничего не запущено", body)
         # Zero is not a count to agree with: "0 вопросов ждут" is a page
         # talking about nothing, and the card says so instead.
         self.assertIn("вопросов не осталось", body)
