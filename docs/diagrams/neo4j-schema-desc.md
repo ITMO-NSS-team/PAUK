@@ -275,18 +275,15 @@ it becomes the single `PART_OF` edge up the hierarchy.
 * **`candidate_urls`** (`List[String]`): the alternative readings of the link.
 * **`availability`** (`String`): `available`, `not_found`, `failed` or `unchecked`.
 
-The five occurrence arrays (`context`, `page_number`, `pdf_id`, `context_source`,
-`reference_label`) always ship together from one publish, one element per
-occurrence, equal length; an absent value is `""` / `0`, never a skipped index.
-
 ---
 
 ### 7. `DEVELOPED_BY`
 
 > **Connects:** `Repository` -> `Department`, from `Repository.department_ids`.
-> Only the curated import and admin edits set that list; no pipeline stage
-> derives it, and the GUI's department view is computed at render time and is
-> not persisted. No properties.
+> `RepositoriesStage` unions the departments of the publications a repository
+> implements into that list; the curated import and admin edits add to it too,
+> and the GUI's department view is computed at render time and is not persisted.
+> No properties.
 
 ---
 

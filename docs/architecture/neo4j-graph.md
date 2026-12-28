@@ -118,9 +118,10 @@ Besides `name`, `url`, `description` and `stars_num`, `Repository` carries
 the main fields, at no extra request
 ([pipeline/repositories.md](pipeline/repositories.md)). One mapping,
 `github_repo_metadata` in the stage, feeds both the pipeline and
-`scripts/import_curated_repos.py`. `Repository.department_ids` is set only by
-the curated import and admin edits, never by a stage; `DEVELOPED_BY` edges come
-from that field.
+`scripts/import_curated_repos.py`. `RepositoriesStage` unions the departments of
+the publications a repository implements into `Repository.department_ids`; the
+curated import and admin edits add to the same list, and `DEVELOPED_BY` edges
+come from it.
 
 `AUTHORED` carries `position`, `affiliation`, `affiliation_source` and
 `is_corresponding`. It also carries institution RORs and source IDs when one
@@ -134,10 +135,10 @@ arrays `pdf_id`, `context_source` and `reference_label` (an empty string means
 no value), `is_relevant`, `classification_status`, `llm_confidence` and
 `llm_reason`. `pdf_id` distinguishes PDFs of merged versions: page numbers
 are local to that file. New occurrences store the source-record key here;
-legacy OpenAlex ids remain readable during the compatibility release. All five
-occurrence arrays are rewritten together on every publish: `SET r += props`
-keeps an omitted key at its old value, so a conditionally skipped array would
-survive from a previous extraction at a wrong length.
+legacy OpenAlex ids remain readable during the compatibility release. The
+array is always sent alongside the contexts,
+including empty strings for unknown sources, so republishing cannot leave old
+PDF ids attached to new evidence.
 
 One relevance assessment covers all occurrences of a link in one source
 publication. The parallel `source_relevance` tags describe those occurrences.
