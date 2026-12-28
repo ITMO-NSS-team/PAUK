@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FILTER_CONFIG } from "../src/core/config";
 import type { GraphData } from "../src/contracts/graph";
 import { t } from "../src/core/i18n";
+import { DEFAULT_REPO_SIGNALS } from "../src/core/repoEdges";
 import { mountFilters, mountHiddenAuthorReveal } from "../src/features/filters";
 import { Store, type AppState } from "../src/core/state";
 
@@ -113,14 +114,28 @@ describe("mountFilters", () => {
     });
   });
 
-  it("on tab 2 (repositories) only the shared display controls, the panel is not hidden", () => {
+  it("on tab 2 shows five independent reasons and the shared controls", () => {
     withContainer(() => {
       const store = new Store<AppState>(initialState({ tab: 2 }));
       mountFilters(store);
 
       expect(container.hidden).toBe(false);
       expect(container.querySelectorAll("input[type='range']")).toHaveLength(4);
-      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(1);
+      expect(container.querySelectorAll("input[type='checkbox']")).toHaveLength(6);
+      const semantic = checkboxByLabel("Сходство описаний");
+      expect(semantic?.checked).toBe(false);
+      if (!semantic) throw new Error("missing semantic filter");
+      semantic.checked = true;
+      semantic.dispatchEvent(new Event("change"));
+      expect(store.get().filters.repoSignals).toMatchObject({
+        semantic: true,
+        pub: true,
+        owner: true,
+      });
+      semantic.focus();
+      store.set({ filters: { ...store.get().filters, repoSignals: DEFAULT_REPO_SIGNALS } });
+      expect(semantic.checked).toBe(false);
+      expect(document.activeElement).toBe(semantic);
     });
   });
 

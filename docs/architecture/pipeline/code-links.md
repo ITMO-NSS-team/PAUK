@@ -47,9 +47,10 @@ escaping symlinks are rejected.
 ## The regex `GITHUB_URL`
 
 ```python
-_LINE_WRAP = r"(?:-\n[ \t]*|(?<=_)\n[ \t]*)"
+_LINE_BREAK = r"[ \t]*\r?\n[ \t]*"
+_LINE_WRAP = r"(?:-" + _LINE_BREAK + r"|(?<=_)" + _LINE_BREAK + r")"
 _WRAP = _LINE_WRAP + "?"
-_CHAR = r"(?:-(?!\n)|[\w.])"
+_CHAR = r"(?:-(?!" + _LINE_BREAK + r")|[\w.])"
 _SEGMENT = _CHAR + r"+(?:" + _LINE_WRAP + _CHAR + r"+)*"
 GITHUB_URL = re.compile(
     r"(?<![\w.])(?:https?://)?(?:www\.)?github" + _WRAP + r"\.com" + _WRAP + r"/"
@@ -70,7 +71,9 @@ GITHUB_URL = re.compile(
   `/` is absent.
 - **A break after `_` is also recognized**: both the short address and the one
   with the next line's continuation are kept. Other ordinary line breaks are not
-  joined; blank lines and page boundaries are not crossed.
+  joined. LF and CRLF, including horizontal padding around the break, are
+  supported without changing the source text or its offsets; blank lines and
+  page boundaries are not crossed.
 - **A deep path collapses to `owner/repo`** (`_canonical_github_url`):
   `.../org/repo/blob/main/README.md` becomes `.../org/repo`. This matters for
   PDF hyperlinks: unlike regex matches in text (which cannot go beyond two
@@ -190,6 +193,7 @@ or its URL when ownership is unknown: a W2 download must never replace W1's
 cache or evidence. Native `10.48550/arXiv.<id>` DOIs also supply a direct
 `arxiv.org/pdf/<id>` candidate independently of the optional crawler.
 
+A full run tries known PDFs and the crawler before preprint discovery.
 The arXiv links discovered by [`arxiv_versions`](arxiv-versions.md) are
 processed separately, even if a primary PDF was read. They are tried before
 falling back to the crawler and use the same download queue, with arXiv paced
@@ -411,6 +415,10 @@ a manual confirmation to count as the authors' code.
 publications at a time (default 8). Each worker has its own client and checks
 one publication's links in order. CLI workers share the consecutive-failure
 limit. Confirmed OpenRouter budget or daily free quota exhaustion stops the stage.
+Direct stage calls require HTTP credentials only when links need a model verdict,
+checking before any reset or write. Cached, manual and archived verdicts, ambiguous
+URLs and empty link lists can be finalized offline. Fresh evidence is checked
+again before preparing each publication.
 OpenRouter attempts use `PAUK_REQUEST_TIMEOUT` as a deadline for the response.
 Cancellation interrupts active reads. On quota exhaustion, in-flight responses
 can still be saved within that deadline.

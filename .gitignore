@@ -1,6 +1,7 @@
 __pycache__/
 .pytest_cache
 .ruff_cache
+tmp/
 .playwright-cli/
 *.py[cod]
 *$py.class
@@ -21,6 +22,8 @@ data/search/*
 data/rag/*
 data/osa/
 
+# RAG: cached READMEs, index manifests and validation runs (pool, judgments).
+data/rag/*
 !data/cache/.gitkeep
 !data/audit/.gitkeep
 

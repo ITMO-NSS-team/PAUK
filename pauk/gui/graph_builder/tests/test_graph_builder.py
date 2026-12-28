@@ -188,12 +188,14 @@ class WriteSiteDataTest(unittest.TestCase):
             db["publications"].append({**db["publications"][0], "id": pid})
             db["authorship"].append({"pid": pid, "per": "A1", "position": 1, "is_corresponding": False})
         baseline, _ = GraphDataBuilder(db, seed=1).build()
+        candidate = {"pid": "P1", "bucket": "PREPRINT_PUBLISHED", "mergeable": True}
         db["pub_versions"] = [
-            {"version_pid": "P2", "pid": "P1", "status": "same"},
-            {"version_pid": "P3", "pid": "P1", "status": "held", "llm_verdict": True},
+            {**candidate, "version_pid": "P2", "status": "same"},
+            {**candidate, "version_pid": "P3", "status": "held", "llm_verdict": True},
         ]
         summary, _ = GraphDataBuilder(db, seed=1).build()
-        self.assertEqual(summary["version_edges"], [{"s": "P2", "t": "P1"}])
+        expected_versions = [{"s": "P2", "t": "P1", "bucket": "PREPRINT_PUBLISHED"}]
+        self.assertEqual(summary["version_edges"], expected_versions)
         for key in ("pub_edges", "all_edges", "pubs", "authors"):
             self.assertEqual(summary[key], baseline[key], key)
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,7 +205,7 @@ class WriteSiteDataTest(unittest.TestCase):
             self.assertEqual(stats["map_edges"], len(baseline["all_edges"]))
             for variant in ("private", "public"):
                 graph = json.loads((Path(tmp) / "gui" / variant / "graph-data.json").read_text(encoding="utf-8"))
-                self.assertEqual(graph["version_edges"], [{"s": "P2", "t": "P1"}])
+                self.assertEqual(graph["version_edges"], expected_versions)
 
     def test_both_variants_get_all_four_files_and_only_private_keeps_the_real_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

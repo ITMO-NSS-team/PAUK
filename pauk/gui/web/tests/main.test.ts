@@ -93,6 +93,11 @@ class FakeSigma extends FakeEmitter {
 }
 
 vi.mock("sigma", () => ({ default: FakeSigma }));
+// The fake renderer runs in jsdom without a WebGL context.
+vi.mock("../src/map/semanticEdgeProgram", () => ({
+  RepositoryEdgeProgram: vi.fn(),
+  SemanticEdgeProgram: vi.fn(),
+}));
 vi.mock("../src/map/regions", () => ({
   mountRegions: () => ({ deptAtViewport: () => null }),
 }));
@@ -512,6 +517,53 @@ describe("entrypoint URL hydration", () => {
       expect(console.error).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["semantic only", ["semantic"], true],
+    ["mixed", ["pub", "semantic"], false],
+  ] as const)("restores a %s repository edge from a shared URL", async (_, via, reveal) => {
+    const page = await boot("?tab=repos&sel=edge&s=R2&t=R1");
+    await page.render({
+      ...(await graphFixture()),
+      repo_edges: [{ s: "R1", t: "R2", w: 1, via: [...via], semantic_score: 0.7 }],
+    });
+    expectApp(2, { kind: "edge", s: "R1", t: "R2", w: 1 });
+    expectSelectedEdgeVisible("R1", "R2");
+    expect(location.search).toBe("?tab=repos&sel=edge&s=R1&t=R2");
+    const checkbox = filterInput(t("filter.repo.semantic", "en"));
+    expect(checkbox.checked).toBe(reveal);
+    if (reveal) {
+      checkbox.click();
+      expect(store().get().selection).toBeNull();
+      expect(location.search).toBe("?tab=repos");
+    }
+  });
+
+  it("updates the graph and clears the selected edge when toggling similar descriptions", async () => {
+    const page = await boot("?tab=repos");
+    const data = await graphFixture();
+    await page.render({
+      ...data,
+      repo_edges: [
+        { s: "R1", t: "R2", w: 1, via: ["semantic"], semantic_score: 0.7 },
+        { s: "R2", t: "R5", w: 2, via: ["pub", "semantic"], semantic_score: 0.8 },
+      ],
+    });
+    const checkbox = filterInput(t("filter.repo.semantic", "en"));
+    const graph = renderer().graph;
+    expect(graph.hasEdge("R1", "R2")).toBe(false);
+    expect(graph.hasEdge("R2", "R5")).toBe(true);
+    checkbox.click();
+    expect(graph.getEdgeAttribute("R1", "R2", "type")).toBe("semantic");
+    renderer().camera.animate({ ratio: FILTER_CONFIG.edgeZoom.default / 2 });
+    renderer().emit("clickEdge", { edge: graph.edge("R1", "R2"), event: { x: 0, y: 0 } });
+    expectApp(2, { kind: "edge", s: "R1", t: "R2", w: 1 });
+    checkbox.click();
+    expect(store().get().selection).toBeNull();
+    expect(location.search).toBe("?tab=repos");
+    expect(graph.hasEdge("R1", "R2")).toBe(false);
+    expect(graph.hasEdge("R2", "R5")).toBe(true);
+  });
 
   it("does not reveal hidden authors for an edge selection", async () => {
     const page = await boot("?tab=persons&sel=edge&s=A1&t=AE");

@@ -26,6 +26,7 @@ from pymongo.errors import PyMongoError
 from pauk.jobs import locks, store, version_repairs
 from pauk.jobs.models import Job, JobKind, parse_payload
 from pauk.logging import set_run
+from pauk.pipeline.person_resolution import PersonResolutionLimitExceeded
 from pauk.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -44,15 +45,20 @@ Report = Callable[..., None]
 
 def _collect(config: Settings, db: Database, payload, stop: Stop,
              report: Report) -> dict[str, int]:
-    from pauk.pipeline.runner import PipelineRunner
+    from pauk.pipeline.runner import COLLECTION_LLM_STAGES, PipelineRunner
     from pauk.pipeline.selectors import PeriodSelector, WorkSelector
     from pauk.sources.llm import check_providers
 
-    check_providers(config)
+    check_providers(config, stages=COLLECTION_LLM_STAGES, require_keys=True)
     selector = (WorkSelector(payload.work_id) if payload.work_id
                 else PeriodSelector(payload.date_from, payload.date_to))
-    return PipelineRunner(config, payload.group, db).run(
-        selector, on_stage=report, source=payload.source,
+
+    def check_cancel() -> None:
+        if stop():
+            raise Cancelled("остановлено во время обогащения")
+
+    return PipelineRunner(config, payload.group, db)._run_after_preflight(
+        selector, on_stage=report, source=payload.source, check_cancel=check_cancel,
     )
 
 
@@ -74,7 +80,7 @@ def _dedup(config: Settings, db: Database, payload, stop: Stop,
     from pauk.graph.dedup import run_graph_dedup
     from pauk.sources.llm import check_providers
 
-    check_providers(config)
+    check_providers(config, stages=("person_resolution",), require_keys=True)
     report("склейка дублей по всему графу")
     return run_graph_dedup(config, db)
 
@@ -367,7 +373,21 @@ class Worker:
                 store.requeue(self.db, job.id, delay_seconds=60)
                 return True
             logger.exception("job %s failed", job.id)
-            store.fail(self.db, job.id, f"{type(error).__name__}: {error}")
+            if isinstance(error, PersonResolutionLimitExceeded):
+                title = (
+                    "Дедупликация авторов остановлена." if job.kind == JobKind.DEDUP
+                    else "Пайплайн остановлен на этапе дедупликации авторов."
+                )
+                message = (
+                    f"{title}\n"
+                    f"Пар без ответа в кэше: {error.pending:,}\n"
+                    f"Лимит пар: {error.limit:,}\n"
+                    f"Ответов из кэша: {error.cached:,}\n"
+                    "Пары этого этапа в LLM не отправлялись."
+                ).replace(",", " ")
+            else:
+                message = f"{type(error).__name__}: {error}"
+            store.fail(self.db, job.id, message)
             return True
         finally:
             set_run(None)

@@ -94,6 +94,7 @@ Open the local URL printed by Vite to explore the map.
 ## Documentation
 
 - [CLI reference](docs/architecture/cli.md) — select a date range, run one enrichment stage, or retry a group.
+- [Repository similarity](docs/architecture/cli.md#similarity-build) — build a map with links based on Qwen3 embeddings of repository metadata and README text.
 - [Map and public export](docs/architecture/gui.md) — build the site from a snapshot and see which fields the public version includes.
 - [Repository reports](docs/architecture/reports.md) — generate the OSA reports linked from repository cards.
 - [Deployment](docs/architecture/deploy.md) — run the lab services and publish a site release.

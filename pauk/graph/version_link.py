@@ -29,7 +29,7 @@ from pauk.jobs.locks import held
 from pauk.jobs.models import GRAPH
 from pauk.pipeline.stages.dedup import _publication_rank_key
 from pauk.settings import Settings
-from pauk.sources import OpenRouterClient
+from pauk.sources.llm import check_providers, kill_running_clis, llm_client, resume_clis
 from pauk.storage import LlmLogStore, review
 from pauk.storage.atomic import AtomicWriter
 
@@ -117,6 +117,13 @@ def run_version_link(config: Settings, mongo_db: Database, llm: bool = False,
     Raises:
         Busy: Something else is already writing the graph.
     """
+    if llm:
+        check_providers(config, stages=("versions",), require_keys=True)
+    return _link_after_preflight(config, mongo_db, llm, force)
+
+
+def _link_after_preflight(config: Settings, mongo_db: Database, llm: bool, force: bool) -> dict[str, int]:
+    """The CLI checks providers before opening MongoDB and creating indexes."""
     asked = failed = 0
     if llm:
         asked, failed = _ask_llm(config, mongo_db, force)
@@ -137,15 +144,20 @@ def _ask_llm(config: Settings, mongo_db: Database, force: bool) -> tuple[int, in
     try:
         judge = VersionJudge(
             known=stored_verdicts(mongo_db, client.fetch_merged_id_map("Publication")),
-            client=OpenRouterClient(config.request_timeout, config.openrouter_api_key,
-                                    config.llm_model, config.openrouter_proxy_url),
+            client=llm_client(config.provider_for("versions"), timeout=config.request_timeout,
+                              api_key=config.openrouter_api_key, openrouter_model=config.llm_model,
+                              proxy_url=config.openrouter_proxy_url, **config.cloudru_options),
             log=LlmLogStore(mongo_db, LOG_COLLECTION),
             force=force,
             store=mongo_db,
         )
         find_version_candidates(client, judge, client.fetch_publications_for_dedup())
         return judge.asked, judge.failed
+    except BaseException:
+        kill_running_clis()
+        raise
     finally:
+        resume_clis()
         client.close()
 
 

@@ -9,10 +9,18 @@ from pathlib import Path
 from pauk.settings import Settings
 
 from .models import MODELS
+from .models import get as get_model
 from .profiles import FIELDS, PRESETS, resolve
 from .retrieve import MODES
 
-DEFAULT_VARIANTS = "full:hybrid:en,full:hybrid,full:dense,full:bm25"
+
+def default_variants(config: Settings) -> str:
+    """Variants for a new pool, on the configured embedding model: `parse_variant`
+    keeps reading bare `full:...` as bge-m3 so judged run names stay comparable."""
+    model = get_model(config.rag_embedding_model).alias
+    return ",".join(f"full@{model}:{mode}"
+                    for mode in ("hybrid:en+kw", "hybrid:en", "hybrid", "dense", "bm25"))
+
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +53,22 @@ def add_parser(subparsers) -> None:
     p.add_argument("--model", choices=list(MODELS), default=None,
                    help="drop only this model's vectors; without it the whole profile goes")
 
+    p = sub.add_parser("status", help="new, changed and cleared nodes of the built indexes; no model is loaded")
+    p.add_argument("--profile", default=None, help="limit to one profile (default: everything built)")
+    p.add_argument("--model", choices=list(MODELS), default=None, help="limit to one model")
+    p.add_argument("--check", action="store_true",
+                   help="exit 1 when something is stale, an index is missing or unusable, or nothing is built, "
+                        "for a deployment check")
+
+    p = sub.add_parser("sync", help="rebuild the built indexes after pauk publish, only where the hash changed")
+    p.add_argument("--profile", default=None,
+                   help="limit to one profile (default: full; with --all-models: no limit)")
+    p.add_argument("--model", choices=list(MODELS), default=None,
+                   help="default: PAUK_RAG_EMBEDDING_MODEL, the model the deployment keeps current")
+    p.add_argument("--all-models", action="store_true", help="every model with a manifest, for an ablation")
+    p.add_argument("--fetch-readmes", action="store_true", help="download missing READMEs before embedding")
+    p.add_argument("--force", action="store_true", help="re-embed even when the hash matches")
+
     p = sub.add_parser("ask", help="answer one question, print JSON")
     p.add_argument("question")
     p.add_argument("--model", choices=list(MODELS), default=None,
@@ -63,7 +87,9 @@ def add_parser(subparsers) -> None:
                         "(BM25 still gets them)")
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--all-people", action="store_true", help="keep co-authors from outside ITMO")
-    p.add_argument("--no-answer", action="store_true", help="retrieval only, no LLM call")
+    p.add_argument("--no-answer", action="store_true",
+                   help="skip the answer LLM call; keyword extraction may still call the LLM - "
+                        "add --no-keywords for a fully local run")
 
     p = sub.add_parser("pool", help="run the variants on the questions and pool their top-k for judging")
     p.add_argument("--run", default="validation", help="run directory under data/rag/runs")
@@ -78,7 +104,7 @@ def add_parser(subparsers) -> None:
     # shrink it to a few variants and drop the others from the metrics.
     p.add_argument("--variants", default=None,
                    help="comma-separated profile[@model]:mode[:rrf+en]; default: the run's current variants, "
-                        f"or {DEFAULT_VARIANTS} for a new run")
+                        "or full@<PAUK_RAG_EMBEDDING_MODEL>:… for a new run")
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--seed-judgments", action="append", default=[],
                    help="judgments JSON of an earlier run to copy matching grades from")
@@ -167,14 +193,22 @@ def run(args, config: Settings) -> None:
         profile = resolve(args.profile, _csv(args.publication_fields), _csv(args.repository_fields))
         if args.fetch_readmes and "Repository" in profile.labels():
             from .graph import Graph
-            from .readme import fetch
+            from .index import README_FIELDS
+            from .readme import fetch, readme_path
 
             graph = Graph(config)
             try:
                 repos = graph.read("MATCH (r:Repository) WHERE r.has_readme RETURN r.id AS id, r.url AS url")
             finally:
                 graph.close()
-            logger.info("READMEs: %s", fetch(config, repos))
+            stats = fetch(config, repos)
+            logger.info("READMEs: %s", stats)
+            if README_FIELDS & set(profile.repository):
+                missing = [row["id"] for row in repos if not readme_path(config, row["id"]).is_file()]
+                if missing:
+                    raise SystemExit(f"{len(missing)} repositories have has_readme but no cached README "
+                                     f"({stats}); rebuilding would drop them from their text; "
+                                     f"run `pauk rag readmes` and retry")
         print(json.dumps(build(config, profile, force=args.force, model=args.model), ensure_ascii=False, indent=2))
     elif command == "drop":
         from .graph import Graph
@@ -190,6 +224,35 @@ def run(args, config: Settings) -> None:
         for model in [args.model] if args.model else MODELS:
             manifest_path(config, args.profile, model).unlink(missing_ok=True)
         print(json.dumps({"profile": args.profile, "model": args.model, "cleared_nodes": removed}, indent=2))
+    elif command == "status":
+        from .sync import built, status
+
+        targets = built(config)
+        if args.profile:
+            targets = [target for target in targets if target.profile.name == args.profile]
+        if args.model:
+            targets = [target for target in targets if target.model.alias == args.model]
+        if not targets:
+            logger.warning("no built profile matches; run `pauk rag index` first")
+        report = status(config, targets)
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        if args.check and (report["stale"] or report["missing_indexes"] or not report["targets"]):
+            raise SystemExit(1)
+    elif command == "sync":
+        from .sync import built, production, sync
+
+        if args.all_models:
+            targets = built(config)
+            if args.profile:
+                targets = [target for target in targets if target.profile.name == args.profile]
+            if args.model:
+                targets = [target for target in targets if target.model.alias == args.model]
+            if not targets:
+                raise SystemExit("no built profile to sync; run `pauk rag index` first")
+        else:
+            targets = [production(config, args.profile or "full", args.model)]
+        result = sync(config, targets, fetch_readmes=args.fetch_readmes, force=args.force)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif command == "ask":
         from .retrieve import Rag
 
@@ -218,7 +281,7 @@ def run(args, config: Settings) -> None:
         elif (run_dir / "pool.json").is_file():
             variants = list(json.loads((run_dir / "pool.json").read_text(encoding="utf-8"))["variants"])
         else:
-            variants = _csv(DEFAULT_VARIANTS)
+            variants = _csv(default_variants(config))
         groups = tuple(_csv(args.groups))
         if not groups:
             raise SystemExit("--groups is empty")

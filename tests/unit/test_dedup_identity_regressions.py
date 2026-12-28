@@ -73,9 +73,31 @@ class TrustedAuthorIdentityTest(IdentityRegressionTest):
         )
         self.assertEqual(collect_raw_orcids(self.db), {"A1": None, "A2": None})
         person = Person(id="per_1", openalex_id="A1", is_itmo=False, orcid=OTHER_ORCID)
-        self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": ORCID})
-        self.raw.append("openalex_authors", {"id": "https://openalex.org/A2"}, {"author_id": "A2"})
         self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": None})
+        self.raw.append("openalex_authors", {"id": "https://openalex.org/A2", "orcid": ORCID}, {"author_id": "A2"})
+        self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": ORCID})
+
+    def test_multi_hop_redirects_use_the_latest_profile_of_the_current_target(self):
+        first = RawStore(self.db, "first")
+        second = RawStore(self.db, "second")
+        first.append("openalex_authors", {"id": "A10"}, {"author_id": "A1"})
+        second.append("openalex_authors", {"id": "https://openalex.org/A100"}, {"author_id": "https://openalex.org/A10"})
+        self.raw.append("openalex_authors", {"id": "A100", "orcid": ORCID}, {})
+        person = Person(id="per_1", openalex_id="A1", is_itmo=False, orcid=OTHER_ORCID)
+
+        self.assertEqual(collect_raw_orcids(self.db), {"A1": ORCID, "A10": ORCID, "A100": ORCID})
+        self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": ORCID})
+
+        second.append("openalex_authors", {"id": "A100"}, {"author_id": "A100"})
+        self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": None})
+
+    def test_a_returned_author_id_can_become_current_again(self):
+        self.raw.append("openalex_authors", {"id": "A10"}, {"author_id": "A1"})
+        other = RawStore(self.db, "second")
+        other.append("openalex_authors", {"id": "A1", "orcid": ORCID}, {"author_id": "A10"})
+        person = Person(id="per_1", openalex_id="A1", is_itmo=False)
+        self.assertEqual(collect_raw_orcids(self.db), {"A1": ORCID, "A10": ORCID})
+        self.assertEqual(self.stage()._trusted_orcids([person]), {"per_1": ORCID})
 
     def test_graph_uses_external_ids_in_both_planners(self):
         for models, planner_name in ((None, "plan_person_merges"), (Mock(), "plan_person_merges_resolved")):

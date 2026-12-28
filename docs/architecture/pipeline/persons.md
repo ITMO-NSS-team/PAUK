@@ -17,6 +17,12 @@ Requests use a sliding window of `PAUK_PERSONS_CONCURRENCY` workers (default
 `8`), each with its own session and a shared host limiter. The main thread
 applies and saves responses.
 
+Coauthors whose works list only non-ITMO institutions skip Crossref
+backfill and ORCID requests. Only potential duplicates among them get
+an OpenAlex profile check, batched with the other authors. Each run
+rechecks work history. Missing institutions, incomplete history or ITMO
+evidence keep an author eligible. A targeted `--force` bypasses the filter.
+
 OpenAlex batches up to 100 IDs and resolves merged IDs. Missing or ambiguous
 records and batches rejected with HTTP 400 get individual lookups. Duplicate
 IDs share one response and one raw entry per source.
@@ -102,8 +108,7 @@ Resumability state is kept per source: `openalex_author` and `orcid` on
 `Person`, `crossref` on `Publication`. After each response the changed row is
 saved to Mongo immediately, so an interruption does not force finished
 responses to be fetched again. The state has a `request_key` (OpenAlex id, ORCID
-or DOI): a completed request for an old identifier does not block a request
-once the identifier has been refined.
+or DOI with matching scope). Changing the key reopens the step.
 
 Cancellation interrupts queued requests and retry waits. In-flight requests
 can take until their socket timeout. Cancelled requests stay eligible for the
@@ -111,22 +116,24 @@ next run. ORCID authorization is checked before starting record requests.
 
 ## Crossref pass: per publication, not per author
 
-A separate loop whose resumability key is not `Person.processing["persons"]`
-but `Publication.processing["crossref"]`. For each publication with a DOI whose
-Crossref step is not complete: `GET /works/{doi}`; each author in the Crossref
-response is matched by surname (`casefold` of the last word of `name_raw`)
-against the local `Person` rows of that publication. On an unambiguous match
-(exactly one local author with that surname) who has no ORCID, the ORCID from
-Crossref is set.
+Crossref backfills ORCIDs per publication. It checks surname uniqueness
+in the Crossref response and across prepared records with the same normalized
+DOI, including other groups. It ignores repeated ORCIDs and those already
+assigned to a coauthor. Only eligible authors of the current group's
+publication receive an ORCID. Publications processed without a DOI
+are marked `NOT_APPLICABLE`.
 
-A publication without a DOI is marked `NOT_APPLICABLE` at once: there is
-nothing to look up in Crossref without a DOI.
+The Crossref request key records the DOI and the authors considered for
+matching. If eligibility, names or known ORCIDs change, the stage can apply the saved
+response for the same DOI. It uses this group's latest response first,
+falling back to other groups only when none exists here. A forced run,
+a failed request or an invalid latest response requires a fresh lookup.
 
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for
 the author, dedup uses its ORCID, including an explicit absence. Both dedup
-layers resolve external author identities before consulting raw responses,
-including requested-author redirects. When OpenAlex merges an author, both
+layers use the same raw author history across groups, including chains of
+requested-author redirects. When OpenAlex merges an author, both
 IDs refer to the latest profile of the survivor. Conflicting nonempty
 authoritative ORCIDs fail closed instead of silently falling back to a
 permissive unknown identity.
