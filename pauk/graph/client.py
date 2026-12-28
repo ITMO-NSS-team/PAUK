@@ -8,6 +8,7 @@ from neo4j import GraphDatabase, ManagedTransaction, Result
 from neo4j.exceptions import ConstraintError
 
 from pauk.aliases import flatten_merges
+from pauk.models.person import distinct_github_logins
 from pauk.pipeline.membership import ITMO_ROR_ID, POLICY_VERSION, normalize_ror, source_observed_at
 
 from .implementation_code import implementation_code_properties
@@ -30,7 +31,7 @@ BOOLEAN_MERGE_FIELDS = {
     "Repository": {"has_readme"},
 }
 LIST_MERGE_FIELDS = {
-    "Person": {"name_variants", "other_names", "emails", "merged_ids"},
+    "Person": {"name_variants", "other_names", "emails", "merged_ids", "github_accounts"},
     "Publication": {"fields", "merged_ids", "pdf_urls", "sources", "source_keys"},
     "Repository": {"cited_urls", "contributors", "merged_ids"},
 }
@@ -407,7 +408,7 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
     for key, duplicate_value in duplicate.items():
         if key in {"id", "created_at", "updated_at"}:
             continue
-        if label == "Person" and key in MEMBERSHIP_FIELDS:
+        if label == "Person" and (key in MEMBERSHIP_FIELDS or key == "github_accounts"):
             continue
         if label == "Publication" and key == "abstract_provenance":
             continue
@@ -448,6 +449,12 @@ def _merge_duplicate_properties(label: str, canonical: dict, duplicate: dict) ->
         updates["abstract_provenance"] = duplicate.get("abstract_provenance")
     if label == "Person":
         updates.update(_merge_membership_properties(canonical, duplicate))
+        accounts = distinct_github_logins(
+            canonical.get("github"), *(canonical.get("github_accounts") or []),
+            duplicate.get("github"), *(duplicate.get("github_accounts") or []),
+        )
+        if accounts and accounts != canonical.get("github_accounts"):
+            updates["github_accounts"] = accounts
         addresses = updates.get("emails", canonical.get("emails")) or []
         merged = _union_values(addresses, [
             value for value in (canonical.get("email"), duplicate.get("email")) if value
@@ -481,6 +488,11 @@ def _preserve_merged_person_lists(stored: dict, incoming: dict) -> dict:
     for field in LIST_MERGE_FIELDS["Person"] | JSON_LIST_MERGE_FIELDS["Person"]:
         if field in combined:
             props[field] = combined[field]
+    if "github_accounts" in incoming:
+        props["github_accounts"] = distinct_github_logins(
+            incoming.get("github", stored.get("github")), *incoming["github_accounts"],
+            *(props.get("github_accounts") or []),
+        )
     return props
 
 

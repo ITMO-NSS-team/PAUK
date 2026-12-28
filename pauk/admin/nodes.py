@@ -68,6 +68,7 @@ from pauk.graph.overrides import (
     VERSION_RELATIONSHIP,
     deactivate_override,
     mention_repository_id,
+    original_node_fields,
     override_generation,
     record_override,
     record_relationship_override,
@@ -162,7 +163,11 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
                 continue
             fields[name] = raw
         elif name in NODE_LIST_FIELDS[label]:
+            if name == "github_accounts" and current is None and not raw.strip():
+                continue
             if current is not None and raw == _displayed_value(previous := current.get(name)):
+                if name == "github_accounts":
+                    continue
                 try:
                     normalize_fields(label, {name: previous})
                 except MutationError:
@@ -171,7 +176,7 @@ def _form_fields(label: str, form, current: dict | None = None) -> dict:
         else:
             fields[name] = (_parse_new_value(raw) if current is None
                             else _parse_value(raw, current.get(name)))
-    return normalize_fields(label, fields, scalar_text=True)
+    return normalize_fields(label, fields, scalar_text=True, current=current)
 
 
 def _displayed_value(value: object) -> str:
@@ -189,6 +194,8 @@ def _field_hints(label: str) -> dict[str, str]:
              for name, item_type in NODE_LIST_FIELDS[label].items()}
     if "code_url" in hints:
         hints["code_url"] = "Одна ссылка или JSON-список ссылок."
+    if "github_accounts" in hints:
+        hints["github_accounts"] = "Один логин или JSON-список логинов. Первый логин считается основным."
     return hints
 
 
@@ -604,11 +611,14 @@ async def edit(request: Request, label: str, node_id: str, user: Editor,
         # Only what differs: an unchanged form must not stamp every field.
         changed = {name: value for name, value in fields.items()
                    if not field_values_equal(name, before.get(name), value)}
+        if "github_accounts" in changed:
+            changed["github"] = fields["github"]
         if not changed:
             return RedirectResponse(_node_url(label, node_id, "unchanged=1"),
                                     status_code=status.HTTP_303_SEE_OTHER)
         # The updated_at the form was rendered with: parallel saves collide.
         generation = override_generation(db, label, node_id)
+        original = original_node_fields(db, label, before, changed)
         updated = update_node(graph, label, node_id, changed,
                               expected_updated_at=str(form.get("seen_at") or "") or None)
         decisions.record_change(
@@ -617,7 +627,7 @@ async def edit(request: Request, label: str, node_id: str, user: Editor,
                                      expected_updated_at=updated["updated_at"], from_snapshot=True),
             write=lambda: record_override(
                 db, label, node_id, "set", changed, actor=user.actor, note=note,
-                auto_value={name: before.get(name) for name in changed},
+                auto_value=original,
                 graph_updated_at=updated["updated_at"], expected_generation=generation))
     except VersionConflict:
         # Someone got there first: hand the page back with what is there now.

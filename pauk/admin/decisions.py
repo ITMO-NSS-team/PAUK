@@ -91,7 +91,12 @@ def record_change(undo, write) -> None:
 
 @contextmanager
 def node_undo_lock(db: Database, label: str, node_id: str) -> Iterator[str | None]:
-    """Lock PDF withdrawals and pin the decision version used to choose the lock."""
+    """Serialize person and PDF withdrawals with publication and pin the decision version."""
+    if label == "Person":
+        with held(db, GRAPH, best_effort_release=True):
+            row = db[COLLECTION].find_one({"_id": override_id(label, node_id)}, {"write_id": 1})
+            yield (row or {}).get("write_id") or ""
+        return
     if label != "Publication":
         yield None
         return
@@ -366,9 +371,12 @@ def source_of_truth(db: Database, label: str, node_id: str) -> dict:
     if row is None:
         return {}
     stated, before = row.get("source_value") or {}, row.get("auto_value") or {}
+    fields = list(row.get("fields") or ())
+    if label == "Person" and "github" in fields and "github_accounts" not in fields and "github_accounts" in stated:
+        fields.append("github_accounts")
     # Only fields the source has spoken about: None would erase, not restore.
     return {name: stated.get(name, before.get(name))
-            for name in (row.get("fields") or {})
+            for name in fields
             if name in stated or name in before}
 
 

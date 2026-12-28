@@ -42,6 +42,7 @@ export interface AuthorDetail {
   name_variants?: { openalex: string[]; orcid: string[] };
   degree?: string;
   github?: string;
+  github_accounts?: string[];
   orcid?: string;
   google_scholar?: string;
   email?: string;

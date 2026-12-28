@@ -123,6 +123,17 @@ class RunTest(unittest.TestCase):
                       self.config, None)
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_ru"], "Иванов")
 
+    def test_failed_account_list_decision_restores_both_person_properties(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first", "second"])
+        args = parse("node", "set", "Person", "A1", "--set", 'github_accounts=["second"]')
+        with (patch.object(admin_cli, "record_override", side_effect=AutoReconnect("before commit")),
+              self.assertRaises(AutoReconnect)):
+            admin_cli.run(args, self.config, db)
+        node = self.graph.nodes["Person", "A1"]
+        self.assertEqual(node["github"], "first")
+        self.assertEqual(node["github_accounts"], ["first", "second"])
+
     def test_node_edits_keep_text_and_reject_a_boolean_for_an_integer(self):
         db = mongomock.MongoClient()["pauk_test"]
         self.graph.add("Repository", "R1", name="repo", stars_num=5)
@@ -254,6 +265,16 @@ class RunTest(unittest.TestCase):
             admin_cli.run(parse("merge", "Person", "A2", "A1"), self.config, None)
         self.assertIn(("Person", "A2"), self.graph.nodes)
 
+    def test_person_merge_updates_undo_source(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first"])
+        self.graph.add("Person", "A2", github="second", github_accounts=["second"])
+        admin_cli.run(parse("node", "set", "Person", "A1", "--set", 'github_accounts=["manual"]'),
+                      self.config, db)
+        admin_cli.run(parse("merge", "Person", "A2", "A1", "--yes"), self.config, db)
+        self.assertEqual(decisions.source_of_truth(db, "Person", "A1")["github_accounts"], ["first", "second"])
+        self.assertEqual(self.graph.nodes["Person", "A1"]["github_accounts"], ["manual"])
+
     def test_merging_proceeds_when_confirmed(self):
         self.graph.add("Person", "A2", name_en="I. Petrov")
         with patch("builtins.input", return_value="y"):
@@ -276,6 +297,16 @@ class RunTest(unittest.TestCase):
         self.assertEqual(stored["note"], "сверено с приказом")
         # What the pipeline had, for the conflict screen later.
         self.assertEqual(stored["auto_value"], {"name_ru": None})
+
+    def test_edit_after_merge_captures_independent_accounts(self) -> None:
+        db = mongomock.MongoClient()["pauk_test"]
+        self.graph.nodes["Person", "A1"].update(github="first", github_accounts=["first"])
+        self.graph.add("Person", "A2", github="second", github_accounts=["second"])
+        admin_cli.run(parse("node", "set", "Person", "A2", "--set", 'github_accounts=["manual"]'), self.config, db)
+        admin_cli.run(parse("merge", "Person", "A2", "A1", "--yes"), self.config, db)
+        admin_cli.run(parse("node", "set", "Person", "A1", "--set", 'github_accounts=["new"]'), self.config, db)
+        survivor = db.graph_overrides.find_one({"_id": "node:Person:A1"})
+        self.assertEqual(survivor["auto_value"]["github_accounts"], ["first", "second"])
 
     def test_once_edits_the_graph_without_recording_a_decision(self):
         db = mongomock.MongoClient()["pauk_test"]
