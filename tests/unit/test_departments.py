@@ -335,7 +335,6 @@ class DepartmentsStageTest(unittest.TestCase):
 
 class DepartmentHierarchyTest(unittest.TestCase):
     def test_department_rejects_two_parents(self):
-        # Two parents would publish two PART_OF edges from one department.
         with self.assertRaises(ValidationError):
             Department(id="d1", name_en="Dept", parent_id="d0", organization_id="itmo")
 
