@@ -201,6 +201,23 @@ class SiteStateTest(unittest.TestCase):
         self.assertEqual(state["archive"], [{"id": "old"}])
         self.assertEqual(state["archiveSlots"], [{"port": 8522, "releaseId": "new"}])
 
+    def test_restart_keeps_all_archive_ports_when_one_release_lacks_metadata(self) -> None:
+        expected = []
+        for port in range(8522, 8530):
+            release_id = "new" if port == 8522 else "old"
+            self.engine.mount_slot(f"archive-{port}", release_id)
+            expected.append({"port": port, "releaseId": release_id})
+        (self.engine.config.releases / "new/release.json").unlink()
+
+        self.engine = Engine(self.engine.config, Store(self.engine.config.state), None)
+        self.engine.reconcile_site()
+        state = self.observe_site()
+
+        self.assertIn("archive-8522", state["error"])
+        self.assertEqual(state["archiveSlots"], expected)
+        with self.assertRaisesRegex(RuntimeError, "archive-8522"):
+            self.engine.execute("stop-archive", {"id": "old", "port": 8523})
+
     def test_preview_cleanup_rolls_back_on_save_error(self):
         self.engine.mount_slot("preview", "new")
         self.store.set("preview", "new")

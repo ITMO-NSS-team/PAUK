@@ -159,7 +159,9 @@ rollback operation selects a saved build; it does not rebuild or restore a DB.
 Archive slots are explicitly started/stopped and limited to the eight ports.
 The status API reports occupied archive slots independently of saved releases.
 A release can remain available on several archive ports while serving main or
-preview. Stopping a selected port leaves the other slots intact.
+preview. After restart, verified archive links still count as occupied when
+release metadata is missing or invalid. OPS reports the error and blocks site
+changes until recovery. Stopping a selected port leaves the other slots intact.
 
 Before changing a slot, OPS records its previous and target releases in SQLite.
 After HTTP verification, the confirmed slot and completion of the switch are

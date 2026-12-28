@@ -169,7 +169,7 @@ def observed(engine: Engine):
             created="—",
             snapshot="Метаданные релиза ещё не импортированы",
         )
-    archive_slots = None if engine.site_state_error else [
+    archive_slots = None if engine.site_state_error and not engine.archive_slots_verified else [
         dict(port=port, releaseId=release_id)
         for port in ARCHIVE_PORTS
         if (release_id := engine.store.get(f"archive-{port}"))

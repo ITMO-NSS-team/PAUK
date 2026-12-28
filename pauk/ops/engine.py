@@ -125,6 +125,7 @@ class Engine:
         self.thread = None
         self.staging: set[Path] = set()
         self.site_state_error: str | None = None
+        self.archive_slots_verified = False
 
     def compose(self, *args: str) -> list[str]:
         return [
@@ -528,6 +529,7 @@ class Engine:
 
     def reconcile_site(self):
         """Record the actual slots without publishing or consulting MongoDB."""
+        self.archive_slots_verified = False
         pending = self.store.get("slot-switch")
         if pending:
             try:
@@ -542,6 +544,7 @@ class Engine:
         slots = [("main", "live"), ("preview", "preview")]
         slots.extend((f"archive-{port}", f"archive-{port}") for port in ARCHIVE_PORTS)
         errors = []
+        metadata_errors = []
         for slot, key in slots:
             try:
                 path = self.config.site / slot
@@ -559,10 +562,15 @@ class Engine:
                     destination = self.config.site / target
                     if destination.is_symlink() or not destination.is_dir():
                         raise RuntimeError(f"Поврежденная ссылка слота {slot}: {target}")
-                    _, metadata = self.release(release_id)
-                    if not isinstance(metadata, dict) or metadata.get("id") != release_id:
-                        raise RuntimeError(f"Некорректные метаданные релиза {release_id}")
                     values[key] = release_id
+                    try:
+                        _, metadata = self.release(release_id)
+                        if not isinstance(metadata, dict) or metadata.get("id") != release_id:
+                            raise RuntimeError(f"Некорректные метаданные релиза {release_id}")
+                    except (OSError, ValueError, RuntimeError, KeyError) as error:
+                        if not slot.startswith("archive-"):
+                            values[key] = None
+                        metadata_errors.append(f"{slot}: {error}")
                 elif not path.exists() or (path.is_dir() and not any(path.iterdir())) or slot == "main" and path.is_dir():
                     values[key] = None
                 else:
@@ -574,7 +582,8 @@ class Engine:
             self.store.set_many(values)
         except Exception as error:
             errors.append(f"Не удалось сохранить состояние сайта: {error}")
-        self.site_state_error = "; ".join(errors) or None
+        self.archive_slots_verified = not errors
+        self.site_state_error = "; ".join(errors + metadata_errors) or None
 
     def switch_slot(self, slot: str, key: str, release_id: str | None, port: int | None = None):
         """Restore the old slot if either verification or recording fails."""
@@ -599,6 +608,7 @@ class Engine:
                     self.http_check(port)
                 self.store.set_many({key: previous, "slot-switch": None})
             except Exception as error:
+                self.archive_slots_verified = False
                 self.site_state_error = f"Не удалось восстановить слот {slot}: {error}"
                 raise RuntimeError(self.site_state_error) from error
             raise
