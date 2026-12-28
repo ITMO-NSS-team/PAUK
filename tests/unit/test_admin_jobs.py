@@ -548,8 +548,17 @@ class PipelineOrderTest(unittest.TestCase):
         job = store.enqueue(self.db, JobKind.PUBLISH, {"group": "2026-08-30__W1"})
         store.claim(self.db, "worker-1")
         store.start(self.db, job.id)
+        running = self.page()
+        self.assertIn("Сейчас идёт", running)
+        self.assertNotIn("последний раз", running)
         store.finish(self.db, job.id, {})
-        self.assertIn("последний раз", self.page())
+        page = self.page()
+        self.assertNotIn("Сейчас идёт", page)
+        self.assertIn("История", page)
+        self.assertEqual(page.count("последний раз"), 1)
+        finished = store.read(self.db, job.id).finished_at
+        text = " ".join(re.sub(r"<[^>]+>", " ", page).split())
+        self.assertIn(f"Выложить группу в граф последний раз {deps.moment(finished)}", text)
 
     def test_the_pipeline_can_be_queued(self):
         form = RenderedForms(self.page()).with_button("Запустить", kind="pipeline")

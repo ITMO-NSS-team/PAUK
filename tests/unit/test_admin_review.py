@@ -437,10 +437,13 @@ class FactsInTheRowTest(unittest.TestCase):
 
     def test_the_row_carries_what_tells_two_records_apart(self):
         body = self.body()
-        self.assertIn("0000-0002-1825-0097", body)
-        self.assertIn("smirnov@itmo.ru", body)
-        self.assertIn("Физико-технический мегафакультет", body)
-        self.assertIn("1 работа", body)
+        people = dict(re.findall(r'href="/nodes/Person/(A[12])[^"]*"(.*?)</div>', body, re.S))
+        self.assertEqual(set(people), {"A1", "A2"})
+        for fact in ("0000-0002-1825-0097", "smirnov@itmo.ru", "Физико-технический мегафакультет", "1 работа"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, people["A1"])
+                self.assertNotIn(fact, people["A2"])
+        self.assertNotIn('class="facts"', people["A2"])
 
     def test_with_the_graph_down_the_queue_still_opens(self):
         app = build_panel(self.db)

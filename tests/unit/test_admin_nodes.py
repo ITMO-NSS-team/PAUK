@@ -821,8 +821,10 @@ class ConcurrentEditTest(unittest.TestCase):
         """Sign in and read the page, as a person would before editing."""
         client = TestClient(self.app, follow_redirects=False)
         client.post("/login", data={"login": login, "password": "hunter2"})
-        page = client.get("/nodes/Person/A1").text
-        return client, RenderedForms(page).with_button("Сохранить")
+        path = "/nodes/Person/A1"
+        form = RenderedForms(client.get(path).text).with_button("Сохранить")
+        self.assertEqual(form["action"], path)
+        return client, form
 
     def delayed_decision(self, first_changes, second_changes, after_second=None):
         first, form = self.open_form("roman")

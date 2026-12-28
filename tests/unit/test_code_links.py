@@ -8,6 +8,7 @@ import pymupdf as fitz
 
 from pauk.models import ClassificationStatus, CodeLink, Publication, RepoLink
 from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.pipeline.stages import ALL_STAGES
 from pauk.pipeline.stages.base import PreparedSelection
 from pauk.pipeline.stages.code_links import CodeLinksStage
 from pauk.pipeline.stages.link_relevance import LinkRelevanceStage
@@ -33,6 +34,11 @@ def _make_pdf_with_hyperlink(visible_text: str, uri: str, page_text: str = "") -
 
 
 class CodeLinksTest(StageTestCase):
+    def test_pdf_downloads_run_only_as_part_of_code_links(self):
+        names = [stage.name for stage in ALL_STAGES]
+        self.assertEqual(names.count("code_links"), 1)
+        self.assertNotIn("pdf", names)
+
     @patch("pauk.pipeline.stages.code_links.HttpClient")
     def test_candidates_without_legacy_url_replace_bad_cache(self, http_client):
         config = Settings(data_dir=self.root / "data", pdf_crawler_url="")

@@ -1,5 +1,7 @@
+import os
 import re
 import struct
+import tempfile
 import threading
 import unittest
 from datetime import UTC, datetime
@@ -144,6 +146,19 @@ class PanelTest(unittest.TestCase):
 
         asset(links["stylesheet"], "text/css")
         self.assertEqual(asset(links["icon"], "image/png"), asset("/favicon.ico", "image/png"))
+
+    def test_stylesheet_url_changes_when_the_file_is_updated(self):
+        with tempfile.TemporaryDirectory() as root:
+            css = Path(root) / "static" / "panel.css"
+            css.parent.mkdir()
+            css.touch()
+            with patch.object(app_module, "__file__", str(Path(root) / "app.py")):
+                before = HeadLinks(self.client.get("/login").text).links["stylesheet"]
+                updated = int(css.stat().st_mtime) + 10
+                os.utime(css, (updated, updated))
+                after = HeadLinks(self.client.get("/login").text).links["stylesheet"]
+            self.assertNotEqual(before, after)
+            self.assertEqual(after, f"/static/panel.css?v={updated}")
 
     def test_overview_uses_the_same_stylesheet_and_icon_as_login(self):
         login = HeadLinks(self.client.get("/login").text).links
