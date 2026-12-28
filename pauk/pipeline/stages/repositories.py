@@ -42,11 +42,6 @@ def _payload_date(value: str | None) -> date | None:
 
 
 def github_repo_metadata(payload: dict) -> dict:
-    """Repository properties read from one GitHub REST payload.
-
-    `scripts/import_curated_repos.py` applies the same mapping, so a field
-    fetched during a curated import equals a field fetched by this stage.
-    """
     spdx = (payload.get("license") or {}).get("spdx_id")
     return {
         "url": payload.get("html_url"),
@@ -440,6 +435,21 @@ class RepositoriesStage(EnrichmentStage):
                 if repo is not None and link.is_relevant is True and not link.url_ambiguous:
                     repo.add_automatic_publication(row.publication_id)
 
+    def _fill_department_ids(self, repositories: dict[str, Repository]) -> None:
+        """Attribute every repository to the departments of the publications it implements."""
+        publication_ids = {key for repo in repositories.values() for key in repo.publication_ids}
+        if not publication_ids:
+            return
+        departments = {
+            row["id"]: row.get("department_ids") or []
+            for row in self.prepared.get_rows("publications", publication_ids, in_group=True)
+        }
+        for repo in repositories.values():
+            repo.department_ids = list(dict.fromkeys([
+                *repo.department_ids,
+                *(department for key in repo.publication_ids for department in departments.get(key, ())),
+            ]))
+
     def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository],
                            local_ids: set[str], cited_ids: set[str]) -> None:
         retired_ids = local_ids - repositories.keys()
@@ -466,10 +476,13 @@ class RepositoriesStage(EnrichmentStage):
         }
         cited = [url for url in repo.cited_urls if before is None or url not in before.cited_urls]
         aliases = [key for key in repo.merged_ids if before is None or key not in before.merged_ids]
+        departments = [
+            key for key in repo.department_ids if before is None or key not in before.department_ids
+        ]
         state = repo.processing.get(self.name)
         if before is not None and state == before.processing.get(self.name):
             state = None
-        has_changes = any((changed, removed, added, cited, aliases, sources, state))
+        has_changes = any((changed, removed, added, cited, aliases, departments, sources, state))
         if before is not None and not (has_changes or claim_group):
             return
 
@@ -488,6 +501,7 @@ class RepositoriesStage(EnrichmentStage):
                     current.processing.setdefault(stage, source_state)
             current.cited_urls = list(dict.fromkeys([*current.cited_urls, *cited]))
             current.merged_ids = list(dict.fromkeys([*current.merged_ids, *aliases]))
+            current.department_ids = list(dict.fromkeys([*current.department_ids, *departments]))
             current.drop_automatic_claims(removed)
             for key in added:
                 current.add_automatic_publication(key)
@@ -800,6 +814,7 @@ class RepositoriesStage(EnrichmentStage):
         elif self.on_progress is not None:
             # Legacy reporters can only check for cancellation by being called.
             self.on_progress("Repositories: saving results", 0, 1)
+        self._fill_department_ids(canonical)
         self._save_repositories(canonical, original_repositories, local_ids, cited_ids)
         for row in to_update:
             try:
