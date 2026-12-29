@@ -370,7 +370,6 @@ def dedup_graph_persons(
             google_scholar=row.get("google_scholar"),
             merged_ids=list(row.get("merged_ids") or []),
             department_ids=list(row.get("department_ids") or []),
-            auto_department_ids=list(row.get("auto_department_ids") or []),
             authored=authored_rows(row),
         )
         for row in person_rows

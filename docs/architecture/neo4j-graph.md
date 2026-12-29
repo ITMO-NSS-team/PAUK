@@ -118,10 +118,11 @@ Besides `name`, `url`, `description` and `stars_num`, `Repository` carries
 the main fields, at no extra request
 ([pipeline/repositories.md](pipeline/repositories.md)). One mapping,
 `github_repo_metadata` in the stage, feeds both the pipeline and
-`scripts/import_curated_repos.py`. `RepositoriesStage` unions the departments of
-the publications a repository implements into `Repository.department_ids`; the
-curated import and admin edits add to the same list, and `DEVELOPED_BY` edges
-come from it.
+`scripts/import_curated_repos.py`. `RepositoriesStage` recomputes the
+automatic `Repository.department_ids` from the publications a repository
+implements on every run, tracking them in `auto_department_ids`; the curated
+import and admin edits add manual ones that are kept, and `DEVELOPED_BY` edges
+come from the combined list.
 
 `AUTHORED` carries `position`, `affiliation`, `affiliation_source` and
 `is_corresponding`. It also carries institution RORs and source IDs when one

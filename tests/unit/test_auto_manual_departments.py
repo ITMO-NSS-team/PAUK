@@ -1,129 +1,98 @@
-"""Integration test for auto/manual department separation."""
 import unittest
+from unittest.mock import patch
 
-from pauk.models import Repository
+import mongomock
+
+from pauk.models import Publication, RepoLink, Repository
+from pauk.models.repository import CodeLink
+from pauk.pipeline.stages.repositories import RepositoriesStage
+from pauk.storage import PreparedStore, RawStore
 
 
 class AutoManualDepartmentTest(unittest.TestCase):
-    """Test that auto departments are recomputed and manual ones are preserved."""
+    PAYLOAD = {"html_url": "https://github.com/org/repo", "name": "repo", "id": 1,
+               "owner": {"login": "org", "type": "Organization"}}
+    REPO_ID = "github_org_repo"
+    URL = "https://github.com/org/repo"
 
-    def test_auto_departments_recomputed_on_first_run(self):
-        """First run: auto departments derived from automatic_publication_ids."""
-        repo = Repository(
-            id='r1',
-            name='test',
-            url='https://github.com/test/test',
-            github_id=123,
-            automatic_publication_ids=['p1', 'p2'],
-            curated_publication_ids=[],
-            department_ids=['d_manual'],  # manual department added by admin
-            auto_department_ids=[],
+    def setUp(self):
+        db = mongomock.MongoClient()["pauk_test"]
+        self.raw = RawStore(db, "sample")
+        self.prepared = PreparedStore(db, "sample")
+
+    def _client(self, github_client):
+        github_client.return_value.get_repository.return_value = self.PAYLOAD
+        github_client.return_value.has_readme.return_value = True
+        github_client.return_value.contributors.return_value = []
+        github_client.return_value.commits.return_value = []
+        github_client.return_value.get_user.return_value = {}
+
+    def _link(self, publication, is_relevant):
+        return RepoLink(publication_id=publication,
+                        links=[CodeLink(url=self.URL, is_relevant=is_relevant)])
+
+    def _run(self):
+        RepositoriesStage(self.prepared, self.raw).run()
+        return {repo.id: repo for repo in self.prepared.read_models("repositories", Repository)}
+
+    def _add_manual_repository_department(self):
+        self.prepared.modify_model(
+            "repositories", self.REPO_ID, Repository,
+            lambda repo: repo.department_ids.append("d_manual"),
+            in_group=True,
         )
 
-        pub_departments = {'p1': ['d_auto1'], 'p2': ['d_auto2']}
-        old_auto = set(repo.auto_department_ids)
-        repo.recalculate_auto_departments(pub_departments)
-        manual = [d for d in repo.department_ids if d not in old_auto]
-        repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
+    def _set_relevant(self, publication, is_relevant):
+        def change(row: RepoLink) -> None:
+            for link in row.links:
+                link.is_relevant = is_relevant
+        self.prepared.modify_model("repo_links", publication, RepoLink, change, in_group=True)
 
-        self.assertEqual(repo.auto_department_ids, ['d_auto1', 'd_auto2'])
-        self.assertEqual(set(repo.department_ids), {'d_auto1', 'd_auto2', 'd_manual'})
+    def _seed(self, *relevant):
+        self.prepared.write_models("publications", [
+            Publication(id="W1", title="t1", department_ids=["dA"]),
+            Publication(id="W2", title="t2", department_ids=["dB"]),
+        ])
+        self.prepared.write_models("repo_links", [
+            self._link("W1", "W1" in relevant),
+            self._link("W2", "W2" in relevant),
+        ])
 
-    def test_auto_departments_removed_when_publication_removed(self):
-        """Second run: when p2 is removed, d_auto2 should disappear."""
-        repo = Repository(
-            id='r1',
-            name='test',
-            url='https://github.com/test/test',
-            github_id=123,
-            automatic_publication_ids=['p1'],  # p2 removed
-            curated_publication_ids=[],
-            department_ids=['d_auto1', 'd_auto2', 'd_manual'],  # state after first run
-            auto_department_ids=['d_auto1', 'd_auto2'],  # state after first run
-        )
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_first_run_takes_departments_from_linked_publications(self, github_client):
+        self._client(github_client)
+        self._seed("W1", "W2")
+        repo = self._run()[self.REPO_ID]
+        self.assertEqual(repo.auto_department_ids, ["dA", "dB"])
+        self.assertEqual(repo.department_ids, ["dA", "dB"])
 
-        pub_departments = {'p1': ['d_auto1']}  # only p1 now
-        old_auto = set(repo.auto_department_ids)  # {'d_auto1', 'd_auto2'}
-        repo.recalculate_auto_departments(pub_departments)  # ['d_auto1']
-        manual = [d for d in repo.department_ids if d not in old_auto]  # ['d_manual']
-        repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_removing_a_link_drops_its_department_and_keeps_manual(self, github_client):
+        self._client(github_client)
+        self._seed("W1", "W2")
+        self._run()
 
-        self.assertEqual(repo.auto_department_ids, ['d_auto1'])
-        self.assertEqual(set(repo.department_ids), {'d_auto1', 'd_manual'})
-        self.assertNotIn('d_auto2', repo.department_ids)
+        self._add_manual_repository_department()
+        self._set_relevant("W2", False)
+        repo = self._run()[self.REPO_ID]
 
-    def test_manual_departments_preserved_across_runs(self):
-        """Manual departments added at any point should persist."""
-        repo = Repository(
-            id='r1',
-            name='test',
-            url='https://github.com/test/test',
-            github_id=123,
-            automatic_publication_ids=['p1'],
-            curated_publication_ids=[],
-            department_ids=['d_auto1', 'd_manual1', 'd_manual2'],
-            auto_department_ids=['d_auto1'],
-        )
+        self.assertEqual(repo.auto_department_ids, ["dA"])
+        self.assertEqual(repo.department_ids, ["dA", "d_manual"])
 
-        pub_departments = {'p1': ['d_auto1']}
-        old_auto = set(repo.auto_department_ids)
-        repo.recalculate_auto_departments(pub_departments)
-        manual = [d for d in repo.department_ids if d not in old_auto]
-        repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
+    @patch("pauk.pipeline.stages.repositories.GitHubClient")
+    def test_removing_the_last_link_drops_all_auto_and_keeps_manual(self, github_client):
+        self._client(github_client)
+        self._seed("W1", "W2")
+        self._run()
 
-        self.assertEqual(repo.auto_department_ids, ['d_auto1'])
-        self.assertEqual(set(repo.department_ids), {'d_auto1', 'd_manual1', 'd_manual2'})
+        self._add_manual_repository_department()
+        self._set_relevant("W1", False)
+        self._set_relevant("W2", False)
+        repo = self._run()[self.REPO_ID]
 
-    def test_curated_publications_do_not_contribute_auto_departments(self):
-        """Departments from curated publications should not be in auto_department_ids."""
-        repo = Repository(
-            id='r1',
-            name='test',
-            url='https://github.com/test/test',
-            github_id=123,
-            automatic_publication_ids=['p1'],
-            curated_publication_ids=['p2'],  # curated, should not affect auto
-            department_ids=[],
-            auto_department_ids=[],
-        )
-
-        pub_departments = {'p1': ['d_auto1'], 'p2': ['d_curated']}
-        old_auto = set(repo.auto_department_ids)
-        repo.recalculate_auto_departments(pub_departments)
-        manual = [d for d in repo.department_ids if d not in old_auto]
-        repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
-
-        self.assertEqual(repo.auto_department_ids, ['d_auto1'])
-        self.assertNotIn('d_curated', repo.auto_department_ids)
-        self.assertNotIn('d_curated', repo.department_ids)
-
-    def test_merge_preserves_auto_department_ids(self):
-        """When merging two repositories, auto_department_ids should be merged too."""
-        repo1 = Repository(
-            id='r1',
-            name='test1',
-            url='https://github.com/test/test1',
-            github_id=123,
-            automatic_publication_ids=['p1'],
-            department_ids=['d1'],
-            auto_department_ids=['d_auto1'],
-        )
-        repo2 = Repository(
-            id='r2',
-            name='test2',
-            url='https://github.com/test/test2',
-            github_id=124,
-            automatic_publication_ids=['p2'],
-            department_ids=['d2'],
-            auto_department_ids=['d_auto2'],
-        )
-
-        repo1.merge_publication_claims(repo2)
-
-        self.assertEqual(set(repo1.auto_department_ids), {'d_auto1', 'd_auto2'})
-        # department_ids are NOT merged by merge_publication_claims - they are merged elsewhere
-        self.assertEqual(repo1.department_ids, ['d1'])
+        self.assertEqual(repo.auto_department_ids, [])
+        self.assertEqual(repo.department_ids, ["d_manual"])
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

@@ -280,9 +280,10 @@ it becomes the single `PART_OF` edge up the hierarchy.
 ### 7. `DEVELOPED_BY`
 
 > **Connects:** `Repository` -> `Department`, from `Repository.department_ids`.
-> `RepositoriesStage` unions the departments of the publications a repository
-> implements into that list; the curated import and admin edits add to it too,
-> and the GUI's department view is computed at render time and is not persisted.
+> `RepositoriesStage` recomputes the automatic entries from the publications a
+> repository implements on every run (tracked in `auto_department_ids`); the
+> curated import and admin edits add manual ones that are kept, and the GUI's
+> department view is computed at render time and is not persisted.
 > No properties.
 
 ---

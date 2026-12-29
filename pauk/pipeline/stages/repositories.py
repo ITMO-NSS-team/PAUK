@@ -437,8 +437,6 @@ class RepositoriesStage(EnrichmentStage):
 
     def _fill_department_ids(self, repositories: dict[str, Repository]) -> None:
         publication_ids = {key for repo in repositories.values() for key in repo.automatic_publication_ids}
-        if not publication_ids:
-            return
         pub_departments = {
             row["id"]: row.get("department_ids") or []
             for row in self.prepared.get_rows("publications", publication_ids, in_group=True)
@@ -465,8 +463,12 @@ class RepositoriesStage(EnrichmentStage):
         before = original.get(repo.id)
         sources = [Repository.model_validate(row) for row in source_rows]
         previously_automatic = {key for source in sources for key in original[source.id].automatic_publication_ids}
+        previously_auto_departments = {
+            key for source in sources for key in original[source.id].auto_department_ids
+        }
         if before is not None:
             previously_automatic.update(before.automatic_publication_ids)
+            previously_auto_departments.update(before.auto_department_ids)
         removed = previously_automatic.difference(repo.automatic_publication_ids)
         added = [key for key in repo.automatic_publication_ids if key not in previously_automatic]
         changed = {
@@ -504,7 +506,9 @@ class RepositoriesStage(EnrichmentStage):
             current.drop_automatic_claims(removed)
             for key in added:
                 current.add_automatic_publication(key)
-            current.department_ids = list(dict.fromkeys(current.department_ids))
+            manual = [key for key in current.department_ids if key not in previously_auto_departments]
+            current.auto_department_ids = repo.auto_department_ids
+            current.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
 
         seed = None
         if before is None:
