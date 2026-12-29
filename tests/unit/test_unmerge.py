@@ -1,60 +1,15 @@
-"""Taking a fold apart again.
+"""Verify that splitting merged people restores their fields and edges."""
 
-Every test here folds two people through `merge_nodes`, against a double
-that moves edges and fills fields the way the real client does, and then
-asks for it back. Building the fold by hand would prove nothing: what has
-to come back is exactly what a real merge takes away.
-"""
-
-import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
-import mongomock
-
-from pauk.graph.jsonl_loader import load_prepared_rows
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import MutationError, NotFound, merge_nodes
 from pauk.graph.overrides import record_override, record_relationship_override
 from pauk.graph.unmerge import NothingToRebuild, split_person
-from pauk.models import Person, Publication
-from pauk.storage import PreparedStore
-from tests.unit.test_admin_nodes import FakePanelGraph
-
-GROUP = "sample"
+from tests.unit.unmerge_case import UnmergeTestCase, person
 
 
-def person(pid, name, works=(), *, is_itmo=False, **fields):
-    return Person(id=pid, openalex_id=pid, name_raw=name, is_itmo=is_itmo,
-                  authored=[{"publication_id": work, "position": 1} for work in works],
-                  **fields)
-
-
-class UnmergeTest(unittest.TestCase):
-    """The common setup: two people, one publication each, then a fold."""
-
-    def setUp(self):
-        self.db = mongomock.MongoClient()["pauk_test"]
-        self.prepared = PreparedStore(self.db, GROUP)
-        self.graph = FakePanelGraph()
-
-    def publish(self, *people, publications=("W1", "W2")):
-        """Write the rows and load them, the way `pauk publish graph` does."""
-        self.prepared.write_models("persons", list(people))
-        self.prepared.write_models("publications", [
-            Publication(id=pid, title=pid) for pid in publications])
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
-
-    def fold(self, duplicate="A2", canonical="A1"):
-        merge_nodes(self.graph, "Person", duplicate, canonical)
-
-    def edges(self, node_id):
-        return {(rel_type, tgt_id) for _src_label, rel_type, _tgt_label, src_id, tgt_id
-                in self.graph.relationships if src_id == node_id}
-
-
-class WhatComesBackTest(UnmergeTest):
+class WhatComesBackTest(UnmergeTestCase):
     def setUp(self):
         super().setUp()
         self.publish(person("A1", "Ivan Smirnov", works=["W1"], is_itmo=True),
@@ -71,6 +26,15 @@ class WhatComesBackTest(UnmergeTest):
         split_person(self.graph, self.db, ["A1", "A2"])
         self.assertIn(("Person", "A2"), self.graph.nodes)
         self.assertEqual(self.graph.nodes[("Person", "A2")]["name_raw"], "I. Smirnov")
+
+    def test_completed_checkpoint_is_idempotent_but_does_not_mask_a_new_reverse_fold(self):
+        first = split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(split_person(self.graph, self.db, ["A2", "A1"]), first)
+        self.fold(duplicate="A1", canonical="A2")
+        second = split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual((second["duplicate"], second["canonical"]), ("A1", "A2"))
+        self.assertEqual(self.edges("A1"), {("AUTHORED", "W1")})
+        self.assertEqual(self.edges("A2"), {("AUTHORED", "W2")})
 
     def test_its_work_comes_back_with_it(self):
         split_person(self.graph, self.db, ["A1", "A2"])
@@ -108,9 +72,7 @@ class WhatComesBackTest(UnmergeTest):
         # something else.
         split_person(self.graph, self.db, ["A1", "A2"])
         before = dict(self.graph.relationships)
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        self.republish()
         self.assertIn(("Person", "A2"), self.graph.nodes)
         self.assertEqual(set(self.graph.relationships), set(before))
 
@@ -121,7 +83,7 @@ class WhatComesBackTest(UnmergeTest):
         self.assertEqual((result["given_back"], result["taken_off"]), (1, 1))
 
 
-class SharedWorkTest(UnmergeTest):
+class SharedWorkTest(UnmergeTestCase):
     """An edge both of them claim belongs to both of them."""
 
     def test_the_survivors_own_edge_survives(self):
@@ -133,7 +95,7 @@ class SharedWorkTest(UnmergeTest):
         self.assertEqual(self.edges("A2"), {("AUTHORED", "W1"), ("AUTHORED", "W2")})
 
 
-class HandWorkTest(UnmergeTest):
+class HandWorkTest(UnmergeTestCase):
     """What people did by hand is not collateral damage."""
 
     def setUp(self):
@@ -170,6 +132,51 @@ class HandWorkTest(UnmergeTest):
         split_person(self.graph, self.db, ["A1", "A2"])
         self.assertEqual(self.graph.nodes[("Person", "A1")]["name_raw"], "Смирнов Иван")
 
+    def test_manual_claim_on_survivor_keeps_the_claimed_edge(self):
+        record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W2", op="link")
+        self.fold()
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.edges("A1"), {("AUTHORED", "W1"), ("AUTHORED", "W2")})
+        self.assertEqual(self.edges("A2"), {("AUTHORED", "W2")})
+
+    def test_incident_manual_deletion_is_reapplied_without_touching_unrelated_decisions(self):
+        self.fold()
+        self.graph.relationships[("Person", "AUTHORED", "Publication", "A1", "W3")] = {}
+        record_relationship_override(self.db, "Person", "AUTHORED", "Publication", "A1", "W3")
+        record_override(self.db, "Person", "unrelated", "set", {"name_raw": "Not present"})
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertNotIn(("AUTHORED", "W3"), self.edges("A1"))
+
+    def test_failed_relevant_override_does_not_commit_the_split(self):
+        self.fold()
+        with (
+            patch("pauk.graph.unmerge.apply_overrides", return_value={"overrides_missing": 1}),
+            self.assertRaisesRegex(MutationError, "split remains pending"),
+        ):
+            split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], ["A2"])
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], [])
+
+    def test_retry_accepts_manual_fields_reapplied_before_failed_commit(self):
+        self.fold()
+        record_override(self.db, "Person", "A2", "set", {"name_raw": "Manual returning name"})
+        upsert = self.graph.upsert_nodes_batch
+
+        def interrupted(label, rows):
+            if rows == [("A1", {"merged_ids": []})]:
+                raise RuntimeError("alias commit unavailable")
+            return upsert(label, rows)
+
+        with (
+            patch.object(self.graph, "upsert_nodes_batch", side_effect=interrupted),
+            self.assertRaisesRegex(RuntimeError, "alias commit unavailable"),
+        ):
+            split_person(self.graph, self.db, ["A1", "A2"])
+        split_person(self.graph, self.db, ["A1", "A2"])
+        self.assertEqual(self.graph.nodes[("Person", "A2")]["name_raw"], "Manual returning name")
+        self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], [])
+
     def test_an_edge_nobody_claims_stays_where_it_is(self):
         # Added by hand, recorded nowhere: which of the two it was put on is
         # not knowable, so it is left rather than guessed at.
@@ -179,7 +186,7 @@ class HandWorkTest(UnmergeTest):
         self.assertIn(("AUTHORED", "W3"), self.edges("A1"))
 
 
-class RefusalTest(UnmergeTest):
+class RefusalTest(UnmergeTestCase):
     def test_a_pair_that_was_never_folded(self):
         self.publish(person("A1", "Ivan Smirnov"), person("A2", "I. Smirnov"))
         with self.assertRaises(MutationError):
@@ -221,7 +228,7 @@ class RefusalTest(UnmergeTest):
         self.assertEqual(self.edges("A1"), {("AUTHORED", "W1"), ("AUTHORED", "W2")})
 
 
-class SurvivorWithNoRowTest(UnmergeTest):
+class SurvivorWithNoRowTest(UnmergeTestCase):
     """The survivor's own row can be gone too, folded away by a later run.
 
     Then there is nothing to restore its fields from, and guessing is worse
@@ -250,7 +257,7 @@ class SurvivorWithNoRowTest(UnmergeTest):
         self.assertEqual(self.graph.nodes[("Person", "A1")]["merged_ids"], [])
 
 
-class ChainTest(UnmergeTest):
+class ChainTest(UnmergeTestCase):
     """A record that had swallowed somebody else before it was swallowed."""
 
     def test_what_it_had_taken_leaves_with_it(self):

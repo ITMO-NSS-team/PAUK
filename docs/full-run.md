@@ -1,13 +1,14 @@
 # Full PAUK run (end to end)
 
-The full cycle: collect -> enrich -> graph -> web. Do the first run on a copy
-of the databases; touch production only after the copy checks out (section 7).
+The full cycle goes from collecting papers to opening the map in a browser.
+Start with empty local databases for a new graph. If you are rehearsing an
+update to the lab graph, restore a MongoDB dump locally and verify the run
+before updating production (section 7).
 
 ## Requirements
 
-- Docker and `uv` installed.
+- Docker and `uv` installed. Install Node.js and npm to open the map locally.
 - A clone of the repository with dependencies: `git clone <repo> pauk && cd pauk && uv sync`.
-- SSH access to `<server>`.
 - The file `data/static/russian_names.csv` (the staff directory; it contains
   personal data and is not stored in the repository). The `author_names` stage
   needs it, and a full enrich fails without it. Put it in `data/static/` or set
@@ -26,28 +27,40 @@ Ports `27018`, `7688` and `5173` must be free. You also need free RAM for Mongo
 and Neo4j (on Linux, `free -g`). API keys are checked after `.env` is set up
 (section 1).
 
-A full cycle needs `OPENALEX_API_KEY`, `GITHUB_TOKEN` and `OPENROUTER_API_KEY`
-(plus `OPENROUTER_PROXY_URL` if OpenRouter is not reachable directly).
+A full cycle needs `OPENALEX_API_KEY`, `GITHUB_TOKEN` and `CLOUDRU_API_KEY`.
+Cloud.ru is the default LLM provider. Set `PAUK_LLM_PROVIDER=openrouter` and
+`OPENROUTER_API_KEY` to use OpenRouter instead; `OPENROUTER_PROXY_URL` applies
+only to that provider.
 
 A full run needs about 10 GB of disk: it leaves about 5 GB of downloaded PDFs
-and about 1.5 GB of LLM call logs in Mongo.
-
-Check that the OpenRouter key answers and that its limit covers the whole run:
-if the limit runs out mid-stage, 403 comes back instantly and the stage walks
-through thousands of records in a minute without doing anything. The command
-below only checks that the key answers; look up the remaining limit in
-OpenRouter.
-
-```bash
-uv run python -c "from pauk.sources.llm import OpenRouterClient; from pauk.settings import settings as s; c=OpenRouterClient(s.request_timeout, s.openrouter_api_key, s.person_resolution_model, s.openrouter_proxy_url); print('reply:', bool(c.chat_json('Reply with JSON {\"ok\":true}')), c.last_error or '')"
-```
+and about 1.5 GB of LLM call logs in Mongo. Before a full run, verify the
+selected model and the provider's account limits with a small request.
 
 Set the LLM stage threads in advance: `PAUK_PERSON_RESOLUTION_CONCURRENCY`
-(dedup; 8 by default, about 30 pairs per second at 32) and
+(dedup; 8 by default) and
 `PAUK_AUTHOR_NAMES_CONCURRENCY` (names; at 16 it takes an hour instead of
-sixteen).
+sixteen), and `PAUK_LINK_RELEVANCE_CONCURRENCY` (link assessment; default 8).
+Cloud.ru allows at most 20 concurrent requests across the entire organization,
+not per API key or PAUK instance. Keep each concurrency setting between 1 and
+20, including `pauk reports build --workers` (6 by default), and lower it when
+other jobs or users share the organization. The enrichment stages run one
+after the other in a full pipeline, but separate PAUK runs can overlap.
 
-### LLM provider: OpenRouter or a subscription CLI
+### LLM provider
+
+`PAUK_LLM_PROVIDER` defaults to `cloudru`. Cloud.ru uses
+`PAUK_CLOUDRU_BASE_URL=https://foundation-models.api.cloud.ru/v1` and
+`PAUK_CLOUDRU_MODEL=GigaChat/GigaChat-4-708B-A41`. Per-stage settings
+`PAUK_LINK_RELEVANCE_PROVIDER`, `PAUK_AUTHOR_NAMES_PROVIDER`,
+`PAUK_PERSON_RESOLUTION_PROVIDER`, `PAUK_VERSIONS_PROVIDER` and
+`PAUK_REPORTS_PROVIDER` override the default. `cloudru:<model>` selects a
+Cloud.ru model for one stage. Reports support HTTP providers only.
+
+Changing provider does not erase existing completed records, publication
+verdicts or PDFs. Use the stage's explicit rerun/force operation when comparing
+providers on previously processed data.
+
+### Subscription CLI
 
 `link_relevance`, `author_names` and person resolution in dedup can run
 through a subscription CLI instead of OpenRouter: `claude` (`claude -p` on a
@@ -59,18 +72,26 @@ versions and `~/.codex/config.toml` is ignored). `claude:sonnet` or
 full run yet. There
 is no Gemini option: since June 2026 Gemini CLI serves no individual Google
 accounts, and Antigravity's terms do not support calling `agy` from third-party
-applications on consumer plans. Gemini models are available through OpenRouter. `PAUK_LLM_PROVIDER` sets `link_relevance` and
-`author_names`; `PAUK_LINK_RELEVANCE_PROVIDER` and `PAUK_AUTHOR_NAMES_PROVIDER`
-override it for one stage. Person resolution switches only through
-`PAUK_PERSON_RESOLUTION_PROVIDER`. `run`, `enrich` and `dedup` check all three
-settings at start, so a typo or a CLI missing from `PATH` stops the command
-before any stage runs, even if the stage that needs it is not the one being
-run. Whether the CLI is signed in is not checked at start.
+applications on consumer plans. Gemini models are available through OpenRouter.
+`run`, `enrich`, `dedup` and `versions link --llm` check the providers needed
+by the selected stages before work starts: malformed selectors, missing HTTP
+keys and CLIs missing from `PATH` stop the command. After checking the public
+Cloud.ru catalogue, PAUK sends one authenticated test completion per distinct
+selected model. Each probe uses synthetic input and a one-token output limit
+and may incur a charge. HTTP 401/404 and access-related
+403 stop processing rather than producing failed records or manual-review
+entries. OpenRouter content-blocked 403 remains a per-record failure. Twenty
+consecutive HTTP 400/422 responses also stop the run, since they may indicate
+a broken request configuration.
+The failed response is saved in the stage's LLM log with credentials redacted.
+Deterministic stages and version linking without `--llm` need no LLM key.
+Whether a subscription CLI is signed in is not checked at start. Interrupting
+an LLM command terminates its subscription CLI children.
 
 This mode is for local runs by the owner of the subscription, on their own
 machine. Do not sign in to a subscription on a shared server or share its
 login. Anthropic's terms allow only individual use of a Claude subscription.
-Team runs go through OpenRouter.
+Team runs use the configured HTTP provider.
 
 The CLI must be on `PATH` and signed in to the subscription: `claude auth
 status` shows `"authMethod": "claude.ai"`, `codex login status` shows a
@@ -113,12 +134,37 @@ value turns it off. If the service cannot find PDFs by DOI from your network,
 every publication wastes minutes and gets a 422 - then it is better to turn
 the fallback off.
 
-## 1. Database copy
+## 1. Local databases
 
-### Take a dump
+### Start MongoDB and Neo4j
 
-Take the Mongo archive on the server, using credentials already present in
-the running container. Save it outside the checkout:
+These containers start with empty databases and bind their ports to localhost.
+Run the commands from the repository root.
+
+```bash
+docker run -d --name pauk-mongo-local -p 127.0.0.1:27018:27017 mongo:4.4 --wiredTigerCacheSizeGB 0.5
+
+docker run -d --name pauk-neo4j-local -p 127.0.0.1:7688:7687 \
+  -e NEO4J_AUTH=neo4j/testtest \
+  -e NEO4J_server_memory_heap_max__size=1G \
+  -e NEO4J_server_memory_pagecache_size=512m \
+  neo4j:2026.05.0
+```
+
+Wait for the databases to be ready. Both of these checks should succeed before
+you continue.
+
+```bash
+docker exec pauk-mongo-local mongo --quiet --eval 'db.runCommand({ping:1}).ok'
+docker exec pauk-neo4j-local cypher-shell -u neo4j -p testtest 'RETURN 1'
+```
+
+### Restore a lab dump (optional)
+
+For a new graph, skip to [Configure PAUK](#configure-pauk). Restoring the lab
+data requires SSH access to the server. On the server, take a Mongo archive
+using the credentials already present in the running container. Save it
+outside the checkout:
 
 ```bash
 cd ~/pauk/code
@@ -126,25 +172,18 @@ sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compo
 ```
 
 Choose a new backup path rather than overwriting an existing archive. Copy the
-archive to your workstation with `scp`. This contains Mongo only; a full PAUK
-backup also needs dumps of the Neo4j `neo4j` and `system` databases. An offline
-Neo4j dump requires a separately approved maintenance window.
+archive to your workstation with `scp` and use its local path in the restore
+command below. The archive contains only MongoDB. A full PAUK backup also
+needs dumps of the Neo4j `neo4j` and `system` databases. An offline Neo4j dump
+requires a separately approved maintenance window.
 
-### Start local Mongo and Neo4j
+Restore the archive into the empty local MongoDB container.
 
 ```bash
-docker run -d --name pauk-mongo-copy -p 27018:27017 mongo:4.4 --wiredTigerCacheSizeGB 0.5
-until docker exec pauk-mongo-copy mongo --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -q 1; do sleep 1; done
-docker exec -i pauk-mongo-copy mongorestore --archive --gzip < pauk_dump.archive.gz
-
-docker run -d --name pauk-neo4j-copy -p 7688:7687 \
-  -e NEO4J_AUTH=neo4j/testtest \
-  -e NEO4J_server_memory_heap_max__size=1G \
-  -e NEO4J_server_memory_pagecache_size=512m \
-  neo4j:2026.05.0
+docker exec -i pauk-mongo-local mongorestore --archive --gzip < /path/to/mongo.archive.gz
 ```
 
-### Point the environment at the copy
+### Configure PAUK
 
 Put the local database addresses and the keys in the repository's `.env`:
 
@@ -160,8 +199,8 @@ OPENROUTER_API_KEY=<key>
 OPENROUTER_PROXY_URL=<url, if OpenRouter is not reachable directly>
 ```
 
-Check that the environment points at the copy and the keys are set (addresses
-are local, keys are `True`):
+Check that PAUK is using the local addresses and that the keys for your
+configuration are set:
 
 ```bash
 uv run python -c "from pauk.settings import settings as s; print('db:', s.mongo_uri, s.neo4j_uri); print('keys:', {k:bool(getattr(s,k)) for k in ['openalex_api_key','github_token','openrouter_api_key']})"
@@ -172,7 +211,9 @@ uv run python -c "from pauk.settings import settings as s; print('db:', s.mongo_
 `testrun` in the examples is a group name you choose and reuse in every step
 (`--name` sets it, `--group` refers to it). Without `--name` a name with the
 date is generated; for a multi-day run, fix `--name`. Adjust `--from`/`--to`
-to your run.
+to your run. A date range selects ITMO-affiliated publications. For a list of
+your own OpenAlex work IDs, use `--ids-file works.txt` in place of the date
+flags, with one OpenAlex work ID per line.
 
 All at once (collect + normalize + enrich; publish is separate):
 
@@ -188,9 +229,13 @@ uv run pauk normalize --group testrun
 uv run pauk enrich --group testrun
 ```
 
-Stages, in execution order: `persons -> departments -> arxiv_versions ->
-code_links -> link_relevance -> emails -> repositories -> repo_people ->
+Stages, in execution order: `persons -> departments -> code_links ->
+arxiv_versions -> link_relevance -> emails -> repositories -> repo_people ->
 dedup -> github_match -> author_names` (plus the optional `social_graph`).
+In a full run, `code_links` first reads known PDFs. Then `arxiv_versions` looks
+for preprints for papers still missing text. A second `code_links` pass reads
+newly discovered PDFs before `link_relevance`.
+
 One stage: `uv run pauk enrich <stage> --group testrun`.
 
 `departments`, `code_links`, `link_relevance`, `emails`, `github_match` and
@@ -237,8 +282,9 @@ uv run pauk cache export
 uv run pauk gui build
 ```
 
-For local development, run `npm install` and `npm run dev` in
-`pauk/gui/web/`. For a static build, run `npm run build` there. Vite includes
+For a local preview, run `npm ci` and `npm run dev` in
+`pauk/gui/web/`, then open the URL printed by Vite. For a static build, run
+`npm run build` there. Vite includes
 the generated private data in `dist/`.
 
 On the server, the worker writes `~/pauk/gui/itmo`, while nginx serves
@@ -317,8 +363,9 @@ does not apply a changed container environment. Rebuild the image as well if
 code changed. Check the worker queue before recreating it. Publish the static
 site separately after inspecting the generated data.
 
-Remove the copy when done:
+Stop the local containers when done. To resume later, use `docker start` with
+the same container names.
 
 ```bash
-docker rm -f pauk-mongo-copy pauk-neo4j-copy
+docker stop pauk-mongo-local pauk-neo4j-local
 ```

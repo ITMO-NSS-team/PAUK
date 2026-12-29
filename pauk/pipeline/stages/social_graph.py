@@ -30,11 +30,11 @@ from pauk.redaction import redact_text, redact_url
 from pauk.sources.base import HttpRequestError
 from pauk.sources.github import GitHubClient
 from pauk.storage.static import StaticStore
+from pauk.urls import github_owner_name
 
 from .base import EnrichmentStage
 from .github_match import ITMO_IDENTITY_PATTERN, PETERSBURG_PATTERN, GitHubMatchStage
 from .repo_people import COMMIT_PAGES, _apply_profile_details, _git_identities, _is_person
-from .repositories import _github_owner_name
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +226,7 @@ class SocialGraphStage(EnrichmentStage):
                     url = (repository.get("html_url") or "").rstrip("/")
                     if not url or url in visited:
                         continue
-                    parsed = _github_owner_name(url)
+                    parsed = github_owner_name(url)
                     if parsed is None:
                         continue
                     visited.add(url)

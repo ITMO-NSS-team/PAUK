@@ -1,22 +1,20 @@
-"""Remove IMPLEMENTS claims not backed by a classified positive link.
+"""Remove tracked automatic IMPLEMENTS claims without a classified positive link.
 
 The fix in `repositories.py` stops new claims from appearing and refreshes the
 ones it sees, but historical rows remain until that stage is rerun or this
 repair removes them.
 
-The rule is subtractive on purpose. A publication id is dropped only when
+The rule is subtractive on purpose. An automatic publication id is dropped only when
 *every* link from that publication to this repository was classified and none
 has `is_relevant=true`. Both `false` and a classified `null` remove an old
-claim, while `pending` and `failed` preserve it for a safe retry. Recomputing
-`publication_ids` from `repo_links` would erase the curated-CSV claims, which
-no `repo_links` row mentions, so this walks the removals instead.
+claim, while `pending` and `failed` preserve it for a safe retry. Curated
+claims and legacy claims without recorded provenance are kept.
 
 Reads every group at once: a repository can be cited by publications in several
 groups, so a per-group pass would judge a link absent merely because it belongs
 to another group's rows.
 
-Dry run by default; `--apply` writes, through `upsert_models`, never
-`write_models`, which would set the whole group's membership from a subset.
+Dry run by default. `--apply` edits the current prepared repository rows.
 """
 
 from __future__ import annotations
@@ -28,47 +26,16 @@ import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
-from pauk.models import ClassificationStatus, CodeLink, Repository
-from pauk.pipeline.stages.repositories import GITHUB_HOSTS
+from pauk.models import ClassificationStatus, RepoLink, Repository
+from pauk.models.processing import ProcessingStatus
 from pauk.settings import settings
 from pauk.storage import PreparedStore
 from pauk.storage.mongo import get_mongo_client
-from pauk.urls import normalize_repo_url
+from pauk.storage.prepared import PreparedRowMissing
+from pauk.urls import RepositoryLookup
 
 logger = logging.getLogger(__name__)
-
-
-def repo_id_from_url(url: str) -> str | None:
-    parsed = urlparse((url or "").rstrip("/"))
-    parts = parsed.path.strip("/").split("/")
-    if parsed.netloc.lower() not in GITHUB_HOSTS or len(parts) != 2:
-        return None
-    return f"github_{parts[0].lower()}_{parts[1].lower()}"
-
-
-def url_to_repo_id(db) -> dict[str, str]:
-    """Every URL a stored repository is known by, mapped to its stored id.
-
-    The id cannot be guessed from the cited URL: a repository renamed on GitHub
-    is re-keyed to the canonical `github_{owner}_{name}`
-    (`repositories._canonical_repo_id`), while the cited URL keeps the old name.
-    `cited_urls` keeps every URL that ever produced the row.
-    """
-    index: dict[str, str] = {}
-    for doc in db[PreparedStore.COLLECTIONS["repositories"]].find({}, {"url": 1, "cited_urls": 1}):
-        for url in [doc.get("url"), *(doc.get("cited_urls") or [])]:
-            if url:
-                index[normalize_repo_url(url)] = doc["_id"]
-    return index
-
-
-def _is_classified(link: dict) -> bool:
-    return (
-        CodeLink.model_validate(link).classification_status
-        == ClassificationStatus.CLASSIFIED
-    )
 
 
 def unsupported_claims(db) -> dict[str, set[str]]:
@@ -77,27 +44,38 @@ def unsupported_claims(db) -> dict[str, set[str]]:
     A publication that links the same repository twice (once as a dependency, once
     as its own code) keeps the claim: one relevant link is enough.
     """
-    known = url_to_repo_id(db)
-    evidence: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    lookup = RepositoryLookup.from_rows(db.repositories.find(
+        {"url": {"$type": "string"}}, {"url": 1, "github_id": 1, "cited_urls": 1, "merged_ids": 1},
+    ))
+    assessed = {pub["_id"]: pub for pub in db.publications.find(
+        {"_processing.link_relevance": {"$exists": True}}, {"title": 1, "_processing.link_relevance": 1},
+    )}
+    evidence: dict[str, dict[str, bool]] = defaultdict(dict)
     for row in db[PreparedStore.COLLECTIONS["repo_links"]].find({}, {"publication_id": 1, "links": 1}):
         publication = row.get("publication_id")
         if not publication:
             continue
-        for link in row.get("links") or []:
-            url = link.get("url") or ""
-            # The stored row wins; the URL-derived id is only for links that
-            # never became a repository row at all, which own no claim anyway.
-            repo_id = known.get(normalize_repo_url(url)) or repo_id_from_url(url)
-            if repo_id:
-                evidence[repo_id][publication].append(link)
+        assessment = RepoLink.model_validate(row)
+        pub = assessed.get(publication, {})
+        state = (pub.get("_processing") or {}).get("link_relevance") or {}
+        if state and (state.get("status") not in {ProcessingStatus.COMPLETED, ProcessingStatus.COMPLETED_EMPTY}
+                      or (state.get("request_key") is not None
+                          and state["request_key"] != assessment.relevance_key(pub.get("title")))):
+            continue
+        for link in assessment.links:
+            github_id = link.repository_github_id
+            ambiguous = github_id is None and (
+                link.repository_candidate_github_id is not None or lookup.has_citation_conflict(link.url)
+            )
+            matches = (lookup.citation_matches(link.url) if ambiguous else lookup.matches(link.url, github_id))
+            rejected = (not ambiguous and link.classification_status == ClassificationStatus.CLASSIFIED
+                        and link.is_relevant is not True)
+            for repo_id in matches:
+                decisions = evidence[repo_id]
+                decisions[publication] = decisions.get(publication, True) and rejected
     return {
-        repo_id: {
-            publication
-            for publication, links in per_publication.items()
-            if all(_is_classified(link) for link in links)
-            and not any(link.get("is_relevant") is True for link in links)
-        }
-        for repo_id, per_publication in evidence.items()
+        repo_id: {publication for publication, rejected in decisions.items() if rejected}
+        for repo_id, decisions in evidence.items()
     }
 
 
@@ -116,10 +94,15 @@ def main() -> int:
     try:
         drop = unsupported_claims(db)
         collection = db[PreparedStore.COLLECTIONS["repositories"]]
+        identities = {}
         for doc in collection.find({}):
             stored = list(doc.get("publication_ids") or [])
-            remove = [p for p in stored if p in drop.get(doc["_id"], ())]
+            removable = set(drop.get(doc["_id"], ())).intersection(
+                doc.get("automatic_publication_ids") or [],
+            ).difference(doc.get("curated_publication_ids") or [])
+            remove = [p for p in stored if p in removable]
             if remove:
+                identities[doc["_id"]] = doc.get("github_id")
                 changes.append({"id": doc["_id"], "url": doc.get("url"), "groups": doc.get("groups"),
                                 "before": stored, "removed": remove,
                                 "after": [p for p in stored if p not in set(remove)]})
@@ -133,28 +116,30 @@ def main() -> int:
             print(f"  -{len(c['removed']):<3} {c['url']}")
 
         if args.apply:
-            by_group: dict[str, list[Repository]] = defaultdict(list)
+            groups_written = set()
+            written = 0
             for c in changes:
-                doc = collection.find_one({"_id": c["id"]})
+                doc = collection.find_one({"_id": c["id"]}) or {}
                 groups = doc.get("groups") or []
-                # A row belonging to no group has no group to be written back
-                # under, and upsert_models tags whatever group it is given, so a
-                # placeholder would land in `groups` as a real tag. Left alone and
-                # reported instead, as harvest_orphan_repos does.
                 if not groups:
-                    logger.warning("skipping %s: belongs to no group", doc["_id"])
-                    skipped.append(doc["_id"])
+                    logger.warning("skipping %s: belongs to no group", c["id"])
+                    skipped.append(c["id"])
                     continue
-                payload = {k: v for k, v in doc.items() if k not in ("_id", "groups", "_version")}
-                payload["id"] = doc["_id"]
-                payload["publication_ids"] = c["after"]
-                # Written under a group the repository already belongs to, so
-                # the upsert's $addToSet adds no tag it did not already carry.
-                by_group[sorted(groups)[0]].append(Repository.model_validate(payload))
-            for group, repos in by_group.items():
-                PreparedStore(db, group).upsert_models("repositories", repos)
-            print(f"\napplied to {sum(len(v) for v in by_group.values())} repositories "
-                  f"across {len(by_group)} group(s)")
+                group = min(groups)
+
+                def drop(repo: Repository, expected=identities[c["id"]], removed=frozenset(c["removed"])) -> None:
+                    if repo.github_id != expected:
+                        raise PreparedRowMissing(repo.id)
+                    repo.drop_automatic_claims(set(removed))
+
+                try:
+                    PreparedStore(db, group).modify_model("repositories", c["id"], Repository, drop, in_group=True)
+                except PreparedRowMissing:
+                    logger.warning("skipping %s: repository changed during repair", c["id"])
+                else:
+                    groups_written.add(group)
+                    written += 1
+            print(f"\napplied to {written} repositories across {len(groups_written)} group(s)")
             if skipped:
                 print(f"skipped {len(skipped)} repository(ies) belonging to no group; "
                       f"see {args.report}")

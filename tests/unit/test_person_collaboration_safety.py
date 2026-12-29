@@ -16,7 +16,7 @@ from pauk.graph.person_resolution import (
 from pauk.models import Person
 from pauk.pipeline.person_resolution_planner import plan_person_merges_resolved
 from pauk.pipeline.stages.dedup import plan_person_merges
-from tests.unit.test_person_resolution_pipeline import FakeModels
+from tests.support.person_resolution import FakeModels
 
 
 class CoauthorModel:

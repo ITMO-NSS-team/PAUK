@@ -3,9 +3,16 @@ import type Sigma from "sigma";
 import type { EdgeDisplayData, NodeDisplayData } from "sigma/types";
 import type { AuthorNode, Edge, GraphData, PubDetail, PubNode, RepoNode } from "../contracts/graph";
 import { FILTER_CONFIG, MAP_CONFIG, NO_DEPT_COLOR } from "../core/config";
-import { grantIndex, groupIdOf, groupsById, nodeLabel } from "../core/data";
+import {
+  buildPublicationEdgeIndex,
+  grantIndex,
+  groupIdOf,
+  groupsById,
+  nodeLabel,
+} from "../core/data";
 import { localize, type Lang } from "../core/i18n";
 import { themeById } from "../core/themes";
+import { describeRepoEdge, isSemanticOnly, repoEdgeVisible } from "../core/repoEdges";
 import { isRegionMode, type AppState, type Selection, type Store, type TabId } from "../core/state";
 import type { LabelNode } from "./labels";
 
@@ -131,9 +138,13 @@ function tabGraphEdges(data: GraphData, tab: TabId, filters: Filters): Edge[] {
     case 1:
       return data.coauth_edges.filter((edge) => edge.w >= filters.minCoauth);
     case 2:
-      return data.repo_edges;
+      return data.repo_edges.filter((edge) => repoEdgeVisible(edge, filters.repoSignals));
     case 3:
-      return data.pub_edges.filter((edge) => edge.w >= filters.minSharedAuthors);
+      return [...buildPublicationEdgeIndex(data).values()].filter(
+        (edge) =>
+          edge.versionEdges.length > 0 ||
+          (edge.hasSharedAuthors && edge.w >= filters.minSharedAuthors),
+      );
   }
 }
 
@@ -167,6 +178,9 @@ export function populateGraph(
     graph.mergeEdge(edge.s, edge.t, {
       size: MAP_CONFIG.edge.width,
       weight: edge.w,
+      via: edge.via,
+      semantic_score: edge.semantic_score,
+      type: tab === 2 ? (isSemanticOnly(edge) ? "semantic" : "repo") : "line",
     });
   }
 
@@ -338,7 +352,7 @@ function applyGraphStyling(
     if (keepLabel) {
       res.forceLabel = true;
       res.keepLabel = true;
-    } else if (selKey !== null && !isNeighborOfSelection && !isHoveredNode) {
+    } else if (selKey !== null && !isNeighborOfSelection) {
       res.label = "";
     }
     res.size =
@@ -361,14 +375,23 @@ function applyGraphStyling(
     const selKey = selectionFocusKey();
     const touchesSelection = roots.has(s) || roots.has(t) || s === selKey || t === selKey;
     const beyondThreshold = cameraRatio > store.get().filters.edgeZoomThreshold;
-    if (isSelectedEdge || (beyondThreshold && touchesSelection)) {
+    if (beyondThreshold && !touchesSelection) return { ...data, hidden: true };
+    if (isSelectedEdge || beyondThreshold) {
+      const showReason = isSelectedEdge && store.get().tab === 2;
       return {
         ...data,
+        label: showReason
+          ? describeRepoEdge(
+              { s, t, w: data.weight, via: data.via, semantic_score: data.semantic_score },
+              store.get().lang,
+              store.get().filters.repoSignals,
+            )
+          : "",
+        forceLabel: showReason,
         color: themeById(store.get().theme).map.edgeSelected,
         size: MAP_CONFIG.edge.widthSelected,
       };
     }
-    if (beyondThreshold) return { ...data, hidden: true };
 
     const edgeEndpoints = selectionEdgeEndpoints();
     const touchesEdgeSelectionEndpoint =
@@ -385,7 +408,15 @@ function applyGraphStyling(
       return { ...data, hidden: true };
     }
 
-    return { ...data, color: themeById(store.get().theme).map.edge };
+    return {
+      ...data,
+      label: "",
+      forceLabel: false,
+      color:
+        data.type === "semantic"
+          ? themeById(store.get().theme).ui.accent
+          : themeById(store.get().theme).map.edge,
+    };
   });
 
   return {
@@ -422,10 +453,35 @@ function selectionExistsIn(graph: Graph, selection: Selection): boolean {
 /**
  * Reads coordinates from `getNodeDisplayData`, not graph attributes: the
  * camera lives in Sigma's normalized space, raw layout coordinates send it
- * off screen. Edges do not move the camera.
+ * off screen. Clicking an already visible edge leaves the camera alone, but
+ * restoring an edge while zoomed out moves and zooms inside `edgeZoomThreshold`.
  */
-export function flyToSelection(renderer: Sigma, selection: Selection): void {
-  if (selection === null || selection.kind === "edge" || selection.kind === "grant") return;
+export function flyToSelection(
+  renderer: Sigma,
+  selection: Selection,
+  edgeZoomThreshold: number,
+): void {
+  if (selection === null || selection.kind === "grant") return;
+
+  if (selection.kind === "edge") {
+    if (renderer.getCamera().getState().ratio <= edgeZoomThreshold) return;
+    const sData = renderer.getNodeDisplayData(selection.s);
+    const tData = renderer.getNodeDisplayData(selection.t);
+    const fallback = sData ?? tData;
+    if (!fallback) return;
+    const x = sData && tData ? (sData.x + tData.x) / 2 : fallback.x;
+    const y = sData && tData ? (sData.y + tData.y) / 2 : fallback.y;
+    const span =
+      sData && tData ? Math.max(Math.abs(sData.x - tData.x), Math.abs(sData.y - tData.y)) : 0;
+    const ratio = Math.min(edgeZoomThreshold, Math.max(MAP_CONFIG.camera.focusRatio, span * 1.4));
+    renderer
+      .getCamera()
+      .animate(
+        { x, y, ratio },
+        { duration: MAP_CONFIG.camera.focusDuration, easing: "quadraticInOut" },
+      );
+    return;
+  }
 
   const key = selection.kind === "node" ? selection.key : deptNodeKey(selection.id);
   const nodeData = renderer.getNodeDisplayData(key);
@@ -442,9 +498,9 @@ export function flyToSelection(renderer: Sigma, selection: Selection): void {
   });
 }
 
-export interface KeptBranches {
+export interface BranchView {
   roots: string[];
-  connectedOnly: boolean;
+  hideUnrelated: boolean;
 }
 
 export interface SandboxBranch {
@@ -460,8 +516,8 @@ export function mountReactiveGraph(
   pubDetails: PubDetailsByKey,
   proximitySize: (key: string) => number | undefined = () => undefined,
   openSandbox?: (source: HTMLElement, branch: SandboxBranch) => void,
-  kept?: KeptBranches,
-): () => void {
+  kept?: BranchView,
+) {
   const graph = renderer.getGraph();
   const roots = new Set(kept?.roots);
   const neighborhood = new Set<string>();
@@ -470,7 +526,7 @@ export function mountReactiveGraph(
   const count = document.getElementById("expand-count");
   const hideButton = document.getElementById("hide-unrelated");
   const sandboxButton = document.getElementById("branch-sandbox");
-  let hideUnrelated = kept?.connectedOnly ?? false;
+  let hideUnrelated = kept?.hideUnrelated ?? false;
 
   function syncVisibility(state: AppState): void {
     const canHide = state.screen === "app" && state.selection?.kind === "node";
@@ -586,6 +642,7 @@ export function mountReactiveGraph(
       tabChanged ||
       state.lang !== prevLang ||
       nodeFiltersChanged(prevFilters, state.filters) ||
+      (state.tab === 2 && prevFilters.repoSignals !== state.filters.repoSignals) ||
       prevFilters.minCoauth !== state.filters.minCoauth ||
       prevFilters.minSharedAuthors !== state.filters.minSharedAuthors;
     if (tabChanged) {
@@ -615,12 +672,7 @@ export function mountReactiveGraph(
       detailCount = pubDetails.size;
       graph.forEachNode((key) => {
         const detail = pubDetails.get(key);
-        if (detail)
-          graph.setNodeAttribute(
-            key,
-            "label",
-            mapLabel("pub", detail.label),
-          );
+        if (detail) graph.setNodeAttribute(key, "label", mapLabel("pub", detail.label));
       });
     }
 
@@ -641,21 +693,31 @@ export function mountReactiveGraph(
       hideUnrelated !== wasHidden
     )
       renderer.refresh();
-    if (selectionChanged) flyToSelection(renderer, state.selection);
+    if (selectionChanged)
+      flyToSelection(renderer, state.selection, state.filters.edgeZoomThreshold);
   });
 
-  return () => {
-    if (kept) {
-      kept.roots = [...roots];
-      kept.connectedOnly = hideUnrelated;
-    }
-    if (toggle) toggle.onclick = null;
-    if (clear) clear.onclick = null;
-    if (sandboxButton) sandboxButton.onclick = null;
-    hideButton?.removeEventListener("click", toggleVisibility);
-    renderer.off("enterNode", onEnterNode);
-    renderer.off("leaveNode", onLeaveNode);
-    camera.off("updated", onCameraUpdated);
-    unsubscribe();
+  return {
+    captureBranches(): BranchView {
+      return { roots: [...roots], hideUnrelated };
+    },
+    restoreBranches(view: BranchView): void {
+      roots.clear();
+      for (const key of view.roots) roots.add(key);
+      hideUnrelated = view.hideUnrelated;
+      syncExpansion(true);
+      syncVisibility(store.get());
+      renderer.refresh();
+    },
+    unmount(): void {
+      if (toggle) toggle.onclick = null;
+      if (clear) clear.onclick = null;
+      if (sandboxButton) sandboxButton.onclick = null;
+      hideButton?.removeEventListener("click", toggleVisibility);
+      renderer.off("enterNode", onEnterNode);
+      renderer.off("leaveNode", onLeaveNode);
+      camera.off("updated", onCameraUpdated);
+      unsubscribe();
+    },
   };
 }

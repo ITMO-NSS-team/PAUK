@@ -4,7 +4,6 @@ import type { Relation } from "./topology";
 export const sandboxCopy = {
   en: {
     title: "Graph sandbox",
-    development: "In development",
     open: "Sandbox",
     send: "To sandbox",
     back: "← Back",
@@ -61,7 +60,6 @@ export const sandboxCopy = {
   },
   ru: {
     title: "Песочница графа",
-    development: "В разработке",
     open: "Песочница",
     send: "В песочницу",
     back: "← Назад",

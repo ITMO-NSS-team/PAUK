@@ -5,6 +5,7 @@ import { FILTER_CONFIG, MAP_CONFIG, TAB_LIST_CONFIG } from "../../core/config";
 import { groupIdOf, groupsById, nodeLabel } from "../../core/data";
 import { kindLabel, t } from "../../core/i18n";
 import type { AppState, Store } from "../../core/state";
+import { describeRepoEdge, DEFAULT_REPO_SIGNALS } from "../../core/repoEdges";
 import { themeById } from "../../core/themes";
 import { mapLabel, type SandboxBranch } from "../../map/build";
 import { buildDisplaySliders, type DisplaySettings } from "../filterControls";
@@ -19,6 +20,7 @@ import "./sandbox.css";
 
 const LANE_TITLES = { author: "tab.authors", pub: "tab.pubs", repo: "tab.repos" } as const;
 const HISTORY_LIMIT = 50;
+const SANDBOX_SIGNALS = { ...DEFAULT_REPO_SIGNALS, semantic: true };
 
 interface WorkspaceSnapshot {
   keys: string[];
@@ -90,7 +92,6 @@ export function mountSandbox(
   const zoomOut = element<HTMLButtonElement>("sandbox-zoom-out");
   const zoomFit = element<HTMLButtonElement>("sandbox-zoom-fit");
   const title = element("sandbox-title");
-  const development = element("sandbox-development");
   const close = element<HTMLButtonElement>("sandbox-close");
   const nodeButtons = new Map<string, HTMLButtonElement>();
   const drawColumns = mountSandboxColumns(
@@ -139,6 +140,11 @@ export function mountSandbox(
   const graph = () => (topology ??= buildSandboxTopology(data));
   const groups = groupsById(data);
   const lane = (type: NodeKind) => element(`sandbox-${type}`);
+
+  function repoReason(from: string, to: string): string | undefined {
+    const edge = graph().repoEdge(from, to);
+    if (edge?.via?.length) return describeRepoEdge(edge, lang(), SANDBOX_SIGNALS);
+  }
 
   function label(key: string): string {
     const node = graph().nodes.get(key);
@@ -343,10 +349,11 @@ export function mountSandbox(
         item.dataset.key = hit.key;
         item.dataset.kind = hit.kind;
         item.title = hit.label ?? item.textContent;
+        const reason = !query && active !== null ? repoReason(active, hit.key) : undefined;
         item.append(
           textElement(
             "small",
-            picked.has(hit.key) ? c.added : t(`kind.${hit.kind}`, lang()),
+            picked.has(hit.key) ? c.added : (reason ?? t(`kind.${hit.kind}`, lang())),
             "sandbox-muted",
           ),
         );
@@ -376,7 +383,10 @@ export function mountSandbox(
         arrow.setAttribute("aria-hidden", "true");
         transition.append(arrow);
         const relation = graph().links.get(previous)?.get(key);
-        if (relation) transition.append(textElement("small", c.relation[relation]));
+        if (relation)
+          transition.append(
+            textElement("small", repoReason(previous, key) ?? c.relation[relation]),
+          );
         step.append(transition);
       }
 
@@ -448,7 +458,7 @@ export function mountSandbox(
               selection: { kind: "node", key },
               nodeKind: graph().nodes.get(key)?.kind,
               label: label(key),
-              meta: c.relation[relation],
+              meta: repoReason(current, key) ?? c.relation[relation],
             })),
           },
           lang(),
@@ -594,7 +604,6 @@ export function mountSandbox(
       );
     }
     title.textContent = c.title;
-    development.textContent = c.development;
     element("sandbox-display-label").textContent = t("filter.displayOptions", lang());
     previousNeighbors.setAttribute("aria-label", t("tab.prevPage", lang()));
     nextNeighbors.setAttribute("aria-label", t("tab.nextPage", lang()));

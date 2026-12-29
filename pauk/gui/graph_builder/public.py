@@ -25,7 +25,7 @@ AUTHOR_FIELDS = ("key", "kind", "is_itmo", "dept", "label", "label_en", "pubs_co
 REPO_FIELDS = ("key", "kind", "dept", "group", "label", "stars", "rank", "gx", "gy")
 PUB_FIELDS = ("key", "kind", "dept", "depts", "year", "n_authors", "rank", "gx", "gy")
 AUTHOR_DETAIL_FIELDS = ("key", "name_ru", "name_en", "pub_roles")
-REPO_DETAIL_FIELDS = ("key", "description", "url", "has_readme", "license", "contributors", "owner_type")
+REPO_DETAIL_FIELDS = ("key", "description", "url", "has_readme", "license", "contributors", "owner_type", "similar_repos")
 
 
 PUB_DETAIL_FIELDS = (
@@ -88,6 +88,7 @@ def to_public(summary: dict, detail: dict[str, list[dict]], persons: list[dict])
         "authors": authors,
         "repos": [_pick(row, REPO_FIELDS) for row in summary["repos"]],
         "pubs": [_pick(row, PUB_FIELDS) for row in summary["pubs"]],
+        "version_edges": [_pick(row, ("s", "t", "bucket")) for row in summary.get("version_edges", [])],
     }
     for edges, ends in AUTHOR_EDGE_ENDS.items():
         public_summary[edges] = [{**edge, **{end: new_key[edge[end]] for end in ends}} for edge in summary[edges]]

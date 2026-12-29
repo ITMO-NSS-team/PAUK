@@ -2,11 +2,19 @@ import type { NodeKind } from "../contracts/graph";
 
 export type Lang = "ru" | "en";
 
-export function localize(ru: string, en: string | undefined, lang: Lang): string {
-  return lang === "en" && en ? en : ru;
+/** Uses the other language when the preferred variant is absent or invalid. */
+export function localize(ru: unknown, en: unknown, lang: Lang): string {
+  const preferred = lang === "en" ? en : ru;
+  const fallback = lang === "en" ? ru : en;
+  if (typeof preferred === "string" && preferred.trim()) return preferred;
+  return typeof fallback === "string" && fallback.trim() ? fallback : "";
 }
 
 export type LocaleKey =
+  | `filter.repo.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
+  | "filter.repoHint"
+  | "edge.disabled"
+  | "edge.unknownReason"
   | "filter.displayOptions"
   | "filter.revealed"
   | "mobile.list"
@@ -35,6 +43,7 @@ export type LocaleKey =
   | "field.ownerType"
   | "field.license"
   | "field.hasReadme"
+  | "field.similarRepos"
   | "field.repoVia"
   | "field.grants"
   | "grant.kind"
@@ -45,7 +54,8 @@ export type LocaleKey =
   | "field.groupWhy"
   | `group.kind.${"org" | "field"}`
   | `group.why.${"org" | "field"}`
-  | `via.${"pub" | "person" | "coauthor" | "owner"}`
+  | `via.${"pub" | "person" | "coauthor" | "owner" | "semantic"}`
+  | "field.semanticScore"
   | "field.report"
   | "field.video"
   | "action.watchVideo"
@@ -64,6 +74,24 @@ export type LocaleKey =
   | "field.edgeFrom"
   | "field.edgeTo"
   | "field.edgeWeight"
+  | "field.publicationVersion"
+  | "field.versionOf"
+  | "field.hasVersions"
+  | `version.bucket.${
+      | "normalizedTitle"
+      | "doiRevision"
+      | "preprint"
+      | "translation"
+      | "strongSimilarity"
+      | "similarity"
+      | "conferenceJournal"
+      | "erratum"
+      | "series"
+      | "supplement"
+      | "cover"
+      | "related"
+      | "unknown"
+      | "other"}`
   | "field.sharedPubs"
   | "field.sharedAuthors"
   | "field.topCoauthors"
@@ -134,6 +162,15 @@ export type LocaleKey =
 
 const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
   ru: {
+    "filter.repo.pub": "Общая публикация",
+    "filter.repo.person": "Общий участник ИТМО",
+    "filter.repo.coauthor": "Общий автор связанных работ",
+    "filter.repo.owner": "Общий владелец",
+    "filter.repo.semantic": "Сходство описаний",
+    "filter.repoHint":
+      "Ребро видно, пока включена хотя бы одна причина. Пунктир — только сходство. Точки не перемещаются.",
+    "edge.disabled": "фильтр выключен",
+    "edge.unknownReason": "Причина связи не указана",
     "filter.displayOptions": "Настройки отображения",
     "filter.revealed": "Фильтры изменены, чтобы показать выбранную запись.",
     "mobile.list": "Список и фильтры",
@@ -165,6 +202,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.ownerType": "Тип владельца",
     "field.license": "Лицензия",
     "field.hasReadme": "Есть README",
+    "field.similarRepos": "Возможно похожие по описанию (косинус)",
     "field.repoVia": "Связаны через",
     "field.grants": "Гранты",
     "grant.kind": "Грант",
@@ -183,6 +221,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.person": "общего участника ИТМО",
     "via.coauthor": "соавтора статей",
     "via.owner": "общего владельца",
+    "via.semantic": "сходство описаний",
+    "field.semanticScore": "Косинус сходства",
     "field.report": "Отчет",
     "field.video": "Видео",
     "action.watchVideo": "Смотреть видео",
@@ -201,6 +241,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "От",
     "field.edgeTo": "К",
     "field.edgeWeight": "Вес",
+    "field.publicationVersion": "Версия публикации (IS_VERSION)",
+    "field.versionOf": "Является версией",
+    "field.hasVersions": "Связанные версии",
+    "version.bucket.normalizedTitle": "Совпадающие названия с разным оформлением",
+    "version.bucket.doiRevision": "Редакции публикации со связанными DOI",
+    "version.bucket.preprint": "Препринт и опубликованная статья",
+    "version.bucket.translation": "Русская и английская версии",
+    "version.bucket.strongSimilarity": "Близкие названия и общие авторы",
+    "version.bucket.similarity": "Сходные публикации",
+    "version.bucket.conferenceJournal": "Доклад и журнальная статья",
+    "version.bucket.erratum": "Исправление к публикации",
+    "version.bucket.series": "Части серии публикаций",
+    "version.bucket.supplement": "Дополнительные материалы или рецензия",
+    "version.bucket.cover": "Обложка выпуска и статья",
+    "version.bucket.related": "Сопутствующие публикации",
+    "version.bucket.unknown": "Тип версии не указан",
+    "version.bucket.other": "Другая связь версий",
     "field.sharedPubs": "Общие публикации",
     "field.sharedAuthors": "Общие авторы",
     "field.topCoauthors": "Топ соавторов",
@@ -274,6 +331,15 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
       "Данные графа загрузились, но при отрисовке произошла ошибка. Подробности — в консоли браузера (F12).",
   },
   en: {
+    "filter.repo.pub": "Shared publication",
+    "filter.repo.person": "Shared ITMO contributor",
+    "filter.repo.coauthor": "Shared author of related papers",
+    "filter.repo.owner": "Shared owner",
+    "filter.repo.semantic": "Similar descriptions",
+    "filter.repoHint":
+      "An edge stays visible while any reason is enabled. Dashed: similarity only. Points stay in place.",
+    "edge.disabled": "filter off",
+    "edge.unknownReason": "Connection reason unavailable",
     "filter.displayOptions": "Display settings",
     "filter.revealed": "Filters changed to show the selected record.",
     "mobile.list": "List and filters",
@@ -305,6 +371,7 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.ownerType": "Owner type",
     "field.license": "License",
     "field.hasReadme": "Has README",
+    "field.similarRepos": "Possibly similar by description (cosine)",
     "field.repoVia": "Linked by",
     "field.grants": "Grants",
     "grant.kind": "Grant",
@@ -322,6 +389,8 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "via.person": "a shared ITMO member",
     "via.coauthor": "a co-author of their papers",
     "via.owner": "a shared owner",
+    "via.semantic": "similar descriptions",
+    "field.semanticScore": "Cosine similarity",
     "field.report": "Report",
     "field.video": "Video",
     "action.watchVideo": "Watch video",
@@ -340,6 +409,23 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
     "field.edgeFrom": "From",
     "field.edgeTo": "To",
     "field.edgeWeight": "Weight",
+    "field.publicationVersion": "Publication version (IS_VERSION)",
+    "field.versionOf": "Version of",
+    "field.hasVersions": "Related versions",
+    "version.bucket.normalizedTitle": "Matching titles with different formatting",
+    "version.bucket.doiRevision": "Publication revisions with related DOIs",
+    "version.bucket.preprint": "Preprint and published article",
+    "version.bucket.translation": "Russian and English versions",
+    "version.bucket.strongSimilarity": "Similar titles and shared authors",
+    "version.bucket.similarity": "Similar publications",
+    "version.bucket.conferenceJournal": "Conference paper and journal article",
+    "version.bucket.erratum": "Correction to a publication",
+    "version.bucket.series": "Parts of a publication series",
+    "version.bucket.supplement": "Supplementary material or review",
+    "version.bucket.cover": "Issue cover and article",
+    "version.bucket.related": "Related publications",
+    "version.bucket.unknown": "Version type not specified",
+    "version.bucket.other": "Other version relationship",
     "field.sharedPubs": "Shared publications",
     "field.sharedAuthors": "Shared authors",
     "field.topCoauthors": "Top co-authors",
@@ -416,6 +502,28 @@ const LOCALES: Record<Lang, Record<LocaleKey, string>> = {
 
 export function t(key: LocaleKey, lang: Lang): string {
   return LOCALES[lang][key];
+}
+
+const VERSION_BUCKET_KEYS = new Map<string, LocaleKey>([
+  ["MISSED_BY_NORM", "version.bucket.normalizedTitle"],
+  ["DOI_SIBLING", "version.bucket.doiRevision"],
+  ["PREPRINT_PUBLISHED", "version.bucket.preprint"],
+  ["RU_EN_TRANSLATION", "version.bucket.translation"],
+  ["STRONG_FUZZY", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_STRONG", "version.bucket.strongSimilarity"],
+  ["MEDIUM_FUZZY_LLM_SAME", "version.bucket.similarity"],
+  ["MEDIUM_FUZZY_CONF_JOURNAL", "version.bucket.conferenceJournal"],
+  ["ERRATUM", "version.bucket.erratum"],
+  ["SERIES_NOT_VERSION", "version.bucket.series"],
+  ["SUPPLEMENT_OR_REVIEW", "version.bucket.supplement"],
+  ["COVER", "version.bucket.cover"],
+  ["MEDIUM_FUZZY_RELATED", "version.bucket.related"],
+]);
+
+/** Machine bucket IDs stay out of reader-facing cards, including unknown future buckets. */
+export function publicationVersionBucketLabel(bucket: string | undefined, lang: Lang): string {
+  return t(VERSION_BUCKET_KEYS.get(bucket ?? "") ?? (bucket ? "version.bucket.other" : "version.bucket.unknown"), lang);
 }
 
 export function kindLabel(kind: NodeKind | "dept", lang: Lang): string {

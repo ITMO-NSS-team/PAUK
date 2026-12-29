@@ -30,11 +30,14 @@ import {
   flyToSelection,
   mountReactiveGraph,
   populateGraph,
-  type KeptBranches,
+  type BranchView,
   type SandboxBranch,
 } from "../map/build";
 import { mountRegions } from "../map/regions";
 import { drawNodeLabels, type LabelNode } from "../map/labels";
+import { RepositoryEdgeProgram, SemanticEdgeProgram } from "../map/semanticEdgeProgram";
+import { mountEdgeExplanation } from "../features/edgeExplanation";
+import { DEFAULT_REPO_SIGNALS } from "../core/repoEdges";
 
 const store = new Store<AppState>({
   screen: "menu",
@@ -43,6 +46,7 @@ const store = new Store<AppState>({
   theme: "dark",
   selection: null,
   filters: {
+    repoSignals: { ...DEFAULT_REPO_SIGNALS },
     minCoauth: 1,
     minSharedAuthors: 1,
     yearMax: FILTER_CONFIG.year.max,
@@ -140,7 +144,7 @@ function renderApp(data: GraphData): void {
   store.subscribe(labelSandboxButtons);
 
   let map: ReturnType<typeof mountMainMap> | null = null;
-  let suspendedMap: { tab: TabId; camera: CameraState; kept: KeptBranches } | null = null;
+  let suspendedMap: { tab: TabId; camera: CameraState; kept: BranchView } | null = null;
   let sandboxOpen = false;
   let detailsStarted = false;
   mountHiddenAuthorReveal(store, data);
@@ -153,6 +157,8 @@ function renderApp(data: GraphData): void {
       },
     },
     button: requireElement("map-back"),
+    captureBranches: () => map?.graphView.captureBranches(),
+    restoreBranches: (view) => map?.graphView.restoreBranches(view),
   });
   mountMobilePanels(store);
   mountPanelToggles(store);
@@ -211,7 +217,7 @@ function mountMainMap(
   details: NodeDetails,
   resources: Record<NodeKind, DetailResource>,
   openSandbox: (source: HTMLElement, branch?: SandboxBranch) => void,
-  previous: { camera: CameraState; kept: KeptBranches } | null,
+  previous: { camera: CameraState; kept: BranchView } | null,
 ) {
   const {
     publications: pubDetailsByKey,
@@ -230,8 +236,13 @@ function mountMainMap(
   const hovered: LabelNode[] = [];
   const forced: LabelNode[] = [];
   const renderer = new Sigma(graph, container, {
+    // Hidden browser panes can temporarily report zero size; ResizeObserver restores the canvas.
+    allowInvalidContainer: true,
     stagePadding: MAP_CONFIG.fitPadding,
     enableEdgeEvents: true,
+    renderEdgeLabels: true,
+    edgeLabelColor: { color: themeById(store.get().theme).ui.text },
+    edgeProgramClasses: { repo: RepositoryEdgeProgram, semantic: SemanticEdgeProgram },
     enableCameraRotation: false,
     defaultDrawNodeHover: (_context, nodeData) => {
       const ratio = renderer.getCamera().getState().ratio;
@@ -266,28 +277,29 @@ function mountMainMap(
   });
 
   const camera = renderer.getCamera();
-  const kept = previous?.kept ?? { roots: [], connectedOnly: false };
   const proximitySize = mountNodeProximity(
     renderer,
     () => !isRegionMode(store.get(), camera.getState().ratio),
   );
-  const unmountGraph = mountReactiveGraph(
+  const graphView = mountReactiveGraph(
     renderer,
     store,
     data,
     pubDetailsByKey,
     proximitySize,
     openSandbox,
-    kept,
+    previous?.kept,
   );
   let mapTheme = initial.theme;
   const unsubscribeTheme = store.subscribe((state) => {
     if (state.theme === mapTheme) return;
     mapTheme = state.theme;
     container.style.background = themeById(state.theme).map.background;
+    renderer.setSetting("edgeLabelColor", { color: themeById(state.theme).ui.text });
     renderer.refresh();
   });
   const regions = mountRegions(renderer, store, data);
+  const unmountExplanation = mountEdgeExplanation(renderer, store);
   const unmountSelection = mountSelection(renderer, store, regions.deptAtViewport);
   const unmountPanel = mountPanel(
     store,
@@ -303,15 +315,18 @@ function mountMainMap(
   if (previous) camera.setState(previous.camera);
   else if (initial.selection) {
     renderer.refresh();
-    flyToSelection(renderer, initial.selection);
+    flyToSelection(renderer, initial.selection, initial.filters.edgeZoomThreshold);
   }
 
   return {
     camera,
+    graphView,
     dispose() {
       const state = camera.getState();
       regions.unmount();
-      unmountGraph();
+      const kept = graphView.captureBranches();
+      graphView.unmount();
+      unmountExplanation();
       unmountSelection();
       unmountPanel();
       unmountZoom();

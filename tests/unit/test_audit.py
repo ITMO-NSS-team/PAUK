@@ -16,6 +16,7 @@ from pauk.graph.audit import (
     build_audit_sink,
 )
 from pauk.settings import Settings
+from tests.support.audit import InMemorySink
 
 
 class FakeNeo4jClient:
@@ -74,14 +75,6 @@ class FakeNeo4jClient:
 
     def close(self):
         self.calls.append(("close", ()))
-
-
-class InMemorySink:
-    def __init__(self):
-        self.entries = []
-
-    def write(self, entries):
-        self.entries.extend(entries)
 
 
 def audited_client(diff_threshold: int = 50) -> tuple[AuditedNeo4jClient, FakeNeo4jClient, InMemorySink]:
@@ -512,9 +505,6 @@ class StorableTest(unittest.TestCase):
         self.assertEqual(_storable({1: "a"}), {"1": "a"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class FixedActorTest(unittest.TestCase):
     """An actor pinned to the client, for callers that span contexts."""
 
@@ -594,3 +584,7 @@ class SinkFailureDoesNotUndoTheChangeTest(unittest.TestCase):
                           side_effect=[{}, {"p1": {"a": 1}}]):
             client.upsert_nodes_batch("Person", [("p1", {"a": 1})])
         self.assertEqual(len(sink.entries), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

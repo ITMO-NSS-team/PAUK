@@ -1,12 +1,8 @@
 import json
 import unittest
-from datetime import datetime, timedelta
 
 from pauk.graph.client import (
-    MEMBERSHIP_FIELDS,
     _merge_duplicate_properties,
-    _person_membership_update,
-    _preserve_merged_person_lists,
 )
 from pauk.graph.extract import NODE_REGISTRY
 from pauk.graph.mutations import (
@@ -29,6 +25,7 @@ from pauk.graph.mutations import (
     validate_fields,
     validate_relationship,
 )
+from tests.support.graph import FakeGraph
 
 
 class FieldComparisonTest(unittest.TestCase):
@@ -47,255 +44,6 @@ class FieldComparisonTest(unittest.TestCase):
         for field, before, after, expected in cases:
             with self.subTest(field=field, before=before, after=after):
                 self.assertEqual(field_values_equal(field, before, after), expected)
-
-
-class FakeGraph:
-    """An in-memory stand-in for Neo4jClient.
-
-    Mirrors the parts manual edits rely on, including the `updated_at` the
-    real client stamps on every write (the optimistic check is built on it).
-    Kept level with the real client on purpose: a behaviour the client gains
-    belongs here too.
-    """
-
-    def __init__(self):
-        self.nodes: dict[tuple[str, str], dict] = {}
-        self.relationships: dict[tuple[str, str, str, str, str], dict] = {}
-        self.clock = 0
-        self.calls: list[str] = []
-
-    def _tick(self) -> str:
-        self.clock += 1
-        return (datetime(2026, 8, 14, 10) + timedelta(seconds=self.clock)).isoformat()
-
-    def add(self, label: str, node_id: str, **props):
-        self.nodes[(label, node_id)] = {"id": node_id, "updated_at": self._tick(), **props}
-
-    def fetch_node_properties(self, label, node_id):
-        found = self.nodes.get((label, node_id))
-        return dict(found) if found else None
-
-    def upsert_nodes_batch(self, labels, nodes):
-        self.calls.append("upsert_nodes_batch")
-        label = labels if isinstance(labels, str) else ":".join(labels)
-        for node_id, props in nodes:
-            row = self.nodes.setdefault((label, node_id), {"id": node_id})
-            row.update({k: v for k, v in props.items()
-                        if k not in ("id", "created_at", "updated_at")})
-            row["updated_at"] = self._tick()
-
-    def update_node_properties(self, label, node_id, properties, expected_updated_at=None):
-        row = self.nodes.get((label, node_id))
-        if row is None:
-            return None, None
-        before = dict(row)
-        if expected_updated_at is not None and str(before.get("updated_at")) != str(expected_updated_at):
-            return before, None
-        self.upsert_nodes_batch(label, [(node_id, properties)])
-        return before, dict(self.nodes[label, node_id])
-
-    def delete_nodes_batch(self, label, ids, detach=True):
-        self.calls.append("delete_nodes_batch")
-        removed = 0
-        for node_id in ids:
-            props = self.nodes.get((label, node_id), {})
-            attached = []
-            for key in self.relationships:
-                src_label, rel_type, tgt_label, src_id, tgt_id = key
-                match_prop = RELATIONSHIPS.get((src_label, rel_type, tgt_label), "id")
-                target = node_id if match_prop == "id" else props.get(match_prop)
-                if ((src_label == label and src_id == node_id)
-                        or (tgt_label == label and tgt_id == target)):
-                    attached.append(key)
-            if attached and not detach:
-                continue
-            if self.nodes.pop((label, node_id), None) is not None:
-                removed += 1
-                for key in attached:
-                    self.relationships.pop(key, None)
-        return removed
-
-    def upsert_relationships_batch(self, src_label, tgt_label, rel_type, relationships,
-                                   tgt_match_prop="id"):
-        self.calls.append("upsert_relationships_batch")
-        matched = 0
-        batch = []
-        authored = {}
-        for src_id, tgt_id, props in relationships:
-            key = (src_id, tgt_id)
-            if rel_type == "AUTHORED" and key in authored:
-                row = authored[key]
-                previous = row[2].get("is_corresponding")
-                incoming = props.get("is_corresponding")
-                row[2].update(props)
-                if previous is not None or incoming is not None:
-                    row[2]["is_corresponding"] = bool(previous or incoming)
-                row[3] += 1
-            else:
-                row = [src_id, tgt_id, dict(props), 1]
-                batch.append(row)
-                if rel_type == "AUTHORED":
-                    authored[key] = row
-        for src_id, tgt_id, props, input_count in batch:
-            target_exists = any(
-                key[0] == tgt_label and value.get(tgt_match_prop) == tgt_id
-                for key, value in self.nodes.items())
-            if (src_label, src_id) not in self.nodes or not target_exists:
-                continue
-            key = (src_label, rel_type, tgt_label, src_id, tgt_id)
-            edge = self.relationships.setdefault(key, {})
-            previous = edge.get("is_corresponding")
-            preserve = bool(
-                self.nodes[(src_label, src_id)].get("merged_ids")
-                or self.nodes.get((tgt_label, tgt_id), {}).get("merged_ids")
-            )
-            for field, value in props.items():
-                if value is None:
-                    edge.pop(field, None)
-                else:
-                    edge[field] = value
-            if rel_type == "AUTHORED" and preserve and (previous is not None or props.get("is_corresponding") is not None):
-                edge["is_corresponding"] = bool(previous or props.get("is_corresponding"))
-            matched += input_count
-        return matched
-
-    def set_relationship_properties_batch(self, src_label, tgt_label, rel_type, relationships,
-                                         tgt_match_prop="id"):
-        matched = 0
-        for src, tgt, props in relationships:
-            edge = self.relationships.get((src_label, rel_type, tgt_label, src, tgt))
-            if edge is not None:
-                for field, value in props.items():
-                    if value is None:
-                        edge.pop(field, None)
-                    else:
-                        edge[field] = value
-                matched += 1
-        return matched
-
-    def delete_relationships_batch(self, src_label, tgt_label, rel_type, pairs,
-                                   tgt_match_prop="id"):
-        self.calls.append("delete_relationships_batch")
-        removed = 0
-        for src_id, tgt_id in pairs:
-            if self.relationships.pop((src_label, rel_type, tgt_label, src_id, tgt_id), None) is not None:
-                removed += 1
-        return removed
-
-    def merge_person_nodes_batch(self, merges):
-        """Fold duplicates, moving their edges the way the real client does.
-
-        The survivor also takes over the fields it had none of, through the real
-        client's own rule: undoing a fold is mostly about giving those back.
-        """
-        self.calls.append("merge_person_nodes_batch")
-        removed = 0
-        for duplicate_id, canonical_id in merges:
-            duplicate = self.nodes.get(("Person", duplicate_id))
-            canonical = self.nodes.get(("Person", canonical_id))
-            if duplicate is not None and canonical is not None:
-                canonical.update(_merge_duplicate_properties("Person", canonical, duplicate))
-                canonical["merged_ids"] = list(dict.fromkeys(
-                    alias for alias in [*(canonical.get("merged_ids") or []), duplicate_id]
-                    if alias != canonical_id
-                ))
-            if self.nodes.pop(("Person", duplicate_id), None) is None:
-                continue
-            removed += 1
-            for key in list(self.relationships):
-                src_label, rel_type, tgt_label, src_id, tgt_id = key
-                if src_label == "Person" and src_id == duplicate_id:
-                    props = self.relationships.pop(key)
-                    self.relationships.setdefault(
-                        (src_label, rel_type, tgt_label, canonical_id, tgt_id), props)
-                elif tgt_label == "Person" and tgt_id == duplicate_id:
-                    props = self.relationships.pop(key)
-                    self.relationships.setdefault(
-                        (src_label, rel_type, tgt_label, src_id, canonical_id), props)
-        return removed
-
-    # The rest of the loader's surface, so load_prepared_rows can run
-    # against this fake end to end.
-
-    def upsert_person_nodes_batch(self, nodes):
-        """Apply the client's evidence-aware membership and merged-list rules."""
-        self.calls.append("upsert_person_nodes_batch")
-        for node_id, props in nodes:
-            existing = self.nodes.get(("Person", node_id), {})
-            membership = _person_membership_update(existing, props, node_id)
-            clean = _preserve_merged_person_lists(existing, props)
-            clean = {key: value for key, value in clean.items() if key not in MEMBERSHIP_FIELDS}
-            clean.update(membership)
-            self.upsert_nodes_batch("Person", [(node_id, clean)])
-
-    def merge_publication_nodes_batch(self, merges):
-        self.calls.append("merge_publication_nodes_batch")
-        return 0
-
-    def merge_repository_nodes_batch(self, merges):
-        self.calls.append("merge_repository_nodes_batch")
-        return 0
-
-    def promote_link_candidates_batch(self, candidates):
-        self.calls.append("promote_link_candidates_batch")
-
-    def fetch_node_ids(self, label):
-        return {node_id for (node_label, node_id) in self.nodes if node_label == label}
-
-    def fetch_relationship_pairs(self, src_label, rel_type, tgt_label, tgt_match_prop="id"):
-        """Edges of one triple, the way the real query reports them.
-
-        Both ends have to exist: the real query is a MATCH on two nodes.
-        """
-        def node(label, match_value):
-            for (node_label, node_id), props in self.nodes.items():
-                if node_label != label:
-                    continue
-                if match_value == (node_id if tgt_match_prop == "id"
-                                   else props.get(tgt_match_prop)):
-                    return True
-            return False
-
-        return {
-            (src_id, tgt_id)
-            for source, rel, target, src_id, tgt_id in self.relationships
-            if (source, rel, target) == (src_label, rel_type, tgt_label)
-            and (src_label, src_id) in self.nodes and node(tgt_label, tgt_id)
-        }
-
-    def fetch_person_facts(self, node_ids):
-        """The same few fields the real client collects for a page."""
-        facts = {}
-        for node_id in node_ids:
-            props = self.nodes.get(("Person", node_id))
-            if props is None:
-                continue
-            department = None
-            works = 0
-            for (src_label, rel_type, tgt_label, src_id, tgt_id) in self.relationships:
-                if src_label != "Person" or src_id != node_id:
-                    continue
-                if rel_type == "AUTHORED":
-                    works += 1
-                elif rel_type == "BELONGS_TO" and department is None:
-                    named = self.nodes.get((tgt_label, tgt_id), {})
-                    department = named.get("name_ru") or named.get("name_en")
-            facts[node_id] = {"orcid": props.get("orcid"), "email": props.get("email"),
-                              "department": department, "works": works}
-        return facts
-
-    def fetch_merged_id_map(self, label):
-        """Aliases the way the real client reads them: off the nodes.
-
-        Needed so a publish can re-fold from `merged_ids`.
-        """
-        return {alias: node_id
-                for (node_label, node_id), props in self.nodes.items() if node_label == label
-                for alias in props.get("merged_ids") or []}
-
-    def fetch_canonical_id(self, label, node_id):
-        """One alias resolved, the way the real client resolves it."""
-        return self.fetch_merged_id_map(label).get(node_id)
 
 
 class WhitelistTest(unittest.TestCase):
@@ -379,6 +127,52 @@ class NodeEditTest(unittest.TestCase):
         created = create_node(self.graph, "Department", "D1", {"name_en": "New lab"})
         self.assertEqual(created["name_en"], "New lab")
 
+    def test_repository_creation_requires_a_nonblank_string_name(self):
+        for name_fields in ({}, {"name": None}, {"name": ""}, {"name": " \t\n"}, {"name": 42}):
+            with self.subTest(name_fields=name_fields):
+                self.graph = FakeGraph()
+                with self.assertRaisesRegex(MutationError, "Repository.name"):
+                    create_node(self.graph, "Repository", "R1", {
+                        "url": "https://github.com/org/repo", **name_fields,
+                    })
+                self.assertNotIn(("Repository", "R1"), self.graph.nodes)
+                self.assertEqual(self.graph.calls, [])
+
+    def test_repository_name_cannot_be_cleared_by_an_ordinary_edit(self):
+        self.graph.add("Repository", "R1", name="repo", description="old")
+        before = self.graph.fetch_node_properties("Repository", "R1")
+        for name in (None, "", " \t\n", 42):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(MutationError, "Repository.name"):
+                    update_node(self.graph, "Repository", "R1", {"name": name})
+                self.assertEqual(self.graph.fetch_node_properties("Repository", "R1"), before)
+                self.assertEqual(self.graph.calls, [])
+
+    def test_repository_valid_names_and_unrelated_partial_edits_are_preserved(self):
+        created = create_node(self.graph, "Repository", "R1", {
+            "name": "Mixed_Case.repo", "url": "https://example.org/repo",
+        })
+        self.assertEqual(created["name"], "Mixed_Case.repo")
+        updated = update_node(self.graph, "Repository", "R1", {"description": None, "stars_num": 0})
+        self.assertEqual(updated["name"], "Mixed_Case.repo")
+        self.assertIsNone(updated["description"])
+        self.assertEqual(updated["stars_num"], 0)
+        self.graph.add("Repository", "legacy", description="old")
+        updated = update_node(self.graph, "Repository", "legacy", {"description": "new"})
+        self.assertNotIn("name", updated)
+
+    def test_repository_snapshot_restore_preserves_historical_empty_names(self):
+        for index, fields in enumerate(({}, {"name": None}, {"name": ""}, {"name": " \t"})):
+            with self.subTest(fields=fields):
+                node_id = f"R{index}"
+                restored = restore_node(self.graph, "Repository", node_id, fields)
+                self.assertEqual("name" in restored, "name" in fields)
+                self.assertEqual(restored.get("name"), fields.get("name"))
+                update_node(self.graph, "Repository", node_id, {"name": "repo"})
+                restored = update_node(self.graph, "Repository", node_id, {"name": fields.get("name")},
+                                       from_snapshot=True)
+                self.assertEqual(restored.get("name"), fields.get("name"))
+
     def test_creating_a_node_that_exists_is_refused(self):
         # Otherwise "create" would quietly become "overwrite".
         with self.assertRaises(MutationError):
@@ -422,13 +216,19 @@ class NodeEditTest(unittest.TestCase):
             "source_keys": ["manual:work-1"],
             "openalex_url": "",
             "versions": "[]",
+            "abstract_provenance": "openalex-semantic-v2:content-hash",
         })
 
+        self.assertEqual(snapshot["abstract_provenance"], "openalex-semantic-v2:content-hash")
         self.assertNotIn("id", snapshot)
         self.assertNotIn("updated_at", snapshot)
         self.assertEqual(snapshot["schema_version"], 2)
         self.assertEqual(snapshot["source_keys"], ["manual:work-1"])
         self.assertIn("manual:work-1", snapshot["source_records"])
+
+    def test_semantic_abstract_provenance_is_pipeline_owned(self):
+        with self.assertRaises(UnknownEntity):
+            validate_fields("Publication", {"abstract_provenance": "fabricated"})
 
     def test_updating_changes_only_the_fields_given(self):
         updated = update_node(self.graph, "Person", "A1", {"name_ru": "Иванов И. И."})
@@ -532,10 +332,6 @@ class MergeTest(unittest.TestCase):
             merge_nodes(self.graph, "Person", "missing", "A1")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StoredShapeTest(unittest.TestCase):
     """Neo4j has no nested-map property; the loader keeps four fields as JSON text."""
 
@@ -635,3 +431,7 @@ class MergeChainTest(unittest.TestCase):
         self.graph.add("Person", "C")
         merge_nodes(self.graph, "Person", "B", "C")
         self.assertNotIn("C", self.graph.nodes[("Person", "C")]["merged_ids"])
+
+
+if __name__ == "__main__":
+    unittest.main()

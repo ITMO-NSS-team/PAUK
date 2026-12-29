@@ -28,6 +28,34 @@ file is written atomically through `AtomicWriter` (`pauk.storage`).
 - `authors-detail.json`, `repos-detail.json`, `pubs-detail.json`: extended
   fields that the site loads lazily after the map.
 
+**Publication versions.** `EdgeBuilder` reads `pub_versions` from the snapshot
+and emits `version_edges` containing `{s: version_pid, t: pid, bucket?}` for
+`status == "same"`, with both publications present on the map. Acceptance may
+come from the version rules or manual review; the map does not require a
+human answer for a rule-confirmed pair. Pending, missing
+and unknown statuses are excluded even if an LLM approved the candidate. Old
+snapshots without this table yield an empty array. Review/LLM metadata never
+reaches this collection; `pub_edges` still means shared authors and `all_edges`
+still means authorship. The snapshot must be refreshed and GUI data rebuilt to
+pick up new review decisions.
+
+On the Publications tab, accepted version links bypass `minSharedAuthors` but
+respect node filters and the usual edge zoom threshold. `core/data.ts` combines
+publication edges by unordered pair: a version and a shared-author link draw
+one line without overwriting the real shared-author weight. The card shows
+IS_VERSION with its original direction and clickable endpoints, alongside
+shared authors when applicable; a version-only link has no numeric weight.
+The same pair index supports selection URLs, including reversed endpoints.
+Publication cards list both outgoing ("Version of") and incoming ("Related
+versions") links, with clickable publication titles and a localized, readable
+bucket label. The bucket is carried by the summary edge, so this information
+is available before detail files finish loading. Missing buckets in older
+site JSON get a neutral label; unknown future buckets do not expose raw rule
+IDs. The legacy `PubDetail.versions` deduplication ledger is not treated as
+confirmed version links. Public data explicitly whitelists `s`, `t` and
+`bucket` on these edges; review and LLM metadata stay private.
+Older site JSON without `version_edges` continues to work.
+
 Both folders contain all four files. Maps, Quick Search and the sandbox show
 surnames with spaced initials from the structured Person fields. If neither
 language has a surname, the display name is kept in its original order.
@@ -54,6 +82,63 @@ the selection.
 information card overlay a full-width map. The bottom buttons toggle each panel;
 a selected result opens its card. The backdrop, close button and Escape dismiss
 the panel. The map retains positive dimensions even while a panel is open.
+
+For an isolated data build, `PAUK_GUI_DATA_DIR` overrides the frontend's
+`data/gui/` root. Vite selects `public/` or `private/` below that root by
+build mode; it does not copy the other scope. `pauk similarity build` writes
+its selected-profile data to `<run>/site/`, which can be used directly as
+this root without replacing the ordinary map data. See [cli.md](cli.md).
+
+An optional `pauk gui build --similarity <neighbors.json>` adds candidate
+neighbors to repository detail cards. The input snapshot fingerprint must
+match exactly; malformed pairs and missing IDs abort the build. The public
+output keeps only neighbor IDs and cosine scores, and the card labels these
+as possible matches by description. No threshold is imposed here: choose
+the selection in `pauk similarity neighbors` and validate it before
+publishing. The candidate list by itself does not change map edges or layout.
+Adding `--similarity-edges` exports these pairs as `semantic` repository
+edges without changing any layout inputs or coordinates. Adding
+`--similarity-layout` instead also includes their weight (0.5 times the
+cosine score) in the repository layout, preserving the earlier experimental
+behavior; it implies exporting the edges. Both flags require `--similarity`,
+and map edges require positive scores. Existing repository edges remain
+after their ordinary top-K cut. The edge card shows
+the original cosine separately from the combined edge weight. This is an
+experimental layout, not a calibrated relevance classification.
+
+The repositories tab has independent filters for shared publication, ITMO
+contributor, author of related papers, owner and semantic similarity. An
+edge stays visible while any of its reasons is enabled. Ordinary reasons
+start enabled and semantic similarity starts disabled. Legacy edges without
+reasons remain visible. Filters operate on exported pairs, without reranking,
+recalculating weights or moving nodes. A direct link to a hidden repository
+edge enables its first reason and announces the change. Explicitly hiding
+the selected edge clears the selection.
+Semantic-only edges are dashed and use the theme accent; mixed edges are
+solid. Hover shows all reasons (including disabled ones) and the original
+cosine; only a selected repository edge has a persistent map label.
+Reasons from ordinary pairs discarded by the baseline top-K do not carry
+over to a semantic-only addition. Disabling semantic similarity therefore
+restores the exported baseline pairs, including when a dense ordinary group
+had weaker connections before its top-K cut.
+The repository edge programs keep a wider picking area for thin lines;
+`SemanticEdgeProgram` uses screen-space WebGL dashes and continuous picking,
+so the gaps remain clickable. The hover explanation uses safe DOM
+text and is cleared on navigation, camera and view-setting changes.
+Repositories without an enriched name use the final repository URL path
+segment as their label, then their opaque key if no usable URL is available.
+Older exports with empty labels also fall back to keys in the frontend and
+edge tooltips. Map labels over 28 characters are shortened with an ellipsis;
+their length does not remove the endpoint names from the tooltip.
+Sigma allows transient zero-size containers while a browser pane is hidden;
+its resize observer restores canvas dimensions when the pane becomes visible.
+
+For a controlled comparison, build the same snapshot with the same seed
+into separate output directories, first without similarity and then with
+`--similarity PATH --similarity-edges`. All author, publication and repository
+node rows, including `gx`/`gy`, must be identical. Toggle semantic visibility
+in the second site; enabling it does not recalculate ForceAtlas2. Publication
+reasons still use `IMPLEMENTS`, not bare `MENTIONS_LINK` occurrences.
 
 **External authors.** The export takes every `Person` (with `is_itmo`) and
 every `AUTHORED`. A publication reaches the map if it has at least one ITMO
@@ -164,6 +249,23 @@ mirroring the generator) then `core` (the `Store` state, config, i18n, data
 loading) then `map` (graph population, department regions) then `features`
 (tabs, panel, filters, search, selection) then `app` (entry point).
 
+Initial navigation reads the URL after graph data and selection/reveal
+subscriptions are ready, before the first history replacement. Direct links
+and refresh therefore restore the same tab/selection as Back/Forward;
+detail files enrich the selected card later without changing navigation.
+Empty or unknown tabs retain the menu default. Publication-edge links use
+the combined version/shared-author pair index, including reversed endpoints.
+Tab lookup is an own-key Map: prototype-like slugs such as `constructor` or
+`__proto__` are unknown and open the menu. Filter controls keep their DOM across
+ordinary state notifications; incoming values update checked/value labels
+without discarding an unrelated pending slider edit. Rebuild/unmount cancels
+old debounces. Hidden-author reveal reacts to node-selection/navigation changes,
+not explicit filter toggles, so the first checkbox click can hide the selected
+author and the existing graph logic clears that selection. Restoring an edge
+while zoomed out beyond `edgeZoomThreshold` focuses the camera inside that
+threshold so the selected edge is visible on the map; clicking an already
+visible edge leaves the camera in place.
+
 ### Navigation and search
 
 - The three tabs share the same map renderer and camera. Quick Search shows five
@@ -175,7 +277,8 @@ loading) then `map` (graph population, department regions) then `features`
   search field selects the first result and Escape closes the search.
 - Selection opens a detail card. Longer lists and abstracts expand in place,
   with **Show less** below the expanded content. The toolbar back button
-  restores the previous tab's selection, filters and camera after a tab jump.
+  restores the previous tab's selection, filters, camera and expanded
+  neighborhoods after a tab jump.
 
 ### Graph display
 
@@ -188,7 +291,10 @@ loading) then `map` (graph population, department regions) then `features`
   renderer and graph. Columns view also releases the sandbox renderer.
   The screens share loaded snapshot data and retain view state.
 - The sandbox indexes the snapshot's author, publication and repository edges
-  in the browser. Distance is the shortest number of hops between two nodes,
+  in the browser. It includes all repository signals independently of the
+  main map filters. Suggestions, routes and direct connections show the
+  reasons for a repository pair and its cosine score when available.
+  Distance is the shortest number of hops between two nodes,
   ignoring direction and weights. The path can include nodes outside the
   workspace. Graph view uses Sigma for the camera, picking and labels. It
   lays out the selected nodes in connected components, draws their direct
@@ -202,8 +308,8 @@ loading) then `map` (graph population, department regions) then `features`
 - **Keep branches** accumulates the neighborhoods of nodes on the same
   explored branch. Selecting a node outside the accumulated neighborhood
   starts a new branch. **Connected only** hides nodes outside the active
-  neighborhoods. Clearing the node selection, switching tabs or returning to
-  the menu turns off **Connected only**.
+  neighborhoods. Clearing the node selection or opening a new tab view turns
+  it off. Back and Forward restore it with the saved tab view.
 - **Show isolated authors** includes authors with at most one publication,
   no counted coauthors and no repository links. External coauthors count
   when **Show external authors** is enabled.
@@ -220,8 +326,13 @@ loading) then `map` (graph population, department regions) then `features`
   camera. Camera movement redraws the viewport, with graph processing on
   edge-threshold crossings or when entering region mode clears node hover.
 
-Database checks are available on the admin panel's database health page.
-See [the admin panel guide](../admin-panel.md).
+There is no database health tab on the site: the graph checks
+(`pauk/admin/checks.py`, run and statistics in `pauk/admin/graph_stats.py`) are
+shown by the "Здоровье БД" (database health) page of the admin panel
+(`pauk/admin/health.py`); see [../admin-panel.md](../admin-panel.md). In those
+queries an ITMO employee is `p.is_itmo`, not a label;
+`tests/unit/test_checks.py` checks every label and relationship type in the
+queries against the schema.
 
 On the server, the worker writes these files under `~/pauk/gui/itmo/`, while
 nginx reads a separate built site at `~/pauk/site/itmo/main/`. A data rebuild

@@ -4,13 +4,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from pauk.sources.openalex import AUTHOR_BATCH_SIZE, OpenAlexClient, normalize_author_id
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit
-from tests.unit.test_http_rate_limit import _attach
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock, attach_transport
 
 
 class OpenAlexAuthorsTest(unittest.TestCase):
     def setUp(self):
-        self.clock = _Clock()
+        self.clock = FakeClock()
         limiter = HostRateLimiter(clock=self.clock)
         state = limiter._state("api.openalex.org", RateLimit(30))
         self.enterContext(mock.patch.object(state.condition, "wait", side_effect=self.clock.wait))
@@ -22,7 +21,7 @@ class OpenAlexAuthorsTest(unittest.TestCase):
             self.requests.append(request)
             return 200, {}, self.payload
 
-        self.client = _attach(OpenAlexClient(5, "key"), handler)
+        self.client = attach_transport(OpenAlexClient(5, "key"), handler)
         self.addCleanup(self.client.session.close)
 
     def test_normalizes_ids_and_maps_unordered_results_by_id(self):

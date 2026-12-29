@@ -11,6 +11,8 @@ a JSON file plus a report of everything it refused to touch. `apply` writes that
 reviewed file into Mongo and nothing else, so what is written is exactly what
 was reviewed.
 
+`backfill` marks existing pairs from old, already applied plans as curated.
+
 A paper the graph has never heard of is never created here: a Publication
 invented from a title alone would have no OpenAlex id to reconcile with. Those
 rows go to the report.
@@ -38,6 +40,8 @@ from pauk.settings import Settings, settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore
 from pauk.storage.mongo import get_mongo_client
+from pauk.storage.prepared import PreparedRowMissing
+from pauk.urls import GITHUB_ID_PREFIX, RepositoryLookup, normalize_repo_url
 
 logger = logging.getLogger("import_curated_repos")
 
@@ -190,23 +194,12 @@ def fetch_metadata(client: GitHubClient, selected: list[dict]) -> dict[str, dict
 
 def build_documents(db: Database, selected: list[dict],
                     payloads: dict[str, dict]) -> tuple[list[dict], list[dict]]:
-    """Merge the curated pairs and the GitHub metadata onto existing rows.
-
-    Keyed by the *canonical* id built from the payload, not the cited URL:
-    GitHub redirects a renamed repository (`nccr-itmo/FEDOT` answers as
-    `aimclub/FEDOT`), and it must land on the row that already holds it, or two
-    rows would claim one URL and the uniqueness constraint would reject the publish.
-
-    Existing rows are extended, never replaced: publication ids and cited URLs
-    are unioned into what is already there.
-
-    A row found only under the cited id is re-keyed to the canonical one, and the
-    old document has to go, or the upsert would leave a duplicate holding the same
-    url. The old id travels in `merged_ids`, so a graph node still carrying it
-    resolves to the survivor, and `apply` deletes the document itself.
-    """
-    existing = {doc["id"]: doc for doc in db.repositories.find({}, {"_id": 0})}
+    """Plan claims against GitHub identities, retaining prior keys for renamed rows."""
+    existing = {doc["id"]: doc for doc in db.repositories.find({"url": {"$type": "string"}})}
+    lookup = RepositoryLookup.from_rows(existing.values())
     built: dict[str, Repository] = {}
+    selected_publications: dict[str, set[str]] = defaultdict(set)
+    planned_urls = {}
     failures: list[dict] = []
     superseded: dict[str, str] = {}
 
@@ -220,31 +213,56 @@ def build_documents(db: Database, selected: list[dict],
         owner_login = (payload.get("owner") or {}).get("login") or row["owner"]
         canonical_id = repo_id_for(owner_login, payload.get("name") or row["name"])
         cited_url = f"https://github.com/{row['owner']}/{row['name']}"
+        github_id = payload.get("id")
+        url = payload.get("html_url") or cited_url
+        url_key = normalize_repo_url(url)
+        if type(github_id) is not int or github_id <= 0:
+            failures.append({**row, "reason": "github_fetch_failed", "error": "GitHub returned no repository ID"})
+            continue
+        conflicting = {key for key in lookup.citation_matches(url)
+                       if normalize_repo_url(existing[key]["url"]) == url_key
+                       and existing[key].get("github_id") not in (None, github_id)}
+        if conflicting or planned_urls.get(url_key, github_id) != github_id:
+            failures.append({**row, "reason": "github_identity_conflict",
+                             "error": "Refresh the repository addresses before importing this URL"})
+            continue
 
-        repo = built.get(canonical_id)
+        canonical = existing.get(canonical_id)
+        source_id = next(iter(lookup.matches(url, github_id)), None)
+        if source_id is None:
+            for key, address in ((canonical_id, url_key), (row["repo_id"], normalize_repo_url(cited_url))):
+                source = existing.get(key)
+                if source and source.get("github_id") is None and normalize_repo_url(source["url"]) == address:
+                    source_id = key
+                    break
+        source = existing.get(source_id)
+        if source and (source.get("github_id") is not None or len(source.get("groups") or ()) > 1):
+            repo_id = source_id
+        elif canonical and source_id != canonical_id:
+            repo_id = f"{GITHUB_ID_PREFIX}{github_id}"
+        else:
+            repo_id = canonical_id
+        if ((occupant := existing.get(repo_id)) and occupant.get("github_id") not in (None, github_id)
+                or repo_id in built and built[repo_id].github_id != github_id):
+            failures.append({**row, "reason": "github_identity_conflict", "error": f"Repository key {repo_id} is in use"})
+            continue
+        planned_urls[url_key] = github_id
+        repo = built.get(repo_id)
         if repo is None:
-            source = existing.get(canonical_id)
-            renamed_from = None
-            if source is None and row["repo_id"] != canonical_id:
-                source = existing.get(row["repo_id"])
-                renamed_from = row["repo_id"] if source is not None else None
             repo = Repository.model_validate(source) if source else Repository(
-                id=canonical_id, name=payload.get("name") or row["name"],
-                url=payload.get("html_url") or cited_url)
-            repo.id = canonical_id
-            if renamed_from:
-                superseded[canonical_id] = renamed_from
-                # Minus the canonical id: a row can already list the very id it
-                # is about to be re-keyed to, and would then name itself.
+                id=repo_id, name=payload.get("name") or row["name"], url=url)
+            repo.id = repo_id
+            if source_id is not None and source_id != repo_id:
+                superseded[repo_id] = source_id
                 repo.merged_ids = sorted(
-                    (set(repo.merged_ids) | {renamed_from}) - {canonical_id})
-            built[canonical_id] = repo
+                    (set(repo.merged_ids) | {source_id}) - {repo_id})
+            built[repo_id] = repo
 
-        # Metadata from the payload wins over whatever an earlier run stored:
-        # this call is the fresher fact about the repository.
         repo.name = payload.get("name") or repo.name
-        repo.url = payload.get("html_url") or repo.url
-        repo.github_id = payload.get("id") or repo.github_id
+        if repo.id != canonical_id and (repo.url != url or canonical is not None):
+            repo.keep_id_on_rename = True
+        previous_url, repo.url = repo.url, url
+        repo.github_id = github_id
         repo.description = payload.get("description") or repo.description
         repo.stars_num = payload.get("stargazers_count")
         repo.has_readme = bool(result.get("has_readme"))
@@ -253,11 +271,11 @@ def build_documents(db: Database, selected: list[dict],
         repo.owner_login = owner_login
         repo.access_date = date.today()
 
-        if row["publication_id"] not in repo.publication_ids:
-            repo.publication_ids.append(row["publication_id"])
-        for url in (cited_url, repo.url):
-            if url and url not in repo.cited_urls:
-                repo.cited_urls.append(url)
+        repo.add_curated_publication(row["publication_id"])
+        selected_publications[repo.id].add(row["publication_id"])
+        for address in (cited_url, previous_url, repo.url):
+            if address not in repo.cited_urls:
+                repo.cited_urls.append(address)
 
         # The graph loader skips a repository row whose `repositories` stage is
         # recorded as failed. These rows were just fetched successfully, so the
@@ -277,6 +295,8 @@ def build_documents(db: Database, selected: list[dict],
             "id": repo.id,
             "is_new": before is None,
             "superseded_id": superseded.get(repo.id),
+            "previous_url": before["url"] if before else None,
+            "selected_publication_ids": sorted(selected_publications[repo.id]),
             "added_publication_ids": sorted(
                 set(repo.publication_ids) - set((before or {}).get("publication_ids") or [])),
             "document": repo.model_dump(mode="json", by_alias=True),
@@ -299,6 +319,7 @@ def write_report(path: Path, rejected: list[dict], failures: list[dict],
         "no_repo_url": "В строке нет ссылки на репозиторий",
         "not_a_repository_url": "Ссылка не адресует репозиторий",
         "github_fetch_failed": "GitHub не отдал репозиторий",
+        "github_identity_conflict": "GitHub-адрес нужно обновить перед импортом",
     }
     lines = [
         "# Строки, не попавшие в граф",
@@ -390,6 +411,131 @@ def command_plan(args, config: Settings, db: Database) -> None:
         print(f"      {renamed} row(s) renamed on GitHub; apply retires the old id")
 
 
+def _planned_curated_pairs(plan: dict) -> dict[str, set[str]]:
+    """Recover selected pairs even when they were already present before import."""
+    if all("selected_publication_ids" in item for item in plan["documents"]):
+        return {item["id"]: set(item["selected_publication_ids"]) for item in plan["documents"]}
+    documents = {
+        item["id"]: Repository.model_validate(item["document"]) for item in plan["documents"]
+    }
+    candidates: dict[str, set[str]] = defaultdict(set)
+    for repo_id, repo in documents.items():
+        aliases = {repo_id, *repo.merged_ids}
+        for url in (repo.url, *repo.cited_urls):
+            if match := REPO_URL.fullmatch(url):
+                aliases.add(repo_id_for(*match.groups()))
+        for alias in aliases:
+            candidates[alias].add(repo_id)
+
+    failed = {(row["repo_id"], row["publication_id"]) for row in plan.get("failures", ())}
+    pairs: dict[str, set[str]] = defaultdict(set)
+    for row in plan.get("selected", ()):
+        cited, publication = row["repo_id"], row["publication_id"]
+        if (cited, publication) in failed:
+            continue
+        matching = [repo_id for repo_id in candidates[cited] if publication in documents[repo_id].publication_ids]
+        if len(matching) == 1:
+            pairs[matching[0]].add(publication)
+        else:
+            logger.warning("skipping %s / %s: plan has no unique repository document", cited, publication)
+    return pairs
+
+
+def _live_ids(store: PreparedStore, entity: str, keys: set[str], *, in_group: bool = False) -> dict[str, str]:
+    matches: dict[str, set[str]] = defaultdict(set)
+    for row in store.get_rows(entity, keys, include_merged=True, in_group=in_group):
+        for key in keys.intersection([row["id"], *row.get("merged_ids", [])]):
+            matches[key].add(row["id"])
+    return {key: next(iter(ids)) for key, ids in matches.items() if len(ids) == 1}
+
+
+def command_backfill(args, config: Settings, db: Database) -> None:
+    """Mark existing claims from an already applied, reviewed plan."""
+    plan = json.loads(args.plan.read_text(encoding="utf-8"))
+    pairs = _planned_curated_pairs(plan)
+    group = args.group or plan["group"]
+    store = PreparedStore(db, group)
+    planned = {item["id"]: Repository.model_validate(item["document"]) for item in plan["documents"]}
+    live_rows = {row["id"]: row for row in store.read_rows("repositories")}
+    lookup = RepositoryLookup.from_rows(live_rows.values())
+    aliases = _live_ids(store, "repositories", set(pairs), in_group=True)
+    repositories = {}
+    for key in pairs:
+        identity = planned[key].github_id
+        if identity is not None:
+            matches = lookup.matches(planned[key].url, identity)
+            if matches:
+                repositories[key] = next(iter(matches))
+        elif key in aliases and live_rows[aliases[key]].get("github_id") is None:
+            repositories[key] = aliases[key]
+    publications = _live_ids(store, "publications", set().union(*pairs.values()))
+    live: dict[str, set[str]] = defaultdict(set)
+    identities = {}
+    for repo_id, publication_ids in pairs.items():
+        for publication_id in sorted(publication_ids):
+            if repo_id in repositories and publication_id in publications:
+                live_key = repositories[repo_id]
+                live[live_key].add(publications[publication_id])
+                identities[live_key] = planned[repo_id].github_id
+            else:
+                logger.warning("skipping %s / %s: no unique live pair in %s", repo_id, publication_id, group)
+    print(f"checking {sum(map(len, live.values()))} planned pair(s) in {db.name}, group {group!r}")
+    if not live or (not args.yes and input("type 'write' to continue: ").strip() != "write"):
+        return
+    for repo_id, publication_ids in live.items():
+        def mark(repo: Repository, ids: set[str] = publication_ids, expected=identities[repo_id]) -> None:
+            if repo.github_id != expected:
+                raise PreparedRowMissing(repo.id)
+            for publication_id in sorted(ids.intersection(repo.publication_ids)):
+                repo.add_curated_publication(publication_id)
+
+        try:
+            repo = store.modify_model("repositories", repo_id, Repository, mark, in_group=True)
+        except PreparedRowMissing:
+            logger.warning("skipping %s: repository changed or no longer belongs to group %s", repo_id, group)
+            continue
+        for missing in sorted(publication_ids.difference(repo.publication_ids)):
+            logger.warning("skipping %s / %s: claim is absent", repo_id, missing)
+        logger.info("%s: %d planned claim(s) marked curated",
+                    repo_id, len(publication_ids.intersection(repo.curated_publication_ids)))
+
+
+def _validate_import_target(current, planned: Repository, previous_url: str | None) -> None:
+    if current.get("github_id") not in (None, planned.github_id):
+        raise ValueError(f"{planned.id}: GitHub ID changed; make a new import plan")
+    accepted_urls = {normalize_repo_url(url) for url in (planned.url, previous_url) if url}
+    if normalize_repo_url(current["url"]) not in accepted_urls:
+        raise ValueError(f"{planned.id}: repository URL changed; make a new import plan")
+
+
+def _update_import(current: Repository, planned: Repository, previous_url: str | None,
+                   source: Repository | None) -> None:
+    _validate_import_target(current.model_dump(), planned, previous_url)
+    existing_state = current.processing.get(STAGE)
+    proposed_state = planned.processing.get(STAGE)
+    if existing_state is None or (
+        proposed_state and (existing_state.finished_at is None or (
+            proposed_state.finished_at is not None and proposed_state.finished_at >= existing_state.finished_at
+        ))
+    ):
+        for field in ("name", "url", "github_id", "description", "stars_num", "has_readme",
+                      "license", "last_updated", "owner_login", "access_date"):
+            setattr(current, field, getattr(planned, field))
+        if proposed_state:
+            current.processing[STAGE] = proposed_state
+    current.keep_id_on_rename |= planned.keep_id_on_rename
+    current.cited_urls = list(dict.fromkeys([*current.cited_urls, *planned.cited_urls]))
+    current.merged_ids = list(dict.fromkeys([*current.merged_ids, *planned.merged_ids]))
+    if source:
+        current.merge_publication_claims(source)
+        current.contributors = list(dict.fromkeys([*current.contributors, *source.contributors]))
+        current.department_ids = list(dict.fromkeys([*current.department_ids, *source.department_ids]))
+        for stage, state in source.processing.items():
+            current.processing.setdefault(stage, state)
+    for key in planned.curated_publication_ids:
+        current.add_curated_publication(key)
+
+
 def command_apply(args, config: Settings, db: Database) -> None:
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     documents = plan["documents"]
@@ -404,22 +550,67 @@ def command_apply(args, config: Settings, db: Database) -> None:
         print("aborted")
         return
 
-    # upsert_models, not write_models: this run is not the authority on which
-    # repositories the group contains, only on the rows it touched. Every
-    # replaced document is snapshotted into `revisions` by the store itself.
     store = PreparedStore(db, group)
-    store.upsert_models("repositories", [Repository.model_validate(doc["document"])
-                                         for doc in documents])
-    logger.info("wrote %d repository row(s) to group %s", len(documents), group)
+    pairs = _planned_curated_pairs(plan)
+    repositories = {doc["id"]: Repository.model_validate(doc["document"]) for doc in documents}
+    collection = db.repositories
+    sources = {}
+    live = {row["_id"]: row for row in collection.find({"url": {"$type": "string"}})}
+    by_address = defaultdict(set)
+    by_github_id = defaultdict(set)
+    for key, row in live.items():
+        by_address[normalize_repo_url(row["url"])].add(key)
+        if (github_id := row.get("github_id")) is not None:
+            by_github_id[github_id].add(key)
+    for doc in documents:
+        repo = repositories[doc["id"]]
+        if current := live.get(repo.id):
+            _validate_import_target(current, repo, doc.get("previous_url"))
+        elif doc.get("previous_url") is not None:
+            raise ValueError(f"{repo.id}: repository was removed; make a new import plan")
+        retired = doc.get("superseded_id")
+        known = by_github_id[repo.github_id]
+        if (current or {}).get("github_id") != repo.github_id and known - {repo.id, retired}:
+            raise ValueError(f"{repo.id}: GitHub ID is stored under another key; make a new import plan")
+        occupants = by_address[normalize_repo_url(repo.url)] - {repo.id, retired}
+        if occupants:
+            raise ValueError(f"{repo.id}: repository URL is occupied; make a new import plan")
+        if retired in live and retired not in repositories:
+            source = live[retired]
+            if (source.get("github_id") not in (None, repo.github_id)
+                    or normalize_repo_url(source["url"]) not in {normalize_repo_url(url) for url in repo.cited_urls}):
+                raise ValueError(f"{retired}: superseded repository changed; make a new import plan")
+            sources[repo.id] = source
+        elif retired and retired not in repositories and current is None:
+            raise ValueError(f"{retired}: superseded repository was removed; make a new import plan")
 
-    # After the upsert, never before it: if the write fails, the row the plan
-    # renamed is still the only copy of that repository.
-    retired = sorted({doc["superseded_id"] for doc in documents if doc.get("superseded_id")}
-                     - {doc["id"] for doc in documents})
-    if retired:
-        removed = db[PreparedStore.COLLECTIONS["repositories"]].delete_many(
-            {"_id": {"$in": retired}}).deleted_count
-        logger.info("removed %d row(s) superseded by a rename: %s", removed, ", ".join(retired))
+    for doc in documents:
+        repo = repositories[doc["id"]]
+        selected = pairs.get(repo.id, ())
+        if "selected" not in plan and "selected_publication_ids" not in doc:
+            selected = repo.curated_publication_ids
+        repo.curated_publication_ids = []
+        for publication_id in sorted(selected):
+            repo.add_curated_publication(publication_id)
+        source = sources.get(repo.id)
+        source_repo = Repository.model_validate(source) if source else None
+        previous_url = doc.get("previous_url")
+
+        def update(current: Repository, planned=repo, previous=previous_url, origin=source_repo) -> None:
+            _update_import(current, planned, previous, origin)
+
+        store.modify_model("repositories", repo.id, Repository, update, create=Repository(
+            id=repo.id, name=repo.name, url=repo.url,
+        ))
+        if source:
+            for source_group in source.get("groups") or ():
+                source_store = PreparedStore(db, source_group)
+                source_store.modify_model("repositories", repo.id, Repository, update)
+                source_store.detach_row("repositories", source["_id"], source.get("_version"))
+            if collection.find_one(source["_id"], {"_id": 1}) is not None:
+                logger.warning("repository %s changed while applying the rename; kept its source row", source["_id"])
+
+    logger.info("wrote %d repository row(s) to group %s", len(documents), group)
     print(f"done. next: uv run python -m pauk.cli publish graph --group {group}")
 
 
@@ -435,8 +626,8 @@ def main() -> None:
                         help="group to write under (plan: today's date; apply: the plan's group)")
     parser.add_argument("--confidence", nargs="+", default=["high"],
                         help="which CSV confidence levels to import (default: high)")
-    parser.add_argument("--yes", action="store_true", help="skip the apply confirmation")
-    parser.add_argument("command", choices=("plan", "apply"))
+    parser.add_argument("--yes", action="store_true", help="skip the write confirmation")
+    parser.add_argument("command", choices=("plan", "apply", "backfill"))
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -445,6 +636,8 @@ def main() -> None:
         db = client[settings.mongo_db]
         if args.command == "plan":
             command_plan(args, settings, db)
+        elif args.command == "backfill":
+            command_backfill(args, settings, db)
         else:
             command_apply(args, settings, db)
     finally:

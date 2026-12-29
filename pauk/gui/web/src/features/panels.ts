@@ -17,8 +17,11 @@ import {
   buildAuthorRepoIndex,
   buildCoauthIndex,
   buildDeptEdgeIndex,
+  buildPublicationEdgeIndex,
+  buildPublicationVersionIndex,
   buildRepoAuthorIndex,
   buildRepoPubIndex,
+  edgePairKey,
   githubProfileUrl,
   githubShortPath,
   grantIndex,
@@ -30,7 +33,7 @@ import {
 } from "../core/data";
 import type { DetailResource } from "../core/details";
 import { createLoadingIndicator, requireElement } from "../core/dom";
-import { kindLabel, localize, t } from "../core/i18n";
+import { kindLabel, localize, publicationVersionBucketLabel, t } from "../core/i18n";
 import { TAB_FOR_KIND, type AppState, type Selection, type Store } from "../core/state";
 
 /** The detail file has not arrived yet; differs from an empty value. */
@@ -409,8 +412,20 @@ export function mountPanel(
       [`${edge.t}\u0000${edge.s}`, edge.via ?? []],
     ]),
   );
+  const repoSemanticScores = new Map(
+    data.repo_edges.flatMap((edge) =>
+      edge.semantic_score === undefined
+        ? []
+        : [
+            [`${edge.s}\u0000${edge.t}`, edge.semantic_score] as const,
+            [`${edge.t}\u0000${edge.s}`, edge.semantic_score] as const,
+          ],
+    ),
+  );
   const { authorPubs, pubAuthors } = buildAuthorPubIndex(data);
   const coauthIndex = buildCoauthIndex(data);
+  const publicationEdgeIndex = buildPublicationEdgeIndex(data);
+  const publicationVersionIndex = buildPublicationVersionIndex(data);
   const authorRepoIndex = buildAuthorRepoIndex(data);
   const deptEdgeIndex = buildDeptEdgeIndex(data);
   const repoAuthorIndex = buildRepoAuthorIndex(data);
@@ -427,7 +442,7 @@ export function mountPanel(
   function entityRefsOf(keys: string[], lang: AppState["lang"]): PanelEntityRef[] {
     return keys.map((key) => {
       const node = index.get(key);
-      const label = node ? nodeLabel(node, lang, pubDetails) : key;
+      const label = (node ? nodeLabel(node, lang, pubDetails) : "") || key;
       return { kind: "ref", selection: { kind: "node", key }, label };
     });
   }
@@ -842,6 +857,15 @@ export function mountPanel(
         if (group)
           rows.splice(2, 0, [t(`group.kind.${group.kind}`, lang), deptRefsOf([group.id], lang)]);
         if (!repoDetails.has(node.key)) rows.push([t("field.loadingDetails", lang), LOADING]);
+        const repoDetail = repoDetails.get(node.key);
+        if (repoDetail?.similar_repos?.length) {
+          const scores = new Map(repoDetail.similar_repos.map((item) => [item.key, item.score]));
+          const refs = entityRefsOf(
+            repoDetail.similar_repos.map((item) => item.key),
+            lang,
+          ).map((ref) => ({ ...ref, meta: (scores.get(refKey(ref)) ?? 0).toFixed(3) }));
+          rows.push([t("field.similarRepos", lang), { kind: "list", items: refs }]);
+        }
         const reportLinks = reportLinksOf(node.key, lang);
         if (reportLinks.length > 0) rows.push([t("field.report", lang), reportLinks]);
 
@@ -864,6 +888,22 @@ export function mountPanel(
           ]);
       }
       if (node.kind === "pub") {
+        const versions = publicationVersionIndex.get(node.key) ?? [];
+        for (const [endpoint, label] of [
+          ["s", "field.versionOf"],
+          ["t", "field.hasVersions"],
+        ] as const) {
+          const related = versions
+            .filter((version) => version[endpoint] === node.key)
+            .flatMap((version) =>
+              entityRefsOf([endpoint === "s" ? version.t : version.s], lang).map((ref) => ({
+                ...ref,
+                meta: publicationVersionBucketLabel(version.bucket, lang),
+              })),
+            );
+          if (related.length > 0) rows.push([t(label, lang), { kind: "list", items: related }]);
+        }
+
         const detail = pubDetails.get(node.key);
         if (!detail) rows.push([t("field.loadingDetails", lang), LOADING]);
         if (videoKeys.has(node.key))
@@ -928,17 +968,34 @@ export function mountPanel(
     }
 
     if (selection.kind === "edge") {
-      const from = index.get(selection.s);
-      const to = index.get(selection.t);
+      const publicationEdge = publicationEdgeIndex.get(edgePairKey(selection.s, selection.t));
+      const versions = publicationEdge?.versionEdges ?? [];
+      const direction = versions.length === 1 ? (versions[0] ?? selection) : selection;
+      const from = index.get(direction.s);
+      const to = index.get(direction.t);
       if (!from || !to) return hide();
 
       const rows: PanelRow[] = [
         [t("field.edgeFrom", lang), entityRefsOf([from.key], lang)],
         [t("field.edgeTo", lang), entityRefsOf([to.key], lang)],
-        [t("field.edgeWeight", lang), String(selection.w)],
       ];
+      if (!publicationEdge || publicationEdge.hasSharedAuthors)
+        rows.push([t("field.edgeWeight", lang), String(selection.w)]);
+      for (const version of versions) {
+        rows.push([
+          t("field.publicationVersion", lang),
+          [
+            ...entityRefsOf([version.s], lang),
+            { kind: "text", text: "→" },
+            ...entityRefsOf([version.t], lang),
+          ],
+        ]);
+      }
 
       const via = repoEdgeVia.get(`${from.key}\u0000${to.key}`) ?? [];
+      const semanticScore = repoSemanticScores.get(`${from.key}\u0000${to.key}`);
+      if (semanticScore !== undefined)
+        rows.push([t("field.semanticScore", lang), semanticScore.toFixed(3)]);
       if (via.length > 0)
         rows.push([
           t("field.repoVia", lang),
@@ -1172,7 +1229,6 @@ export function renderPanelList(
   ul.append(toggleItem);
   return ul;
 }
-
 
 /** No `innerHTML`: graph data must never be parsed as markup. */
 function buildCard(options: PanelCardOptions): HTMLElement {

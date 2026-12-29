@@ -1,4 +1,4 @@
-import type { NodeKind } from "../contracts/graph";
+import type { NodeKind, RepoEdgeSignal } from "../contracts/graph";
 
 export type TabId = 1 | 2 | 3;
 
@@ -28,6 +28,8 @@ export interface AppState {
   theme: string;
   selection: Selection;
   filters: {
+    /** Missing in older view settings; defaults keep the semantic overlay off. */
+    repoSignals?: Readonly<Record<RepoEdgeSignal, boolean>>;
     minCoauth: number;
     minSharedAuthors: number;
     yearMax: number;

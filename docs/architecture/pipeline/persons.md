@@ -17,20 +17,31 @@ Requests use a sliding window of `PAUK_PERSONS_CONCURRENCY` workers (default
 `8`), each with its own session and a shared host limiter. The main thread
 applies and saves responses.
 
+Coauthors whose works list only non-ITMO institutions skip Crossref
+backfill and ORCID requests. Only potential duplicates among them get
+an OpenAlex profile check, batched with the other authors. Each run
+rechecks work history. Missing institutions, incomplete history or ITMO
+evidence keep an author eligible. A targeted `--force` bypasses the filter.
+
 OpenAlex batches up to 100 IDs and resolves merged IDs. Missing or ambiguous
 records and batches rejected with HTTP 400 get individual lookups. Duplicate
 IDs share one response and one raw entry per source.
 If an individual lookup returns a different author ID, the list endpoint
 confirms the merge before the profile is applied.
 
-The lookup uses `openalex_id` when valid, then a single normalized OpenAlex
-entry in `identifiers`. Legacy person IDs can supply the author ID when both
-fields are absent. Several distinct OpenAlex IDs without a primary one mark
-that author's OpenAlex step as failed.
+The lookup uses a verified `openalex_id` as the deliberate primary, including
+when older merged identities remain in the ledger. Without a valid primary,
+it recovers a single normalized OpenAlex entry from `identifiers`, then a
+legacy author ID if no ledger identity is present. Several distinct ledger
+IDs without a primary mark only that author's OpenAlex step as failed.
+`person_identity.py` validates recovery and persists the recovered key in
+`openalex_id`; foreign URL suffixes never become requests. A recovered key
+reopens old `NOT_APPLICABLE` source states.
 
 Profiles are parsed before they enter raw storage. An invalid response leaves
-the source in `FAILED` for retry. ORCID replaces earlier employments only
-when the record includes an employment list. An empty list clears them.
+the source in `FAILED` for retry. Missing ORCID employment lists also remain
+retryable rather than being accepted as complete observations. A validated
+empty employment list can clear earlier employment evidence.
 
 For each `Person` that needs attention (`needs_attempt`):
 
@@ -71,6 +82,21 @@ For each `Person` that needs attention (`needs_attempt`):
    case better data with an explicit affiliation arrives later and must not
    silently lose to the filled value.
 
+ORCID employment completeness is independent of profile/display enrichment.
+Only a validated `activities-summary.employments.affiliation-group` list can
+replace prior employment evidence; an explicit empty list is authoritative.
+The raw response's observation timestamp is forwarded to membership refresh:
+older or equal-time observations cannot replace a newer accepted source slot.
+Missing blocks, malformed groups and partial summaries do not revoke the last
+accepted observation. Name-only affiliations without a resolved ROR may enrich
+display, but cannot certify complete negative membership coverage. The offline
+membership rebuild uses the same conservative rule.
+
+HTTP admission, rate-limit and retry waits report through the stage's existing
+progress/cancellation callback at one-second seams. Cancellation propagates as
+the original reporter exception, not as an ordinary failed source response.
+An already running HTTP request remains bounded by its configured timeout.
+
 `Person.github` is filled from the link the author gave in ORCID and by the
 `github_match` stage, which matches collected accounts to authors by e-mail,
 name and citation ([github-match.md](github-match.md)). Neither overwrites an
@@ -82,8 +108,7 @@ Resumability state is kept per source: `openalex_author` and `orcid` on
 `Person`, `crossref` on `Publication`. After each response the changed row is
 saved to Mongo immediately, so an interruption does not force finished
 responses to be fetched again. The state has a `request_key` (OpenAlex id, ORCID
-or DOI): a completed request for an old identifier does not block a request
-once the identifier has been refined.
+or DOI with matching scope). Changing the key reopens the step.
 
 Cancellation interrupts queued requests and retry waits. In-flight requests
 can take until their socket timeout. Cancelled requests stay eligible for the
@@ -91,19 +116,24 @@ next run. ORCID authorization is checked before starting record requests.
 
 ## Crossref pass: per publication, not per author
 
-A separate loop whose resumability key is not `Person.processing["persons"]`
-but `Publication.processing["crossref"]`. For each publication with a DOI whose
-Crossref step is not complete: `GET /works/{doi}`; each author in the Crossref
-response is matched by surname (`casefold` of the last word of `name_raw`)
-against the local `Person` rows of that publication. On an unambiguous match
-(exactly one local author with that surname) who has no ORCID, the ORCID from
-Crossref is set.
+Crossref backfills ORCIDs per publication. It checks surname uniqueness
+in the Crossref response and across prepared records with the same normalized
+DOI, including other groups. It ignores repeated ORCIDs and those already
+assigned to a coauthor. Only eligible authors of the current group's
+publication receive an ORCID. Publications processed without a DOI
+are marked `NOT_APPLICABLE`.
 
-A publication without a DOI is marked `NOT_APPLICABLE` at once: there is
-nothing to look up in Crossref without a DOI.
+The Crossref request key records the DOI and the authors considered for
+matching. If eligibility, names or known ORCIDs change, the stage can apply the saved
+response for the same DOI. It uses this group's latest response first,
+falling back to other groups only when none exists here. A forced run,
+a failed request or an invalid latest response requires a fresh lookup.
 
 Matching is by surname alone, so dedup (`pipeline/stages/dedup.py`) treats
 `Person.orcid` as not fully authoritative: if a raw OpenAlex record exists for
 the author, dedup uses its ORCID, including an explicit absence. Both dedup
-passes use the same OpenAlex ID selection as enrichment. When OpenAlex merges
-an author, both IDs refer to the latest profile of the survivor.
+layers use the same raw author history across groups, including chains of
+requested-author redirects. When OpenAlex merges an author, both
+IDs refer to the latest profile of the survivor. Conflicting nonempty
+authoritative ORCIDs fail closed instead of silently falling back to a
+permissive unknown identity.

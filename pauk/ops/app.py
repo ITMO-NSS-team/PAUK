@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from pauk.ops.config import Config
 from pauk.ops.engine import ACTIONS, Engine, identifier
+from pauk.ops.provider_health import provider_checks
 from pauk.ops.status import observed
 from pauk.ops.store import Store
 from pauk.redaction import configured_secret_values, redact_text
@@ -56,6 +57,7 @@ def build(config=None, db=None, ops_config: Config | None = None):
     settings = ops_config or Config.environment()
     store = Store(settings.state)
     engine = Engine(settings, store, database)
+    llm_checks = provider_checks(config)
 
     @asynccontextmanager
     async def lifespan(application):
@@ -98,7 +100,7 @@ def build(config=None, db=None, ops_config: Config | None = None):
 
     @app.get("/api/ops/state")
     def state():
-        result = observed(engine)
+        result = observed(engine, llm_checks=llm_checks)
         result.update(
             stand=settings.stand,
             host="einsteinium.nsslab",

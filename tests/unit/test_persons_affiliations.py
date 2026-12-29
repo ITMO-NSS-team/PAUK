@@ -43,7 +43,7 @@ def orcid_record(name, start=None, end=None, ror=None):
     ]}}}
 
 
-class AffiliationBackfillTest(unittest.TestCase):
+class _PersonsStageTest(unittest.TestCase):
     def run_stage(self, person, publications, author_payload, orcid_payload=None):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -61,6 +61,8 @@ class AffiliationBackfillTest(unittest.TestCase):
             PersonsStage(prepared, raw, Settings(data_dir=root)).run()
         return next(prepared.read_models("persons", Person))
 
+
+class AffiliationBackfillTest(_PersonsStageTest):
     def test_affiliation_of_the_works_own_year_fills_the_gap(self):
         person = Person(id="A1", openalex_id="A1", is_itmo=False, name_raw="Anonymous Depositor",
                         authored=[Authorship(publication_id="W1", position=1),
@@ -137,7 +139,7 @@ class AffiliationBackfillTest(unittest.TestCase):
         self.assertIsNone(authorship.affiliation_source)
 
 
-class OrcidIdentityTest(AffiliationBackfillTest):
+class OrcidIdentityTest(_PersonsStageTest):
     """What ORCID states about who the author is, beyond where they worked."""
 
     @staticmethod
@@ -145,11 +147,14 @@ class OrcidIdentityTest(AffiliationBackfillTest):
         name = {"given-names": {"value": "Reuben"}, "family-name": {"value": "Dangana"}}
         if credit:
             name["credit-name"] = {"value": credit}
-        return {"person": {
-            "name": name,
-            "other-names": {"other-name": [{"content": value} for value in others]},
-            "emails": {"email": [{"email": value} for value in emails]},
-        }}
+        return {
+            "person": {
+                "name": name,
+                "other-names": {"other-name": [{"content": value} for value in others]},
+                "emails": {"email": [{"email": value} for value in emails]},
+            },
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def run_orcid(self, payload, person=None):
         person = person or Person(id="A1", openalex_id="A1", is_itmo=True, orcid="0000-1")
@@ -179,8 +184,11 @@ class OrcidIdentityTest(AffiliationBackfillTest):
 
     @staticmethod
     def orcid_urls(*urls):
-        return {"person": {"researcher-urls": {"researcher-url": [
-            {"url": {"value": url}} for url in urls]}}}
+        return {
+            "person": {"researcher-urls": {"researcher-url": [
+                {"url": {"value": url}} for url in urls]}},
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def test_a_github_link_the_author_stated_needs_no_matching(self):
         result = self.run_orcid(self.orcid_urls("https://github.com/adeptvin1/"))

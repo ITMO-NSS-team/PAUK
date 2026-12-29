@@ -320,7 +320,7 @@
         {% if job.state in final and job.finished_at %}<br><span class="muted">{{ job.finished_at|moment }}</span>{% endif %}
       </td>
       <td>
-        {% if job.error %}<span class="note bad" style="display:block">{{ job.error }}</span>
+        {% if job.error %}<span class="note bad" style="display:block;white-space:pre-line">{{ job.error }}</span>
         {% elif job.result %}{{ result(job.result, result_open_upto) }}
         {% else %}<span class="muted">–</span>{% endif %}
         {% if user.can_run and job.state not in final and not job.cancel_requested %}

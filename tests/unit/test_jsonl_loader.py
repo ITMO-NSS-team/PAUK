@@ -1,20 +1,93 @@
+import json
 import unittest
+from concurrent.futures import CancelledError
 from unittest import mock
 
 import mongomock
 
 from pauk.graph import load
 from pauk.graph.jsonl_loader import extract_repo_links, load_prepared_rows, normalize_repo_url
-from pauk.graph.load import ENTITY_FILES
 from pauk.graph.mutations import merge_nodes
 from pauk.graph.unmerge import split_person
-from pauk.models import Contribution, GitHubMatchResult, Person, Publication
+from pauk.models import (
+    CodeLink,
+    Contribution,
+    GitHubMatchResult,
+    Person,
+    Publication,
+    RepoLink,
+    Repository,
+)
+from pauk.models.processing import ProcessingState, ProcessingStatus
 from pauk.pipeline.github_matches import apply_matches, retract_matches
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
-from pauk.urls import deduplicate_repo_urls
-from tests.bench.mocks import RecordingNeo4jClient
-from tests.unit.test_admin_nodes import FakePanelGraph
+from pauk.urls import deduplicate_repo_urls, repository_citation
+from tests.support.graph import FakePanelGraph
+from tests.support.publish import group_rows, load_group
+from tests.support.recording_graph import RecordingNeo4jClient
+
+
+class RepositoryNamePreflightTest(unittest.TestCase):
+    def test_publish_entry_point_validates_before_schema_or_entity_writes(self):
+        db = mongomock.MongoClient().db
+        db.repositories.insert_one({"_id": "R1", "id": "R1", "groups": ["test"],
+                                    "url": "https://github.com/org/repo"})
+        client = mock.Mock()
+        with (mock.patch.object(load, "audited_client", return_value=client),
+              mock.patch.object(load, "create_constraints") as constraints,
+              self.assertRaisesRegex(ValueError, "R1.*Repository.name")):
+            load._load_locked(Settings(), db, "test")
+        constraints.assert_not_called()
+        self.assertEqual(client.mock_calls, [mock.call.close()])
+
+    def test_invalid_repository_name_fails_before_any_graph_call(self):
+        for name_fields in ({}, {"name": None}, {"name": ""}, {"name": " \t\n"}, {"name": 42}):
+            with self.subTest(name_fields=name_fields):
+                client = mock.Mock(wraps=RecordingNeo4jClient())
+                rows = {
+                    "organizations.jsonl": [{"id": "O1", "name_en": "University"}],
+                    "publications.jsonl": [{"id": "W1", "title": "Paper"}],
+                    "repositories.jsonl": [
+                        {"id": "R1", "name": "valid", "url": "https://github.com/org/valid"},
+                        {"id": "R2", "url": "https://github.com/org/repo", **name_fields},
+                    ],
+                }
+                with self.assertRaisesRegex(ValueError, "R2.*Repository.name"):
+                    load_prepared_rows(client, rows)
+                self.assertEqual(client.mock_calls, [])
+
+    def test_repository_name_is_published_verbatim_and_optional_values_are_allowed(self):
+        client = RecordingNeo4jClient()
+        load_prepared_rows(client, {"repositories.jsonl": [{
+            "id": "R1", "name": "Mixed_Case.repo", "url": "https://github.com/org/repo",
+            "description": None, "stars_num": 0, "has_readme": False,
+        }]})
+        self.assertEqual(client.nodes["Repository"]["R1"]["name"], "Mixed_Case.repo")
+        self.assertEqual(client.nodes["Repository"]["R1"]["stars_num"], 0)
+        self.assertIs(client.nodes["Repository"]["R1"]["has_readme"], False)
+
+    def test_invalid_repository_url_fails_before_schema_or_entity_writes(self):
+        for value in (None, "", " \t", 42, False):
+            with self.subTest(value=value):
+                db = mongomock.MongoClient().db
+                db.repositories.insert_one({"_id": "R1", "id": "R1", "groups": ["test"],
+                                            "name": "Named", "url": value})
+                client = mock.Mock()
+                with (mock.patch.object(load, "audited_client", return_value=client),
+                      mock.patch.object(load, "create_constraints") as constraints,
+                      self.assertRaisesRegex(ValueError, "R1.*Repository.url")):
+                    load._load_locked(Settings(), db, "test")
+                constraints.assert_not_called()
+                self.assertEqual(client.mock_calls, [mock.call.close()])
+
+    def test_failed_repository_rows_remain_excluded_without_name_validation(self):
+        client = RecordingNeo4jClient()
+        load_prepared_rows(client, {"repositories.jsonl": [{
+            "id": "R1", "url": "https://github.com/org/repo",
+            "_processing": {"repositories": {"status": "failed"}},
+        }]})
+        self.assertNotIn("R1", client.nodes.get("Repository", {}))
 
 
 class NormalizeRepoUrlTest(unittest.TestCase):
@@ -37,6 +110,83 @@ class NormalizeRepoUrlTest(unittest.TestCase):
 
     def test_non_http_schemes_are_not_rewritten(self):
         self.assertEqual(normalize_repo_url("ssh://github.com/org/repo"), "ssh://github.com/org/repo")
+
+
+class RepositoryMovePublicationTest(unittest.TestCase):
+    URL = "https://github.com/org/"
+
+    def setUp(self):
+        self.db = mongomock.MongoClient().pauk
+        self.prepared = PreparedStore(self.db, "first")
+        self.graph = RecordingNeo4jClient()
+        self.graph.upsert_nodes_batch("Repository", [
+            (key, {"url": self.URL + name, "github_id": github_id})
+            for key, name, github_id in (("A", "a", 1), ("B", "b", 2), ("C", "c", 3))
+        ])
+        self.repository_batches = []
+        write = self.graph.upsert_nodes_batch
+
+        def check_destination(labels, nodes):
+            if labels == "Repository":
+                occupied = {row["url"]: key for key, row in self.graph.nodes["Repository"].items()}
+                for key, row in nodes:
+                    self.assertIn(occupied.get(row["url"]), (None, key), row["url"])
+                self.repository_batches.append([key for key, _ in nodes])
+            write(labels, nodes)
+
+        self.graph.upsert_nodes_batch = check_destination
+
+    def repository(self, key, name, github_id):
+        return Repository(id=key, name=name, url=self.URL + name, github_id=github_id,
+                          processing={"repositories": ProcessingState(status=ProcessingStatus.COMPLETED)})
+
+    def publish(self, report=None):
+        with (mock.patch.object(load, "audited_client", return_value=self.graph),
+              mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), self.db, self.prepared.group, report=report)
+
+    def test_move_chain_is_loaded_across_groups_before_inserting_its_new_occupant(self):
+        self.prepared.upsert_models("repositories", [self.repository("A", "b", 1), self.repository("D", "a", 4)])
+        PreparedStore(self.db, "second").upsert_models("repositories", [self.repository("B", "c", 2)])
+        PreparedStore(self.db, "third").upsert_models("repositories", [self.repository("C", "d", 3)])
+
+        self.publish()
+
+        self.assertEqual(self.repository_batches, [["C"], ["B"], ["A"], ["D"]])
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "b", "B": self.URL + "c", "C": self.URL + "d", "D": self.URL + "a",
+        })
+
+    def test_a_cycle_leaves_its_addresses_intact_while_unrelated_moves_publish(self):
+        self.prepared.upsert_models("repositories", [
+            self.repository("A", "b", 1), self.repository("B", "a", 2), self.repository("C", "d", 3),
+        ])
+
+        self.publish()
+
+        self.assertEqual(self.repository_batches, [["C"]])
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "a", "B": self.URL + "b", "C": self.URL + "d",
+        })
+
+    def test_move_chain_resumes_after_a_committed_batch(self):
+        self.prepared.upsert_models("repositories", [
+            self.repository("A", "b", 1), self.repository("B", "c", 2), self.repository("C", "d", 3),
+        ])
+
+        def stop_after_first_node(step, done, _total):
+            if step == "выкладка узлов" and done == 1:
+                raise CancelledError
+
+        with self.assertRaises(CancelledError):
+            self.publish(stop_after_first_node)
+        self.assertEqual(self.repository_batches, [["C"]])
+
+        self.publish()
+
+        self.assertEqual({key: row["url"] for key, row in self.graph.nodes["Repository"].items()}, {
+            "A": self.URL + "b", "B": self.URL + "c", "C": self.URL + "d",
+        })
 
 
 class GitHubWithdrawalPublicationTest(unittest.TestCase):
@@ -77,7 +227,7 @@ class GitHubMatchPublicationTest(unittest.TestCase):
             login="coder42", email="account@lab.test",
             contributed_to=[Contribution(repository_id="R1", role="contributor")],
         )])
-        self.repositories = [{"id": "R1", "url": "https://github.com/lab/tool"}]
+        self.repositories = [{"id": "R1", "name": "tool", "url": "https://github.com/lab/tool"}]
 
     def rows(self, *extra):
         return {"persons.jsonl": [self.author.model_dump(mode="json", by_alias=True), *extra],
@@ -179,14 +329,14 @@ class MentionsSynchronizationTest(unittest.TestCase):
     def rows(self, links, status="completed"):
         return {
             "publications.jsonl": [{"id": "W1", "_processing": {"code_links": {"status": status}}}],
-            "repositories.jsonl": [{"id": "R1", "url": self.URL}],
+            "repositories.jsonl": [{"id": "R1", "name": "repo", "url": self.URL}],
             "repo_links.jsonl": [{"publication_id": "W1", "links": [{"url": url} for url in links]}],
         }
 
     def test_republish_removes_stale_repository_and_candidate_edges_only(self):
         client = RecordingNeo4jClient()
         rows = self.rows([self.URL, self.OLD])
-        rows["repositories.jsonl"].append({"id": "R2", "url": self.OLD})
+        rows["repositories.jsonl"].append({"id": "R2", "name": "old", "url": self.OLD})
         load_prepared_rows(client, rows)
         load_prepared_rows(client, self.rows([self.URL, "https://github.com/org/candidate"]))
         self.assertNotIn(("Publication", "MENTIONS_LINK", "Repository", "W1", self.OLD), client.edges)
@@ -276,6 +426,21 @@ class MentionsSynchronizationTest(unittest.TestCase):
         load_prepared_rows(client, rows)
         self.assertEqual(len(client.edges), 1)
 
+    def test_withdrawal_resolves_aliases_and_excludes_sources_still_active_on_a_sibling(self):
+        client = RecordingNeo4jClient()
+        rows = self.rows([], "failed")
+        rows["repo_links.jsonl"][0]["revoked_pdf_ids"] = ["approved-active", "cached-active", "withdrawn"]
+        rows["publications.jsonl"].append({"id": "W2", "merged_ids": ["W1"],
+                                           "_processing": {"code_links": {"request_key": "approved-active"}}})
+        rows["repo_links.jsonl"].append({"publication_id": "W2", "links": [
+            {"url": self.OLD, "occurrences": [{"pdf_id": "cached-active"}]}
+        ]})
+        claim = ("Publication", "MENTIONS_LINK", "LinkCandidate", "W1", self.URL)
+        with mock.patch.object(client, "revoke_mention_pdfs_batch", create=True) as revoke:
+            load_prepared_rows(client, rows, claimed_relationships={claim})
+        revoke.assert_called_once_with([{"publication_id": "W2", "pdf_ids": ["withdrawn"],
+                                        "candidate_ids": [self.URL], "repository_keys": ["R1"]}])
+
     def test_cleanup_is_idempotent(self):
         client = RecordingNeo4jClient()
         load_prepared_rows(client, self.rows([self.URL, self.OLD]))
@@ -284,8 +449,105 @@ class MentionsSynchronizationTest(unittest.TestCase):
         load_prepared_rows(client, self.rows([self.URL]))
         self.assertEqual(client.edges, before)
 
+    def test_missing_canonical_or_alias_blocks_broad_cleanup_until_all_versions_complete(self):
+        for source in ("W1", "W2"):
+            with self.subTest(source=source):
+                client = RecordingNeo4jClient()
+                load_prepared_rows(client, self.rows([self.URL]))
+                client.nodes["Publication"]["W1"]["merged_ids"] = ["W2"]
+                rows = self.rows([], "completed_empty")
+                rows["publications.jsonl"][0]["id"] = source
+                rows["repo_links.jsonl"][0]["publication_id"] = source
+                load_prepared_rows(client, rows)
+                self.assertEqual(len(client.edges), 1)
+                sibling = "W2" if source == "W1" else "W1"
+                rows["publications.jsonl"].append({"id": sibling, "_processing": {"code_links": {"status": "completed_empty"}}})
+                rows["repo_links.jsonl"].append({"publication_id": sibling, "links": []})
+                load_prepared_rows(client, rows)
+                self.assertEqual(client.edges, {})
+
+    def test_verified_consolidation_allows_cleanup_but_independent_alias_protects_shared_approval(self):
+        client = RecordingNeo4jClient()
+        load_prepared_rows(client, self.rows([self.URL]))
+        rows = self.rows([], "completed_empty")
+        rows["publications.jsonl"][0]["merged_ids"] = ["W2"]
+        rows["repo_links.jsonl"][0]["revoked_pdf_ids"] = ["shared"]
+        db = mongomock.MongoClient().pauk
+        current, other = PreparedStore(db, "current"), PreparedStore(db, "other")
+        other.write_rows("repo_links", [{"publication_id": "W2", "links": [
+            {"url": self.URL, "occurrences": [{"pdf_id": "shared"}]},
+        ]}])
+        with mock.patch.object(client, "revoke_mention_pdfs_batch", create=True) as revoke:
+            load_prepared_rows(client, rows, prepared=current)
+            revoke.assert_not_called()
+            self.assertEqual(len(client.edges), 1)
+            other.write_rows("repo_links", [])
+            load_prepared_rows(client, rows, prepared=current)
+            revoke.assert_called_once()
+            self.assertEqual(client.edges, {})
+
+    def test_stale_sibling_approval_cannot_mask_undo_but_a_renewed_alias_approval_can(self):
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        client = RecordingNeo4jClient()
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        db = mongomock.MongoClient().pauk
+        current, other = PreparedStore(db, "current"), PreparedStore(db, "other")
+        url = "https://publisher.org/review.pdf"
+        pdf_id = approved_pdf_id(url)
+        other.write_rows("publications", [{"id": "W2", "_processing": {"code_links": {"request_key": pdf_id}}}])
+        other.write_rows("repo_links", [{"publication_id": "W2", "links": [
+            {"url": self.URL, "occurrences": [{"pdf_id": pdf_id}]},
+        ]}])
+        rows = self.rows([], "completed_empty")
+        rows["repo_links.jsonl"][0]["revoked_pdf_ids"] = [pdf_id]
+        record_override(db, "Publication", "unrelated", SET, append_fields={"pdf_urls": [url]})
+        with mock.patch.object(client, "revoke_mention_pdfs_batch", create=True) as revoke:
+            load_prepared_rows(client, rows, prepared=current)
+            revoke.assert_called_once_with([{"publication_id": "W1", "pdf_ids": [pdf_id],
+                                            "repository_keys": [], "candidate_ids": []}])
+            record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [url]})
+            revoke.reset_mock()
+            load_prepared_rows(client, rows, prepared=current)
+            revoke.assert_not_called()
+
+    def test_renewal_prevents_complete_empty_snapshot_from_pruning_existing_evidence(self):
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        client = RecordingNeo4jClient()
+        load_prepared_rows(client, self.rows([self.URL]))
+        db = mongomock.MongoClient().pauk
+        url = "https://publisher.org/review.pdf"
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [url]})
+        stale = self.rows([], "completed_empty")
+        stale["repo_links.jsonl"][0]["revoked_pdf_ids"] = [approved_pdf_id(url)]
+        load_prepared_rows(client, stale, prepared=PreparedStore(db, "review"))
+        self.assertEqual(len(client.edges), 1)
+
 
 class ExtractRepoLinksTest(unittest.TestCase):
+    def test_withdrawn_only_links_are_never_staged_and_native_evidence_stays_aligned(self):
+        shared = "https://github.com/org/shared"
+        removed = "https://github.com/org/removed"
+        withdrawn = {"pdf_id": "approved-old", "context": "stale", "page_number": 3, "reference_label": "12"}
+        native = {"pdf_id": "W2", "context": "native", "page_number": 9, "source": "pdf_text"}
+        row = {"publication_id": "W2", "links": [
+            {"url": removed, "occurrences": [withdrawn]},
+            {"url": shared, "occurrences": [withdrawn, native], "is_relevant": True, "llm_reason": "stale verdict"},
+        ]}
+        candidates, repos, edges, promoted = extract_repo_links(
+            row, {repository_citation(shared): shared}, synchronize_relevance=True,
+            revoked_pdf_ids={"approved-old"},
+        )
+        self.assertEqual((candidates, edges, promoted), ([], [], [(shared, shared)]))
+        self.assertEqual(repos, [("W2", shared, {
+            "pdf_id": ["W2"], "page_number": [9], "context": ["native"],
+            "context_source": ["pdf_text"], "reference_label": None, "source_relevance": ["unknown"],
+        })])
+        self.assertEqual(row["links"][1]["occurrences"], [withdrawn, native])
+
     def test_pdf_version_ids_are_parallel_arrays_without_nulls(self):
         row = {"publication_id": "W1", "links": [{"url": "https://github.com/org/repo", "occurrences": [
             {"context": "abstract"}, {"context": "version", "page_number": 2, "pdf_id": "W2"},
@@ -295,7 +557,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         self.assertEqual(edges[0][2]["page_number"], [0, 2])
 
     def test_known_repository_matched_case_insensitively_by_stored_url(self):
-        known = {normalize_repo_url("https://github.com/Org/Repo"): "https://github.com/Org/Repo"}
+        known = {(normalize_repo_url("https://github.com/Org/Repo"), None): "https://github.com/Org/Repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "occurrences": [
@@ -322,6 +584,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
                 "pdf_id": ["", ""],
                 "context_source": ["abstract", "citation"],
                 "reference_label": ["", "9"],
+                "source_relevance": ["unknown", "unknown"],
             },
         )])
         self.assertEqual(promotions, [("https://github.com/org/repo", "https://github.com/Org/Repo")])
@@ -339,7 +602,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         self.assertEqual(extract_repo_links(row, {}), ([], [], [], []))
 
     def test_successful_uncertain_verdict_explicitly_clears_old_boolean(self):
-        known = {normalize_repo_url("https://github.com/org/repo"): "https://github.com/org/repo"}
+        known = {(normalize_repo_url("https://github.com/org/repo"), None): "https://github.com/org/repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "classification_status": "classified",
@@ -366,7 +629,7 @@ class ExtractRepoLinksTest(unittest.TestCase):
         )])
 
     def test_pending_status_is_not_mixed_with_a_previous_graph_verdict(self):
-        known = {normalize_repo_url("https://github.com/org/repo"): "https://github.com/org/repo"}
+        known = {(normalize_repo_url("https://github.com/org/repo"), None): "https://github.com/org/repo"}
         row = {"publication_id": "W1", "links": [{
             "url": "https://github.com/org/repo",
             "classification_status": "pending",
@@ -379,6 +642,21 @@ class ExtractRepoLinksTest(unittest.TestCase):
             "https://github.com/org/repo",
             {},
         )])
+
+
+    def test_ambiguous_evidence_does_not_clear_a_verdict_while_the_assessment_is_pending(self):
+        url = "https://github.com/org/repo"
+        row = {"publication_id": "W1", "links": [{
+            "url": url,
+            "occurrences": [{"candidate_urls": [url, url + "-alt"], "raw_url": url}],
+        }]}
+
+        _, repo_edges, _, _ = extract_repo_links(
+            row, {(normalize_repo_url(url), None): url}, synchronize_relevance=False,
+        )
+
+        self.assertTrue(repo_edges[0][2]["url_ambiguous"])
+        self.assertNotIn("is_relevant", repo_edges[0][2])
 
 
 class ImplementsSynchronizationTest(unittest.TestCase):
@@ -403,6 +681,78 @@ class ImplementsSynchronizationTest(unittest.TestCase):
             }],
         }
 
+    def test_renewed_approval_protects_the_last_complete_implementation_from_a_stale_withdrawal(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        prepared = PreparedStore(db, "current")
+        graph = RecordingNeo4jClient()
+        pdf_url = "https://publisher.org/review.pdf"
+        pdf_id = approved_pdf_id(pdf_url)
+        rows = self._rows(["W1"])
+        repo = rows["repositories.jsonl"][0]
+        repo["automatic_publication_ids"] = ["W1"]
+        prepared.write_rows("repositories", [repo])
+        paper = rows["publications.jsonl"][0]
+        paper.update(has_code=True, code_url=json.dumps([repo["url"]]))
+        paper["_processing"]["code_links"] = {"status": "completed"}
+        rows["repo_links.jsonl"] = [{"publication_id": "W1", "links": [{
+            "url": repo["url"], "is_relevant": True, "classification_status": "classified",
+            "occurrences": [{"pdf_id": pdf_id, "context": "code", "page_number": 2}],
+        }]}]
+        load_prepared_rows(graph, rows, prepared=prepared)
+        record_override(db, "Publication", "W1", SET, append_fields={"pdf_urls": [pdf_url]})
+        paper.update(has_code=False, code_url=None)
+        for state in paper["_processing"].values():
+            state["status"] = "completed_empty"
+        rows["repo_links.jsonl"] = [{"publication_id": "W1", "links": [], "revoked_pdf_ids": [pdf_id]}]
+        load_prepared_rows(graph, rows, prepared=prepared,
+                           accepted_implements=lambda ids: load._prepared_implements_claims(db, ids))
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(repo["id"], "W1")})
+        self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
+        self.assertEqual(json.loads(graph.nodes["Publication"]["W1"]["code_url"]), [repo["url"]])
+
+    def test_partial_assessment_can_add_the_first_confirmed_repository_without_a_withdrawal(self) -> None:
+        self._publish_first_confirmation(renewed=False)
+
+    def test_renewed_sibling_does_not_block_independent_confirmation(self) -> None:
+        self._publish_first_confirmation(renewed=True)
+
+    def _publish_first_confirmation(self, *, renewed: bool) -> None:
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        sibling = PreparedStore(db, "other")
+        sibling.write_rows("publications", [{"id": "W2", "_processing": {
+            "code_links": {"status": "completed_empty"}, "link_relevance": {"status": "completed_empty"},
+        }}])
+        pdf = "https://publisher.org/sibling.pdf"
+        if renewed:
+            record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [pdf]})
+        sibling.write_rows("repo_links", [{"publication_id": "W2", "links": [],
+                                           "revoked_pdf_ids": [approved_pdf_id(pdf)] if renewed else []}])
+        graph = RecordingNeo4jClient()
+        graph.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"], "has_code": False})])
+        rows = self._rows(["W1"])
+        repo = rows["repositories.jsonl"][0]
+        repo["automatic_publication_ids"] = ["W1"]
+        paper = rows["publications.jsonl"][0]
+        paper.update(has_code=True, code_url=json.dumps([repo["url"]]))
+        paper["_processing"]["code_links"] = {"status": "completed"}
+        rows["repo_links.jsonl"] = [{"publication_id": "W1", "links": [{
+            "url": repo["url"], "is_relevant": True, "classification_status": "classified",
+            "occurrences": [{"pdf_id": "W1", "page_number": 1, "context": "code"}],
+        }]}]
+        current = PreparedStore(db, "current")
+        current.write_rows("repositories", [repo])
+        load_prepared_rows(graph, rows, prepared=current,
+                           accepted_implements=lambda ids: load._prepared_implements_claims(db, ids))
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {(repo["id"], "W1")})
+        self.assertTrue(graph.nodes["Publication"]["W1"]["has_code"])
+        self.assertEqual(json.loads(graph.nodes["Publication"]["W1"]["code_url"]), [repo["url"]])
+
     def test_republish_removes_an_implements_edge_after_reclassification(self):
         client = RecordingNeo4jClient()
         load_prepared_rows(client, self._rows(["W1"]))
@@ -418,6 +768,33 @@ class ImplementsSynchronizationTest(unittest.TestCase):
             client.edges,
         )
 
+    def test_reassessment_with_shared_url_withdraws_only_the_rejected_repository(self):
+        db = mongomock.MongoClient().pauk
+        prepared = PreparedStore(db, "papers")
+        graph = RecordingNeo4jClient()
+        cited, moved = "https://github.com/org/repo", "https://github.com/org/moved"
+        done = ProcessingState(status=ProcessingStatus.COMPLETED)
+        prepared.write_models("repositories", [
+            Repository(id=key, name=key, url=url, github_id=identity, cited_urls=[cited],
+                       publication_ids=["W1"], automatic_publication_ids=["W1"])
+            for key, url, identity in (("former", moved, 1), ("occupant", cited, 2))
+        ])
+        row = RepoLink(publication_id="W1", links=[
+            CodeLink(url=cited, repository_github_id=identity, is_relevant=True, classification_status="classified")
+            for identity in (1, 2)
+        ])
+        pub = Publication(id="W1", title="paper", processing={"code_links": done})
+        with mock.patch.object(load, "audited_client", return_value=graph), mock.patch.object(load, "create_constraints"):
+            for relevant in (True, False):
+                row.links[1].is_relevant = relevant
+                pub.processing["link_relevance"] = done.model_copy(update={"request_key": row.relevance_key(pub.title)})
+                prepared.upsert_models("repo_links", [row])
+                prepared.upsert_models("publications", [pub])
+                load.load_jsonl_group(Settings(), db, prepared.group)
+                expected = {("former", "W1"), ("occupant", "W1")} if relevant else {("former", "W1")}
+                self.assertEqual(graph.edge_pairs("IMPLEMENTS"), expected)
+                self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", moved), ("W1", cited)})
+
     def test_failed_reclassification_does_not_delete_the_last_known_edge(self):
         client = RecordingNeo4jClient()
         load_prepared_rows(client, self._rows(["W1"]))
@@ -428,6 +805,36 @@ class ImplementsSynchronizationTest(unittest.TestCase):
             ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1"),
             client.edges,
         )
+
+    def test_mixed_assessment_snapshot_preserves_mentions_without_restoring_automatic_claims(self):
+        client = RecordingNeo4jClient()
+        assessed = RepoLink(publication_id="W1", links=[CodeLink(
+            url="https://github.com/org/repo", is_relevant=True, classification_status="classified",
+        )])
+        initial = self._rows(["W1"])
+        publication = initial["publications.jsonl"][0]
+        publication["merged_ids"] = ["W0"]
+        publication["_processing"]["code_links"] = {"status": "completed"}
+        publication["_processing"]["link_relevance"]["request_key"] = assessed.relevance_key("paper")
+        initial["repo_links.jsonl"] = [assessed.model_dump(mode="json")]
+        load_prepared_rows(client, initial)
+
+        mixed = {
+            **initial,
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+            "repositories.jsonl": [
+                *initial["repositories.jsonl"],
+                {"id": "stale", "name": "stale", "url": "https://github.com/org/stale",
+                 "publication_ids": ["W0", "W1"], "automatic_publication_ids": ["W0", "W1"]},
+                {"id": "curated", "name": "curated", "url": "https://github.com/org/curated",
+                 "publication_ids": ["W1"], "curated_publication_ids": ["W1"]},
+            ],
+        }
+        load_prepared_rows(client, mixed)
+        edge = "Publication", "MENTIONS_LINK", "Repository", "W1", "https://github.com/org/repo"
+        self.assertIs(client.edges.get(edge, {}).get("is_relevant"), True)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "stale", "W1"), client.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "curated", "W1"), client.edges)
 
     def test_manual_claim_survives_completed_empty_without_changing_properties(self):
         client = RecordingNeo4jClient()
@@ -451,6 +858,52 @@ class ImplementsSynchronizationTest(unittest.TestCase):
 
         self.assertIn(("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1"), client.edges)
 
+    def test_manual_unlink_skips_upsert_for_both_sides_of_a_fold(self) -> None:
+        client = RecordingNeo4jClient()
+        rows = self._rows(["W1"])
+        rows["repositories.jsonl"][0]["merged_ids"] = ["R0"]
+        rows["publications.jsonl"][0]["merged_ids"] = ["W0"]
+        old_edge = ("Repository", "IMPLEMENTS", "Publication", "R0", "W0")
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+
+        with mock.patch.object(client, "upsert_relationships_batch", wraps=client.upsert_relationships_batch) as upsert:
+            load_prepared_rows(client, rows, dropped_relationships={old_edge})
+            load_prepared_rows(client, self._rows(["W1"]), dropped_relationships={old_edge})
+        upsert.assert_not_called()
+        self.assertNotIn(edge, client.edges)
+        load_prepared_rows(client, self._rows(["W1"]))
+        self.assertIn(edge, client.edges)
+
+    def test_publish_keeps_imported_claims_from_another_group_and_resolves_aliases(self) -> None:
+        db = mongomock.MongoClient().pauk
+        prepared = PreparedStore(db, "collect")
+        row = RepoLink(publication_id="W1")
+        state = ProcessingState(status=ProcessingStatus.COMPLETED_EMPTY, request_key=row.relevance_key("paper"))
+        prepared.upsert_models("publications", [Publication(
+            id="W1", title="paper", processing={"link_relevance": state},
+        )])
+        prepared.upsert_models("repo_links", [row])
+        import_store = PreparedStore(db, "curated-2025")
+        repositories = [
+            Repository(id="legacy", url="https://github.com/org/legacy", name="legacy", publication_ids=["W0"]),
+            Repository(id="curated", url="https://github.com/org/curated", name="curated",
+                       publication_ids=["W1"], curated_publication_ids=["W1"]),
+            Repository(id="automatic", url="https://github.com/org/automatic", name="automatic",
+                       publication_ids=["W1"], automatic_publication_ids=["W1"]),
+        ]
+        import_store.upsert_models("repositories", repositories)
+        graph = RecordingNeo4jClient()
+        graph.nodes["Publication"]["W1"] = {"merged_ids": ["W0"]}
+        for repo in repositories:
+            graph.nodes["Repository"][repo.id] = {"url": repo.url}
+            graph.edges["Repository", "IMPLEMENTS", "Publication", repo.id, "W1"] = {}
+        with (mock.patch.object(load, "audited_client", return_value=graph), mock.patch.object(load, "create_constraints")):
+            load.load_jsonl_group(Settings(), db, prepared.group)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "legacy", "W1"), graph.edges)
+        self.assertIn(("Repository", "IMPLEMENTS", "Publication", "curated", "W1"), graph.edges)
+        self.assertNotIn(("Repository", "IMPLEMENTS", "Publication", "automatic", "W1"), graph.edges)
+        self.assertEqual(list(prepared.read_models("repositories", Repository)), [])
+
     def test_manual_claim_does_not_expand_the_cleanup_scope(self):
         client = RecordingNeo4jClient()
         rows = self._rows(["W1", "W2"])
@@ -473,6 +926,150 @@ class ImplementsSynchronizationTest(unittest.TestCase):
         load_prepared_rows(client, self._rows([]), claimed_relationships={claim})
 
         self.assertNotIn(claim, client.edges)
+
+    def test_completed_alias_in_another_group_protects_its_implements_edge(self):
+        client = RecordingNeo4jClient()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        client.upsert_nodes_batch("Repository", [("github_org_repo", {
+            "url": "https://github.com/org/repo", "name": "repo",
+        })])
+        client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("github_org_repo", "W1", {}),
+        ])
+        db = mongomock.MongoClient().pauk
+        current, other = PreparedStore(db, "current"), PreparedStore(db, "other")
+        other.write_rows("publications", [{
+            "id": "W2",
+            "_processing": {"link_relevance": {"status": "completed"}},
+        }])
+
+        load_prepared_rows(client, self._rows([]), prepared=current)
+
+        self.assertIn(edge, client.edges)
+
+    def test_renewed_approval_on_an_empty_sibling_protects_the_last_complete_result(self) -> None:
+        from pauk.graph.overrides import SET, record_override
+        from pauk.urls import approved_pdf_id
+
+        db = mongomock.MongoClient().pauk
+        graph = RecordingNeo4jClient()
+        current, sibling = PreparedStore(db, "first"), PreparedStore(db, "second")
+        pdf = "https://publisher.org/sibling.pdf"
+        repo = "https://github.com/org/repo"
+        stages = {name: {"status": "completed_empty"} for name in ("code_links", "link_relevance")}
+        sibling.write_rows("publications", [{"id": "W2", "_processing": stages}])
+        sibling.write_rows("repo_links", [{"publication_id": "W2", "links": [], "revoked_pdf_ids": [approved_pdf_id(pdf)]}])
+        record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [pdf]})
+        graph.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"], "has_code": True,
+                                                         "code_url": json.dumps([repo])})])
+        graph.upsert_nodes_batch("Repository", [("R1", {"url": repo})])
+        graph.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [("R1", "W1", {})])
+        graph.upsert_relationships_batch("Publication", "Repository", "MENTIONS_LINK", [("W1", repo, {})], "url")
+        pending = load_prepared_rows(graph, {
+            "publications.jsonl": [{"id": "W1", "has_code": False, "_processing": stages}],
+            "repo_links.jsonl": [{"publication_id": "W1", "links": []}],
+        }, prepared=current)
+        self.assertIn("W1", pending)
+        self.assertEqual(graph.edge_pairs("IMPLEMENTS"), {("R1", "W1")})
+        self.assertEqual(graph.edge_pairs("MENTIONS_LINK"), {("W1", repo)})
+        self.assertIs(graph.nodes["Publication"]["W1"]["has_code"], True)
+        self.assertEqual(json.loads(graph.nodes["Publication"]["W1"]["code_url"]), [repo])
+
+    def test_graph_only_alias_protects_its_implements_edge(self):
+        client = RecordingNeo4jClient()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        client.upsert_nodes_batch("Repository", [("github_org_repo", {
+            "url": "https://github.com/org/repo", "name": "repo",
+        })])
+        client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("github_org_repo", "W1", {}),
+        ])
+
+        from pauk.graph.mention_assessments import ASSESSMENTS, assessment_for
+
+        assessment = assessment_for("W2", "positive", [("W2", "pdf_text")])
+        sources = [{"publication_id": "W1", ASSESSMENTS: [assessment.encode()]}]
+        for prepared in (None, PreparedStore(mongomock.MongoClient().pauk, "current")):
+            with (self.subTest(lookup=prepared is not None),
+                  mock.patch.object(client, "fetch_positive_mention_sources_batch", return_value=sources, create=True)):
+                rows = self._rows([])
+                rows["publications.jsonl"][0].update(has_code=False, code_url=None)
+                client.nodes["Publication"]["W1"].update(has_code=True, code_url='["https://github.com/org/repo"]')
+                load_prepared_rows(client, rows, prepared=prepared)
+                self.assertIn(edge, client.edges)
+                self.assertIs(client.nodes["Publication"]["W1"]["has_code"], True)
+                self.assertEqual(client.nodes["Publication"]["W1"]["code_url"], '["https://github.com/org/repo"]')
+
+    def test_explicit_versioned_consolidation_allows_cleanup_without_peer_state(self):
+        client = RecordingNeo4jClient()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        client.upsert_nodes_batch("Repository", [("github_org_repo", {
+            "url": "https://github.com/org/repo", "name": "repo",
+        })])
+        client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("github_org_repo", "W1", {}),
+        ])
+        rows = self._rows([])
+        rows["publications.jsonl"][0].update(
+            merged_ids=["W2"], versions=[{"openalex_id": "W2"}],
+        )
+
+        load_prepared_rows(client, rows)
+
+        self.assertNotIn(edge, client.edges)
+
+    def test_incomplete_version_ledger_does_not_allow_cleanup(self):
+        client = RecordingNeo4jClient()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        client.upsert_nodes_batch("Repository", [("github_org_repo", {
+            "url": "https://github.com/org/repo", "name": "repo",
+        })])
+        client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("github_org_repo", "W1", {}),
+        ])
+        rows = self._rows([])
+        rows["publications.jsonl"][0].update(
+            merged_ids=["W2"], versions=[{"openalex_id": "W3"}],
+        )
+
+        load_prepared_rows(client, rows)
+
+        self.assertIn(edge, client.edges)
+
+    def test_failed_alias_prepared_in_another_group_protects_its_edge(self):
+        client = RecordingNeo4jClient()
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+        client.upsert_nodes_batch("Publication", [("W1", {"merged_ids": ["W2"]})])
+        client.upsert_nodes_batch("Repository", [("github_org_repo", {
+            "url": "https://github.com/org/repo", "name": "repo",
+        })])
+        client.upsert_relationships_batch("Repository", "Publication", "IMPLEMENTS", [
+            ("github_org_repo", "W1", {}),
+        ])
+        db = mongomock.MongoClient().pauk
+        current, other = PreparedStore(db, "current"), PreparedStore(db, "other")
+        other.write_rows("publications", [{
+            "id": "W2",
+            "_processing": {"link_relevance": {"status": "failed"}},
+        }])
+
+        load_prepared_rows(client, self._rows([]), prepared=current)
+
+        self.assertIn(edge, client.edges)
+
+    def test_tombstone_excludes_a_manual_claim_from_the_desired_set(self):
+        client = RecordingNeo4jClient()
+        load_prepared_rows(client, self._rows(["W1"]))
+        edge = ("Repository", "IMPLEMENTS", "Publication", "github_org_repo", "W1")
+
+        load_prepared_rows(client, self._rows([]), claimed_relationships={edge},
+                           dropped_relationships={edge})
+
+        self.assertNotIn(edge, client.edges)
 
 
 class RelevancePropertySynchronizationTest(unittest.TestCase):
@@ -585,10 +1182,6 @@ class RelevancePropertySynchronizationTest(unittest.TestCase):
         self.assertEqual(edge["llm_confidence"], 0.9)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergesSurviveAPublishTest(unittest.TestCase):
     """A fold the rows never learned about must outlive a republish.
 
@@ -613,9 +1206,7 @@ class MergesSurviveAPublishTest(unittest.TestCase):
         self.publish()
 
     def publish(self):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()})
+        load_group(self.graph, self.prepared)
 
     def people(self):
         return sorted(node_id for label, node_id in self.graph.nodes if label == "Person")
@@ -674,9 +1265,7 @@ class PublishProgressTest(unittest.TestCase):
         self.graph = FakePanelGraph()
 
     def publish(self, report=None):
-        load_prepared_rows(self.graph, {
-            filename: list(self.prepared.read_rows(entity))
-            for entity, filename in ENTITY_FILES.items()}, report=report)
+        load_prepared_rows(self.graph, group_rows(self.prepared), report=report)
 
     def test_it_says_what_it_is_doing(self):
         told = []
@@ -715,3 +1304,7 @@ class PublishProgressTest(unittest.TestCase):
     def test_a_publish_nobody_is_watching_still_works(self):
         self.publish()
         self.assertEqual(len([key for key in self.graph.nodes if key[0] == "Person"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

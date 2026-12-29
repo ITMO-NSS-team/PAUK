@@ -21,8 +21,7 @@ from pauk.sources.orcid import OrcidClient
 from pauk.sources.rate_limit import HostRateLimiter, RateLimit
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_identity import openalex_orcid_references
-from tests.unit.test_http_rate_limit import _attach
-from tests.unit.test_rate_limit import _Clock
+from tests.support.http import FakeClock, attach_transport
 
 
 class PersonsParallelTest(unittest.TestCase):
@@ -41,7 +40,7 @@ class PersonsParallelTest(unittest.TestCase):
         self.handler = None
         self.omitted = set()
         self.with_orcid = False
-        self.clock = _Clock()
+        self.clock = FakeClock()
         self.limiter = HostRateLimiter(clock=self.clock)
         self.enterContext(mock.patch("pauk.sources.base.RATE_LIMITER", self.limiter))
         for host, rate in (("api.openalex.org", 30), ("pub.orcid.org", 12)):
@@ -57,7 +56,7 @@ class PersonsParallelTest(unittest.TestCase):
                         self.requests.append((request, threading.get_ident(), id(client.session)))
                     return self.handler(request, client) if self.handler else self.respond(request)
 
-                _attach(client, handler)
+                attach_transport(client, handler)
                 client.close = mock.Mock(wraps=client.close)
                 with self.lock:
                     self.clients.append(client)
@@ -81,7 +80,10 @@ class PersonsParallelTest(unittest.TestCase):
                 identifiers = parse_qs(parsed.query)["filter"][0].split(":", 1)[1].split("|")
                 return 200, {}, {"results": [self.author(key) for key in reversed(identifiers) if key not in self.omitted]}
             return 200, {}, self.author(parsed.path.rsplit("/", 1)[-1])
-        return 200, {}, {"person": {"emails": {"email": [{"email": "researcher@example.org"}]}}}
+        return 200, {}, {
+            "person": {"emails": {"email": [{"email": "researcher@example.org"}]}},
+            "activities-summary": {"employments": {"affiliation-group": []}},
+        }
 
     def people(self, count):
         self.prepared.write_models("persons", [
@@ -140,17 +142,18 @@ class PersonsParallelTest(unittest.TestCase):
 
         def handler(request, _client):
             if (parse_qs(urlsplit(request.url).query).get("filter", [""])[0].startswith("openalex_id:A1|A2|")
-                    and not release.wait(2)):
+                    and not release.wait(15)):
                 raise AssertionError("slow batch blocked the request window")
             return self.respond(request)
 
         def progress(label, _done, _total):
-            if label == "Authors: OpenAlex" and not observed:
-                rows = self.rows()
-                if "openalex_author" in rows["P201"].processing:
-                    self.assertNotIn("openalex_author", rows["P1"].processing)
-                    observed.append(True)
-                    release.set()
+            if label != "Authors: OpenAlex" or observed:
+                return
+            rows = {p.id: p for p in self.prepared.get_models("persons", ["P1", "P201"], Person)}
+            if "openalex_author" in rows["P201"].processing:
+                self.assertNotIn("openalex_author", rows["P1"].processing)
+                observed.append(True)
+                release.set()
 
         self.handler = handler
         stage = PersonsStage(self.prepared, self.raw, self.config, on_progress=progress)
@@ -187,7 +190,7 @@ class PersonsParallelTest(unittest.TestCase):
         stage.run()
         stage.run()
         person = self.rows()["per_test"]
-        self.assertIsNone(person.openalex_id)
+        self.assertEqual(person.openalex_id, "A123")
         self.assertEqual(person.processing["openalex_author"].request_key, "A123")
         self.assertEqual(person.processing["openalex_author"].status, ProcessingStatus.COMPLETED)
         self.assertEqual(person.name_raw, "Author A123")
@@ -238,7 +241,7 @@ class PersonsParallelTest(unittest.TestCase):
         other.append("openalex_authors", self.author("A3") | {"orcid": people["P1"].orcid}, {})
         self.assertEqual(openalex_orcid_references(self.db)["A1"], people["P1"].orcid)
         dedup = DedupStage(self.prepared, self.raw, self.config)
-        self.assertIsNone(dedup._trusted_orcids(list(self.rows().values()))["P1"])
+        self.assertEqual(dedup._trusted_orcids(list(self.rows().values()))["P1"], people["P1"].orcid)
 
     def test_malformed_single_author_does_not_enter_raw_or_break_dedup(self):
         self.people(1)

@@ -30,8 +30,14 @@ export function buildDisplaySliders(
       label: t(config.label, lang),
       value: values[key],
       onChange: (value) => change(key, value),
-    });
+    }).row;
   });
+}
+
+interface FilterElements {
+  row: HTMLElement;
+  input: HTMLInputElement;
+  dispose(): void;
 }
 
 interface FilterRowOptions {
@@ -44,7 +50,7 @@ interface FilterRowOptions {
   onChange: (value: number) => void;
 }
 
-export function buildFilterRow(options: FilterRowOptions): HTMLElement {
+export function buildFilterRow(options: FilterRowOptions): FilterElements {
   const row = document.createElement("label");
   row.className = "filter-row";
 
@@ -55,7 +61,6 @@ export function buildFilterRow(options: FilterRowOptions): HTMLElement {
   const input = document.createElement("input");
   input.type = "range";
   input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.value);
   input.min = String(options.min);
   input.max = String(Math.max(options.max, options.value));
   input.step = String(options.step ?? 1);
@@ -79,15 +84,17 @@ export function buildFilterRow(options: FilterRowOptions): HTMLElement {
     }, FILTER_CONFIG.debounceMs);
   }
 
-  input.addEventListener("filter-sync", () => {
+  function sync(): void {
     clearTimeout(timer);
     dragging?.abort();
     dragging = undefined;
     appliedValue = Number(input.value);
     lastValue = appliedValue;
     value.textContent = input.value;
-  });
-  input.addEventListener("pointerdown", (event) => {
+    delete input.dataset.tilt;
+  }
+
+  function onPointerDown(event: PointerEvent): void {
     delete input.dataset.tilt;
     if (event.button !== 0 || !event.isPrimary) return;
     clearTimeout(timer);
@@ -102,17 +109,31 @@ export function buildFilterRow(options: FilterRowOptions): HTMLElement {
     }
     window.addEventListener("pointerup", finish, { signal });
     window.addEventListener("pointercancel", finish, { signal });
-  });
-  input.addEventListener("input", () => {
+  }
+
+  function onInput(): void {
     value.textContent = input.value;
     const parsed = Number(input.value);
     if (parsed !== lastValue) input.dataset.tilt = parsed < lastValue ? "left" : "right";
     lastValue = parsed;
     schedule();
-  });
+  }
 
+  input.addEventListener("filter-sync", sync);
+  input.addEventListener("pointerdown", onPointerDown);
+  input.addEventListener("input", onInput);
   row.append(label, input, value);
-  return row;
+  return {
+    row,
+    input,
+    dispose() {
+      clearTimeout(timer);
+      dragging?.abort();
+      input.removeEventListener("filter-sync", sync);
+      input.removeEventListener("pointerdown", onPointerDown);
+      input.removeEventListener("input", onInput);
+    },
+  };
 }
 
 interface CheckboxRowOptions {
@@ -123,16 +144,16 @@ interface CheckboxRowOptions {
   onChange: (checked: boolean) => void;
 }
 
-export function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
+export function buildCheckboxRow(options: CheckboxRowOptions): FilterElements {
   const row = document.createElement("label");
   row.className = "filter-row";
 
   const input = document.createElement("input");
   input.type = "checkbox";
   input.dataset.filter = options.key;
-  input.dataset.syncedValue = String(options.checked);
   input.checked = options.checked;
-  input.addEventListener("change", () => options.onChange(input.checked));
+  const onChange = () => options.onChange(input.checked);
+  input.addEventListener("change", onChange);
 
   const label = document.createElement("span");
   label.className = "filter-row__label";
@@ -154,5 +175,5 @@ export function buildCheckboxRow(options: CheckboxRowOptions): HTMLElement {
     input.replaceWith(control);
     control.append(input, description);
   }
-  return row;
+  return { row, input, dispose: () => input.removeEventListener("change", onChange) };
 }

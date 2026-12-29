@@ -4,6 +4,21 @@ import { buildSandboxTopology, pathTo, shortestPaths } from "../src/features/san
 import { loadSampleGraphData } from "./fixtures";
 
 describe("sandbox distance", () => {
+  it("preserves mixed repository reasons and cosine in both directions", async () => {
+    const sample = await loadSampleGraphData();
+    const { links, repoEdge } = buildSandboxTopology({
+      ...sample,
+      repo_edges: [{ s: "R1", t: "R2", w: 1, via: ["owner", "semantic"], semantic_score: 0.81 }],
+    });
+
+    expect(links.get("R2")?.get("R1")).toBe("relatedRepos");
+    expect(repoEdge("R2", "R1")).toEqual(repoEdge("R1", "R2"));
+    expect(repoEdge("R1", "R2")).toMatchObject({
+      via: ["owner", "semantic"],
+      semantic_score: 0.81,
+    });
+  });
+
   it("uses the shortest path across entity types regardless of direction or weight", async () => {
     const data = await loadSampleGraphData();
     const { links } = buildSandboxTopology(data);

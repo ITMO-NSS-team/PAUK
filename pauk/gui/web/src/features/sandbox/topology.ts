@@ -1,5 +1,5 @@
 import type { GraphData, UnweightedEdge } from "../../contracts/graph";
-import { indexByKey } from "../../core/data";
+import { edgePairKey, indexByKey } from "../../core/data";
 
 const RELATIONS = {
   all_edges: "authorship",
@@ -34,7 +34,12 @@ export function buildSandboxTopology(data: GraphData) {
     }
   }
 
-  return { nodes, links };
+  const repoEdges = new Map(data.repo_edges.map((edge) => [edgePairKey(edge.s, edge.t), edge]));
+  function repoEdge(from: string, to: string) {
+    return repoEdges.get(edgePairKey(from, to));
+  }
+
+  return { nodes, links, repoEdge };
 }
 
 export type SandboxTopology = ReturnType<typeof buildSandboxTopology>;

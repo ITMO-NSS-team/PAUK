@@ -4,8 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { GraphData, PubDetail } from "../src/contracts/graph";
 import { MAP_CONFIG, NO_DEPT_COLOR } from "../src/core/config";
 import { darkTheme } from "../src/core/themes/dark";
+import { DEFAULT_REPO_SIGNALS } from "../src/core/repoEdges";
 import { indexDetailsByKey } from "../src/core/data";
 import { Store, type AppState } from "../src/core/state";
+import { mountUrlSync } from "../src/features/urlSync";
 import { loadSampleGraphData, loadSamplePubDetails } from "./fixtures";
 import {
   deptNodeKey,
@@ -215,6 +217,91 @@ function fakeRenderer(graph: Graph): {
 }
 
 describe("populateGraph on fixture data", () => {
+  it("filters repository reasons with OR and keeps coordinates and isolated nodes", async () => {
+    const source = await loadSampleGraphData();
+    const [a, b] = source.repos;
+    if (!a || !b) throw new Error("fixture needs two repositories");
+    const pairData: GraphData = {
+      ...source,
+      repo_edges: [{ s: a.key, t: b.key, w: 1, via: ["pub", "semantic"], semantic_score: 0.7 }],
+    };
+    const graph = new Graph();
+    populateGraph(graph, pairData, "ru", 2, NO_FILTER, NO_PUB_DETAILS);
+    expect(graph.hasEdge(a.key, b.key)).toBe(true);
+    expect(graph.getEdgeAttribute(graph.edge(a.key, b.key), "type")).toBe("repo");
+    const positions = source.repos.map((r) => [
+      r.key,
+      graph.getNodeAttribute(r.key, "x"),
+      graph.getNodeAttribute(r.key, "y"),
+    ]);
+    populateGraph(
+      graph,
+      pairData,
+      "ru",
+      2,
+      { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, pub: false } },
+      NO_PUB_DETAILS,
+    );
+    expect(graph.hasEdge(a.key, b.key)).toBe(false);
+    expect(
+      source.repos.map((r) => [
+        r.key,
+        graph.getNodeAttribute(r.key, "x"),
+        graph.getNodeAttribute(r.key, "y"),
+      ]),
+    ).toEqual(positions);
+    pairData.repo_edges = [{ s: a.key, t: b.key, w: 1, via: ["semantic"], semantic_score: 0.7 }];
+    populateGraph(
+      graph,
+      pairData,
+      "ru",
+      2,
+      { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, semantic: true } },
+      NO_PUB_DETAILS,
+    );
+    expect(graph.getEdgeAttribute(graph.edge(a.key, b.key), "type")).toBe("semantic");
+  });
+
+  it("clears a selected edge hidden by filters and labels only the selected edge", async () => {
+    const data = structuredClone(await loadSampleGraphData());
+    const [a, b] = data.repos;
+    if (!a || !b) throw new Error("fixture needs two repositories");
+    data.repo_edges = [{ s: a.key, t: b.key, w: 1, via: ["semantic"], semantic_score: 0.7 }];
+    const filters = { ...NO_FILTER, repoSignals: { ...DEFAULT_REPO_SIGNALS, semantic: true } };
+    const graph = new Graph();
+    populateGraph(graph, data, "ru", 2, filters, NO_PUB_DETAILS);
+    const store = new Store<AppState>(
+      initialState({ tab: 2, filters, selection: { kind: "edge", s: a.key, t: b.key, w: 1 } }),
+    );
+    const { renderer, getReducer } = fakeRenderer(graph);
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    const key = graph.edge(a.key, b.key);
+    const attributes = { ...EDGE_BASE, ...graph.getEdgeAttributes(key) };
+    expect(getReducer("edgeReducer")(key, attributes)).toMatchObject({
+      forceLabel: true,
+      label: expect.stringContaining("cosine 0.700"),
+    });
+    store.set({ selection: null });
+    expect(getReducer("edgeReducer")(key, attributes)).toMatchObject({
+      forceLabel: false,
+      label: "",
+    });
+    store.set({ selection: { kind: "edge", s: a.key, t: b.key, w: 1 } });
+    store.set({ filters: { ...filters, repoSignals: DEFAULT_REPO_SIGNALS } });
+    expect(store.get().selection).toBeNull();
+  });
+
+  it("builds the repository tab with a legacy non-string stored name", async () => {
+    const data = structuredClone(await loadSampleGraphData());
+    const repository = data.repos[0];
+    if (!repository) throw new Error("the fixture must contain a repository");
+    data.repos[0] = { ...repository, label: true } as unknown as typeof repository;
+
+    const graph = new Graph();
+    expect(() => populateGraph(graph, data, "ru", 2, NO_FILTER, NO_PUB_DETAILS)).not.toThrow();
+    expect(graph.getNodeAttribute(repository.key, "label")).toBe(repository.key);
+  });
+
   it("returns only the tab's nodes, not all entities at once", async () => {
     const data = await loadSampleGraphData();
 
@@ -481,6 +568,67 @@ describe("populateGraph on fixture data", () => {
   });
 });
 
+describe("accepted publication versions", () => {
+  it("draws version-only edges on the publications tab regardless of shared-author threshold", () => {
+    const data = { ...dataWithNoDept(), version_edges: [{ s: "P2", t: "P1" }] };
+    for (const tab of [1, 2, 3] as const) {
+      const graph = new Graph();
+      populateGraph(graph, data, "ru", tab, { ...NO_FILTER, minSharedAuthors: 99 }, NO_PUB_DETAILS);
+      expect(realEdgeKeys(graph)).toHaveLength(tab === 3 ? 1 : 0);
+      if (tab === 3) expect(graph.edges().map((edge) => graph.getEdgeAttribute(edge, "weight"))).toEqual([0]);
+    }
+  });
+
+  it("draws one line for overlapping relations in either direction and preserves shared weight", () => {
+    for (const version of [{ s: "P1", t: "P2" }, { s: "P2", t: "P1" }]) {
+      const data = {
+        ...dataWithNoDept(),
+        pub_edges: [{ s: "P2", t: "P1", w: 3 }],
+        version_edges: [version, version],
+      };
+      const graph = new Graph();
+      populateGraph(graph, data, "ru", 3, { ...NO_FILTER, minSharedAuthors: 99 }, NO_PUB_DETAILS);
+      expect(realEdgeKeys(graph)).toHaveLength(1);
+      expect(graph.edges().map((edge) => graph.getEdgeAttribute(edge, "weight"))).toEqual([3]);
+      populateGraph(graph, { ...data, version_edges: [] }, "ru", 3,
+        { ...NO_FILTER, minSharedAuthors: 99 }, NO_PUB_DETAILS);
+      expect(realEdgeKeys(graph)).toHaveLength(0);
+    }
+  });
+
+  it("does not restore nodes hidden by year or department filters", () => {
+    const data = { ...dataWithNoDept(), version_edges: [{ s: "P2", t: "P1" }] };
+    for (const filters of [{ ...NO_FILTER, showNoDeptPubs: false }, { ...NO_FILTER, yearMax: 2023 }]) {
+      const graph = new Graph();
+      populateGraph(graph, data, "ru", 3, filters, NO_PUB_DETAILS);
+      expect(realEdgeKeys(graph)).toHaveLength(0);
+    }
+  });
+
+  it("reuses selection, highlight, zoom and clears a selection whose endpoints disappear", () => {
+    const data = { ...dataWithNoDept(), version_edges: [{ s: "P2", t: "P1" }] };
+    const graph = new Graph();
+    const state = initialState({ tab: 3, selection: { kind: "edge", s: "P2", t: "P1", w: 0 } });
+    populateGraph(graph, data, "ru", 3, state.filters, NO_PUB_DETAILS);
+    const { renderer, getReducer, fireCameraUpdated } = fakeRenderer(graph);
+    const store = new Store<AppState>(state);
+    const { unmount } = mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    store.set({ lang: "en" });
+    expect(store.get().selection).toEqual(state.selection);
+    const [edge] = realEdgeKeys(graph);
+    if (!edge) throw new Error("the version edge must be drawn");
+    expect(getReducer("edgeReducer")(edge, EDGE_BASE)).toMatchObject({
+      color: darkTheme.map.edgeSelected, size: MAP_CONFIG.edge.widthSelected,
+    });
+    expect(getReducer("nodeReducer")("P1", NODE_BASE)).toMatchObject({ forceLabel: true });
+    fireCameraUpdated(NO_FILTER.edgeZoomThreshold + 1);
+    expect(getReducer("edgeReducer")(edge, EDGE_BASE)).toMatchObject({ hidden: true });
+    store.set({ filters: { ...store.get().filters, yearMax: 2023 } });
+    expect(store.get().selection).toBeNull();
+    unmount();
+  });
+});
+
 describe("deptNodeKey / parseDeptNodeKey", () => {
   it("parsing returns the same number that was encoded", () => {
     for (const id of [0, 1, 42]) {
@@ -688,7 +836,7 @@ describe("applyGraphStyling (via mountReactiveGraph) selection/hover and neighbo
     expect(nodeReducer("A1", NODE_BASE)).toEqual(NODE_BASE);
   });
 
-  it("the selection stays the focus when hovering ANOTHER node, AND hover highlights ITS neighbours at the same time, both focus sources work independently", async () => {
+  it("hover highlights unrelated nodes without showing their labels during a node selection", async () => {
     const data = await loadSampleGraphData();
     const graph = new Graph();
     graph.addNode("A1", { x: 0, y: 0 });
@@ -720,7 +868,7 @@ describe("applyGraphStyling (via mountReactiveGraph) selection/hover and neighbo
       forceLabel: true,
     });
     expect(edgeReducer(edgeA1A2, EDGE_BASE)).toMatchObject({ color: EDGE_BASE.color });
-    expect(nodeReducer("A4", NODE_BASE)).toMatchObject({ label: NODE_BASE.label });
+    expect(nodeReducer("A4", NODE_BASE)).toMatchObject({ label: "", color: NODE_BASE.color });
     const a3 = nodeReducer("A3", NODE_BASE);
     expect(a3).toMatchObject({ label: "" });
     expect(a3).toMatchObject({ color: NODE_BASE.color, size: NODE_BASE.size });
@@ -1097,7 +1245,7 @@ describe("mountReactiveGraph", () => {
     );
   });
 
-  it("selecting an edge does not move the camera, an edge has no single point to fly to", async () => {
+  it("selecting an edge does not move the camera when already zoomed inside edgeZoomThreshold", async () => {
     const data = await loadSampleGraphData();
     const graph = new Graph();
     graph.addNode("A1", { x: 0, y: 0 });
@@ -1110,6 +1258,33 @@ describe("mountReactiveGraph", () => {
     store.set({ selection: { kind: "edge", s: "A1", t: "A2", w: 1 } });
 
     expect(cameraAnimate).not.toHaveBeenCalled();
+  });
+
+  it("selecting an edge while zoomed out above edgeZoomThreshold flies the camera so the edge is visible", async () => {
+    const data = await loadSampleGraphData();
+    const graph = new Graph();
+    graph.addNode("A1", { x: 0.1, y: 0.2 });
+    graph.addNode("A2", { x: 0.14, y: 0.26 });
+    const edgeKey = graph.addEdge("A1", "A2", { weight: 1 });
+    const store = new Store<AppState>(
+      initialState({ filters: { ...NO_FILTER, edgeZoomThreshold: 0.25 } }),
+    );
+    const { renderer, cameraAnimate, getReducer, fireCameraUpdated } = fakeRenderer(graph);
+
+    mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    store.set({ selection: { kind: "edge", s: "A1", t: "A2", w: 1 } });
+
+    expect(cameraAnimate).toHaveBeenCalledTimes(1);
+    const target = cameraAnimate.mock.calls[0]?.[0] as { x: number; y: number; ratio: number };
+    expect(target.x).toBeCloseTo(0.12 + FRAMED_COORD_OFFSET);
+    expect(target.y).toBeCloseTo(0.23 + FRAMED_COORD_OFFSET);
+    expect(target.ratio).toBeLessThanOrEqual(0.25);
+
+    fireCameraUpdated(target.ratio);
+    const edgeReducer = getReducer("edgeReducer");
+    const styled = edgeReducer(edgeKey, EDGE_BASE) as { hidden?: boolean; color?: string };
+    expect(styled.hidden).not.toBe(true);
+    expect(styled.color).toBe(darkTheme.map.edgeSelected);
   });
 
   it("an edge selection survives a graph rebuild (lang change) regardless of the s/t order, graph.hasEdge() is direction-sensitive, the selected edge is not", async () => {
@@ -1138,13 +1313,75 @@ describe("background publication details", () => {
     const graph = new Graph();
     populateGraph(graph, data, "ru", 3, NO_FILTER, details);
     const { renderer } = fakeRenderer(graph);
-    const unmount = mountReactiveGraph(renderer, store, data, details);
+    const graphView = mountReactiveGraph(renderer, store, data, details);
     const detail = (await loadSamplePubDetails())[0];
     if (!detail) throw new Error("missing publication fixture");
     expect(graph.getNodeAttribute(detail.key, "label")).toBe(detail.key);
     details.set(detail.key, { ...detail, label: "Loaded title" });
     store.notify();
     expect(graph.getNodeAttribute(detail.key, "label")).toBe("Loaded title");
-    unmount();
+    graphView.unmount();
+  });
+});
+
+describe("branch history", () => {
+  it("restores expanded roots and Connected only when returning to authors", async () => {
+    const data = dataWithNoDept();
+    const [first, second] = data.authors;
+    if (!first || !second) throw new Error("missing authors");
+    data.authors.push({ ...second, key: "A3" }, { ...second, key: "A4" });
+    data.coauth_edges = [{ s: "A1", t: "A2", w: 1 }, { s: "A1", t: "A3", w: 1 }];
+    const store = new Store<AppState>(initialState({ expandSelection: true }));
+    const graph = new Graph();
+    populateGraph(graph, data, "ru", 1, NO_FILTER, NO_PUB_DETAILS);
+    const { renderer, getReducer } = fakeRenderer(graph);
+    const controls = document.createElement("div");
+    const hideButton = document.createElement("button");
+    const count = document.createElement("span");
+    hideButton.id = "hide-unrelated";
+    count.id = "expand-count";
+    controls.append(hideButton, count);
+    document.body.append(controls);
+    const back = document.createElement("button");
+    const unmountSync = mountUrlSync(store, data, {
+      camera: renderer.getCamera(),
+      button: back,
+      captureBranches: () => graphView.captureBranches(),
+      restoreBranches: (view) => graphView.restoreBranches(view),
+    });
+    const graphView = mountReactiveGraph(renderer, store, data, NO_PUB_DETAILS);
+    function pop(action: () => void): Promise<void> {
+      return new Promise((resolve) => {
+        window.addEventListener("popstate", () => resolve(), { once: true });
+        action();
+      });
+    }
+
+    try {
+      store.set({ selection: { kind: "node", key: first.key } });
+      store.set({ selection: { kind: "node", key: second.key } });
+      hideButton.click();
+      expect(count.textContent).toBe("Раскрыто: 2");
+      store.set({ tab: 2, selection: null });
+      store.set({ expandSelection: false });
+
+      await pop(() => back.click());
+      expect(store.get().selection).toEqual({ kind: "node", key: second.key });
+      expect(store.get().expandSelection).toBe(true);
+      expect(count.textContent).toBe("Раскрыто: 2");
+      expect(hideButton.getAttribute("aria-pressed")).toBe("true");
+      const reduceNode = getReducer("nodeReducer");
+      expect(reduceNode("A3", NODE_BASE)).toMatchObject({ hidden: false });
+      expect(reduceNode("A4", NODE_BASE)).toMatchObject({ hidden: true });
+
+      await pop(() => history.forward());
+      expect(store.get().tab).toBe(2);
+      expect(store.get().expandSelection).toBe(false);
+      expect(hideButton.getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      graphView.unmount();
+      unmountSync();
+      controls.remove();
+    }
   });
 });
