@@ -128,7 +128,7 @@ def verdict(row: dict, repo: dict | None, pub: dict | None, implements: set,
     if not url or url.lower() == "none":
         return "нет ссылки", "в строке CSV не указан репозиторий"
     if not REPO_URL.match(url):
-        return "не репозиторий", "ссылка ведёт на организацию или GitHub Pages, а не на репозиторий"
+        return "не репозиторий", "ссылка ведёт на организацию или сайт проекта, а не на репозиторий"
     if repo is None:
         return "не загружен", "репозитория нет в графе"
     if pub is None:

@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import requests
 from neo4j import GraphDatabase, Query
 
-from pauk.ops.engine import Engine, size
+from pauk.ops.engine import ARCHIVE_PORTS, Engine, size
 from pauk.ops.provider_health import TokenIssue, provider_checks
 from pauk.settings import settings
 
@@ -156,9 +156,10 @@ def observed(engine: Engine, *, llm_checks=None):
     for release in releases:
         if release["id"] not in (live, preview):
             ports = [
-                port for port in range(8522, 8530)
+                port for port in ARCHIVE_PORTS
                 if not engine.site_state_error and engine.store.get(f"archive-{port}") == release["id"]
             ]
+            release.pop("port", None)
             archived.append({**release, **({"port": ports[0]} if ports else {})})
     return dict(
         services=services,
@@ -170,7 +171,5 @@ def observed(engine: Engine, *, llm_checks=None):
         live=by_id.get(live) or installed,
         preview=by_id.get(preview),
         archive=archived,
-        publicRelease=engine.store.get("publicRelease"),
-        pagesEnabled=bool(engine.config.pages_script and engine.config.pages_script.is_file()),
         schedule=engine.store.get("schedule", {"enabled": False, "time": "03:00", "keep": 3}),
     )

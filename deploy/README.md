@@ -10,7 +10,7 @@ the log rotation rule and the list of environment variables.
 | `neo4j` | Neo4j 2026.05.0 with APOC and GDS | 7474, 7687 |
 | `admin` | the admin panel (`pauk admin serve`) | 8505 |
 | `worker` | runs the panel's jobs (`pauk admin worker`) | — |
-| `site` | nginx: 8520 live, 8521 preview, 8522-8529 archived versions | 8520-8529 |
+| `site` | nginx: internal live site, preview and archives | 8521, 8524, 8526-8529 |
 | `ops` | operations panel, enabled with profile `ops` | 8506 |
 
 The PDF crawler is a separate project with its own compose and stays outside.
@@ -171,11 +171,6 @@ OPS uses `restart: unless-stopped`. Its state is stored at `PAUK_HOME/ops`,
 independently of Mongo/Neo4j and site releases. Enable automatic backup
 maintenance only after reviewing its interruption window in the UI.
 
-The default public-site publisher is `scripts/publish_pages.sh` from the
-mounted checkout. `PAUK_PAGES_SCRIPT` can override it. The image includes `gh`;
-`GITHUB_TOKEN` needs release-write and workflow-dispatch permissions. The
-publisher uploads only validated public data and waits for the existing Pages
-workflow to finish. The map's public build never uses private JSON.
 See [../docs/architecture/ops.md](../docs/architecture/ops.md) for contracts,
 recovery behavior and limitations. No server is changed by merely building
 the optional image locally.

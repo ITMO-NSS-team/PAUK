@@ -64,7 +64,7 @@ def author_label(
     """One format for any author: surname first, then initials.
 
     Takes the three name parts of one language; a label per language is
-    assembled separately. `public=True` is the GitHub Pages form: the surname
+    assembled separately. `public=True` is the public site form: the surname
     is cut to its first letters and every given name and patronymic becomes an
     initial ("Ив… И. И."), so no full name reaches the public files. There is no fallback to a raw combined string:
     guessing surname/given-name/patronymic by word order is what the LLM step in

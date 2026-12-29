@@ -53,13 +53,11 @@ export interface OperationsState {
   live: Release | null;
   preview: Release | null;
   archive: Release[];
-  publicRelease: { source: string; commit: string; created: string } | null;
   operations: Operation[];
   schedule: { enabled: boolean; time: string; keep: number };
   services: Service[];
   storage: { name: string; used: string; total: string; percent: number | null }[];
   checks: { label: string; healthy: boolean; detail: string; warning?: string }[];
-  pagesEnabled: boolean;
   stand: string;
   host: string;
   error: string;
@@ -83,13 +81,11 @@ export function initialState(): OperationsState {
     live: null,
     preview: null,
     archive: [],
-    publicRelease: null,
     operations: [],
     schedule: { enabled: false, time: "03:00", keep: 3 },
     services: [],
     storage: [],
     checks: [],
-    pagesEnabled: false,
     stand: "",
     host: "",
     error: "",

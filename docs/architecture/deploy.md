@@ -23,12 +23,12 @@ needed. Docker's own system service starts the containers after reboot.
 | `neo4j` | Neo4j 2026.05.0, APOC and GDS | 7474, 7687 |
 | `admin` | `pauk admin serve` | 8505 |
 | `worker` | `pauk admin worker` | none |
-| `site` | nginx, static site and shared reports | 8520–8529 |
+| `site` | nginx, static site and shared reports | 8521, 8524, 8526-8529 |
 | `ops` | FastAPI control plane and its built frontend | 8506 |
 
-Live site: `http://einsteinium.nsslab:8520`. Admin login:
+The live site on 8520 is internal to Docker. Admin login:
 `http://einsteinium.nsslab:8505/login`. Port 8521 serves `preview/`;
-8522–8529 serve `archive-<port>/`. Empty slots return 404. The ports and
+8524 and 8526-8529 serve `archive-<port>/`. Empty slots return 404. The ports and
 folders are managed by OPS at `http://einsteinium.nsslab:8506/ops/`. The
 `ops` Compose profile is enabled on this deployment. OPS has no login; anyone
 with network access to port 8506 can manage operations. See [ops.md](ops.md).
@@ -91,8 +91,8 @@ sudo docker compose --env-file /home/asteb/pauk/secrets/pauk.env -f deploy/compo
 sudo docker stats --no-stream
 df -h / /var/essdata
 curl -fsS http://127.0.0.1:8505/login -o /dev/null
-curl -fsS http://127.0.0.1:8520/graph-data.json -o /dev/null
-curl -fsS http://127.0.0.1:8520/reports/index.json -o /dev/null
+curl -fsS http://127.0.0.1:8521/graph-data.json -o /dev/null
+curl -fsS http://127.0.0.1:8521/reports/index.json -o /dev/null
 ```
 
 `healthy` is a narrow probe: Mongo answers ping, Neo4j accepts a Bolt TCP

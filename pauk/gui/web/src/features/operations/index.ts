@@ -157,7 +157,6 @@ export function mountOperations(): void {
       "delete-backup",
       "publish",
       "rollback",
-      "publish-pages",
     ].includes(action);
     const phrase = action === "restore-backup" ? `ВОССТАНОВИТЬ ${state.stand}` : "ПОДТВЕРЖДАЮ";
     const titles: Record<string, string> = {
@@ -165,7 +164,6 @@ export function mountOperations(): void {
       "delete-backup": "Удалить выбранный дамп?",
       publish: "Опубликовать превью?",
       rollback: "Вернуть выбранный релиз?",
-      "publish-pages": "Обновить GitHub Pages?",
       "discard-preview": "Убрать превью?",
       "stop-archive": "Остановить архивный релиз?",
       "create-backup": "Создать полный дамп?",
@@ -225,10 +223,6 @@ export function mountOperations(): void {
       await command(action, { id });
       return;
     }
-    if (action === "publish-pages" && !state.pagesEnabled) {
-      notify("Скрипт GitHub Pages ещё не настроен на сервере");
-      return;
-    }
     if (
       [
         "restore-backup",
@@ -236,7 +230,6 @@ export function mountOperations(): void {
         "rollback",
         "discard-preview",
         "stop-archive",
-        "publish-pages",
       ].includes(action)
     ) {
       confirm(action, id);
@@ -259,13 +252,13 @@ export function mountOperations(): void {
     }
     if (action === "open-release") {
       const release = [state.live, state.preview, ...state.archive].find((item) => item?.id === id);
-      const port = state.live?.id === id ? 8520 : state.preview?.id === id ? 8521 : release?.port;
+      const port = state.preview?.id === id ? 8521 : release?.port;
       if (port) window.open(`http://${state.host}:${port}/`, "_blank", "noopener");
       return;
     }
     if (action === "start-archive") {
       const occupied = new Set(state.archive.map((item) => item.port));
-      const ports = Array.from({ length: 8 }, (_, index) => 8522 + index).filter(
+      const ports = [8524, 8526, 8527, 8528, 8529].filter(
         (port) => !occupied.has(port),
       );
       if (!ports.length) {

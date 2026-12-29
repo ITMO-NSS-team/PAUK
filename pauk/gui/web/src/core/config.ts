@@ -66,8 +66,7 @@ export const FILTER_CONFIG = {
 } as const;
 
 // Served from Vite publicDir. Missing files are handled by app/main.ts.
-// BASE_URL is "/" on the lab server and "./" in the public build, which
-// GitHub Pages serves from a subpath.
+// BASE_URL is "/" on the lab server and "./" in the public build.
 const BASE = import.meta.env.BASE_URL;
 export const DATA_CONFIG = {
   graphDataUrl: `${BASE}graph-data.json`,

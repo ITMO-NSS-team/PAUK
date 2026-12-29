@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 GRAPH_RENEW_SECONDS = LEASE_MINUTES * 60 / 3
 
 FILES = ("mongo.archive.gz", "neo4j.dump", "system.dump")
+ARCHIVE_PORTS = (8524, 8526, 8527, 8528, 8529)
+
 ACTIONS = {
     "create-backup": ("Создание дампа", "Дампы"),
     "verify-backup": ("Проверка дампа", "Дампы"),
@@ -43,7 +45,6 @@ ACTIONS = {
     "discard-preview": ("Удаление превью", "Сайт"),
     "start-archive": ("Запуск архива", "Сайт"),
     "stop-archive": ("Остановка архива", "Сайт"),
-    "publish-pages": ("Обновление GitHub Pages", "Сайт"),
 }
 
 
@@ -139,14 +140,13 @@ class Engine:
         ]
 
     def command(
-        self, args: list[str], *, timeout=3600, binary: Path | None = None, backup_auth=False, extra_env=None
+        self, args: list[str], *, timeout=3600, binary: Path | None = None, backup_auth=False
     ) -> str:
         """Capture output locally; secrets in environment never appear in command arguments."""
         log = self.store.root / f"{self.operation['id'] if self.operation else 'probe'}.log"
         environment = os.environ.copy()
         if backup_auth:
             environment["MONGO_URI"] = os.environ["MONGO_BACKUP_URI"]
-        environment.update(extra_env or {})
         with log.open("ab") as output:
             log.chmod(0o600)
             if binary is not None:
@@ -736,7 +736,7 @@ class Engine:
         if recovery and action not in ("restore-backup", "verify-backup"):
             raise RuntimeError("Требуется восстановить страховочную копию: " + recovery["safety"])
         if self.site_state_error and action in (
-            "build-site", "publish", "rollback", "discard-preview", "start-archive", "stop-archive", "publish-pages"
+            "build-site", "publish", "rollback", "discard-preview", "start-archive", "stop-archive"
         ):
             raise RuntimeError(self.site_state_error)
         item = args.get("id", "")
@@ -767,7 +767,7 @@ class Engine:
             self.switch_slot("preview", "preview", None)
         elif action == "start-archive":
             port = int(args.get("port", 0))
-            if port not in range(8522, 8530):
+            if port not in ARCHIVE_PORTS:
                 raise ValueError("Недопустимый порт")
             if self.store.get(f"archive-{port}"):
                 raise ValueError("Порт уже занят")
@@ -776,37 +776,6 @@ class Engine:
             for port in range(8522, 8530):
                 if self.store.get(f"archive-{port}") == item:
                     self.switch_slot(f"archive-{port}", f"archive-{port}", None)
-        elif action == "publish-pages":
-            script = self.config.pages_script
-            if not script or not script.is_file():
-                raise RuntimeError("Скрипт GitHub Pages не настроен")
-            selected = item or self.store.get("live")
-            public = None
-            if selected:
-                release, _ = self.release(selected)
-                if (release / "public").is_dir():
-                    public = release / "public"
-            if public is None:
-                data, _ = self.prepare_data(uuid4().hex)
-                public = data / "public"
-            self.stage("Публичные данные, загрузка и ожидание GitHub Pages")
-            result = self.store.root / f"pages-{uuid4().hex}.json"
-            self.command(
-                ["bash", str(script)],
-                extra_env={
-                    "PAUK_PUBLIC_DIR": str(public),
-                    "PAUK_REPORTS_DIR": str(self.config.essdata / "reports" / self.config.stand),
-                    "PAUK_PAGES_RESULT": str(result),
-                },
-            )
-            metadata = json.loads(result.read_text())
-            if metadata.get("conclusion") != "success":
-                raise RuntimeError("GitHub Pages workflow не завершился успешно")
-            response = requests.get("https://itmo-nss-team.github.io/PAUK/", timeout=30)
-            response.raise_for_status()
-            self.store.set(
-                "publicRelease", dict(source=metadata["headBranch"], commit=metadata["headSha"][:12], created=now())
-            )
         else:
             raise ValueError("Неизвестная операция")
 

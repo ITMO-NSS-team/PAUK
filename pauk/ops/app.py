@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from pauk.ops.config import Config
-from pauk.ops.engine import ACTIONS, Engine, identifier
+from pauk.ops.engine import ACTIONS, ARCHIVE_PORTS, Engine, identifier
 from pauk.ops.provider_health import provider_checks
 from pauk.ops.status import observed
 from pauk.ops.store import Store
@@ -34,12 +34,11 @@ class Command(BaseModel):
         "discard-preview",
         "start-archive",
         "stop-archive",
-        "publish-pages",
     ]
     id: str = Field(default="", max_length=120)
     name: str = Field(default="Резервная копия", min_length=1, max_length=120)
     fresh: bool = True
-    port: int = Field(default=8522, ge=8522, le=8529)
+    port: int = Field(default=8524, ge=8524, le=8529)
     confirmation: str = Field(default="", max_length=160)
 
 
@@ -135,17 +134,17 @@ def build(config=None, db=None, ops_config: Config | None = None):
 
     @app.post("/api/ops/commands", status_code=202)
     def command(body: Command):
+        if body.action == "start-archive" and body.port not in ARCHIVE_PORTS:
+            raise HTTPException(422, "Недопустимый порт")
         if body.id:
             try:
                 identifier(body.id)
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
-        if body.action in ("restore-backup", "delete-backup", "publish", "rollback", "publish-pages"):
+        if body.action in ("restore-backup", "delete-backup", "publish", "rollback"):
             expected = f"ВОССТАНОВИТЬ {settings.stand}" if body.action == "restore-backup" else "ПОДТВЕРЖДАЮ"
             if body.confirmation != expected:
                 raise HTTPException(422, "Нужно подтверждение операции")
-        if body.action == "publish-pages" and not settings.pages_script:
-            raise HTTPException(409, "Скрипт GitHub Pages не настроен")
         if any(row["state"] in ("running", "queued") for row in store.operations()):
             raise HTTPException(409, "Дождитесь завершения текущей операции")
         title, kind = ACTIONS[body.action]

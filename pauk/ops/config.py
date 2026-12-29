@@ -16,7 +16,6 @@ class Config:
     env_file: Path
     state: Path
     assets: Path
-    pages_script: Path | None = None
     project: str = "deploy"
 
     @classmethod
@@ -32,7 +31,6 @@ class Config:
             env_file=Path(os.environ.get("PAUK_ENV_FILE", str(home / "secrets/pauk.env"))),
             state=Path(os.environ.get("PAUK_OPS_STATE", str(home / "ops"))),
             assets=Path(os.environ.get("PAUK_OPS_ASSETS", "/app/ops-web")),
-            pages_script=Path(os.environ.get("PAUK_PAGES_SCRIPT") or str(home / "code/scripts/publish_pages.sh")),
             project=os.environ.get("PAUK_COMPOSE_PROJECT", "deploy"),
         )
 

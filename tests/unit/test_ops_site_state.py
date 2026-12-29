@@ -141,15 +141,20 @@ class SiteStateTest(unittest.TestCase):
             self.engine.execute("create-backup", {"name": "manual"})
         backup.assert_called_once_with("manual")
 
+    def test_closed_archive_ports_are_rejected(self) -> None:
+        for port in (8522, 8523, 8525):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "Недопустимый порт"):
+                self.engine.execute("start-archive", {"id": "new", "port": port})
+
     def test_archive_start_and_stop_rollback_on_save_error(self):
         with patch.object(self.store, "set", side_effect=OSError("disk full")), self.assertRaises(OSError):
-            self.engine.execute("start-archive", {"id": "new", "port": 8522})
-        self.assertFalse((self.engine.config.site / "archive-8522").is_symlink())
-        self.engine.execute("start-archive", {"id": "new", "port": 8522})
+            self.engine.execute("start-archive", {"id": "new", "port": 8524})
+        self.assertFalse((self.engine.config.site / "archive-8524").is_symlink())
+        self.engine.execute("start-archive", {"id": "new", "port": 8524})
         with patch.object(self.store, "set", side_effect=OSError("disk full")), self.assertRaises(OSError):
             self.engine.execute("stop-archive", {"id": "new"})
-        self.assertEqual((self.engine.config.site / "archive-8522").readlink(), Path("releases/new"))
-        self.assertEqual(self.store.get("archive-8522"), "new")
+        self.assertEqual((self.engine.config.site / "archive-8524").readlink(), Path("releases/new"))
+        self.assertEqual(self.store.get("archive-8524"), "new")
 
     def test_preview_cleanup_rolls_back_on_save_error(self):
         self.engine.mount_slot("preview", "new")
@@ -194,7 +199,7 @@ class SiteStateTest(unittest.TestCase):
 
     def test_interrupted_switch_returns_previous_release_on_restart(self):
         for slot, key, port in (("main", "live", 8520), ("preview", "preview", None),
-                                ("archive-8522", "archive-8522", 8522)):
+                                ("archive-8524", "archive-8524", 8524)):
             with self.subTest(slot=slot):
                 self.engine.mount_slot(slot, "old")
                 self.store.set(key, "old")

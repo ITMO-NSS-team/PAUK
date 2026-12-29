@@ -1,12 +1,10 @@
 """Control-plane durability, anonymous access and failure handling."""
 
 import gzip
-import json
 import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -415,29 +413,6 @@ class OperationsTest(OperationsFixture, unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.engine.mount_slot("preview", "new")
         self.assertEqual((slot / "keep.txt").read_text(), "keep")
-
-    def test_pages_reuses_public_data_of_the_published_release(self):
-        release = self.release("current")
-        (release / "public").mkdir()
-        script = self.root / "publish-pages"
-        script.touch()
-        self.engine.config = replace(self.config, pages_script=script)
-        self.store.set("live", "current")
-
-        def command(args, **kwargs):
-            self.assertEqual(kwargs["extra_env"]["PAUK_PUBLIC_DIR"], str(release / "public"))
-            Path(kwargs["extra_env"]["PAUK_PAGES_RESULT"]).write_text(
-                json.dumps(dict(conclusion="success", headBranch="main", headSha="abc123456789"))
-            )
-
-        with (
-            patch.object(self.engine, "prepare_data") as prepare,
-            patch.object(self.engine, "command", command),
-            patch("pauk.ops.engine.requests.get"),
-        ):
-            self.engine.execute("publish-pages", {})
-            prepare.assert_not_called()
-        self.assertEqual(self.store.get("publicRelease")["commit"], "abc123456789")
 
     def test_operation_failure_and_output_survive_runner_recreation(self):
         self.queued()

@@ -18,7 +18,6 @@ The "Writes" column is the one thing worth knowing before you run a script.
 
 | Script | What it does | Writes |
 |---|---|---|
-| `publish_pages.sh` | Validates public map data, uploads the `pages-data` release asset and waits for the Pages workflow; see [ops.md](ops.md) | GitHub release and deployment |
 | `deploy.sh` | Legacy screen-based publication to `~/pauk-gui`; does not update the Compose site. Do not use for the active deployment; see [deploy.md](deploy.md) | server |
 | `serve_static.py` | Legacy static server used by `deploy.sh`; the active site uses nginx | no |
 | `mongo-up.sh` | Legacy standalone Mongo container manager; do not run alongside the active Compose Mongo service | server |

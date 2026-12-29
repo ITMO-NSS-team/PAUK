@@ -16,7 +16,7 @@ performs the separate service and data checks.
 
 The OPS image builds its frontend with no `publicDir`: it contains neither
 private graph JSON nor laboratory source catalogs. FastAPI serves that build.
-The graph map continues to run in the existing nginx container on 8520–8529.
+The graph map continues to run in the existing nginx container on internal ports 8520-8529. Only 8521, 8524 and 8526-8529 are published on the host.
 The services do not share a release lifecycle.
 
 OPS has no authentication: the UI and all API endpoints are available without
@@ -174,30 +174,11 @@ record a slot also produces an explicit error instead of displaying stale
 release state. Routine status polling checks only `graph-data.json`; release
 publication checks all four data files.
 
-GitHub Pages always links to <https://itmo-nss-team.github.io/PAUK/>.
-OPS uses `scripts/publish_pages.sh`, the repository's existing GitHub Pages
-publication mechanism. An optional `PAUK_PAGES_SCRIPT` overrides that path.
-The dedicated image includes `gh`; the token is passed through `GH_TOKEN`.
-The script validates the four public JSON files, accepts only anonymized
-sequential author keys and a whitelist of author-detail fields, uploads the
-archive to the `pages-data` GitHub release and dispatches `pages.yml` on `main`.
-It waits for the new workflow run and exits nonzero if deployment fails.
-OPS then checks the public URL and records the actual deployed `headSha`.
-The public dataset of the current managed lab release is reused, so publication
-does not recalculate its layout. Legacy releases without public data generate
-a fresh public dataset instead; private JSON is never used as a fallback.
-No repository or release is modified during local checks.
-
 Public data is generated with `graph_builder/public.py::to_public`, preserving
 the main branch's public-site contract: masked names, remapped author IDs,
 whitelisted fields and cleaned abstracts. The private variant is not used as
 a fallback. `npm run build:public` selects only the map entry, relative asset
-URLs and `data/gui/public`; it emits `dist-public`. The Pages workflow fetches
-that public archive and never receives the OPS frontend or private JSON.
-
-The UI asks for typed confirmation before the script runs. GitHub Pages uses
-`main` for frontend code, as the existing workflow does; laboratory releases
-use the installed checkout. The operation log identifies the workflow result.
+URLs and `data/gui/public`; it emits `dist-public`.
 
 ## Local validation
 

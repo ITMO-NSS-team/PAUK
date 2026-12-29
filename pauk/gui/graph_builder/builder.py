@@ -8,7 +8,7 @@ The stage logic lives in `authorship.py`, `departments.py`, `layout.py`,
   Departments have no detail file.
 - Output is plain JSON, read by `core/data.ts::loadGraphData()`.
 - Two variants from one build: `private/` (lab server, full names and personal
-  fields) and `public/` (GitHub Pages), which `public.py::to_public` rewrites
+  fields) and `public/` (public site), which `public.py::to_public` rewrites
   from the private one: masked names, renumbered author keys, whitelisted
   fields only. The site picks one by build mode (`vite.config.ts`).
 """

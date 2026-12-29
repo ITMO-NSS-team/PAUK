@@ -1,8 +1,8 @@
-# [![PAUK — Research papers and the code behind them. A detail of the ITMO co-authorship map, showing authors who share at least five papers.](docs/images/pauk-atlas-archivoblack.png)](https://itmo-nss-team.github.io/PAUK/)
+# ![PAUK — Research papers and the code behind them. A detail of the ITMO co-authorship map, showing authors who share at least five papers.](docs/images/pauk-atlas-archivoblack.png)
 
-PAUK builds a graph of research papers, the people who wrote them and the software they mention. On the public map of ITMO research, you can start with a department to explore collaborations, open a paper to find its code, or follow a repository back to the studies that used it. You can also run the pipeline on your own selection of papers from OpenAlex.
+PAUK builds a graph of research papers, the people who wrote them and the software they mention. On the map of ITMO research, you can start with a department to explore collaborations, open a paper to find its code, or follow a repository back to the studies that used it. You can also run the pipeline on your own selection of papers from OpenAlex.
 
-<p align="center"><a href="https://itmo-nss-team.github.io/PAUK/"><img src="docs/images/open-map.svg" alt="Open the map"></a> <a href="#run-the-full-pipeline"><img src="docs/images/run-pipeline.svg" alt="Run the pipeline"></a> <a href="docs/architecture/neo4j-graph.md"><img src="docs/images/graph-schema.svg" alt="Graph schema"></a></p>
+<p align="center"><a href="#run-the-full-pipeline"><img src="docs/images/run-pipeline.svg" alt="Run the pipeline"></a> <a href="docs/architecture/neo4j-graph.md"><img src="docs/images/graph-schema.svg" alt="Graph schema"></a></p>
 
 ## Explore the research map
 
@@ -10,12 +10,10 @@ The map has three views: **Authors**, **Publications** and **Repositories**. Use
 
 For example, find [FEDOT](https://github.com/aimclub/FEDOT), an automated machine learning framework, in the **Repositories** view. Under **Publications**, open the 2021 paper shown below. Its card links to both the framework and the benchmarks used in the study.
 
-<a href="https://itmo-nss-team.github.io/PAUK/">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/images/research-map-mobile.webp">
     <img src="docs/images/research-map.webp" alt="Two views of PAUK: the co-authorship map grouped by ITMO department, and the repository map focused on FEDOT and its neighbours. The linked paper is Multi-Objective Evolutionary Design of Composite Data-Driven Models (2021).">
   </picture>
-</a>
 
 ## Where the links come from
 

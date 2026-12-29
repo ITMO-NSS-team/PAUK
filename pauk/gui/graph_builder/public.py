@@ -1,4 +1,4 @@
-"""The public variant of the site data: what GitHub Pages may serve.
+"""The public variant of the site data: what the public site may serve.
 
 The private files are rewritten, not filtered by the site: a field hidden by
 CSS is still in the JSON anyone can download. Every row is cut down to a

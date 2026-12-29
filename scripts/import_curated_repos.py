@@ -46,7 +46,7 @@ from pauk.urls import GITHUB_ID_PREFIX, RepositoryLookup, normalize_repo_url
 logger = logging.getLogger("import_curated_repos")
 
 # Only `owner/name` is a repository. The list also holds organisation pages
-# and GitHub Pages sites, which address no repository and are reported instead.
+# and hosted project sites, which address no repository and are reported instead.
 REPO_URL = re.compile(r"^https?://github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
 
 # Above this ratio two titles are the same paper with a typo on one side

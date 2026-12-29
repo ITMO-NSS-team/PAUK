@@ -167,7 +167,6 @@ services:
       PAUK_OPS_STATE: ${PAUK_HOME}/ops
       PAUK_ENV_FILE: ${PAUK_HOME}/secrets/pauk.env
       PAUK_COMPOSE_PROJECT: ${PAUK_COMPOSE_PROJECT:-deploy}
-      PAUK_PAGES_SCRIPT: ${PAUK_PAGES_SCRIPT:-}
       PAUK_SERVICE: ops
       MONGO_BACKUP_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
       GITHUB_TOKEN: ${GITHUB_TOKEN}
@@ -193,7 +192,7 @@ services:
       - ${PAUK_ESSDATA}/reports/${PAUK_STAND}:/srv/reports:ro
       - ${PAUK_ESSDATA}/videos/${PAUK_STAND}:/srv/videos:ro
       - ${PAUK_HOME}/logs/site:/var/log/pauk
-    ports: ["8520-8529:8520-8529"]
+    ports: ["8521:8521", "8524:8524", "8526-8529:8526-8529"]
     restart: unless-stopped
     logging: *docker-logs
     healthcheck:

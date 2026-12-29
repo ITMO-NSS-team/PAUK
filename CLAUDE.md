@@ -158,13 +158,12 @@ data/gui/{public,private}/*.json             данные для сайта pauk
   `pauk gui build` (`pauk/gui/graph_builder/`) пишет все четыре файла
   (`graph-data.json`, `*-detail.json`) в обе папки: `data/gui/private/` —
   полные имена и персональные поля, только для лабораторного сервера за VPN;
-  `data/gui/public/` — для GitHub Pages, `public.py::to_public` маскирует
+  `data/gui/public/` — для публичной карты, `public.py::to_public` маскирует
   имена, перенумеровывает ключи авторов и режет строки по белому списку.
   Новое поле билдера в `public/` не попадёт, пока его явно не добавят в
   белый список; `tests/unit/test_gui_public.py` ловит утечки. Vite выбирает
   папку по режиму: `npm run dev`/`build` → `private/` и `dist/`,
-  `dev:public`/`build:public` → `public/` и `dist-public/`; выкладка на
-  Pages — `scripts/publish_pages.sh`. Карта показывает только публикации хотя бы с одним
+  `dev:public`/`build:public` → `public/` и `dist-public/`. Карта показывает только публикации хотя бы с одним
   автором из ИТМО; внешние соавторы в ForceAtlas2 не участвуют, их ставят
   в центроид ИТМО-соавторов. Раскладку проверять глазами — метрики не
   отражают, как она выглядит. Подробно: [`docs/architecture/gui.md`](docs/architecture/gui.md).

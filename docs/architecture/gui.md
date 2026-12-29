@@ -64,8 +64,7 @@ assigns sequential author keys. It remaps edges, whitelists fields and strips
 emails and scraped author blocks from abstracts. The source snapshot and
 private output remain intact. `npm run build:public` selects `data/gui/public`
 and emits `dist-public` with relative URLs; the default build uses private
-files. `scripts/publish_pages.sh` validates and uploads the public data for
-GitHub Pages. The layout stages are `authorship.py`, `departments.py`,
+files. The layout stages are `authorship.py`, `departments.py`,
 `layout.py`, `nodes.py` and `edges.py`.
 
 **Loading and filters.** Detail files load independently through `core/details.ts`.
