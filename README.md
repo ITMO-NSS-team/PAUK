@@ -131,8 +131,11 @@ cd pauk/gui/web && npm install && npm run dev
 - `pauk gui build` reads the newest snapshot (`--cache` picks another) and writes
   the site data into `data/gui/public` and `data/gui/private` (`--out-dir` changes
   the base folder). `--seed` sets the layout seed (default 42). The public variant
-  masks author names, remaps author IDs and contains only whitelisted fields;
-  personal author fields stay in the private variant.
+  may show full author names in Russian and English, including patronymics
+  when available. Map labels use surnames and initials when structured names
+  are available. Cards and search use full names. The public builder remaps
+  author IDs and exports only approved fields. Contact details, personal
+  identifiers and alternate spellings stay private.
 - `pauk reports build [<repo id> ...]` runs [OSA](https://github.com/aimclub/OSA)
   on every repository of the newest snapshot that has no report yet, except
   repositories only cited as third-party code, and writes

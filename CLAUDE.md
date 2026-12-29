@@ -49,7 +49,7 @@ cd pauk/gui/web && npm install
 npm run dev                                                 # данные берёт из data/gui/private/
 npm test && npm run typecheck && npm run lint               # vitest, tsc, eslint (в CI не входят)
 npm run build                                               # dist/ для деплоя
-npm run dev:public / npm run build:public                   # то же на маскированных data/gui/public/ → dist-public/
+npm run dev:public / npm run build:public                   # то же на публичных data/gui/public/ → dist-public/
 ```
 
 Точка входа CLI — `pauk` (`pauk/cli.py::main`, argparse, без typer/click):
@@ -158,8 +158,10 @@ data/gui/{public,private}/*.json             данные для сайта pauk
   `pauk gui build` (`pauk/gui/graph_builder/`) пишет все четыре файла
   (`graph-data.json`, `*-detail.json`) в обе папки: `data/gui/private/` —
   полные имена и персональные поля, только для лабораторного сервера за VPN;
-  `data/gui/public/` — для GitHub Pages, `public.py::to_public` маскирует
-  имена, перенумеровывает ключи авторов и режет строки по белому списку.
+  `data/gui/public/` - для GitHub Pages. В обеих сборках разрешены полные
+  имена, фамилии и известные отчества на русском и английском языках.
+  `public.py::to_public` перенумеровывает ключи авторов и оставляет только
+  разрешенные поля. Контакты, личные идентификаторы и варианты имен остаются приватными.
   Новое поле билдера в `public/` не попадёт, пока его явно не добавят в
   белый список; `tests/unit/test_gui_public.py` ловит утечки. Vite выбирает
   папку по режиму: `npm run dev`/`build` → `private/` и `dist/`,

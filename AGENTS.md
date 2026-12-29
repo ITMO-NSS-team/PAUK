@@ -39,6 +39,13 @@ wrong, at the cost of a wasted run or a confident wrong conclusion. Read them.
 
 ## Repository rules
 
+- **Public author names are allowed.** Both site builds may display full
+  names in Russian and English, including known patronymics. Use the Person
+  fields described in [the GUI contract](docs/architecture/gui.md). Preserve
+  initials when a full form is unknown. Keep private fields out of public
+  JSON through the allowlist in `pauk/gui/graph_builder/public.py`. Remapped
+  author keys do not make the dataset anonymous.
+
 - **New unit and integration tests use `unittest.TestCase`, not pytest
   style** (fixtures, `@pytest.mark`, bare `assert`). Benchmark tests in
   `tests/bench/` are an exception and may use pytest fixtures and style.
