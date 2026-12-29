@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 REPOSITORY_METADATA_FIELDS = (
     "url", "name", "github_id", "description", "stars_num", "topics", "language",
     "forks_num", "archived", "is_fork", "last_updated", "license", "has_readme",
-    "owner_login", "access_date", "keep_id_on_rename",
+    "owner_login", "access_date", "keep_id_on_rename", "auto_department_ids",
 )
 OWNER_PROFILE_FIELDS = ("html_url", "type", "name", "description", "location", "company", "profile_fetched")
 
@@ -436,8 +436,7 @@ class RepositoriesStage(EnrichmentStage):
                     repo.add_automatic_publication(row.publication_id)
 
     def _fill_department_ids(self, repositories: dict[str, Repository]) -> None:
-        """Attribute every repository to the departments of the publications it implements."""
-        publication_ids = {key for repo in repositories.values() for key in repo.publication_ids}
+        publication_ids = {key for repo in repositories.values() for key in repo.automatic_publication_ids}
         if not publication_ids:
             return
         pub_departments = {
@@ -445,10 +444,10 @@ class RepositoriesStage(EnrichmentStage):
             for row in self.prepared.get_rows("publications", publication_ids, in_group=True)
         }
         for repo in repositories.values():
-            repo.department_ids = list(dict.fromkeys([
-                *repo.department_ids,
-                *(dept for key in repo.publication_ids for dept in pub_departments.get(key, ())),
-            ]))
+            old_auto = set(repo.auto_department_ids)
+            repo.recalculate_auto_departments(pub_departments)
+            manual = [d for d in repo.department_ids if d not in old_auto]
+            repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
 
     def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository],
                            local_ids: set[str], cited_ids: set[str]) -> None:
@@ -511,7 +510,7 @@ class RepositoriesStage(EnrichmentStage):
         if before is None:
             seed = repo.model_copy(update={
                 "publication_ids": [], "automatic_publication_ids": [], "curated_publication_ids": [],
-                "contributors": [], "department_ids": [], "processing": {},
+                "contributors": [], "department_ids": [], "auto_department_ids": [], "processing": {},
             })
         try:
             self.prepared.modify_model(

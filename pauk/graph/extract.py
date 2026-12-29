@@ -410,6 +410,8 @@ NODE_REGISTRY: dict[str, NodeSpec] = {
             "is_fork",
             "contributors",
             "merged_ids",
+            "department_ids",
+            "auto_department_ids",
         ),
         relationships=(
             RelSpec("department_ids", "DEVELOPED_BY", "Department", None),

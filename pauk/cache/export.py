@@ -207,6 +207,8 @@ def load_db(driver, tables: Collection[str] | None = None) -> dict[str, list]:
         "gh.name AS owner_name, "
         "gh.description AS owner_description, "
         "gh.company AS owner_company, "
+        "r.department_ids AS department_ids, "
+        "r.auto_department_ids AS auto_department_ids, "
         # service
         "toString(r.access_date) AS access_date, "
         "toString(r.last_updated) AS last_updated, "

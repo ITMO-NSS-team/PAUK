@@ -177,6 +177,7 @@ class Repository(BaseModel):
     contributors: list[str] = Field(default_factory=list)
     owner_login: str | None = None
     department_ids: list[str] = Field(default_factory=list)
+    auto_department_ids: list[str] = Field(default_factory=list)
     # Publications whose authors produced this repository. Plain citations
     # stay in RepoLink and become MENTIONS_LINK relationships instead.
     publication_ids: list[str] = Field(default_factory=list)
@@ -201,6 +202,11 @@ class Repository(BaseModel):
         self.publication_ids = [key for key in self.publication_ids if key not in removable]
         self.automatic_publication_ids = [key for key in self.automatic_publication_ids if key not in removable]
 
+    def recalculate_auto_departments(self, pub_departments: dict[str, list[str]]) -> None:
+        self.auto_department_ids = list(dict.fromkeys([
+            dept for pub_id in self.automatic_publication_ids for dept in pub_departments.get(pub_id, ())
+        ]))
+
     def protected_publication_claims(self) -> set[str]:
         """Return curated and untracked claims that reassessment may not withdraw."""
         automatic = set(self.automatic_publication_ids).difference(self.curated_publication_ids)
@@ -215,6 +221,7 @@ class Repository(BaseModel):
             key for key in dict.fromkeys([*self.automatic_publication_ids, *other.automatic_publication_ids])
             if key not in protected
         ]
+        self.auto_department_ids = list(dict.fromkeys([*self.auto_department_ids, *other.auto_department_ids]))
 
     def repoint_publication_claims(self, aliases: dict[str, str]) -> None:
         protected = {aliases.get(key, key) for key in self.protected_publication_claims()}
