@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 REPOSITORY_METADATA_FIELDS = (
     "url", "name", "github_id", "description", "stars_num", "topics", "language",
     "forks_num", "archived", "is_fork", "last_updated", "license", "has_readme",
-    "owner_login", "access_date", "keep_id_on_rename",
+    "owner_login", "access_date", "keep_id_on_rename", "auto_department_ids",
 )
 OWNER_PROFILE_FIELDS = ("html_url", "type", "name", "description", "location", "company", "profile_fetched")
 
@@ -39,6 +39,25 @@ def _payload_date(value: str | None) -> date | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
     except ValueError:
         return None
+
+
+def github_repo_metadata(payload: dict) -> dict:
+    spdx = (payload.get("license") or {}).get("spdx_id")
+    return {
+        "url": payload.get("html_url"),
+        "name": payload.get("name"),
+        "github_id": payload.get("id"),
+        "description": payload.get("description"),
+        "stars_num": payload.get("stargazers_count"),
+        "topics": payload.get("topics") or [],
+        "language": payload.get("language"),
+        "forks_num": payload.get("forks_count"),
+        "archived": payload.get("archived"),
+        "is_fork": payload.get("fork"),
+        "last_updated": _payload_date(payload.get("pushed_at") or payload.get("updated_at")),
+        "license": spdx if spdx and spdx != "NOASSERTION" else None,
+        "owner_login": (payload.get("owner") or {}).get("login"),
+    }
 
 
 @dataclass(frozen=True)
@@ -115,27 +134,20 @@ class RepositoriesStage(EnrichmentStage):
                 raise ValueError(f"GitHub repository identity changed for {source_url}")
             fetched = True
             self.raw.append("github", payload, {"repository": source_url})
-            repo.url = payload.get("html_url") or source_url
-            repo.name = payload.get("name") or name
+            meta = github_repo_metadata(payload)
+            repo.url = meta["url"] or source_url
+            repo.name = meta["name"] or name
             # Dedup uses the stable GitHub ID across renames and transfers.
-            repo.github_id = payload.get("id")
-            repo.description = payload.get("description")
-            repo.stars_num = payload.get("stargazers_count")
-            repo.topics = payload.get("topics") or []
-            repo.language = payload.get("language")
-            repo.forks_num = payload.get("forks_count")
-            repo.archived = payload.get("archived")
-            repo.is_fork = payload.get("fork")
-            # Use push time to exclude metadata edits from code activity.
-            repo.last_updated = _payload_date(payload.get("pushed_at"))
-            repo.license = (payload.get("license") or {}).get("spdx_id")
+            repo.github_id = meta["github_id"]
+            for field in ("description", "stars_num", "topics", "language", "forks_num",
+                          "archived", "is_fork", "last_updated", "license", "owner_login"):
+                setattr(repo, field, meta[field])
             if check_readme:
                 repo.has_readme = client.has_readme(
                     owner, name, on_result=lambda readme: store_readme(self.config.cache_dir / "readmes", repo.url, readme),
                 )
-            owner_data = payload.get("owner") or {}
-            repo.owner_login = owner_data.get("login")
             repo.access_date = date.today()
+            owner_data = payload.get("owner") or {}
             if repo.owner_login:
                 profile_id = f"github_{repo.owner_login.lower()}"
                 known = profiles.get(profile_id)
@@ -423,6 +435,18 @@ class RepositoriesStage(EnrichmentStage):
                 if repo is not None and link.is_relevant is True and not link.url_ambiguous:
                     repo.add_automatic_publication(row.publication_id)
 
+    def _fill_department_ids(self, repositories: dict[str, Repository]) -> None:
+        publication_ids = {key for repo in repositories.values() for key in repo.automatic_publication_ids}
+        pub_departments = {
+            row["id"]: row.get("department_ids") or []
+            for row in self.prepared.get_rows("publications", publication_ids, in_group=True)
+        }
+        for repo in repositories.values():
+            old_auto = set(repo.auto_department_ids)
+            repo.recalculate_auto_departments(pub_departments)
+            manual = [d for d in repo.department_ids if d not in old_auto]
+            repo.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
+
     def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository],
                            local_ids: set[str], cited_ids: set[str]) -> None:
         retired_ids = local_ids - repositories.keys()
@@ -439,8 +463,12 @@ class RepositoriesStage(EnrichmentStage):
         before = original.get(repo.id)
         sources = [Repository.model_validate(row) for row in source_rows]
         previously_automatic = {key for source in sources for key in original[source.id].automatic_publication_ids}
+        previously_auto_departments = {
+            key for source in sources for key in original[source.id].auto_department_ids
+        }
         if before is not None:
             previously_automatic.update(before.automatic_publication_ids)
+            previously_auto_departments.update(before.auto_department_ids)
         removed = previously_automatic.difference(repo.automatic_publication_ids)
         added = [key for key in repo.automatic_publication_ids if key not in previously_automatic]
         changed = {
@@ -449,10 +477,13 @@ class RepositoriesStage(EnrichmentStage):
         }
         cited = [url for url in repo.cited_urls if before is None or url not in before.cited_urls]
         aliases = [key for key in repo.merged_ids if before is None or key not in before.merged_ids]
+        departments = [
+            key for key in repo.department_ids if before is None or key not in before.department_ids
+        ]
         state = repo.processing.get(self.name)
         if before is not None and state == before.processing.get(self.name):
             state = None
-        has_changes = any((changed, removed, added, cited, aliases, sources, state))
+        has_changes = any((changed, removed, added, cited, aliases, departments, sources, state))
         if before is not None and not (has_changes or claim_group):
             return
 
@@ -471,15 +502,19 @@ class RepositoriesStage(EnrichmentStage):
                     current.processing.setdefault(stage, source_state)
             current.cited_urls = list(dict.fromkeys([*current.cited_urls, *cited]))
             current.merged_ids = list(dict.fromkeys([*current.merged_ids, *aliases]))
+            current.department_ids = list(dict.fromkeys([*current.department_ids, *departments]))
             current.drop_automatic_claims(removed)
             for key in added:
                 current.add_automatic_publication(key)
+            manual = [key for key in current.department_ids if key not in previously_auto_departments]
+            current.auto_department_ids = repo.auto_department_ids
+            current.department_ids = list(dict.fromkeys([*repo.auto_department_ids, *manual]))
 
         seed = None
         if before is None:
             seed = repo.model_copy(update={
                 "publication_ids": [], "automatic_publication_ids": [], "curated_publication_ids": [],
-                "contributors": [], "department_ids": [], "processing": {},
+                "contributors": [], "department_ids": [], "auto_department_ids": [], "processing": {},
             })
         try:
             self.prepared.modify_model(
@@ -783,6 +818,7 @@ class RepositoriesStage(EnrichmentStage):
         elif self.on_progress is not None:
             # Legacy reporters can only check for cancellation by being called.
             self.on_progress("Repositories: saving results", 0, 1)
+        self._fill_department_ids(canonical)
         self._save_repositories(canonical, original_repositories, local_ids, cited_ids)
         for row in to_update:
             try:

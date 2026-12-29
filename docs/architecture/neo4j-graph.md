@@ -116,7 +116,13 @@ Besides `name`, `url`, `description` and `stars_num`, `Repository` carries
 `topics`, `language`, `forks_num`, `archived`, `is_fork`, `license` and
 `last_updated`. They come in the same `GET /repos/{owner}/{name}` response as
 the main fields, at no extra request
-([pipeline/repositories.md](pipeline/repositories.md)).
+([pipeline/repositories.md](pipeline/repositories.md)). One mapping,
+`github_repo_metadata` in the stage, feeds both the pipeline and
+`scripts/import_curated_repos.py`. `RepositoriesStage` recomputes the
+automatic `Repository.department_ids` from the publications a repository
+implements on every run, tracking them in `auto_department_ids`; the curated
+import and admin edits add manual ones that are kept, and `DEVELOPED_BY` edges
+come from the combined list.
 
 `AUTHORED` carries `position`, `affiliation`, `affiliation_source` and
 `is_corresponding`. It also carries institution RORs and source IDs when one
@@ -183,7 +189,9 @@ current graph data and review decisions, and `GRAPH_OWNED_RELATIONSHIPS` in `ext
 prune` from reading its absence in the prepared rows as staleness; see
 [pipeline/version-candidates.md](pipeline/version-candidates.md).
 `Publication.venue_type` is the OpenAlex source type of the primary venue
-(`journal`, `conference`, `repository`, ...).
+(`journal`, `conference`, `repository`, ...). `cited_by_count` and
+`counts_by_year` are the OpenAlex citation metrics observed at ingest; their
+change alone is not a source-record change and does not reset enrichment.
 
 For links extracted with line-break alternatives, `MENTIONS_LINK` also
 stores `url_ambiguous`, `candidate_urls` (a flat list of strings) and
@@ -244,9 +252,10 @@ a general source-version ledger: retracting a particular institution on one
 work while other work still supports membership requires source-specific data;
 membership itself is decided from the person's evidence and coverage.
 
-The department hierarchy is recursive: each `Department` is `PART_OF` exactly
+The department hierarchy is recursive: each `Department` is `PART_OF` at most
 one parent, either another `Department` (`parent_id`) or a root
-`Organization` (`organization_id`). A chain such as department, faculty,
+`Organization` (`organization_id`); the model rejects a department that sets
+both. A chain such as department, faculty,
 megafaculty, organization is therefore a chain of edges of one type.
 
 ## `extract.py`: declarative registry

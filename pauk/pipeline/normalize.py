@@ -263,6 +263,7 @@ def _merge_person(base: Person, extra: Person) -> Person:
             "membership_owner_sources",
             "membership_status",
             "membership_policy",
+            "counts_by_year",
         }:
             continue
         current, incoming = getattr(base, field), getattr(extra, field)
@@ -272,6 +273,8 @@ def _merge_person(base: Person, extra: Person) -> Person:
                     current.append(deepcopy(value))
         elif current is None and incoming is not None:
             setattr(base, field, incoming)
+    if base.counts_by_year is None:
+        base.counts_by_year = extra.counts_by_year
     for address in (base.email, extra.email):
         if address and address not in base.emails:
             base.emails.append(address)

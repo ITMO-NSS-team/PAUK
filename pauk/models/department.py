@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Department(BaseModel):
@@ -17,3 +17,9 @@ class Department(BaseModel):
     # megafaculty | school | faculty | institute | center | department | lab | unit.
     # Used for graph styling.
     kind: str | None = None
+
+    @model_validator(mode="after")
+    def at_most_one_parent(self) -> "Department":
+        if self.parent_id and self.organization_id:
+            raise ValueError("Department cannot have both parent_id and organization_id")
+        return self

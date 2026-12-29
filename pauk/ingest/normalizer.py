@@ -187,6 +187,8 @@ class PublicationNormalizer:
                 fields=publication.fields,
                 journal=publication.journal,
                 venue_type=publication.venue_type,
+                cited_by_count=publication.cited_by_count,
+                counts_by_year=publication.counts_by_year,
                 doi=publication.doi,
                 publication_date=publication.publication_date,
                 year=publication.year,
@@ -202,17 +204,22 @@ class PublicationNormalizer:
             record.authors = self._legacy_source_authors(publication.id)
 
     @staticmethod
-    def _repair_abstract(
+    def _refresh_observation(
         publication: Publication, record: PublicationSourceRecord, incoming: IncomingPublication
     ) -> None:
         """Reparse the same raw observation without replaying stale bibliography."""
-        if incoming.abstract is not None and not has_semantic_abstract(incoming.model_dump()):
-            return
-        record.abstract = incoming.abstract
-        record.abstract_provenance = incoming.abstract_provenance
+        if not (incoming.abstract is not None and not has_semantic_abstract(incoming.model_dump())):
+            record.abstract = incoming.abstract
+            record.abstract_provenance = incoming.abstract_provenance
+        if record.cited_by_count is None:
+            record.cited_by_count = incoming.cited_by_count
+        if record.counts_by_year is None:
+            record.counts_by_year = incoming.counts_by_year
         projection = build_publication(publication.id, publication.source_records, reset_enrichment=False)
         publication.abstract = projection.abstract
         publication.abstract_provenance = projection.abstract_provenance
+        publication.cited_by_count = projection.cited_by_count
+        publication.counts_by_year = projection.counts_by_year
         publication.write_legacy_sources()
 
     def run(self, source: str = "openalex") -> dict[str, int]:
@@ -300,7 +307,7 @@ class PublicationNormalizer:
             )
             if previous_observed_at is not None and (observed_at is None or observed_at <= previous_observed_at):
                 if observed_at == previous_observed_at and incoming.source == "openalex":
-                    self._repair_abstract(existing, previous_record, incoming)
+                    self._refresh_observation(existing, previous_record, incoming)
                 continue
 
             person_aliases = {merged_id: person.id for person in persons.values() for merged_id in person.merged_ids}
@@ -514,6 +521,8 @@ class PublicationNormalizer:
                 fields=incoming.fields,
                 journal=incoming.journal,
                 venue_type=incoming.venue_type,
+                cited_by_count=incoming.cited_by_count,
+                counts_by_year=incoming.counts_by_year,
                 doi=incoming.doi,
                 publication_date=incoming.publication_date,
                 year=incoming.year,

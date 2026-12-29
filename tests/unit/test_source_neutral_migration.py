@@ -765,7 +765,7 @@ class SourceNeutralMigrationTest(unittest.TestCase):
                     "id": "manual_person_ada",
                     "is_itmo": True,
                     "affiliations": '[{"name":"ITMO","source":"manual"}]',
-                    "counts_by_year": '{"2026": 1}',
+                    "counts_by_year": '[{"year": 2026, "works_count": 1}]',
                 },
             }],
             graph_publications=[{
@@ -784,7 +784,7 @@ class SourceNeutralMigrationTest(unittest.TestCase):
         person = self.db.persons.find_one({"id": "manual_person_ada"})
         publication = self.db.publications.find_one({"id": "manual_workshop_1"})
         self.assertEqual(person["affiliations"][0]["name"], "ITMO")
-        self.assertEqual(person["counts_by_year"], {"2026": 1})
+        self.assertEqual(person["counts_by_year"], [{"year": 2026, "works_count": 1}])
         self.assertEqual(publication["funding"][0]["funder"], "ITMO")
 
     def test_graph_only_publication_with_unknown_author_blocks_apply(self):

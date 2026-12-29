@@ -36,6 +36,7 @@ from pymongo.database import Database
 
 from pauk.models import Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
+from pauk.pipeline.stages.repositories import github_repo_metadata
 from pauk.settings import Settings, settings
 from pauk.sources.github import GitHubClient
 from pauk.storage import PreparedStore
@@ -154,24 +155,6 @@ def classify(rows: list[dict], by_title: dict[str, list[dict]],
     return selected, rejected
 
 
-def _license_of(payload: dict) -> str | None:
-    """SPDX id of the repository licence, or None when GitHub found none.
-
-    GitHub answers `"license": null` for unlicensed repositories and
-    `"spdx_id": "NOASSERTION"` for one it cannot identify; neither is worth storing.
-    """
-    licence = payload.get("license") or {}
-    spdx = licence.get("spdx_id")
-    return spdx if spdx and spdx != "NOASSERTION" else None
-
-
-def _pushed_date(payload: dict) -> date | None:
-    stamp = payload.get("pushed_at") or payload.get("updated_at")
-    if not stamp:
-        return None
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).date()
-
-
 def fetch_metadata(client: GitHubClient, selected: list[dict]) -> dict[str, dict]:
     """One GitHub call per distinct repository, keyed by the CSV-derived id.
 
@@ -258,16 +241,22 @@ def build_documents(db: Database, selected: list[dict],
                     (set(repo.merged_ids) | {source_id}) - {repo_id})
             built[repo_id] = repo
 
-        repo.name = payload.get("name") or repo.name
+        meta = github_repo_metadata(payload)
+        repo.name = meta["name"] or repo.name
         if repo.id != canonical_id and (repo.url != url or canonical is not None):
             repo.keep_id_on_rename = True
         previous_url, repo.url = repo.url, url
         repo.github_id = github_id
-        repo.description = payload.get("description") or repo.description
-        repo.stars_num = payload.get("stargazers_count")
+        repo.description = meta["description"] or repo.description
+        repo.stars_num = meta["stars_num"]
+        repo.topics = meta["topics"]
+        repo.language = meta["language"]
+        repo.forks_num = meta["forks_num"]
+        repo.archived = meta["archived"]
+        repo.is_fork = meta["is_fork"]
         repo.has_readme = bool(result.get("has_readme"))
-        repo.license = _license_of(payload) or repo.license
-        repo.last_updated = _pushed_date(payload) or repo.last_updated
+        repo.license = meta["license"] or repo.license
+        repo.last_updated = meta["last_updated"] or repo.last_updated
         repo.owner_login = owner_login
         repo.access_date = date.today()
 
