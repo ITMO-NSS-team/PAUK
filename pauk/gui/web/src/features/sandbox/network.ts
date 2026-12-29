@@ -101,16 +101,21 @@ export function mountSandboxNetwork(
     },
   });
   const camera = renderer.getCamera();
-  const regions = mountRegionLayers(renderer, data, () => ({
-    selection: null,
-    lang: lang(),
-    theme: theme().id,
-    showRegions: true,
-    regionZoomThreshold: display().regionZoomThreshold,
-  }), false);
+  const regions = mountRegionLayers(
+    renderer,
+    data,
+    () => ({
+      selection: null,
+      lang: lang(),
+      theme: theme().id,
+      showRegions: true,
+      regionZoomThreshold: display().regionZoomThreshold,
+    }),
+    false,
+  );
   camera.on("updated", ({ ratio }) => {
     const threshold = display().edgeZoomThreshold;
-    const crossed = (edgeRatio > threshold) !== (ratio > threshold);
+    const crossed = edgeRatio > threshold !== ratio > threshold;
     edgeRatio = ratio;
     if (crossed) renderer.refresh({ schedule: true });
   });

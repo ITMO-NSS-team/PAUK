@@ -22,9 +22,10 @@ export function buildDisplaySliders(
     const config = DISPLAY_SLIDERS[key];
     return buildFilterRow({
       ...config,
-      max: zoomMax !== undefined && (key === "edgeZoomThreshold" || key === "labelZoomThreshold")
-        ? zoomMax
-        : config.max,
+      max:
+        zoomMax !== undefined && (key === "edgeZoomThreshold" || key === "labelZoomThreshold")
+          ? zoomMax
+          : config.max,
       key,
       label: t(config.label, lang),
       value: values[key],

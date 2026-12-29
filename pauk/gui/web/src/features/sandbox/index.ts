@@ -582,10 +582,15 @@ export function mountSandbox(
       }
       displayLang = lang();
       displaySliders.replaceChildren(
-        ...buildDisplaySliders(display, displayLang, (key, value) => {
-          display[key] = value;
-          graphView?.refresh();
-        }, MAP_CONFIG.camera.maxRatio),
+        ...buildDisplaySliders(
+          display,
+          displayLang,
+          (key, value) => {
+            display[key] = value;
+            graphView?.refresh();
+          },
+          MAP_CONFIG.camera.maxRatio,
+        ),
       );
     }
     title.textContent = c.title;

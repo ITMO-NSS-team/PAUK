@@ -34,23 +34,32 @@ export function drawNodeLabels(
     let x = node.x + node.size + 3;
     let y = node.y + settings.labelSize / 3;
     const pinInView =
-      node.keepLabel &&
-      node.x >= 0 && node.x <= width && node.y >= 0 && node.y <= height;
+      node.keepLabel && node.x >= 0 && node.x <= width && node.y >= 0 && node.y <= height;
     if (pinInView) {
-      x = Math.max(metrics.actualBoundingBoxLeft + pad, Math.min(x, width - metrics.actualBoundingBoxRight - pad));
+      x = Math.max(
+        metrics.actualBoundingBoxLeft + pad,
+        Math.min(x, width - metrics.actualBoundingBoxRight - pad),
+      );
       y = Math.max(ascent, Math.min(y, maxY));
     }
     const left = x - metrics.actualBoundingBoxLeft - pad;
     const right = x + metrics.actualBoundingBoxRight + pad;
     const overlaps = (baseline: number) =>
-      placed.some((box) =>
-        left < box.right && right > box.left &&
-        baseline - ascent < box.bottom && baseline + descent > box.top,
+      placed.some(
+        (box) =>
+          left < box.right &&
+          right > box.left &&
+          baseline - ascent < box.bottom &&
+          baseline + descent > box.top,
       );
     if (overlaps(y)) {
       if (!node.keepLabel) continue;
       const step = Math.ceil(ascent + descent);
-      for (let offset = step; pinInView && (y + offset <= maxY || y - offset >= ascent); offset += step) {
+      for (
+        let offset = step;
+        pinInView && (y + offset <= maxY || y - offset >= ascent);
+        offset += step
+      ) {
         if (y + offset <= maxY && !overlaps(y + offset)) {
           y += offset;
           break;
