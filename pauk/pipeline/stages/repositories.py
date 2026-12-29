@@ -440,14 +440,14 @@ class RepositoriesStage(EnrichmentStage):
         publication_ids = {key for repo in repositories.values() for key in repo.publication_ids}
         if not publication_ids:
             return
-        departments = {
+        pub_departments = {
             row["id"]: row.get("department_ids") or []
             for row in self.prepared.get_rows("publications", publication_ids, in_group=True)
         }
         for repo in repositories.values():
             repo.department_ids = list(dict.fromkeys([
                 *repo.department_ids,
-                *(department for key in repo.publication_ids for department in departments.get(key, ())),
+                *(dept for key in repo.publication_ids for dept in pub_departments.get(key, ())),
             ]))
 
     def _save_repositories(self, repositories: dict[str, Repository], original: dict[str, Repository],
@@ -505,6 +505,7 @@ class RepositoriesStage(EnrichmentStage):
             current.drop_automatic_claims(removed)
             for key in added:
                 current.add_automatic_publication(key)
+            current.department_ids = list(dict.fromkeys(current.department_ids))
 
         seed = None
         if before is None:
