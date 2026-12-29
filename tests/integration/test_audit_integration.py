@@ -29,6 +29,8 @@ from pauk.graph.client import Neo4jClient
 from pauk.graph.schema import create_constraints
 from pauk.settings import Settings
 from pauk.storage import PreparedStore
+from tests.support.audit import InMemorySink
+from tests.support.pdf import make_pdf_bytes
 
 try:
     from testcontainers.community.neo4j import Neo4jContainer
@@ -65,14 +67,6 @@ def tearDownModule():  # noqa: N802 - unittest's required hook name
         _raw_client.close()
     if _container is not None:
         _container.stop()
-
-
-class InMemorySink:
-    def __init__(self):
-        self.entries = []
-
-    def write(self, entries):
-        self.entries.extend(entries)
 
 
 class Neo4jIntegrationTestCase(unittest.TestCase):
@@ -482,7 +476,6 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         from pauk.graph.overrides import SET, deactivate_override, record_override
         from pauk.models import Publication, RepoLink
         from pauk.pipeline.stages.code_links import _approved_pdf_id
-        from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
         approved = "https://example.org/review.pdf"
         removed = "https://github.com/org/removed"
@@ -490,7 +483,7 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         store, extract, publish = self._pdf_pipeline(shared)
         source_id = _approved_pdf_id(approved)
         self.enterContext(patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                                return_value=_make_pdf_bytes(f"{removed}\n{shared}")))
+                                return_value=make_pdf_bytes(f"{removed}\n{shared}")))
         record_override(store.db, "Publication", "W1", SET, append_fields={"pdf_urls": [approved]})
         extract()
         publish(assessment_complete=True)
@@ -788,7 +781,6 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         from pauk.models import Publication
         from pauk.storage import PdfStore
         from pauk.urls import approved_pdf_id
-        from tests.unit.test_code_links_pdf import _make_pdf_bytes
 
         temp = self.enterContext(tempfile.TemporaryDirectory())
         config = Settings(data_dir=Path(temp), pdf_crawler_url="", link_relevance_provider="openrouter",
@@ -798,11 +790,11 @@ class SyncMentionsIntegrationTest(Neo4jIntegrationTestCase):
         reviewed_pdf = "https://publisher.org/reviewer.pdf"
         first.write_models("publications", [Publication(id="W1", title="Paper")])
         second.write_models("publications", [Publication(id="W2", title="Paper", pdf_urls=[native_pdf])])
-        PdfStore(db, config.pdf_dir).save("W2", _make_pdf_bytes(f"External baseline: {repo_url}"),
+        PdfStore(db, config.pdf_dir).save("W2", make_pdf_bytes(f"External baseline: {repo_url}"),
                                          source_url=native_pdf)
         record_override(db, "Publication", "W2", SET, append_fields={"pdf_urls": [reviewed_pdf]})
         self.enterContext(patch("pauk.pipeline.stages.code_links.download_public_pdf",
-                                return_value=_make_pdf_bytes(f"Authors released this code: {reviewed_url or repo_url}")))
+                                return_value=make_pdf_bytes(f"Authors released this code: {reviewed_url or repo_url}")))
         model = Mock(model="test-model", last_usage=None, last_response=None, last_error=None)
         model.chat_json.side_effect = lambda prompt: {
             "is_authors_artifact": "Authors released this code" in prompt,

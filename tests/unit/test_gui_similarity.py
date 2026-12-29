@@ -7,14 +7,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from pauk.gui.graph_builder.builder import GraphDataBuilder, _similar_repositories, write_site_data
-from pauk.gui.graph_builder.tests import test_graph_builder
+from pauk.gui.graph_builder.tests.fixtures import sample_db
 
 
 class GuiSimilarityTest(unittest.TestCase):
     def test_semantic_pair_below_ordinary_top_k_does_not_inherit_discarded_reasons(self):
         from pauk.gui.graph_builder.config import REPO_EDGES
 
-        db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        db = sample_db()
         original = db["repositories"][0]
         db["repositories"] = [{**original, "id": rid, "name": rid, "url": f"https://github.com/owner/{rid}"}
                                 for rid in ("R1", "R2", "R3", "R4")]
@@ -38,7 +38,7 @@ class GuiSimilarityTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.snapshot = self.root / "snapshot.json"
-        self.db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        self.db = sample_db()
         repo = self.db["repositories"][0]
         self.db["repositories"] = [{**repo, "id": rid} for rid in ("a", "b")]
         self.snapshot.write_text(json.dumps(self.db), encoding="utf8")
@@ -88,7 +88,7 @@ class GuiSimilarityTest(unittest.TestCase):
         self.assertEqual(_similar_repositories(sha256(self.snapshot.read_bytes()).hexdigest(), self.db, self.result), {})
 
     def test_similarity_layout_adds_labeled_edges_without_dropping_existing_signals(self):
-        db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        db = sample_db()
         repo = db["repositories"][0]
         db["repositories"].extend([{**repo, "id": "R2", "name": "other"},
                                    {**repo, "id": "R3", "name": "third"}])
@@ -113,7 +113,7 @@ class GuiSimilarityTest(unittest.TestCase):
             write_site_data(self.snapshot, self.root / "out", 42, similarity=self.result, similarity_layout=True)
 
     def test_overlay_keeps_all_coordinates_and_baseline_edges(self):
-        db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        db = sample_db()
         repo = db["repositories"][0]
         db["repositories"].extend([{**repo, "id": "R2", "name": "other"},
                                    {**repo, "id": "R3", "name": "third"}])
@@ -129,7 +129,7 @@ class GuiSimilarityTest(unittest.TestCase):
         self.assertIn("pub", edges[("R1", "R2")]["via"])
 
     def test_overlay_cli_export_and_public_contract(self):
-        db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        db = sample_db()
         repo = db["repositories"][0]
         db["repositories"].append({**repo, "id": "R2", "name": "other"})
         self.snapshot.write_text(json.dumps(db), encoding="utf8")

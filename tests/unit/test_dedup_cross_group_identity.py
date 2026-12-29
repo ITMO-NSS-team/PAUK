@@ -10,24 +10,13 @@ import mongomock
 
 from pauk.aliases import MergeAliasConflict
 from pauk.graph.overrides import record_relationship_override
-from pauk.graph.person_resolution import Decision
-from pauk.graph.person_resolution_single import SingleVerdict
 from pauk.models import Person, Publication, PublicationVersion, VersionAuthor
 from pauk.models.person import Authorship
 from pauk.pipeline.publication_identity import normalize_publication_doi, publication_identity_map
 from pauk.pipeline.stages.dedup import CANDIDATES_FILENAME, DedupStage, _norm_doi
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore, review
-
-
-class MergeJudge:
-    def __init__(self):
-        self.calls = []
-
-    def single_many(self, items):
-        self.calls.extend(items)
-        return {context.pair_id: SingleVerdict(Decision.MERGE, 0.99, "matching names")
-                for context, _ in items}
+from tests.support.person_resolution import MergeJudge
 
 
 class CrossGroupPublicationIdentityTest(unittest.TestCase):

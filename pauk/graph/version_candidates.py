@@ -771,8 +771,8 @@ def _candidate_pairs(rows: list[dict]) -> set[tuple[str, str]]:
 def find_version_candidates(client, judge=None, rows: list[dict] | None = None) -> list[dict]:
     """Every candidate version pair the graph currently holds, as review-
     journal rows (status "held", never "merged" - see the module
-    docstring). `client` is a Neo4jClient (or a compatible double, e.g.
-    tests.bench.mocks.RecordingNeo4jClient). `judge` routes MEDIUM_FUZZY,
+    docstring). `client` is a Neo4jClient or a compatible test double.
+    `judge` routes MEDIUM_FUZZY,
     see `route_medium_fuzzy`. `rows` skips the fetch when the caller has
     the publications already."""
     rows = client.fetch_publications_for_dedup() if rows is None else rows

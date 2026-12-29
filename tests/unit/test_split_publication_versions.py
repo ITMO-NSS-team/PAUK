@@ -21,7 +21,7 @@ from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.pdf import PdfStore
 from pauk.storage.publication_text import TEXT_BUCKET, PublicationTextStore
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 TITLE = "Deep learning for spider web classification"
 

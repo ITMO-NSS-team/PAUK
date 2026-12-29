@@ -54,6 +54,7 @@ packages = ["pauk"]
 [dependency-groups]
 dev = [
     "httpx2>=2.12.0",
+    "import-linter>=2.18",
     "mongomock>=4.3.0",
     "ruff>=0.14.0",
 ]
@@ -84,3 +85,24 @@ ignore = [
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.importlinter]
+root_packages = ["pauk", "tests"]
+contract_types = ["test-boundaries: tests.import_rules.TestBoundaries"]
+
+[[tool.importlinter.contracts]]
+name = "Unit, integration and bench share helpers only through common support"
+type = "layers"
+containers = ["tests"]
+layers = ["unit | integration | bench", "support : mcp_support"]
+exhaustive = true
+exhaustive_ignores = ["import_rules"]
+
+[[tool.importlinter.contracts]]
+name = "Test helpers have no circular dependencies"
+type = "acyclic_siblings"
+ancestors = ["tests", "pauk.cache.tests", "pauk.gui.graph_builder.tests"]
+
+[[tool.importlinter.contracts]]
+name = "Only tests import fixtures and no module imports test scenarios"
+type = "test-boundaries"

@@ -35,6 +35,7 @@ from pauk.pipeline.stages.dedup import (
 from pauk.settings import Settings
 from pauk.sources.llm import LlmConfigurationError
 from pauk.storage import PreparedStore, RawStore, review
+from tests.support.person_resolution import FakeModels
 
 
 def person(person_id: str, name: str, *, orcid: str | None = None) -> Person:
@@ -45,22 +46,6 @@ def person(person_id: str, name: str, *, orcid: str | None = None) -> Person:
         name_raw=name,
         orcid=orcid,
     )
-
-
-class FakeModels:
-    def __init__(self, first=None, second=None):
-        self.first = first
-        self.second = second
-        self.first_calls = []
-        self.second_calls = []
-
-    def first_many(self, items):
-        self.first_calls.extend(items)
-        return {pair_id: self.first for pair_id, _ in items}
-
-    def second_many(self, contexts):
-        self.second_calls.extend(contexts)
-        return {context.pair_id: self.second for context in contexts}
 
 
 class PersonResolutionPipelineTest(unittest.TestCase):

@@ -16,7 +16,7 @@ from pauk import cli
 from pauk.graph import version_split as split
 from pauk.settings import Settings
 from pauk.storage import RawStore
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class SplitCliTest(unittest.TestCase):

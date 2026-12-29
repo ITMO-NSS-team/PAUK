@@ -14,7 +14,7 @@ from pauk.models import Person
 from pauk.pipeline.stages.dedup import folded_ids
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, review
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class AliasReviewTest(unittest.TestCase):

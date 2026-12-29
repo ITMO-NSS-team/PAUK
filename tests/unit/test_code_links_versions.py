@@ -22,7 +22,7 @@ from pauk.sources.base import HttpRequestError
 from pauk.storage import PdfStore, PreparedStore, RawStore
 from pauk.storage.pdf import pdf_inputs_key
 from pauk.storage.publication_text import PublicationTextStore
-from tests.unit.test_code_links_pdf import _make_pdf_bytes
+from tests.support.pdf import make_pdf_bytes
 
 
 class CodeLinksVersionsTest(unittest.TestCase):
@@ -47,7 +47,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         retained_url = "https://github.com/org/retained"
         new_url = "https://github.com/org/new"
         legacy_url = "https://github.com/org/legacy"
-        pdf.write_bytes(_make_pdf_bytes(f"Code: {old_url}\nCode: {retained_url}\nCode: {legacy_url}"))
+        pdf.write_bytes(make_pdf_bytes(f"Code: {old_url}\nCode: {retained_url}\nCode: {legacy_url}"))
         row = self.run_stage()
         for link in row.links:
             if link.url == legacy_url:
@@ -56,7 +56,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
                 link.bind_repository(1 if link.url == retained_url else 2)
         self.prepared.upsert_models("repo_links", [row])
 
-        pdf.write_bytes(_make_pdf_bytes(f"Code: {new_url}\nCode: {retained_url}\nCode: {legacy_url}"))
+        pdf.write_bytes(make_pdf_bytes(f"Code: {new_url}\nCode: {retained_url}\nCode: {legacy_url}"))
         for _ in range(2):
             result = self.run_stage()
             self.assertEqual({link.url: link.repository_github_id for link in result.links},
@@ -67,8 +67,8 @@ class CodeLinksVersionsTest(unittest.TestCase):
         self.prepared.write_models("publications", [Publication(
             id="W1", title="paper", merged_ids=["W2"], versions=[{"openalex_id": "W2"}],
         )])
-        (self.config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Short version without code."))
-        (self.config.pdf_dir / "W2.pdf").write_bytes(_make_pdf_bytes("Our code: https://github.com/org/repo"))
+        (self.config.pdf_dir / "W1.pdf").write_bytes(make_pdf_bytes("Short version without code."))
+        (self.config.pdf_dir / "W2.pdf").write_bytes(make_pdf_bytes("Our code: https://github.com/org/repo"))
         [link] = self.run_stage().links
         self.assertEqual([(o.pdf_id, o.page_number) for o in link.occurrences], [("W2", 1)])
         publication = next(self.prepared.read_models("publications", Publication))
@@ -78,7 +78,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
 
     def test_only_cached_version_can_supply_the_publication_pdf(self):
         self.prepared.write_models("publications", [Publication(id="W1", title="paper", versions=[{"openalex_id": "W2"}])])
-        (self.config.pdf_dir / "W2.pdf").write_bytes(_make_pdf_bytes("https://github.com/org/repo"))
+        (self.config.pdf_dir / "W2.pdf").write_bytes(make_pdf_bytes("https://github.com/org/repo"))
         [link] = self.run_stage().links
         self.assertEqual(link.occurrences[0].pdf_id, "W2")
         self.assertFalse((self.config.pdf_dir / "W1.pdf").exists())
@@ -87,7 +87,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         self.prepared.write_models("publications", [Publication(
             id="W1", title="paper", pdf_urls=["https://example.org/main.pdf"], merged_ids=["W2"],
         )])
-        (self.config.pdf_dir / "W2.pdf").write_bytes(_make_pdf_bytes("https://github.com/org/repo"))
+        (self.config.pdf_dir / "W2.pdf").write_bytes(make_pdf_bytes("https://github.com/org/repo"))
         [link] = self.run_stage().links
         self.assertEqual(link.occurrences[0].pdf_id, "W2")
         publication = next(self.prepared.read_models("publications", Publication))
@@ -99,7 +99,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         )])
         (self.config.pdf_dir / "W2.pdf").write_bytes(b"broken pdf")
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
-            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            http.return_value.get_bytes.return_value = make_pdf_bytes("https://github.com/org/recovered")
             CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
             http.return_value.get_bytes.assert_called_once()
             self.assertEqual(http.return_value.get_bytes.call_args.args, ("https://example.org/main.pdf",))
@@ -134,7 +134,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
             ],
         )])
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
-            http.return_value.get_bytes.return_value = _make_pdf_bytes(
+            http.return_value.get_bytes.return_value = make_pdf_bytes(
                 "https://github.com/org/preprint-code"
             )
             CodeLinksStage(
@@ -160,7 +160,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         PdfStore(self.db, self.config.pdf_dir).save("catalog:article", b"corrupt")
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
             http.return_value.get_bytes.side_effect = [
-                HttpRequestError("GET", primary, status_code=403), _make_pdf_bytes("https://github.com/org/repo"),
+                HttpRequestError("GET", primary, status_code=403), make_pdf_bytes("https://github.com/org/repo"),
             ]
             stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
             self.assertEqual(stage.run()["publications"], 1)
@@ -186,7 +186,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
             if doi == "10.1/article":
                 raise RuntimeError("primary PDF unavailable")
             self.assertEqual(doi, "10.1/preprint")
-            return _make_pdf_bytes("https://github.com/org/preprint-code")
+            return make_pdf_bytes("https://github.com/org/preprint-code")
 
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
             http.return_value.get_bytes.side_effect = download
@@ -206,7 +206,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
                     CodeLink(url="https://github.com/org/old-main", occurrences=[LinkOccurrence(pdf_id="W1", page_number=1)]),
                     CodeLink(url="https://github.com/org/version", occurrences=[LinkOccurrence(pdf_id="W2", page_number=1)]),
                 ])])
-                (self.config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("https://github.com/org/current"))
+                (self.config.pdf_dir / "W1.pdf").write_bytes(make_pdf_bytes("https://github.com/org/current"))
                 alias = self.config.pdf_dir / "W2.pdf"
                 if not missing:
                     alias.write_bytes(b"broken pdf")
@@ -230,7 +230,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
             texts.save(pub, original)
         self.assertEqual(pub.full_text, "    ")
         self.prepared.write_models("publications", [pub])
-        (self.config.pdf_dir / "W1.pdf").write_bytes(_make_pdf_bytes("Partial text"))
+        (self.config.pdf_dir / "W1.pdf").write_bytes(make_pdf_bytes("Partial text"))
         (self.config.pdf_dir / "W2.pdf").write_bytes(b"broken")
         self.run_stage()
         saved = next(self.prepared.read_models("publications", Publication))
@@ -242,7 +242,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         preprint = "archive:preprint"
         url = "https://example.org/preprint.pdf"
         store = PdfStore(self.db, self.config.pdf_dir)
-        recovered = _make_pdf_bytes("https://github.com/org/recovered")
+        recovered = make_pdf_bytes("https://github.com/org/recovered")
         for cached_article in (False, True):
             with self.subTest(cached_article=cached_article):
                 self.prepared.write_models("publications", [Publication(
@@ -253,7 +253,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
                 )])
                 store.save(preprint, b"broken")
                 if cached_article:
-                    store.save("catalog:article", _make_pdf_bytes("Article without code"))
+                    store.save("catalog:article", make_pdf_bytes("Article without code"))
                 with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
                     http.return_value.get_bytes.return_value = recovered
                     CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
@@ -273,13 +273,13 @@ class CodeLinksVersionsTest(unittest.TestCase):
             {"source": "archive", "source_id": "preprint", "pdf_urls": [url]},
         ])
         self.prepared.write_models("publications", [pub])
-        store.save("catalog:article", _make_pdf_bytes("Article without code"))
+        store.save("catalog:article", make_pdf_bytes("Article without code"))
         self.prepared.write_models("repo_links", [RepoLink(publication_id=pub.id, links=[
             CodeLink(url="https://github.com/org/stale",
                      occurrences=[LinkOccurrence(page_number=1, pdf_id=preprint)]),
         ])])
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
-            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            http.return_value.get_bytes.return_value = make_pdf_bytes("https://github.com/org/recovered")
             CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
             self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list], [(url,)])
         [link] = next(self.prepared.read_models("repo_links", RepoLink)).links
@@ -297,14 +297,14 @@ class CodeLinksVersionsTest(unittest.TestCase):
             {"source": "archive", "source_id": "preprint", "pdf_urls": [url]},
         ])
         self.prepared.upsert_models("publications", [pub])
-        PdfStore(self.db, self.config.pdf_dir).save(primary, _make_pdf_bytes("Article without code"))
+        PdfStore(self.db, self.config.pdf_dir).save(primary, make_pdf_bytes("Article without code"))
         other = PreparedStore(self.db, "other")
         other.upsert_models("repo_links", [RepoLink(publication_id=pub.id, links=[
             CodeLink(url="https://github.com/org/stale",
                      occurrences=[LinkOccurrence(page_number=1, pdf_id=version)]),
         ])])
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
-            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            http.return_value.get_bytes.return_value = make_pdf_bytes("https://github.com/org/recovered")
             CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config).run()
             self.assertEqual([call.args for call in http.return_value.get_bytes.call_args_list], [(url,)])
         [links] = self.prepared.read_models("repo_links", RepoLink)
@@ -319,9 +319,9 @@ class CodeLinksVersionsTest(unittest.TestCase):
         pub = build_publication("pub_1", [retained, removed])
         self.prepared.upsert_models("publications", [pub])
         store = PdfStore(self.db, self.config.pdf_dir)
-        store.save(retained.key, _make_pdf_bytes("Article https://github.com/org/shared"),
+        store.save(retained.key, make_pdf_bytes("Article https://github.com/org/shared"),
                    inputs_key=pdf_inputs_key(retained.pdf_urls, None))
-        store.save(removed.key, _make_pdf_bytes(
+        store.save(removed.key, make_pdf_bytes(
             "Preprint https://github.com/org/shared\nhttps://github.com/org/preprint-only",
         ), inputs_key=pdf_inputs_key(removed.pdf_urls, None))
         stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
@@ -377,7 +377,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
 
             stage.force = False
             http.return_value.get_bytes.side_effect = None
-            http.return_value.get_bytes.return_value = _make_pdf_bytes("https://github.com/org/recovered")
+            http.return_value.get_bytes.return_value = make_pdf_bytes("https://github.com/org/recovered")
             self.assertEqual(stage.run()["publications"], 1)
             row = next(self.prepared.read_models("repo_links", RepoLink))
             self.assertEqual([link.url for link in row.links], ["https://github.com/org/recovered"])
@@ -397,7 +397,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
             url="https://github.com/org/version", occurrences=[LinkOccurrence(pdf_id=legacy.key, page_number=1)],
         )])])
         store = PdfStore(self.db, self.config.pdf_dir)
-        store.save(retained.key, _make_pdf_bytes("Article text"), inputs_key=pdf_inputs_key(retained.pdf_urls, None))
+        store.save(retained.key, make_pdf_bytes("Article text"), inputs_key=pdf_inputs_key(retained.pdf_urls, None))
         stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
 
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
@@ -407,7 +407,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
             saved = next(self.prepared.read_models("publications", Publication))
             self.assertEqual(saved.processing["code_links"].status, "failed")
 
-            store.save(legacy.source_id, _make_pdf_bytes("Preprint https://github.com/org/recovered"))
+            store.save(legacy.source_id, make_pdf_bytes("Preprint https://github.com/org/recovered"))
             self.assertEqual(stage.run()["publications"], 1)
             row = next(self.prepared.read_models("repo_links", RepoLink))
             self.assertEqual([link.url for link in row.links], ["https://github.com/org/recovered"])
@@ -417,7 +417,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
 
     def test_legacy_evidence_is_replaced_only_when_the_same_file_was_read(self):
         store = PdfStore(self.db, self.config.pdf_dir)
-        store.save("W1", _make_pdf_bytes("https://github.com/org/current"))
+        store.save("W1", make_pdf_bytes("https://github.com/org/current"))
         for separate_files, broken_legacy in ((False, False), (True, False), (True, True)):
             with self.subTest(separate_files=separate_files, broken_legacy=broken_legacy):
                 self.prepared.write_models("publications", [Publication(
@@ -428,7 +428,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
                     url="https://github.com/org/old", occurrences=[LinkOccurrence(pdf_id="W1", page_number=1)],
                 )])])
                 if separate_files:
-                    store.save("openalex:W1", _make_pdf_bytes("https://github.com/org/current"))
+                    store.save("openalex:W1", make_pdf_bytes("https://github.com/org/current"))
                 if broken_legacy:
                     store.save("W1", b"broken")
                 links = self.run_stage().links
@@ -450,10 +450,10 @@ class CodeLinksVersionsTest(unittest.TestCase):
             url="https://github.com/org/old-legacy", occurrences=[LinkOccurrence(pdf_id="W2", page_number=1)],
         )])])
         store = PdfStore(self.db, self.config.pdf_dir)
-        store.save(article.key, _make_pdf_bytes("Article https://github.com/org/article"))
+        store.save(article.key, make_pdf_bytes("Article https://github.com/org/article"))
 
         with patch("pauk.pipeline.stages.code_links.HttpClient") as http:
-            http.return_value.get_bytes.return_value = _make_pdf_bytes("New https://github.com/org/new")
+            http.return_value.get_bytes.return_value = make_pdf_bytes("New https://github.com/org/new")
             stage = CodeLinksStage(self.prepared, RawStore(self.db, "sample"), self.config)
             self.assertEqual(stage.run()["publications"], 1)
             http.return_value.get_bytes.assert_called_once()
@@ -468,7 +468,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
 
     def test_identical_context_in_two_versions_keeps_both_provenances(self):
         self.prepared.write_models("publications", [Publication(id="W1", title="paper", merged_ids=["W2"])])
-        data = _make_pdf_bytes("https://github.com/org/repo")
+        data = make_pdf_bytes("https://github.com/org/repo")
         for pdf_id in ("W1", "W2"):
             (self.config.pdf_dir / f"{pdf_id}.pdf").write_bytes(data)
         [link] = self.run_stage().links
@@ -487,7 +487,7 @@ class CodeLinksVersionsTest(unittest.TestCase):
         url = "https://github.com/org/repo"
         self.prepared.write_models("publications", [Publication(id="W1", title="paper", merged_ids=["W2"])])
         for pdf_id in ("W1", "W2"):
-            (self.config.pdf_dir / f"{pdf_id}.pdf").write_bytes(_make_pdf_bytes(url))
+            (self.config.pdf_dir / f"{pdf_id}.pdf").write_bytes(make_pdf_bytes(url))
         [extracted] = self.run_stage().links
         self.prepared.write_models("repo_links", [RepoLink(publication_id="W1", links=[
             extracted.model_copy(update={"repository_github_id": identity, "occurrences": [occurrence]})

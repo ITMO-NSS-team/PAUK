@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from pauk.cli import _build_parser, main
-from pauk.gui.graph_builder.tests import test_graph_builder
+from pauk.gui.graph_builder.tests.fixtures import sample_db
 from pauk.similarity.index import DIMENSIONS, build_index
 from pauk.similarity.workflow import build_map
 
@@ -26,7 +26,7 @@ class SelectedProfileBuildTests(unittest.TestCase):
         self.corpus = self.root / "corpus"
         self.index = self.root / "index"
         self.cache = self.root / "readmes"
-        self.db = test_graph_builder.BuildGraphDataIntegrationTest._sample_db()
+        self.db = sample_db()
         original = self.db["repositories"][0]
         self.db["repositories"] = [{**original, "id": rid, "name": rid, "description": "Analyze acoustic measurements",
                                      "topics": ["audio"], "url": f"https://github.com/owner{i}/audio"}

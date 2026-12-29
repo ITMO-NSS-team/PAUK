@@ -9,18 +9,17 @@ from fastapi.testclient import TestClient
 from pymongo.errors import AutoReconnect
 
 from pauk.admin import deps, nodes
-from pauk.admin.app import build
 from pauk.graph.overrides import COLLECTION, apply_overrides
-from pauk.settings import Settings
-from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
+from tests.support.graph import FakePanelGraph
+from tests.unit.admin_case import build_panel
+from tests.unit.admin_forms import RenderedForms, form_data
 
 
 class RepositoryNameFormsTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient().pauk
         self.graph = FakePanelGraph()
-        app = build(Settings(neo4j_password=""), self.db)
+        app = build_panel(self.db)
         app.dependency_overrides[deps.graph_for] = lambda: self.graph
         app.dependency_overrides[deps.get_session] = lambda: {
             "login": "editor", "role": "editor", "csrf": "test-csrf",
@@ -35,8 +34,7 @@ class RepositoryNameFormsTest(unittest.TestCase):
 
     def edit(self, node_id, **changes):
         form = self.form(node_id)
-        form["fields"].update(changes)
-        return self.client.post(form["action"], data=form["fields"])
+        return self.client.post(form["action"], data=form_data(form, **changes))
 
     def add_repository(self, node_id, name):
         url = f"https://github.com/team/{node_id}"
@@ -188,8 +186,7 @@ class RepositoryNameFormsTest(unittest.TestCase):
         self.add_repository("stale", True)
         old = self.form("stale")
         self.assertEqual(self.edit("stale", name="newest").status_code, 303)
-        old["fields"]["name"] = "outdated"
-        response = self.client.post(old["action"], data=old["fields"])
+        response = self.client.post(old["action"], data=form_data(old, name="outdated"))
         self.assertIn("stale=1", response.headers["location"])
         self.assertEqual(self.graph.nodes["Repository", "stale"]["name"], "newest")
         self.assertEqual(self.db[COLLECTION].find_one({"target_id": "stale"})["fields"], {"name": "newest"})

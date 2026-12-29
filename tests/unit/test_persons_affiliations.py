@@ -43,7 +43,7 @@ def orcid_record(name, start=None, end=None, ror=None):
     ]}}}
 
 
-class AffiliationBackfillTest(unittest.TestCase):
+class _PersonsStageTest(unittest.TestCase):
     def run_stage(self, person, publications, author_payload, orcid_payload=None):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -61,6 +61,8 @@ class AffiliationBackfillTest(unittest.TestCase):
             PersonsStage(prepared, raw, Settings(data_dir=root)).run()
         return next(prepared.read_models("persons", Person))
 
+
+class AffiliationBackfillTest(_PersonsStageTest):
     def test_affiliation_of_the_works_own_year_fills_the_gap(self):
         person = Person(id="A1", openalex_id="A1", is_itmo=False, name_raw="Anonymous Depositor",
                         authored=[Authorship(publication_id="W1", position=1),
@@ -137,7 +139,7 @@ class AffiliationBackfillTest(unittest.TestCase):
         self.assertIsNone(authorship.affiliation_source)
 
 
-class OrcidIdentityTest(AffiliationBackfillTest):
+class OrcidIdentityTest(_PersonsStageTest):
     """What ORCID states about who the author is, beyond where they worked."""
 
     @staticmethod

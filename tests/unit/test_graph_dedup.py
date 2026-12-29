@@ -16,7 +16,7 @@ from pauk.pipeline.stages.dedup import plan_person_merges
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
 from pauk.storage.person_identity import person_orcid_references
-from tests.bench.mocks import RecordingNeo4jClient
+from tests.support.recording_graph import RecordingNeo4jClient
 
 
 class CollectRawOrcidsTest(unittest.TestCase):

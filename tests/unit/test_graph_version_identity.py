@@ -13,23 +13,12 @@ import mongomock
 
 from pauk.graph.client import Neo4jClient
 from pauk.graph.dedup import dedup_graph_persons
-from pauk.graph.person_resolution import Decision
-from pauk.graph.person_resolution_single import SingleVerdict
 from pauk.models import Person, Publication, PublicationVersion
 from pauk.models.person import Authorship
 from pauk.pipeline.stages.dedup import DedupStage
 from pauk.settings import Settings
 from pauk.storage import PreparedStore, RawStore
-
-
-class EagerJudge:
-    def __init__(self):
-        self.calls = []
-
-    def single_many(self, items):
-        self.calls.extend(items)
-        return {context.pair_id: SingleVerdict(Decision.MERGE, 0.99, "matching names")
-                for context, _ in items}
+from tests.support.person_resolution import MergeJudge
 
 
 class RecordingGraph:
@@ -79,7 +68,7 @@ class GraphVersionIdentityTest(unittest.TestCase):
         publications = list(copy.deepcopy(details).values())
         saved_publications = copy.deepcopy(publications)
         client = RecordingGraph(rows, publications)
-        judge = EagerJudge()
+        judge = MergeJudge()
         with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
             removed, report = dedup_graph_persons(client, {}, models=judge if resolved else None)
         self.assertEqual(rows, saved)
@@ -205,7 +194,7 @@ class GraphVersionIdentityTest(unittest.TestCase):
                 ])
                 config = replace(Settings(data_dir=Path(temporary)), person_resolution_enabled=resolved)
                 stage = DedupStage(prepared, RawStore(db, "current"), config)
-                judge = EagerJudge()
+                judge = MergeJudge()
                 with (
                     patch("pauk.pipeline.person_resolution.ResolutionModels", return_value=judge),
                     patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5),
@@ -233,7 +222,7 @@ class GraphVersionIdentityTest(unittest.TestCase):
         publications = [{**work, "year": 2030 if work["id"] == "W1" else 2024, "title": "Paper"}
                         for work in details.values()]
         client = GraphWithAuthorships(rows, publications)
-        judge = EagerJudge()
+        judge = MergeJudge()
         with patch("pauk.graph.person_resolution.logistic_probability", return_value=0.5):
             removed, _ = dedup_graph_persons(client, {}, models=judge)
         self.assertEqual(removed, 0)

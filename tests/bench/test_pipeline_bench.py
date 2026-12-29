@@ -16,8 +16,7 @@ from unittest import mock
 import mongomock
 import pytest
 
-from pauk.graph.jsonl_loader import load_prepared_rows, normalize_repo_url
-from pauk.graph.load import ENTITY_FILES
+from pauk.graph.jsonl_loader import normalize_repo_url
 from pauk.graph.version_candidates import find_version_candidates
 from pauk.models import GitHubProfile, Person, Publication, RepoLink, Repository
 from pauk.models.processing import ProcessingState, ProcessingStatus
@@ -35,7 +34,6 @@ from tests.bench.mocks import (
     MockOpenRouterClient,
     MockOrcidClient,
     MockPdfHttpClient,
-    RecordingNeo4jClient,
 )
 from tests.bench.universe import (
     ARCHIVE_AUTHOR_AFFILIATION,
@@ -70,6 +68,8 @@ from tests.bench.universe import (
     build_universe,
     repo_github_id,
 )
+from tests.support.publish import load_group
+from tests.support.recording_graph import RecordingNeo4jClient
 
 GROUP = "bench"
 
@@ -158,13 +158,10 @@ def bench(tmp_path_factory) -> SimpleNamespace:
         for p in patches:
             p.stop()
 
-    def rows_by_file():
-        return {filename: list(prepared.read_rows(entity)) for entity, filename in ENTITY_FILES.items()}
-
     client = RecordingNeo4jClient()
-    load_prepared_rows(client, rows_by_file())
+    load_group(client, prepared)
     snapshot_first = client.snapshot()
-    load_prepared_rows(client, rows_by_file())
+    load_group(client, prepared)
     snapshot_second = client.snapshot()
 
     publications = {p.id: p for p in prepared.read_models("publications", Publication)}
@@ -403,7 +400,7 @@ def test_variant_split_merges_transitively_including_cyrillic(bench):
     assert {"E. Smirnova", "Екатерина Смирнова"} <= set(canonical.name_variants)
 
 
-def test_same_name_without_distinguishing_marks_merges_by_default(bench):
+def test_same_name_with_a_shared_coauthor_merges_in_legacy_mode(bench):
     assert bench.person_id("A5000000056") == bench.person_id("A5000000057")
     canonical = bench.person("A5000000056")
     assert {a.publication_id for a in canonical.authored} == {

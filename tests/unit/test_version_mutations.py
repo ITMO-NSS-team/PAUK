@@ -22,8 +22,8 @@ from pauk.jobs import locks
 from pauk.jobs.models import GRAPH
 from pauk.settings import Settings
 from pauk.storage import review, version_repair
+from tests.support.graph import FakePanelGraph
 from tests.unit.admin_forms import RenderedForms
-from tests.unit.test_admin_nodes import FakePanelGraph
 
 VERSION = ("Publication", "IS_VERSION", "Publication")
 EDGE = (*VERSION, "W2", "W1")
@@ -58,7 +58,7 @@ class _MutationTest(unittest.TestCase):
         self.graph.add("Person", "A1", name_en="Author")
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.config = Settings(data_dir=Path(temporary.name))
+        self.config = Settings(data_dir=Path(temporary.name), neo4j_password="", admin_secure_cookie=False)
         self.enterContext(patch.object(admin_cli, "audited_client", return_value=self.graph))
         self.enterContext(patch.object(graph_repair, "audited_client", return_value=self.graph))
         self.enterContext(patch.object(version_link, "audited_client", return_value=self.graph))
