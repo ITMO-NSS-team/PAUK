@@ -8,9 +8,7 @@ from pathlib import Path
 
 from pauk.storage.atomic import AtomicWriter
 
-VIDEO_FILENAME = re.compile(
-    r"(?:W[0-9]+|pub_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.mp4"
-)
+VIDEO_FILENAME = re.compile(r"(?:W[0-9]+|pub_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.mp4")
 
 
 def main() -> None:
@@ -23,9 +21,7 @@ def main() -> None:
     keys = sorted(
         path.stem
         for path in args.directory.iterdir()
-        if VIDEO_FILENAME.fullmatch(path.name)
-        and path.is_file()
-        and path.stat().st_size > 0
+        if VIDEO_FILENAME.fullmatch(path.name) and path.is_file() and path.stat().st_size > 0
     )
     with AtomicWriter(args.directory / "index.json") as index:
         json.dump(keys, index)

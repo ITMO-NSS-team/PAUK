@@ -49,7 +49,7 @@ class BuildGraphDataIntegrationTest(unittest.TestCase):
             "repo_depts": [{"rid": "R1", "did": "d1"}],
         })
 
-    def test_invalid_snapshot_fails_before_layout_or_assignment(self):
+    def test_invalid_snapshot_fails_before_layout_or_assignment(self) -> None:
         db = self._sample_db()
         del db["repositories"][0]["forks_num"]
         with patch("pauk.gui.graph_builder.builder.GraphLayoutBuilder") as layout:
@@ -112,11 +112,11 @@ class BuildGraphDataIntegrationTest(unittest.TestCase):
         self.assertCountEqual(summary["all_edges"], [{"s": "A1", "t": "P1"}, {"s": "E1", "t": "P1"}])
         self.assertEqual({a["key"] for a in detail["authors"]}, {"A1", "E1"})
 
-    def test_private_summary_uses_initials(self):
+    def test_private_summary_uses_initials(self) -> None:
         summary, _detail = GraphDataBuilder(self._sample_db(), seed=1).build()
         self.assertEqual(summary["authors"][0]["label"], "Иванов И.")
 
-    def test_summary_prefers_structured_russian_label_when_english_parts_are_missing(self):
+    def test_summary_prefers_structured_russian_label_when_english_parts_are_missing(self) -> None:
         db = self._sample_db()
         db["persons"][0]["surname_en"] = None
         db["persons"][0]["first_name_en"] = None

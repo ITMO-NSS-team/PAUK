@@ -118,13 +118,13 @@ class LoadDbTest(unittest.TestCase):
         for name in TABLE_ORDER:
             self.assertEqual(db[name], responses[TABLE_ORDER.index(name)])
 
-    def test_query_columns_match_contract_even_for_empty_tables(self):
+    def test_query_columns_match_contract_even_for_empty_tables(self) -> None:
         driver = SequentialFakeDriver([[] for _ in TABLE_ORDER])
         load_db(driver)
         for name, query in zip(TABLE_ORDER, driver.queries, strict=True):
             self.assertEqual(set(re.findall(r" AS (\w+)", query)), set(EXPORT_COLUMNS[name]), name)
 
-    def test_rejects_missing_column_in_exported_rows(self):
+    def test_rejects_missing_column_in_exported_rows(self) -> None:
         with self.assertRaisesRegex(ValueError, "persons.*row 1.*missing columns"):
             load_db(SequentialFakeDriver([[{"id": "A1"}]] + [[] for _ in TABLE_ORDER[1:]]))
 
@@ -238,7 +238,7 @@ class PartialExportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.export([], ["repos"], self.cache_dir / "out.json")
 
-    def test_can_replace_incompatible_tables_in_base(self):
+    def test_can_replace_incompatible_tables_in_base(self) -> None:
         for invalid in ([{"id": "old"}], None):
             with self.subTest(invalid=invalid):
                 self.base["repositories"] = invalid
@@ -248,7 +248,7 @@ class PartialExportTest(unittest.TestCase):
                 self.export([[] for name in TABLE_ORDER if name in tables], ["repos"], output)
                 self.assertEqual(json.loads(output.read_text())["repositories"], [])
 
-    def test_rejects_incompatible_retained_rows_before_connecting(self):
+    def test_rejects_incompatible_retained_rows_before_connecting(self) -> None:
         del self.base["persons"][0]["surname_en"]
         self.base_path.write_text(json.dumps(self.base))
         with mock.patch("pauk.cache.export.GraphDatabase.driver") as driver:

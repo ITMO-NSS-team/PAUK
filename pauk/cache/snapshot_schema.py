@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import Any
+from typing import NoReturn
 
 SNAPSHOT_COLUMNS: dict[str, tuple[str, ...]] = {
     "persons": (
@@ -88,9 +88,7 @@ EXPORT_COLUMNS = {
 }
 
 
-def validate_snapshot(
-    graph: Any, *, tables: Collection[str] | None = None, fresh_export: bool = False
-) -> None:
+def validate_snapshot(graph: object, *, tables: Collection[str] | None = None, fresh_export: bool = False) -> None:
     """Reject missing tables/columns before layout; null values and extra keys are allowed.
 
     ``tables`` limits validation to a partial export's fresh or retained tables.
@@ -98,8 +96,8 @@ def validate_snapshot(
     Empty tables are valid and need no placeholder rows.
     """
 
-    def fail(problem: str) -> None:
-        raise ValueError(f"invalid graph snapshot: {problem}; rebuild with 'pauk cache export'")
+    def fail(problem: str) -> NoReturn:
+        raise ValueError(f"Invalid graph snapshot: {problem}; rebuild with 'pauk cache export'")
 
     if not isinstance(graph, dict):
         fail("expected a JSON object")

@@ -96,7 +96,7 @@ class PublicBuildTest(unittest.TestCase):
                 data = {k: v for k, v in data.items() if k not in ("departments", "repo_groups")}
             self.assertEqual(_keys(data) & forbidden, set(), name)
 
-    def test_map_labels_use_initials_but_details_keep_full_names(self):
+    def test_map_labels_use_initials_but_details_keep_full_names(self) -> None:
         labels = {(a["label"], a["label_en"]) for a in self.graph["authors"]}
         details = {a["key"]: (a["name_ru"], a["name_en"]) for a in self.files["authors-detail.json"]}
         self.assertEqual(labels, {("Иванов И.", "Ivanov I."), ("Петров П. П.", "Petrov P. P."),
@@ -128,7 +128,7 @@ class PublicBuildTest(unittest.TestCase):
 
 
 class PublicTextTest(unittest.TestCase):
-    def test_english_label_falls_back_to_russian_initials(self):
+    def test_english_label_falls_back_to_russian_initials(self) -> None:
         row = {"surname_ru": "Иванов", "first_name_ru": "Иван", "second_name_ru": "Иванович"}
         self.assertEqual(author_labels(row), ("Иванов И. И.", "Иванов И. И."))
 
