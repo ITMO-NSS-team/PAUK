@@ -146,7 +146,7 @@ def add_parser(subparsers) -> None:
     p.add_argument("--baseline", help="variant the others are compared with, e.g. full:hybrid")
     p.add_argument("--against", default=None, help="judge to compare --judge with instead of judgments.json")
 
-    p = sub.add_parser("web", help="labeling web app over a pool's items (localhost only)")
+    p = sub.add_parser("web", help="labeling and live RAG web pages (localhost only)")
     p.add_argument("--run", default=None, help="run directory under data/rag/runs (default: all runs listed)")
     p.add_argument("--run-dir", default=None, help="a single run directory anywhere")
     p.add_argument("--judge", default=None, help="pre-fill the judge name in the UI")
@@ -395,8 +395,9 @@ def run(args, config: Settings) -> None:
             runs_dir_, only = single.parent, single.name
         else:
             runs_dir_, only = runs_dir(config), args.run
-        app = make_app(runs_dir_, only=only)
+        app = make_app(runs_dir_, only=only, config=config)
         url = f"http://{args.host}:{args.port}/?run={only or ''}&judge={args.judge or ''}"
-        print(json.dumps({"url": url, "runs_dir": str(runs_dir_)}, ensure_ascii=False))
+        ask_url = f"http://{args.host}:{args.port}/ask"
+        print(json.dumps({"url": url, "ask_url": ask_url, "runs_dir": str(runs_dir_)}, ensure_ascii=False))
         # Localhost by default: the pages carry abstracts and READMEs.
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

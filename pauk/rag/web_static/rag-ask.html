@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAG-поиск по графу PAUK</title>
+<style>
+  :root { --bg: #fff; --fg: #1b1b1b; --muted: #6b6b6b; --line: #e3e3e3; --soft: #f5f5f5;
+          --accent: #3555e0; --bad: #c0392b; --good: #1f7a3f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161616; --fg: #e8e8e8; --muted: #9a9a9a; --line: #333; --soft: #1f1f1f;
+            --accent: #8ea2ff; --bad: #ff7b6b; --good: #6ed69b; }
+  }
+  html, body { height: 100%; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden;
+         font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  header { flex: 0 0 auto; display: flex; gap: 12px; align-items: center; padding: 6px 14px;
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  header a { color: var(--accent); text-decoration: none; }
+  header a:hover { text-decoration: underline; }
+  .small { color: var(--muted); font-size: 12px; }
+  main { flex: 1; min-height: 0; width: 100%; max-width: none; margin: 0; padding: 8px 14px;
+         display: flex; flex-direction: column; gap: 6px; }
+  form { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; }
+  textarea { width: 100%; min-height: 36px; height: 40px; max-height: 70px; resize: vertical;
+             font: inherit; padding: 5px 8px; color: var(--fg); background: var(--bg);
+             border: 1px solid var(--line); border-radius: 6px; }
+  .examples { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 1px; }
+  .chip, button { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px;
+                  color: var(--fg); background: var(--bg); cursor: pointer; white-space: nowrap; }
+  .chip { font-size: 11px; padding: 3px 7px; }
+  .chip:hover, button:hover { background: var(--soft); }
+  button[type="submit"] { background: var(--accent); color: #fff; border-color: var(--accent); padding: 5px 14px; }
+  button[disabled] { opacity: .6; cursor: wait; }
+  .options { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+  .options label { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); }
+  .options select, .options input[type="number"] { font: inherit; padding: 3px 5px; color: var(--fg);
+              background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+  .options input[type="number"] { width: 54px; }
+  #ask-status { min-height: 15px; font-size: 12px; }
+  #ask-result { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .result-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+                 grid-template-rows: minmax(0, auto) minmax(0, 1fr); gap: 8px; }
+  .answer-panel { grid-column: 1 / -1; max-height: 28vh; min-height: 0; }
+  .panel { border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; background: var(--bg);
+           min-height: 0; display: flex; flex-direction: column; }
+  .block-title { font-weight: 600; margin: 0 0 5px; font-size: 13px; flex: 0 0 auto; }
+  .block-body { overflow: auto; min-height: 0; flex: 1; padding-right: 2px; }
+  .answer { padding: 0; border: none; background: none; }
+  .answer p { margin: 0 0 5px; }
+  .answer ul { margin: 3px 0 5px 18px; padding: 0; }
+  .answer a { color: var(--accent); }
+  .note { padding: 4px 7px; border-left: 3px solid #d39b26; background: var(--soft); margin: 4px 0; font-size: 12px; }
+  .err { color: var(--bad); }
+  .cards { display: flex; flex-direction: column; gap: 5px; }
+  .card { padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--soft);
+          min-width: 0; }
+  .card-head { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+  .card-title { min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; }
+  .card-sub { color: var(--muted); font-size: 11px; line-height: 1.3; margin-top: 2px;
+              display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .score { color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
+  .sub { color: var(--muted); font-size: 12px; }
+  details.trace { margin-top: 6px; color: var(--muted); font-size: 11px; }
+  details.trace summary { cursor: pointer; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--soft); padding: 6px;
+        border-radius: 5px; font-size: 11px; margin: 4px 0; }
+  a { color: var(--accent); }
+  @media (max-width: 850px) {
+    html, body { height: auto; overflow: auto; }
+    body { display: block; }
+    main { height: auto; }
+    #ask-result { display: block; }
+    .result-grid { display: block; }
+    .panel { margin-bottom: 8px; max-height: none; }
+    .block-body { max-height: 45vh; }
+    .answer-panel { max-height: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>RAG-поиск по графу PAUK</h1>
+  <a href="/">Разметка пула</a>
+  <span class="small">вопрос =&gt; ключевые слова =&gt; BM25 + dense =&gt; эксперты =&gt; ответ LLM</span>
+</header>
+<main>
+  <form id="ask-form">
+    <textarea id="ask-input" rows="2" maxlength="4000"
+      placeholder="Например: кто занимается федеративным обучением?"></textarea>
+    <div class="examples" id="ask-examples"></div>
+    <div class="options">
+      <label>Режим
+        <select id="ask-mode">
+          <option value="hybrid">hybrid</option>
+          <option value="dense">dense (только эмбеддинги)</option>
+          <option value="bm25">bm25 (только слова)</option>
+        </select>
+      </label>
+      <label>Top-N <input id="ask-top" type="number" min="1" max="50" value="10"></label>
+      <label><input id="ask-keywords" type="checkbox" checked> ключевые слова</label>
+      <label><input id="ask-abstain" type="checkbox" checked> пустой ответ по min_score</label>
+      <label><input id="ask-answer" type="checkbox" checked> ответ LLM</label>
+      <button id="ask-submit" type="submit">Найти</button>
+    </div>
+  </form>
+  <div id="ask-status" class="small"></div>
+  <div id="ask-result"></div>
+</main>
+<script src="/rag-ask.js"></script>
+</body>
+</html>

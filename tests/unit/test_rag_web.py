@@ -33,6 +33,32 @@ def _pool() -> dict:
             "questions": [entry]}
 
 
+class _FakeAskRag:
+    """Records the first /api/rag/ask call without touching Neo4j or the LLM."""
+
+    def __init__(self, answer=None, error=None):
+        self.answer = answer
+        self.error = error
+        self.calls = []
+        self.closed = False
+
+    def ask(self, question, **kwargs):
+        self.calls.append((question, kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.answer or {
+            "question": question,
+            "options": {"profile": "full", "model": "qwen3", "mode": kwargs.get("mode", "hybrid"),
+                        "query_keywords": "test keywords"},
+            "persons": [], "publications": [], "repositories": [],
+            "answer": {"text": "Ответ [1]", "cited": ["p1"], "sources": []},
+            "notes": [], "timings": {"retrieve": 0.01},
+        }
+
+    def close(self):
+        self.closed = True
+
+
 class WebTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -114,6 +140,49 @@ class WebTest(unittest.TestCase):
         self.assertEqual(app.get("/api/rag/runs").json(), {"runs": [single.name]})
         self.assertEqual(app.get("/api/rag/pool", params={"run": single.name}).status_code, 200)
         self.assertEqual(app.get("/api/rag/pool", params={"run": "val"}).status_code, 404)
+
+
+    def test_ask_page_and_script_are_served(self):
+        page = self.client.get("/ask")
+        script = self.client.get("/rag-ask.js")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("RAG-поиск по графу PAUK", page.text)
+        self.assertIn("/api/rag/ask", script.text)
+        self.assertEqual(script.status_code, 200)
+
+    def test_ask_endpoint_forwards_question_and_options(self):
+        fake = _FakeAskRag()
+        client = TestClient(make_app(self.runs, config="cfg", rag_factory=lambda config: fake))
+        response = client.post("/api/rag/ask", json={
+            "question": "  Кто занимается federated learning?  ",
+            "mode": "dense", "top_n": 5, "keywords": False, "abstain": False, "with_answer": False,
+        })
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["answer"]["text"], "Ответ [1]")
+        self.assertEqual(fake.calls[0][0], "Кто занимается federated learning?")
+        kwargs = fake.calls[0][1]
+        self.assertEqual(kwargs, {
+            "profile": "full", "mode": "dense", "top_n": 5,
+            "keywords": False, "dense_keywords": False, "abstain": False, "with_answer": False,
+        })
+
+    def test_ask_endpoint_reuses_one_rag_and_reports_errors(self):
+        fake = _FakeAskRag(error=RuntimeError("index missing"))
+        client = TestClient(make_app(self.runs, rag_factory=lambda config: fake))
+        first = client.post("/api/rag/ask", json={"question": "q"})
+        second = client.post("/api/rag/ask", json={"question": "q2"})
+        self.assertEqual(first.status_code, 500)
+        self.assertIn("index missing", first.json()["detail"])
+        self.assertEqual(second.status_code, 500)
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_ask_endpoint_validates_input(self):
+        client = TestClient(make_app(self.runs, rag_factory=lambda config: _FakeAskRag()))
+        self.assertEqual(client.post("/api/rag/ask", json={"question": "   "}).status_code, 400)
+        self.assertEqual(client.post("/api/rag/ask", json={"question": ""}).status_code, 422)
+        self.assertEqual(client.post("/api/rag/ask", json={"question": "q", "mode": "nope"}).status_code, 422)
+        self.assertEqual(client.post("/api/rag/ask", json={"question": "q", "top_n": 0}).status_code, 422)
 
 
 if __name__ == "__main__":

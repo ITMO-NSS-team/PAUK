@@ -348,6 +348,10 @@ profile without loading the embedding model; `pauk rag sync` rebuilds only what
 the text hash marks as behind — one model by default, `--all-models` for an
 ablation.
 
+`pauk rag web` serves local pages on `127.0.0.1`: `/` labels a pool run and
+`/ask` is a live demo of one `Rag.ask` question (answer, experts and retrieved
+sources); `--port` selects the port.
+
 ## `cache export` and `cache inspect`
 
 ```
